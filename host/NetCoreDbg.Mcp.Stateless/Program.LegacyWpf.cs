@@ -1228,6 +1228,8 @@ internal static partial class Program
                     if (!binding.ActionsUseConfiguredBridge)
                         return LegacyResponse(NativePhysicalClick.HoverUnsupported(hover), state);
                     if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    if (NativePhysicalClick.HoverDeadline(hover, "move_pointer", 0) is { } deadlineRefusal)
+                        return LegacyResponse(deadlineRefusal, state);
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     var reply = await binding.ChangeControlAsync(name, selectors,
                         scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
@@ -1347,6 +1349,12 @@ internal static partial class Program
                         var stealth = slot.LegacyStealthEffective;
                         var click = await binding.ClickSelectorAsync(selector, scope.WindowExplicitlySelected ? scope.Window : null,
                             scope.InitialStateWindow, stealth, Current, stealth ? Handoff : null, cancellation.Token).ConfigureAwait(false);
+                        if (click[NativeSelectorClickWire.ForegroundTrace] is JsonObject trace &&
+                            Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
+                        {
+                            try { Console.Error.WriteLine("NATIVE_SELECTOR_INVOKE " + trace.ToJsonString()); }
+                            catch (IOException) { }
+                        }
                         var message = (string?)click["message"];
                         return (string?)click["status"] switch
                         {

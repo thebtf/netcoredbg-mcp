@@ -11,7 +11,7 @@ from .native_window_discovery_consumer import ObservationError
 from .native_window_read_pair import candidate_reference_frameworks
 
 
-@pytest.mark.parametrize('case', ['click', 'click-remaining', 'click-window-name'])
+@pytest.mark.parametrize('case', ['click', 'click-remaining', 'click-window-name', consumer.FOREGROUND_ORDER, consumer.FOREGROUND_CONTROL])
 def test_selector_click_slice_is_native_primary_wpf_only(case):
     args = ('NCD-031', ('ui_click',), ('primary',), ('wpf',), case)
     assert candidate_reference_frameworks(*args, None) == ()
@@ -34,6 +34,35 @@ def test_window_name_probe_requires_a_descendant_free_alias_of_the_original_root
     else:
         with pytest.raises(ObservationError, match='descendant-free alias'):
             consumer.require_window_name_observation(reply, main, 42)
+
+
+def test_stealth_click_waits_for_the_live_decoy_before_start_debug(tmp_path, monkeypatch):
+    class StartObservedError(Exception):
+        pass
+
+    samples = []
+    row = {'pid': 43, 'processStartTicks': '1600', 'handle': '88', 'activationAllowed': True,
+           'pointer': {'pid': 43, 'processStartTicks': '1600', 'hwnd': '88', 'foregroundHwnd': '88'}}
+
+    async def bracket(_):
+        samples.append(len(samples) + 1)
+        return samples[-1], row
+
+    async def call(_, tool, args):
+        assert tool == 'start_debug' and args['stealth_mode'] is True
+        assert samples == [1, 2]
+        raise StartObservedError
+
+    desktop = SimpleNamespace(foreground=lambda: 77 if len(samples) == 1 else 88,
+                              owner=lambda _: 43)
+    monkeypatch.setattr(consumer, 'DesktopWitness', lambda: nullcontext(desktop))
+    monkeypatch.setattr(consumer.DecoyOracle, 'bracket', bracket)
+    monkeypatch.setattr(consumer, 'call', call)
+    decoy = tmp_path / 'decoy'
+    decoy.mkdir()
+    with pytest.raises(StartObservedError):
+        asyncio.run(consumer.owned_click_journey(SimpleNamespace(next_id=3), tmp_path / 'fixture.exe',
+                                                tmp_path, decoy, 'wpf', 'candidate'))
 
 
 def test_remaining_click_starts_at_the_failed_compound_selector(tmp_path, monkeypatch):
@@ -117,6 +146,18 @@ def test_scroll_cannot_credit_a_click_or_movement_on_the_wrong_axis():
             require_effect(before, {**after, **wrong}, 'down', 2)
 
 
+@pytest.mark.parametrize('body', [
+    {'mode': 'stealth', 'flash_ms': 15},
+    {'mode': 'flash-focus'},
+    {'mode': 'flash-focus', 'flash_ms': -1},
+    {'mode': 'flash-focus', 'flash_ms': True},
+])
+def test_flash_focus_requires_its_released_mode_and_timing(body):
+    consumer.require_flash_focus_mode({'mode': 'flash-focus', 'flash_ms': 15})
+    with pytest.raises(ObservationError, match='flash-focus mode and elapsed time'):
+        consumer.require_flash_focus_mode(body)
+
+
 def test_stealth_provider_observer_requires_observed_activation_and_restoration():
     before = {'pid': 42, 'processStartTicks': '1500', 'hwnd': '77', 'seq': 1, 'lastSequence': 0,
               'dropped': 0, 'packets': [], 'buttonClicks': 0, 'providerForegroundHwnd': None,
@@ -127,10 +168,54 @@ def test_stealth_provider_observer_requires_observed_activation_and_restoration(
     after = {**before, 'seq': 2, 'buttonClicks': 1, 'providerForegroundHwnd': '77',
              'packets': [stationary], 'lastSequence': 1}
     require_click_effect(before, after, True, foreground_restored=True)
+    control_after = {**after, 'providerForegroundHwnd': None}
+    require_click_effect(before, control_after, True, foreground_preserved=True)
+    for wrong_control in ({'foregroundHwnd': '77'}, {'foregroundHwnd': '99'}, {'providerForegroundHwnd': '77'}, {'buttonClicks': 0}):
+        with pytest.raises(ObservationError):
+            require_click_effect(before, {**control_after, **wrong_control}, True, foreground_preserved=True)
     for wrong in ({'providerForegroundHwnd': None}, {'providerForegroundHwnd': '99'},
                   {'foregroundHwnd': '77'}, {'foregroundHwnd': '99'}):
         with pytest.raises(ObservationError):
             require_click_effect(before, {**after, **wrong}, True, foreground_restored=True)
+
+
+@pytest.mark.parametrize(('events', 'activated', 'final', 'expected'), [
+    ([(77, 170)], 173, 77, 'first-activation-after-reply'),
+    ([(77, 110), (88, 131), (77, 172)], 173, 77, 'reactivated-after-restoration'),
+    ([(77, 110), (88, 131)], 110, 88, 'observed-restoration'),
+    ([(77, 150)], 150, 77, 'ordering-inconclusive'),
+    ([(77, 110), (32, 135), (77, 172)], 173, 77, 'foreign-foreground-change'),
+])
+def test_foreground_order_distinguishes_late_activation_from_restoration(events, activated, final, expected):
+    assert consumer.foreground_order(events, sent=100, received=150, activated=activated, sampled=450,
+                                     target=77, previous=88, final=final)['classification'] == expected
+
+
+def test_foreground_order_keeps_short_windows_across_tick_rollover():
+    args = dict(sent=0xfffffffa, received=0, activated=15, sampled=60, target=77, previous=88, final=77)
+    assert consumer.foreground_order([(77, 15)], **args)['classification'] == 'first-activation-after-reply'
+    with pytest.raises(ObservationError, match='outside'):
+        consumer.foreground_order([(77, 15)], **{**args, 'activated': 0xfffffff0})
+
+
+@pytest.mark.parametrize(('pinned', 'restored', 'final', 'classification'), [
+    (77, 77, 77, 'different-foreground-pinned'),
+    (88, 77, 77, 'foreground-moved-during-bridge-reply'),
+    (88, 88, 77, 'foreground-moved-after-bridge-check'),
+    (88, 88, 88, 'observed-restoration'),
+])
+def test_bridge_sample_distinguishes_wrong_pin_from_late_foreground_change(pinned, restored, final, classification):
+    fact = consumer.foreground_order([(77, 120), (88, 130)], sent=100, received=160,
+                                     activated=120, sampled=400, target=77, previous=88, final=final)
+    row = {'targetPid': 42, 'targetHwnd': 77, 'pinnedHwnd': pinned, 'dispatch': {'tick': 110, 'hwnd': pinned},
+           'returned': {'tick': 122, 'hwnd': 77}, 'restored': {'tick': 133, 'hwnd': restored},
+           'restorationConfirmed': True}
+    stderr = '[FlaUIBridge] NATIVE_SELECTOR_INVOKE ' + json.dumps(row)
+    assert consumer.bridge_foreground_order(stderr, fact, 42)['classification'] == classification
+    with pytest.raises(ObservationError, match='observed receiver'):
+        consumer.bridge_foreground_order(stderr, fact, 43)
+    with pytest.raises(ObservationError, match='original MCP request'):
+        consumer.bridge_foreground_order(stderr, {**fact, 'replyTick': 125}, 42)
 
 
 def test_provider_click_requires_one_activation_without_pointer_input():

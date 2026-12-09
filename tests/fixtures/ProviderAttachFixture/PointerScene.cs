@@ -33,6 +33,7 @@ internal sealed class PointerScene
     private GroupBox? _childParent;
     private int _independentChildClicks;
     private string? _providerForegroundHwnd;
+    private uint? _providerActivationTick;
     private int _menusOpened;
     private int _doubleClicks;
     private ContextMenu? _menu;
@@ -108,11 +109,14 @@ internal sealed class PointerScene
     internal void Bind(Window window, Button? observedButton = null)
     {
         if (observedButton is not null) observedButton.Click += (_, _) => ++_clicks;
-        if (_nonInvoke is not null && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1")
+        if (_nonInvoke is not null && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1" &&
+            Environment.GetEnvironmentVariable("NCD031_DISABLE_PROVIDER_SELF_ACTIVATION") != "1")
             _button.Click += (_, _) =>
             {
                 _ = window.Activate();
                 _providerForegroundHwnd = DiscoveryContract.HandleText(GetForegroundWindow());
+                if (Environment.GetEnvironmentVariable("NCD031_FOREGROUND_ORDER") == "1")
+                    _providerActivationTick = unchecked((uint)Environment.TickCount64);
             };
         _hwnd = new WindowInteropHelper(window).Handle;
         var source = HwndSource.FromHwnd(_hwnd) ?? throw new InvalidOperationException("Missing fixture window source.");
@@ -177,6 +181,13 @@ internal sealed class PointerScene
     internal long? LeftDownSequence(int timestamp) =>
         _leftDown is { } down && down.Timestamp == timestamp ? down.Sequence : null;
 
+    internal bool CloseMenu()
+    {
+        if (_menu is not { IsOpen: true }) return false;
+        _menu.IsOpen = false;
+        return true;
+    }
+
     internal JsonObject Snapshot(bool includeOrigin = false)
     {
         var rows = new JsonArray();
@@ -214,6 +225,7 @@ internal sealed class PointerScene
                 parent.InputHitTest(new Point(parent.ActualWidth / 2, parent.ActualHeight / 2)) is DependencyObject hit &&
                 (hit == child || child.IsAncestorOf(hit)),
             ["providerForegroundHwnd"] = _providerForegroundHwnd,
+            ["providerActivationTick"] = _providerActivationTick,
             ["nonInvokeName"] = _nonInvoke is null ? null : AutomationProperties.GetName(_nonInvoke),
             ["nonInvokePoint"] = _nonInvoke is { IsLoaded: true } receiver ? ControlPoint(receiver) : null,
             ["drag"] = _drag?.Snapshot(),

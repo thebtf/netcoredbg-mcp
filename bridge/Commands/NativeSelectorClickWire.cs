@@ -42,6 +42,24 @@ internal static class NativeSelectorClickWire
         return JsonNode.DeepEquals(PhysicalResult(exact, stealth, x, y, duration), data);
     }
 
+    internal const string ForegroundTrace = "selectorForeground";
+
+    internal static bool MatchesForegroundTrace(JsonNode? trace, JsonObject request, JsonObject window, string? status)
+    {
+        static bool Phase(JsonNode? node) => node is JsonObject { Count: 2 } row &&
+            row["tick"] is JsonValue tick && tick.TryGetValue<uint>(out _) &&
+            row["hwnd"] is JsonValue hwnd && hwnd.TryGetValue<long>(out _);
+
+        return status is "complete" or "unknown" && trace is JsonObject { Count: 7 } row &&
+            row["targetHwnd"] is JsonValue target && target.TryGetValue<long>(out var targetHwnd) &&
+            long.TryParse((string?)window["hwnd"], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
+                out var selectedHwnd) && targetHwnd == selectedHwnd &&
+            row["targetPid"] is JsonValue pid && pid.TryGetValue<int>(out var targetPid) && targetPid == (int?)request["processId"] &&
+            row["pinnedHwnd"] is JsonValue pinned && pinned.TryGetValue<long>(out var pinnedHwnd) && pinnedHwnd != 0 &&
+            row["restorationConfirmed"] is JsonValue confirmed && confirmed.TryGetValue<bool>(out var restored) &&
+            restored == (status == "complete") && Phase(row["dispatch"]) && Phase(row["returned"]) && Phase(row["restored"]);
+    }
+
     private static bool ReadPoint(JsonNode? value, string key, out int result)
     {
         result = 0;
@@ -59,7 +77,7 @@ internal static class NativeSelectorClickWire
     {
         if (id is null) return new JsonObject { ["clicked"] = true, ["method"] = "element_search" };
         var data = new JsonObject { ["clicked"] = true, ["automationId"] = id, ["method"] = stealth ? "flash-focus" : "MouseClick", ["x"] = x, ["y"] = y };
-        if (stealth) { data["mode"] = "stealth"; data["flash_ms"] = flashMs; }
+        if (stealth) { data["mode"] = "flash-focus"; data["flash_ms"] = flashMs; }
         return data;
     }
 }

@@ -46,7 +46,7 @@ def no_gesture(before, after):
             'gesture effect reached a receiver without its expected packets')
 
 
-async def journey(wire, fixture, directory, decoy_dir, framework, side):
+async def journey(wire, fixture, directory, decoy_dir, framework, side, *, qualify=False):
     require(framework == 'wpf' and side == 'candidate' and directory != decoy_dir, 'wrong gesture fixture cell')
     catalog, _, _ = await wire.catalog('tools/list', 'tools', 'name')
     require_catalog(catalog)
@@ -78,10 +78,10 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
         bound = await wait_for_phase(Oracle(root), 'main', required=('main',), next_request=wire.next_id)
         sequence = 0
 
-        async def sample(mark):
+        async def sample(mark, action='pointer-sample'):
             nonlocal sequence
             sequence += 1
-            command(root, sequence, 'pointer-sample')
+            command(root, sequence, action)
             async with asyncio.timeout(10):
                 while True:
                     try:
@@ -155,8 +155,8 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
             desktop.place(cover, other['pid'], left, top, -2)
         require(desktop.hit(point) == (own, pid), 'the original control remained covered')
 
-        async def dispatch(tool, selector, *, right, cached_point=None):
-            mark = 'ordinary/' + tool
+        async def dispatch(tool, selector, *, right, cached_point=None, mark=None):
+            mark = mark or 'ordinary/' + tool
             before = await sample(mark + '/before')
             other_before = await foreign(mark + '/before')
             point = before['buttonPoint']
@@ -176,11 +176,11 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
             after = await sample(mark + '/after')
             async with asyncio.timeout(3):
                 while after[effect] == before[effect]:
-                    after = await sample(mark + '/pending')
+                    after = await sample(mark + '/after')
             packets = require_element_delivery(before, after, point, client=client, dpi=dpi, right=right)
             require(released() and desktop.foreground() == int(after['foregroundHwnd']) == own, 'gesture left the wrong foreground or button state')
             unchanged_decoy(other_before, await foreign(mark + '/after'))
-            dispatches[tool] = {'pid': pid, 'birth': before['processStartTicks'], 'hwnd': own, 'dpi': dpi,
+            dispatches[mark] = {'pid': pid, 'birth': before['processStartTicks'], 'hwnd': own, 'dpi': dpi,
                                 'foregroundBefore': foreground, 'foregroundAfter': own, 'position': point, 'packets': packets,
                                 'effect': {'name': effect, 'before': before[effect], 'after': after[effect]}}
 
@@ -199,8 +199,18 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
                                   'xpath': "//*[@AutomationId='PointerTarget']"}, right=False)
         await tree()
         await dispatch(TOOLS[0], TARGET, right=True, cached_point=moved['buttonPoint'])
+        if qualify:
+            closed = await sample('compound-right/menu-closed', 'close-pointer-menu')
+            require(closed['menuOpen'] is False and released(), 'fixture did not dismiss its original menu')
+            await asyncio.sleep(desktop.user.GetDoubleClickTime() / 1000)
+            await dispatch(TOOLS[0], {**TARGET, 'name': 'Pointer target', 'control_type': 'Button',
+                                      'root_id': 'ScopedRoot', 'xpath': "//*[@AutomationId='PointerTarget']"},
+                           right=True, mark='compound-right')
 
     for tool in TOOLS:
+        evidence = {'dispatch': dispatches['ordinary/' + tool], 'refusals': refusals[tool]}
+        if tool == TOOLS[0] and qualify:
+            evidence['compoundDispatch'] = dispatches['compound-right']
         recorder.record('tool:' + tool, 'original WPF receiver observed signed physical packets and the gesture event',
-                        {'dispatch': dispatches[tool], 'refusals': refusals[tool]}, calls[tool])
+                        evidence, calls[tool])
     return recorder

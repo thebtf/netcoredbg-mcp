@@ -304,7 +304,10 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     if side == "candidate":
         require(shutil.which("python", path=env["PATH"]) is None, "candidate PATH resolves Python")
         command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
-        if os.environ.get("PARITY_MODE") in ("owned-reads", "grid-row-actions", "literal-prompt-open") or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial"):
+        pointer_qualification_click = (os.environ.get("PARITY_CARD"), os.environ.get("PARITY_MODE"),
+                                       os.environ.get("PARITY_POINTER_CASE")) == ("NCD-031", "qualification", "click")
+        if (pointer_qualification_click or os.environ.get("PARITY_MODE") in ("owned-reads", "grid-row-actions", "literal-prompt-open")
+            or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial")):
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [*(reference_command or (host,)), "--project", fixture.parent]
@@ -326,7 +329,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     "NATIVE_DISCOVERY_ROLE": "decoy",
                     **({"NATIVE_DISCOVERY_PROMPT_GRID": "1"} if literal_prompt_grid else {}),
                     **({"NATIVE_DISCOVERY_SCOPED_KEYS": "1"} if mode in ("scoped-keys", "scoped-keys-remaining", "scoped-keys-boundary", "owned-text-keys", "owned-text-long-batch", "fallback-text-shortcut") else {}),
-                    **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if literal_prompt_grid or os.environ.get("PARITY_POINTER_CASE") in ("click", "click-remaining", "click-window-name", "physical-click", "minimized-click", "minimized-click-corrective", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover") else {}),
+                    **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if literal_prompt_grid or os.environ.get("PARITY_POINTER_CASE") in ("click", "click-remaining", "click-window-name", "click-foreground-order", "click-foreground-control", "physical-click", "minimized-click", "minimized-click-corrective", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover") else {}),
                     **({"NATIVE_DISCOVERY_ELEMENT_GESTURES": "1"} if os.environ.get("PARITY_POINTER_CASE") == "element-gestures" else {}),
                     **({"NATIVE_DISCOVERY_OWNED_DRAG": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("owned-drag", "drag-modifier-drift") else {}),
                     **({"NATIVE_DISCOVERY_FOREGROUND_GUARD": "owner"} if os.environ.get("PARITY_STATE_CASE") == "foreground-denial" else {}),
@@ -411,6 +414,14 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
             receipts = verify_executions(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"),
                                          witnesses, target["pid"], cell)
             save(output / f"{label}-focus-execution.json", receipts)
+        if side == "candidate" and os.environ.get("PARITY_POINTER_CASE") == "click-foreground-order":
+            from .native_pointer_scroll_consumer import bridge_foreground_order
+
+            cases = observations.rows["tool:ui_click"]["facts"]["cases"]
+            fact = next(row["foregroundOrder"] for row in cases if row["case"] == "stealth-provider")
+            stderr = (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace")
+            execution = bridge_foreground_order(stderr, fact, target["pid"])
+            save(output / f"{label}-selector-foreground-execution.json", execution)
         if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("foreground", "foreground-denial"):
             from .native_foreground_consumer import native_receipt
             receipt = native_receipt(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"), observations.rows['tool:ui_bring_to_front']['facts'])

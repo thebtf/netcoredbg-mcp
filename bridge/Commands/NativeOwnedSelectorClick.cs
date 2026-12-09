@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUI.Core.AutomationElements;
@@ -94,16 +95,35 @@ internal static class NativeOwnedSelectorClick
                     prior?.IsCurrentForeground() == false)
                     return Failed("The click target changed before InvokePattern dispatch.");
                 var restored = true;
+                var trace = prior is not null;
+                var dispatch = trace ? NativeOwnedPointer.SampleForeground() : default;
+                (uint Tick, long Hwnd) returned = default;
                 try
                 {
                     mayHaveDispatched = true;
                     pattern.Invoke();
+                    if (trace) returned = NativeOwnedPointer.SampleForeground();
                 }
                 finally
                 {
                     if (prior is not null) restored = prior.RestoreFrom(hwnd, pid, Holds, observeInvoke: true);
                 }
-                return restored ? Complete(NativeSelectorClickWire.InvokeResult(exact!, stealth)) : Unknown();
+                var outcome = restored ? Complete(NativeSelectorClickWire.InvokeResult(exact!, stealth)) : Unknown();
+                if (trace && prior is not null)
+                {
+                    var checkedForeground = NativeOwnedPointer.SampleForeground();
+                    outcome[NativeSelectorClickWire.ForegroundTrace] = JsonSerializer.SerializeToNode(new
+                    {
+                        targetHwnd = hwnd.ToInt64(),
+                        targetPid = pid,
+                        pinnedHwnd = prior.Hwnd.ToInt64(),
+                        dispatch = new { tick = dispatch.Tick, hwnd = dispatch.Hwnd },
+                        returned = new { tick = returned.Tick, hwnd = returned.Hwnd },
+                        restored = new { tick = checkedForeground.Tick, hwnd = checkedForeground.Hwnd },
+                        restorationConfirmed = restored,
+                    });
+                }
+                return outcome;
             }
 
             bool RevalidatePoint() => Recheck() is { } live &&

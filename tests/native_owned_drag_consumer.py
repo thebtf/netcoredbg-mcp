@@ -32,7 +32,20 @@ def require_no_input(before, after):
             'a drag packet or effect reached a refused/foreign receiver')
 
 
-def require_drag(before, after, *, control, route, local, external_ctrl=False):
+def released_motion(held, route):
+    remaining = iter(route)
+    next(remaining)
+    previous = None
+    saw_interior = False
+    for point in held:
+        if point != previous and point not in remaining:
+            return False
+        saw_interior |= point != route[-1]
+        previous = point
+    return saw_interior and previous == route[-1]
+
+
+def require_drag(before, after, *, control, route, local, external_ctrl=False, reference=False):
     old, new = before['drag'], after['drag']
     packets = delta(before, after)
     events = [row for row in packets if row['kind'] != 'move' or row['left']]
@@ -46,8 +59,11 @@ def require_drag(before, after, *, control, route, local, external_ctrl=False):
             'extra signed input outside the drag')
     for i, row in enumerate(events):
         client, dpi = local(position(row))
+        # The frozen bridge uses SetCursorPos followed by a signed zero-motion event.
+        signed_or_released_motion = row['signature'] == SIGNATURE or (
+            reference and row['kind'] == 'move' and row['signature'] == 0)
         require(row['mapped'] and (row['clientX'], row['clientY']) == client and
-                row['dpi'] == dpi == before['dpi'] == after['dpi'] > 0 and row['signature'] == SIGNATURE and
+                row['dpi'] == dpi == before['dpi'] == after['dpi'] > 0 and signed_or_released_motion and
                 row['left'] == (i < len(events) - 1) and not row['right'] and row['control'] == control,
                 f'wrong drag attribution, modifier state or physical coordinates: {row}')
     keys = [p for p in new['keyPackets'] if p['seq'] > old['keyCount']]
@@ -65,9 +81,10 @@ def require_drag(before, after, *, control, route, local, external_ctrl=False):
                 new['drops'] == old['drops'] and new['targetContent'] == old['targetContent'] and new['effect'] == old['effect'],
                 'a cancelled gesture moved after release or changed the drop target')
     else:
-        require(route[0] == old['start'] and route[-1] == position(events[-1]) == old['end'] and held == route[1:] and
-                all(a['x'] < b['x'] and a['y'] == b['y'] for a, b in zip(route, route[1:])),
-                'the signed movement did not follow the admitted path between the real endpoints')
+        require(route[0] == old['start'] and route[-1] == position(events[-1]) == old['end'] and
+                all(a['x'] < b['x'] and a['y'] == b['y'] for a, b in zip(route, route[1:])) and
+                (released_motion(held, route) if reference else held == route[1:]),
+                'the observed movement did not follow the admitted path between the real endpoints')
         require(new['drops'] == old['drops'] + 1 and new['effect'] == ('copy' if control else 'move') and
                 new['targetContent'] == f"Token {new['drops']}", 'the WPF drop target did not change exactly once')
     return {'packets': events, 'keys': keys, 'receiver': new}
@@ -81,7 +98,7 @@ def require_drift_abort(before, after, *, local):
 
 
 async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modifier_drift=False):
-    require(framework == 'wpf' and side == 'candidate' and directory != decoy_dir, 'wrong owned drag fixture cell')
+    require(framework == 'wpf' and side in ('candidate', 'reference') and directory != decoy_dir, 'wrong owned drag fixture cell')
     catalog, _, _ = await wire.catalog('tools/list', 'tools', 'name')
     require_catalog(catalog)
     recorder = Recorder(framework, side)
@@ -128,7 +145,8 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
 
     with DesktopWitness() as desktop:
         def released():
-            return not desktop.left_down() and all(desktop.user.GetAsyncKeyState(key) >= 0 for key in (0x10, 0x11, 0x12, 0x5b, 0x5c))
+            return not desktop.left_down() and all(desktop.user.GetAsyncKeyState(key) >= 0
+                                                   for key in (0x02, 0x10, 0x11, 0x12, 0x5b, 0x5c))
 
         original = await sample('original')
         own, pid = int(original['hwnd']), original['pid']
@@ -161,15 +179,26 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
             before, foreign_before = await sample(mark + '/before'), await foreign(mark + '/before')
             answer = await call(wire, TOOL, args)
             calls.append(answer)
+            after, foreign_after = await sample(mark + '/after'), await foreign(mark + '/after')
+            buttons_released = released()
             body = answer.body
             require(not answer.error and body.get('dragged') is True and
                     [body['x1'], body['y1'], body['x2'], body['y2']] == list(coords.values()) and
                     body['final_pointer'] == target and body['steps'] == len(body['path_points']) - 1 and
                     body['duration_ms'] >= args.get('speed_ms', 200), f'drag operation did not complete: {answer.response}')
-            proof = require_drag(before, await sample(mark + '/after'), control=control, route=body['path_points'], local=local)
-            unchanged(foreign_before, await foreign(mark + '/after'))
-            require(released(), 'physical buttons or modifiers remained down')
+            proof = require_drag(before, after, control=control, route=body['path_points'], local=local,
+                                 reference=side == 'reference')
+            unchanged(foreign_before, foreign_after)
+            require(buttons_released, 'physical buttons or modifiers remained down')
             return proof
+
+        if side == 'reference':
+            tree = await call(wire, 'ui_get_window_tree', {'max_depth': 6})
+            require(not tree.error, 'released element cache could not be populated')
+            observed = await drag({**SELECTORS, 'speed_ms': 350, 'hold_modifiers': ['ctrl']}, 'released-cache', True)
+            recorder.record('tool:' + TOOL, 'released drag delivered a copy with signed button and modifier transitions',
+                            {'cache': observed}, calls)
+            return recorder
 
         if modifier_drift:
             mark = DRIFT_CASE
@@ -272,6 +301,9 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
             while not released():
                 await asyncio.sleep(.02)
         aborted = require_drag(before, await sample('cancel/after'), control=True, route=None, local=local)
+        witness_log(directory, 'cancel/desktop',
+                    {'released': released(), 'foregroundHwnd': desktop.foreground()},
+                    next_request=wire.next_id)
         unchanged(foreign_before, await foreign('cancel/after'))
         recovered = await drag(coords, 'after-cancel', False)
 
