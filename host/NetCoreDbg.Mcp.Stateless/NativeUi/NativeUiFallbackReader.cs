@@ -641,13 +641,15 @@ internal static partial class NativeUiFallbackReader
     /// empty. Only two confirmed matches prove ambiguity.
     /// </summary>
     internal static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
-        string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false, SearchMode mode = SearchMode.Visible)
+        string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false, SearchMode mode = SearchMode.Visible,
+        Func<IUIAutomationElement, FallbackMatch>? observeRoot = null)
     {
-        return SearchWithin(new ReadContext(automation, processId, rootHwnd), scope, automationId, name, controlType, includeSelf, mode);
+        return SearchWithin(new ReadContext(automation, processId, rootHwnd), scope, automationId, name, controlType, includeSelf, mode, observeRoot);
     }
 
     private static SearchResult SearchWithin(ReadContext context, IUIAutomationElement scope, string? automationId, string? name,
-        string? controlType, bool includeSelf = false, SearchMode mode = SearchMode.Visible)
+        string? controlType, bool includeSelf = false, SearchMode mode = SearchMode.Visible,
+        Func<IUIAutomationElement, FallbackMatch>? observeRoot = null)
     {
         var pending = new Queue<IUIAutomationElement>();
         if (includeSelf)
@@ -664,35 +666,24 @@ internal static partial class NativeUiFallbackReader
             if (!context.Budget.TryTake())
                 throw new InvalidOperationException("The search exceeded the observation limit.");
 
-            switch (context.Classify(current))
+            // Read searches admit owned windows. Batch recipients must belong to the exact native root.
+            var membership = observeRoot?.Invoke(current) ?? (context.Classify(current) == ElementScope.Content
+                ? FallbackMatch.Confirmed : FallbackMatch.Rejected);
+            if (membership == FallbackMatch.Rejected)
+                continue;
+
+            var selector = NativeUiFallbackSelection.Judge(automationId, name, controlType,
+                ReadMatchFacts(current, automationId, name, controlType, mode), visibleOnly: mode != SearchMode.RealizedFocus);
+            switch (NativeUiFallbackSelection.MatchInRoot(selector, membership))
             {
-                // A subtree owned by another process, or another live top-level window of
-                // the bound process, is outside this root: it is never read and never
-                // descended, and it is not an error. UIA can present an owned dialog as a
-                // child of the window that owns it, so tree position cannot decide this.
-                // It is still a sibling the traversal touched, so it spends one visit
-                // before it is left behind.
-                case ElementScope.Foreign:
-                    continue;
-
-                case ElementScope.Content:
-                    switch (NativeUiFallbackSelection.Judge(automationId, name, controlType, ReadMatchFacts(current, automationId, name, controlType, mode),
-                        visibleOnly: mode != SearchMode.RealizedFocus))
-                    {
-                        case FallbackMatch.Confirmed:
-                            match ??= current;
-                            confirmed++;
-                            break;
-                        case FallbackMatch.Unconfirmed:
-                            unconfirmed++;
-                            break;
-                    }
-
-                    // Two confirmed matches prove ambiguity on their own: no unread element
-                    // can undo it, so the walk stops here instead of spending the budget.
+                case FallbackMatch.Confirmed:
+                    match ??= current;
+                    confirmed++;
                     if (confirmed > 1)
                         return new SearchResult(SearchOutcome.Ambiguous, match, confirmed);
-
+                    break;
+                case FallbackMatch.Unconfirmed:
+                    unconfirmed++;
                     break;
             }
 
@@ -807,9 +798,8 @@ internal static partial class NativeUiFallbackReader
         Ambiguous,
 
         /// <summary>
-        /// At least one in-scope element stayed undecided because the provider could not
-        /// answer a property that decides visibility or a criterion. It is neither a match
-        /// nor a proven non-match, so the search published no selection at all.
+        /// At least one potential match stayed undecided because its root membership,
+        /// visibility or a criterion could not be verified. The search published no selection.
         /// </summary>
         Unobservable,
     }

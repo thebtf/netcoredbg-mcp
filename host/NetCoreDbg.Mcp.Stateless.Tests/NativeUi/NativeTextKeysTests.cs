@@ -27,6 +27,42 @@ public sealed class NativeTextKeysTests
     }
 
     [Theory]
+    [InlineData("ScopedKeysEditor", "Rejected", "Unique", "original editor")]
+    [InlineData("ScopedKeysEditor", "Confirmed", "Ambiguous", null)]
+    [InlineData("ScopedKeysEditor", "Unconfirmed", "Unobservable", null)]
+    [InlineData("ScopedKeysNext", "Unconfirmed", "Unique", "original editor")]
+    public void Batch_RequiresExactlyOneSelectorMatchInThePinnedNativeWindow(string otherId, string otherRoot,
+        string expected, string? expectedReceiver)
+    {
+        const string editorId = "ScopedKeysEditor";
+        var selection = Contract.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeUiFallbackSelection", true)!;
+        var factsType = selection.GetNestedType("MatchFacts", BindingFlags.NonPublic)!;
+        var judge = selection.GetMethod("Judge", Static)!;
+        var matchInRoot = selection.GetMethod("MatchInRoot", Static)!;
+        var decide = selection.GetMethod("Decide", Static)!;
+        var candidates = new[]
+        {
+            (Element: "other control", Id: otherId, Root: otherRoot),
+            (Element: "original editor", Id: editorId, Root: "Confirmed"),
+        };
+        List<string> confirmed = [];
+        var unconfirmed = 0;
+        foreach (var (element, id, root) in candidates)
+        {
+            var facts = Activator.CreateInstance(factsType, true, true, true, id, false, "", false, "")!;
+            var selector = judge.Invoke(null, [editorId, null, null, facts, false])!;
+            var membership = Enum.Parse(selector.GetType(), root);
+            switch (matchInRoot.Invoke(null, [selector, membership])!.ToString())
+            {
+                case "Confirmed": confirmed.Add(element); break;
+                case "Unconfirmed": unconfirmed++; break;
+            }
+        }
+        var outcome = decide.Invoke(null, [confirmed.Count, unconfirmed])!.ToString();
+        Assert.Equal((expected, expectedReceiver), (outcome, outcome == "Unique" ? Assert.Single(confirmed) : null));
+    }
+
+    [Theory]
     [InlineData("""{"keys":["","a","","b",""]}""", 50L)]
     [InlineData("""{"keys":["a","","\u0020","b"],"delay_ms":8000}""", 16000L)]
     [InlineData("""{"keys":["",""],"delay_ms":2147483647}""", 0L)]

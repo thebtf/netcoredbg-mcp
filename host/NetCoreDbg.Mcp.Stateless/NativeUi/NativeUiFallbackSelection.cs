@@ -137,6 +137,14 @@ internal static class NativeUiFallbackSelection
         return unconfirmed ? FallbackMatch.Unconfirmed : FallbackMatch.Confirmed;
     }
 
+    internal static FallbackMatch MatchInRoot(FallbackMatch selector, FallbackMatch membership)
+    {
+        if (selector == FallbackMatch.Rejected || membership == FallbackMatch.Rejected)
+            return FallbackMatch.Rejected;
+        return selector == FallbackMatch.Confirmed && membership == FallbackMatch.Confirmed
+            ? FallbackMatch.Confirmed : FallbackMatch.Unconfirmed;
+    }
+
     /// <summary>
     /// Decides what a completed traversal of the selected root may report.
     ///

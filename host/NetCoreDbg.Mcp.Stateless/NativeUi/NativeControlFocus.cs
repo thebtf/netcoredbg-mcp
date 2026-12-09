@@ -147,10 +147,13 @@ internal static class NativeControlFocus
             if (!TryReadControlXPath(intent, criteria, out var attribute, out var attributeValue)) return Fail(xpathRefusal);
             string? refused = null;
             var missing = false;
+            Func<IUIAutomationElement, FallbackMatch>? observeRoot = tool == NativeTextKeys.Batch && autoId is not null
+                ? ObserveBatchRoot : null;
             IUIAutomationElement? Find(IUIAutomationElement scope, string? a, string? n, string? t)
             {
                 var found = NativeUiFallbackReader.Search(automation, scope, a, n, t, launch.ProcessId, hwnd,
-                    mode: primary ? NativeUiFallbackReader.SearchMode.RealizedFocus : NativeUiFallbackReader.SearchMode.VisibleRichTitle);
+                    mode: primary ? NativeUiFallbackReader.SearchMode.RealizedFocus : NativeUiFallbackReader.SearchMode.VisibleRichTitle,
+                    observeRoot: observeRoot);
                 if (found.Outcome == NativeUiFallbackReader.SearchOutcome.Unique) return found.Element;
                 missing = found.Outcome == NativeUiFallbackReader.SearchOutcome.Missing;
                 refused = found.Outcome switch
@@ -181,16 +184,28 @@ internal static class NativeControlFocus
                 refused = xpathRefusal;
                 return null;
             }
-            bool InPinnedRoot(IUIAutomationElement element)
+            bool InPinnedRoot(IUIAutomationElement element) => ObservePinnedRoot(element) == FallbackMatch.Confirmed;
+            FallbackMatch ObserveBatchRoot(IUIAutomationElement element)
+            {
+                try { return ObservePinnedRoot(element); }
+                catch (COMException) { return FallbackMatch.Unconfirmed; }
+            }
+            FallbackMatch ObservePinnedRoot(IUIAutomationElement element)
             {
                 for (int depth = 0; depth < 64 && element is not null; depth++, element = automation.RawViewWalker.GetParentElement(element))
                 {
-                    if (element.CurrentProcessId != launch.ProcessId) return false;
+                    var pid = element.CurrentProcessId;
+                    if (pid == 0) return FallbackMatch.Unconfirmed;
+                    if (pid != launch.ProcessId) return FallbackMatch.Rejected;
                     var native = new IntPtr(element.CurrentNativeWindowHandle);
-                    if (native != IntPtr.Zero && GetAncestor(native, 2) != hwnd) return false;
-                    if (native == hwnd && element.GetRuntimeId() is { } found && rootId.AsSpan().SequenceEqual(found)) return true;
+                    if (native == IntPtr.Zero) continue;
+                    var top = GetAncestor(native, 2);
+                    if (top == IntPtr.Zero) return FallbackMatch.Unconfirmed;
+                    if (top != hwnd) return FallbackMatch.Rejected;
+                    if (native == hwnd && element.GetRuntimeId() is { } found && rootId.AsSpan().SequenceEqual(found))
+                        return FallbackMatch.Confirmed;
                 }
-                return false;
+                return FallbackMatch.Unconfirmed;
             }
             Func<bool>? PinRoot(IntPtr h)
             {
