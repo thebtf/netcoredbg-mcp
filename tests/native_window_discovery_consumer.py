@@ -1772,7 +1772,7 @@ async def journey(
 async def wait_for_phase(
     oracle: Oracle, phase: str, *, seconds: float = 40, required: tuple[str, ...] = ROLES, next_request: int | None = None
 ) -> FixtureState:
-    async with asyncio.timeout(seconds):
+    async def poll() -> FixtureState:
         while True:
             raw = read_observation(oracle.directory)
             if isinstance(raw, dict):
@@ -1784,6 +1784,8 @@ async def wait_for_phase(
                     witness_log(oracle.directory, phase, raw, next_request=next_request)
                     return current
             await asyncio.sleep(0.08)
+
+    return await asyncio.wait_for(poll(), timeout=seconds)
 
 
 if __name__ == "__main__":
