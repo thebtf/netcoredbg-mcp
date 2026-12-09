@@ -329,7 +329,7 @@ def test_native_roots_replay_keeps_only_a_correlated_cancellation_error(terminal
 
 @pytest.mark.parametrize("family_defect", (None, "old-snapshot", "late-survivor", "wrong-platform", "unwitnessed-empty",
                                     "peer-as-observer", "other-peer", "other-profile", "other-dialect", "foreign-wire",
-                                    "foreign-workspace"))
+                                    "foreign-workspace", "exited-handle", "unstable-job", "live-job-member"))
 def test_console_replay_requires_terminal_family_even_when_peer_closes_cleanly(staged, family_defect):
     candidate, reference, output = staged
     origin = qualification.qualification_origin(candidate, reference)
@@ -351,6 +351,12 @@ def test_console_replay_requires_terminal_family_even_when_peer_closes_cleanly(s
                 del capture["processFamily"]
             elif family_defect == "late-survivor":
                 capture["processFamily"]["activeProcesses"] = 2
+            elif family_defect in ("exited-handle", "unstable-job", "live-job-member"):
+                capture["processFamily"].update(activeProcesses=2, jobLiveness={
+                    "stable": family_defect != "unstable-job",
+                    "members": [{"pid": 80, "state": "running"},
+                                {"pid": 82, "state": "running" if family_defect == "live-job-member" else "exited"}],
+                })
             elif family_defect == "wrong-platform":
                 capture["processFamily"] = {"kind": "child-subreaper", "observerPid": 80, "waitStatus": "ECHILD"}
             elif family_defect == "unwitnessed-empty":
@@ -368,7 +374,7 @@ def test_console_replay_requires_terminal_family_even_when_peer_closes_cleanly(s
         qualification.retain_original(output, f"raw/{side}-negotiation.json", candidate, reference, {"legacy": capture})
 
     replayed = qualification.replay_console(qualification.Originals(output, candidate, reference))
-    if family_defect:
+    if family_defect not in (None, "exited-handle"):
         assert "roots-eof" not in replayed["observations"]
         if family_defect == "foreign-workspace":
             expected = "different installed registration or workspace"

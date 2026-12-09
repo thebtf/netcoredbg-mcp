@@ -709,7 +709,7 @@ def observe_worker(profile, workspace, peer, adapter, arguments, encoding_fixtur
     env = pair.environment(workspace, peer, adapter)
     if side == "candidate":
         pair.require_no_python(env)
-    with consumer_family() as observe:
+    with consumer_family(windows_liveness=True) as observe:
         return asyncio.run(capture(peer, arguments, workspace, env, observe_family=observe,
                                    profile=profile, encoding_fixture=encoding_fixture))
 

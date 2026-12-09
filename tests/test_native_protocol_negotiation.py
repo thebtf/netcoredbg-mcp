@@ -2,7 +2,9 @@
 import asyncio
 import copy
 import json
+import os
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -378,6 +380,38 @@ def test_installed_negotiation_requires_a_drained_job_between_dialects(monkeypat
         assert list(records) == ["modern", "legacy"]
         negotiation.require_owned_lifetime(modern, "reference", "windows-x64",
                                            profile=negotiation.NEGOTIATION, dialect="modern")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows kernel job accounting")
+def test_job_liveness_distinguishes_a_retained_process_handle_from_a_running_child():
+    import ctypes
+    from ctypes import wintypes as w
+    from tests.native_expression_family import windows_job_liveness
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.CreateJobObjectW.argtypes, api.CreateJobObjectW.restype = (w.LPVOID, w.LPCWSTR), w.HANDLE
+    api.AssignProcessToJobObject.argtypes, api.AssignProcessToJobObject.restype = (w.HANDLE, w.HANDLE), w.BOOL
+    api.CloseHandle.argtypes, api.CloseHandle.restype = (w.HANDLE,), w.BOOL
+    query = api.QueryInformationJobObject
+    query.argtypes, query.restype = (w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, w.LPVOID), w.BOOL
+    job = api.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        cmd = os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe")
+        with subprocess.Popen([cmd, "/d", "/q", "/c", "set /p reply="],
+                              stdin=subprocess.PIPE, creationflags=subprocess.DETACHED_PROCESS) as child:
+            if not api.AssignProcessToJobObject(job, child._handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            assert windows_job_liveness(job, query) == {
+                "stable": True, "members": [{"pid": child.pid, "state": "running"}],
+            }
+            child.communicate(input=b"done\r\n", timeout=5)
+            assert child.returncode == 0
+            drained = windows_job_liveness(job, query)
+            assert drained["stable"] and all(row["state"] == "exited" for row in drained["members"])
+    finally:
+        api.CloseHandle(job)
 
 
 @pytest.mark.parametrize("outcome", ("clean", "late-child", "startup-error", "foreign-workspace"))

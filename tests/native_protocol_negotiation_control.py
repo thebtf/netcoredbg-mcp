@@ -29,20 +29,26 @@ import subprocess
 import sys
 sys.stdin.buffer.read()
 subprocess.Popen([sys.executable, '-B', '-c', sys.argv[1], sys.argv[2]],
-                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                 creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
 """
 
 
 def observe(platform, release):
-    with consumer_family() as family:
+    with consumer_family(windows_liveness=True) as family:
         subprocess.run([sys.executable, "-B", "-c", SPAWN_AFTER_EOF, WAIT_FOR_RELEASE, str(release)],
-                       input=b"", check=True, timeout=8)
+                       input=b"", check=True, timeout=8,
+                       creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
         try:
             live = family()
-            expected = ({"kind": "private-self-job", "activeProcesses": 2} if platform == "windows-x64"
+            expected = ({"kind": "private-self-job"} if platform == "windows-x64"
                         else {"kind": "child-subreaper", "waitStatus": "child-live"})
             require(all(live.get(key) == value for key, value in expected.items()),
                     f"The descendant created after EOF escaped the observer: {live}")
+            if platform == "windows-x64":
+                processes = live["jobLiveness"]
+                require(processes["stable"] and sum(row["state"] == "running" for row in processes["members"]) == 2,
+                        f"The member scan did not observe the late child alongside the observer: {live}")
         finally:
             release.touch()
         drained = asyncio.run(wait_for_family(platform, family, family()))
