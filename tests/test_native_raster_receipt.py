@@ -51,6 +51,23 @@ class OriginalRasterReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "96-DPI primary"):
             replay.core_display()
 
+    def test_original_paired_core_retains_both_clicks_and_the_native_physical_crop(self):
+        from .native_raster_receipt import _check_stage
+
+        for side, dpi, raw_size, button_point in (
+            ("reference", 96, [640, 420], (512, 567)),
+            ("candidate", 288, [1920, 1260], (2144, 1141)),
+        ):
+            with self.subTest(side=side):
+                replay = self.original("48206071455", "16237632945", "dd1aed2bbaeaf920469a4161ef874fbed47f6e53467573bd9f5fb49658819531",
+                                       prefix=f"evidence/{side}/core/", reference=side == "reference")
+                self.assertEqual(replay.core_display()["dpi"], dpi)
+                self.assertEqual(_check_stage(replay, "raw-and-crop")["media"]["raw"]["size"], raw_size)
+                for stage in PROFILE_CALLS[CLICK]:
+                    click = _check_stage(replay, stage)
+                    self.assertEqual([(p["screenX"], p["screenY"]) for p in click["packets"]], [button_point] * 2)
+                self.assertEqual(replay.cleanup()["request"]["params"]["name"], "stop_debug")
+
     def test_original_plain_formats_include_independently_decoded_jpeg_and_png(self):
         replay = self.original("47770633279", "16038680528", "d570397b97a104e7661e08cccebf306010c50e80525a3b0de3c76b325cd8fe98")
         for stage, codec, size in (("default", "WEBP", [640, 420]), ("narrow", "WEBP", [113, 74]),

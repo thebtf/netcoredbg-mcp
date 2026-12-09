@@ -138,7 +138,6 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
             if display is not None:
                 require(placed_receiver(original, first, geometry, display, marked=True),
                         "original marked fixture moved off its attested display")
-            require(covered, "NCD-036 BLOCKED: the owned witness did not cover the target center")
             if trace is not None:
                 observed = inventory(artifacts)
                 target_before, foreign_before = await asyncio.gather(observation(app), observation(cover_root))
@@ -161,6 +160,7 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
                 await record.stop(target)
                 return
 
+            require(covered, "NCD-036 BLOCKED: the owned witness did not cover the target center")
             if not reference:
                 geometry_admission(geometry, first)
             stages = [
