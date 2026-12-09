@@ -1,18 +1,16 @@
-"""Observe the native MCP host attaching and detaching the original stock CLR on hosted macOS."""
+"""Observe the installed private server refusing configuration of an exited Mac CLR."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import os
-import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .native_install_runner import REPO, admit, prepare_native_package, require, save, sha256
-from .native_lifecycle_driver import build_fixture
-from .native_lifecycle_launch import Inputs, observe
-from .native_posix_reference_attach import ATTACHED, stock
+from .native_darwin_handoff import WITNESSED, observe
+from .native_install_runner import admit, prepare_native_package, require, save
+from .native_posix_reference_attach import stock
 
 SCOPE = "darwin-stock-attach"
 PLATFORMS = ("macos-x64", "macos-arm64")
@@ -34,24 +32,16 @@ def main() -> int:
         installed = prepare_native_package(platform, root, direct_publish_args=("-p:NativeDarwinStockAttachProof=true",))
         record["buildProfile"] = "private-darwin-stock-attach-proof"
         save(output / "inputs.json", installed)
-        host = Path(installed["host"])
         record.update(packageSha256=installed["packageSha256"], hostSha256=installed["hostSha256"],
-                      serverSha256=installed["serverSha256"], runtimeSha256=installed["runtimeSha256"])
+                      serverSha256=installed["serverSha256"], runtimeSha256=installed["runtimeSha256"],
+                      observer="installed-server-dll-registry")
         with TemporaryDirectory(prefix="ncd-", dir="/private/tmp") as scratch:
             work = Path(scratch).resolve(strict=True)
             debugger = stock(platform, work, output, record)
-            program, sources = build_fixture(REPO, work / "f")
-            record.update(fixtureSources=sources, fixtureSha256=sha256(program))
-            capture = output / "candidate"
+            capture = output / "handoff"
             capture.mkdir()
-            try:
-                asyncio.run(observe(Inputs("native", platform, host, ["--legacy-compat"], debugger, program,
-                                           work, capture, record["sourceSha"], "attach")))
-                record["verdict"] = ATTACHED
-            finally:
-                oracle = work / "attach-oracle"
-                if oracle.is_dir():
-                    shutil.copytree(oracle, capture / "attach-oracle")
+            asyncio.run(observe(installed, debugger, work, capture, record))
+            record["verdict"] = WITNESSED
     except Exception as error:
         record["error"] = f"{type(error).__name__}: {error}"
         raise
