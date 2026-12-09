@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
@@ -9,6 +10,18 @@ import pytest
 from . import native_keyboard_qualification as qualification
 from . import native_keyboard_qualification_editor as editor
 from .native_scoped_keys_consumer import SIGNATURE
+
+
+def test_prepared_keyboard_reaches_package_input_validation_without_digest_in_admission(tmp_path, monkeypatch):
+    monkeypatch.setattr(qualification, 'require_runner', lambda _: None)
+    admitted = SimpleNamespace(
+        boundary=dict(card='NCD-006', sourceSha='a' * 40, platform='windows-x64',
+                      runnerImage='win25:fixture', runId=12, attempt=1, jobId=14),
+        identity={'packageSha256': 'b' * 64, 'members': {}}, scratch=tmp_path,
+        wheel={'path': str(tmp_path / 'absent.whl')},
+    )
+    with pytest.raises(ValueError, match='missing frozen keyboard wheel'):
+        qualification.capture_prepared_keyboard(admitted, tmp_path / 'netcoredbg.exe', tmp_path / 'evidence')
 
 
 def scope_observations():

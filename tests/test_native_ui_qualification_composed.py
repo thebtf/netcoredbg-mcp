@@ -74,7 +74,23 @@ def raster(report, *, marker=composed.MARKER, alter_crop=False):
 def test_permitted_crop_is_decoded_and_bound_to_physical_marker():
     report = sample()
     reply, raw, crop = raster(report)
-    composed.check_crop(reply, report, raw, crop)
+    composed.check_crop(reply, report, raw, crop, side='candidate')
+
+
+def test_wheel_preview_without_digest_still_requires_the_released_codec_and_pixels():
+    report = sample()
+    reply, raw, crop = raster(report)
+    content = reply.response['result']['content']
+    meta = json.loads(content[1]['text'])
+    del meta['preview_sha256']
+    content[1]['text'] = json.dumps(meta)
+    composed.check_crop(reply, report, raw, crop, side='reference')
+    with pytest.raises(ValueError, match='native digest'):
+        composed.check_crop(reply, report, raw, crop, side='candidate')
+    with Image.new('RGB', (meta['width'], meta['height']), (220, 40, 60)) as replacement:
+        content[0]['data'] = base64.b64encode(encoded(replacement, 'WEBP')).decode('ascii')
+    with pytest.raises(ValueError, match='decoded preview did not show'):
+        composed.check_crop(reply, report, raw, crop, side='reference')
 
 
 @pytest.mark.parametrize('changed', ['other-hwnd', 'other-dpi', 'consistent-foreign-colour', 'consistent-wrong-crop'])
@@ -87,7 +103,7 @@ def test_permitted_crop_refuses_plausible_but_unrelated_evidence(changed):
     if changed == 'other-dpi':
         report['desktop']['geometry'][2] = 96
     with pytest.raises(ValueError, match='provenance|cropped pixels'):
-        composed.check_crop(reply, report, raw, crop)
+        composed.check_crop(reply, report, raw, crop, side='candidate')
 
 
 def protection_reply(*, image=False, policy='Compositor capture was refused: Capture policy forbids this window.'):
@@ -226,10 +242,10 @@ def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tm
             {'data': {'success': True}})
     observe('original')
     respond('get_debug_state', {}, {'data': {'debuggeePid': 55}})
-    respond('ui_switch_window', {'name': TITLES['main']}, {'data': {'switched': True, 'title': TITLES['main']}})
+    respond('ui_switch_window', {'name': TITLES['main']}, {'error': composed.SWITCH_REASON})
     observe('selected')
     respond(composed.FIND, {**composed.EDITOR, 'control_type': 'Edit'},
-            {'data': {'found': True, 'name': 'Owned keyboard editor', 'automationId': composed.keys.EDITOR}})
+            {'data': {'name': 'Owned keyboard editor', 'automationId': composed.keys.EDITOR}})
     respond(composed.FOCUS, {**composed.EDITOR, 'name': 'Owned keyboard editor', 'control_type': 'Edit'}, {'data': {'focused': True}})
     observe('editor-focus')
     respond(composed.held.HOLD, composed.CHORD, {'error': modifier_refusal(composed.held.HOLD)})

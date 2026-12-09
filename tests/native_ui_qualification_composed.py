@@ -32,6 +32,7 @@ from .native_window_discovery_consumer import (
     FRAMEWORKS, TITLES, Call, DecoyOracle, Oracle, call, read_observation, state, switch_facts, witness_log,
 )
 from .native_window_discovery_runner import capture_side
+from .native_window_fallback_consumer import FIND_MISSING_REASON, SWITCH_REASON
 from .native_window_read_pair import drained
 from .native_wpf_journey_consumer import envelope, retained_raster, window_geometry
 
@@ -131,7 +132,7 @@ def raster_metadata(reply):
     return json.loads(content[1]['text']), base64.b64decode(content[0]['data'], validate=True)
 
 
-def check_crop(reply, sample, raw, crop):
+def check_crop(reply, sample, raw, crop, *, side):
     meta, preview = raster_metadata(reply)
     pid, _, hwnd = identity(sample['fixture'])
     bounds, client, dpi = sample['desktop']['geometry']
@@ -148,8 +149,11 @@ def check_crop(reply, sample, raw, crop):
             and meta['crop_rect'] == dict(x=x, y=y, width=width, height=height)
             and (meta['crop_width'], meta['crop_height']) == (width, height),
             'raster provenance did not match physical HWND, DPI, and crop')
-    require(all(meta[key] == hashlib.sha256(data).hexdigest() for key, data in (
-        ('preview_sha256', preview), ('raw_sha256', raw), ('crop_sha256', crop))), 'raster bytes differ from the reply')
+    require(all(meta.get(key) == hashlib.sha256(data).hexdigest() for key, data in (
+        ('raw_sha256', raw), ('crop_sha256', crop))), 'retained raster bytes differ from the reply')
+    if side == 'candidate' or 'preview_sha256' in meta:
+        require(meta.get('preview_sha256') == hashlib.sha256(preview).hexdigest(),
+                'preview bytes differ from the native digest')
     with Image.open(io.BytesIO(raw)) as original, Image.open(io.BytesIO(crop)) as cropped, Image.open(io.BytesIO(preview)) as inline:
         preview_size = (min(size[0], args['max_width']), max(1, size[1] * min(size[0], args['max_width']) // size[0]))
         require(original.format == cropped.format == 'PNG' and original.size == size and cropped.size == (width, height)
@@ -351,11 +355,18 @@ async def journey(channel, fixture, directory, framework, profile, side):
         return receiver
 
     selected = await channel.call('ui_switch_window', WINDOW)
-    require(switch_facts(selected).get('title') == TITLES['main'], 'the original HWND was not explicitly selected')
+    if primary:
+        require(switch_facts(selected).get('title') == TITLES['main'], 'the original HWND was not explicitly selected')
+    else:
+        require(SWITCH_REASON in (selected.error or ''), 'bridge-less switch lost the released refusal')
     current = await sample('selected')
     if wpf:
         closed = await channel.call(FIND, keys.CHILD_SELECTOR)
-        keys.check_menu_closed(closed, keyboard(current))
+        if primary:
+            keys.check_menu_closed(closed, keyboard(current))
+        else:
+            require(FIND_MISSING_REASON in (closed.error or '') and not keyboard(current)['submenuOpen'],
+                    'bridge-less search did not refuse the closed submenu')
         before = await sample('popup-closed')
         enter = await channel.call(keys.TOOL, keys.arguments(keys.MENU_SELECTOR, ['ENTER']))
         opened = await sample('popup-enter')
@@ -372,7 +383,8 @@ async def journey(channel, fixture, directory, framework, profile, side):
             current = opened
 
     lookup = await channel.call(FIND, {**EDITOR, 'control_type': 'Edit'})
-    require(not lookup.error and lookup.body.get('found') is True and lookup.body.get('name') == 'Owned keyboard editor'
+    require(not lookup.error and lookup.body.get('found', not primary) is True and
+            lookup.body.get('name') == 'Owned keyboard editor'
             and lookup.body.get('automationId') == keys.EDITOR,
             'the selected window did not resolve the exact named editor')
     focused = await channel.call(FOCUS, {**EDITOR, 'name': 'Owned keyboard editor', 'control_type': 'Edit'})
@@ -416,7 +428,7 @@ async def journey(channel, fixture, directory, framework, profile, side):
     cropped = await sample('permitted-crop')
     check_packets(released, cropped, [])
     if primary:
-        check_crop(permitted, released, *channel.raster(permitted))
+        check_crop(permitted, released, *channel.raster(permitted), side=side)
         require(cropped['files'] and not cropped['foregroundEvents'], 'permitted capture did not retain its raster without activation')
     else:
         check_capture_refusal(permitted, released, cropped, side=side, primary=False, protected=False)

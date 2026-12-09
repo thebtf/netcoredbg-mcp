@@ -1011,7 +1011,7 @@ def paired_groups(root, stamp, *, relative_to):
 
 def capture_prepared_keyboard(prepared: PreparedPair, debugger: Path, output: Path) -> dict:
     """Capture and replay the current WPF keyboard/theme pair under the integrated admission."""
-    stamp = {key: prepared.boundary[key] for key in HEADER}
+    stamp = {key: prepared.boundary[key] for key in HEADER if key != 'packageSha256'}
     require((stamp['card'], stamp['platform']) == (PAIRED_CARD, PLATFORM), 'wrong prepared keyboard qualification')
     require_runner(stamp['sourceSha'])
     output = output.resolve()
