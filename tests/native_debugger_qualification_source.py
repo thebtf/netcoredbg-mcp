@@ -3,6 +3,7 @@
 import asyncio
 from pathlib import Path
 
+from . import native_debugger_qualification_linux_enc as linux_enc
 from . import native_installed_pair as pair
 from . import native_source_qualification as source
 from .native_debugger_qualification_pair import CARD, PreparedDebuggerPair
@@ -18,16 +19,30 @@ def replay(output: Path, expected: dict) -> dict:
         load(output / "enc" / "summary.json")["card"] == CARD,
         "EnC capture belongs to a different qualification",
     )
+    linux = linux_enc.replay(output, expected) if expected["platform"] == "linux-x64" else None
     peers = {side: source.success_rows(output, expected, side) for side in source.SIDES}
+    if linux is not None:
+        peers = {
+            side: (queries, diagnostics, linux[side])
+            for side, (queries, diagnostics, _) in peers.items()
+        }
     profiles = {}
     for anchor, (actual, reference) in source.profile_pairs(peers):
         tool = anchor.removeprefix("tool:").partition("/")[0]
-        if "calls" in actual:
-            request = {"calls": [call["request"] for call in actual["calls"]]}
-            observed = "Paired installed requests and independent source or fixture observations"
-        else:
-            request = {"setupCommand": actual["platformQualification"]["argv"]}
-            observed = "The installed Linux host explicitly refused EnC setup without a live target"
+        request = {"calls": [call["request"] for call in actual["calls"]]}
+        observed = "Paired installed requests and independent source or fixture observations"
+        if linux is not None and tool == "apply_code_change":
+            observed = (
+                "Both installed peers refused MCP live edit with the stock adapter "
+                "and left the stopped fixture unchanged"
+            )
+            for side, profile in (("candidate", actual), ("reference", reference)):
+                profile.update(
+                    {
+                        key: linux[side][key]
+                        for key in ("frames", "observation", "journal", "source")
+                    }
+                )
         profiles.setdefault(tool, []).append(
             {
                 "id": anchor,
@@ -47,6 +62,12 @@ def replay(output: Path, expected: dict) -> dict:
     }
 
 
+async def _capture_phases(workspace, expected, output, adapter):
+    await source.capture_phases(workspace, expected, output)
+    if expected["platform"] == "linux-x64":
+        await linux_enc.capture(workspace / "enc", output / "enc", expected, adapter)
+
+
 def capture(prepared: PreparedDebuggerPair) -> dict:
     sdk = pair.dotnet_host()
     require(sdk is not None, "Source qualification needs the hosted .NET SDK")
@@ -61,5 +82,5 @@ def capture(prepared: PreparedDebuggerPair) -> dict:
         "wheel": str(prepared.reference.wheel),
     }
     pair.save(output / "inputs.json", expected)
-    asyncio.run(source.capture_phases(workspace, expected, output))
+    asyncio.run(_capture_phases(workspace, expected, output, prepared.adapter))
     return replay(output, expected)
