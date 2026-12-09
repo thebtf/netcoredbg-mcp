@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import io
 import json
 import os
 import tempfile
@@ -6,6 +8,8 @@ import unittest
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
+
+from PIL import Image, ImageDraw
 
 from .installed_python_reference import DIGEST
 from .native_raster_receipt import ANNOTATION, CASES, CLICK, PAIRED_NEGATIVES, PROFILE_CALLS, SCREEN, RasterReplay, _documents, assemble
@@ -116,6 +120,46 @@ def display_receipt(stamp) -> dict[str, Any]:
 
 
 class HostedRasterAdmissionTests(unittest.TestCase):
+    def test_published_index_requires_post_click_marker_in_both_images(self):
+        initial, invoked = (36, 59, 225), (26, 196, 86)
+        bounds = {"left": 0, "top": 0, "right": 100, "bottom": 90}
+        button = {"left": 20, "top": 35, "right": 70, "bottom": 70}
+
+        def encode(marker, fmt):
+            with Image.new("RGB", (100, 90), marker) as picture:
+                ImageDraw.Draw(picture).rectangle(tuple(button.values()), outline="red")
+                with io.BytesIO() as output:
+                    picture.save(output, format=fmt, lossless=True)
+                    return output.getvalue()
+
+        def replay(stage, preview_color, hd_color):
+            args = {"compact": False, "format": "png"}
+            preview, hd = encode(preview_color, "WEBP"), encode(hd_color, "PNG")
+            target = {"hwnd": "24", "pid": 300, "annotationGeometry": {"button": button}}
+            row = {"stage": stage, "requestId": 5, "window": target, "geometry": [bounds, {}, 96],
+                   "media": {"hd": "annotation.png"}}
+            meta = {"width": 100, "height": 90, "preview_width": 100, "format": "png", "hd_path": "annotation.png",
+                    "generation": 4, "element_count": 1, "elements": [{"automationId": "nativeBindingAction"}],
+                    "sha256": hashlib.sha256(hd).hexdigest()}
+            request = {"id": 5, "method": "tools/call", "params": {"name": ANNOTATION, "arguments": args}}
+            reply = {"id": 5, "result": {"content": [
+                {"type": "image", "mimeType": "image/webp", "data": base64.b64encode(preview).decode()},
+                {"type": "text", "text": json.dumps(meta)},
+            ]}}
+            frames = [{"direction": kind, "text": json.dumps(frame)} for kind, frame in
+                      (("sent", request), ("received", reply))]
+            members = {"captures.json": json.dumps([row]).encode(), "frames.json": json.dumps(frames).encode(),
+                       "annotation.png": hd}
+            return RasterReplay(members.__getitem__, reference=True).image(stage, ANNOTATION)
+
+        replay("published-index", invoked, invoked)
+        replay("explicit-index", initial, initial)
+        for preview_color, hd_color in ((initial, invoked), (invoked, initial), (initial, initial)):
+            with self.subTest(preview=preview_color, hd=hd_color), self.assertRaisesRegex(ValueError, "visual state"):
+                replay("published-index", preview_color, hd_color)
+        with self.assertRaisesRegex(ValueError, "visual state"):
+            replay("explicit-index", invoked, invoked)
+
     def test_prepared_inputs_refuse_different_jobs_and_changed_binary_bytes(self):
         from unittest.mock import patch
 

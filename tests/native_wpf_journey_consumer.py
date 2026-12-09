@@ -645,13 +645,13 @@ async def raster_geometry_journey(wire, original, cover, target, artifacts, size
     return sha
 
 
-def verify_annotation_pixels(data, encoding, size, boxes, *, marked, numbered=True):
+def verify_annotation_pixels(data, encoding, size, boxes, *, marked, numbered=True, expected_marker=INITIAL):
     with Image.open(io.BytesIO(data)) as image:
         require(image.format == encoding and image.size == size, "wrong annotated image encoding or dimensions")
         rgb = image.convert("RGB")
         center = rgb.getpixel((rgb.width // 2, rgb.height // 2))
-        require(max(abs(a - b) for a, b in zip(center, INITIAL, strict=True)) <= 20,
-                "the annotated picture does not show the original fixture")
+        require(max(abs(a - b) for a, b in zip(center, expected_marker, strict=True)) <= 20,
+                f"wrong annotated visual state at center: {center}; expected {expected_marker}")
         require(not any(color == COVER for color in rgb.getdata()), "capture contains cover pixels")
 
         def red(x, y):

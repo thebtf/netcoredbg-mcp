@@ -28,7 +28,7 @@ from .installed_python_reference import DIGEST, REFERENCE
 from .installed_reference_consumer import require
 from .native_installed_pair import HOSTS, save, sha256, stream_sha256
 from .native_physical_click_consumer import button_packets, require_delivery, require_no_delivery
-from .native_wpf_journey_consumer import ACTION, INITIAL, envelope, verify_annotation_pixels, verify_pixels, verify_target_comparison
+from .native_wpf_journey_consumer import ACTION, INITIAL, INVOKED, envelope, verify_annotation_pixels, verify_pixels, verify_target_comparison
 
 CARD = "NCD-036"
 PLATFORM = "windows-x64"
@@ -222,9 +222,10 @@ class RasterReplay:
                                                         ("right", "left", 0), ("bottom", "top", 1)))
                 boxes.append((number, box))
             if hd is not None:
+                marker = INVOKED if stage == "published-index" else INITIAL
                 for data, codec in ((inline, "WEBP"), (hd, encoding)):
                     verify_annotation_pixels(data, codec, dimensions, boxes, marked=stage != "root-only",
-                                             numbered=not self.reference)
+                                             numbered=not self.reference, expected_marker=marker)
         elif stage == "stock-compositor-frame":
             require(not self.reference and meta["method"] == "WindowsGraphicsCapture"
                     and args["compositor_fallback"] is True and meta["fallback_reason"] == "probable_black_printwindow"
