@@ -56,6 +56,7 @@ run-name: >-
       inputs.card == 'NCD-041' && inputs.scope == 'source-boundary' && 'Installed source access boundary / NCD-041' ||
       inputs.card == 'NCD-041' && inputs.scope == 'source-wheel-compiler' && 'Frozen wheel compiler / NCD-041' ||
       inputs.card == 'NCD-041' && inputs.scope == 'qualification' && 'Native replacement / NCD-041' ||
+      inputs.card == 'NCD-036' && inputs.scope != 'qualification' && inputs.scope != 'raster-remaining' && 'Unsupported raster scope / NCD-036' ||
       inputs.card == 'NCD-045' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-045' ||
       inputs.card == 'NCD-045' && inputs.scope == 'qualification' && 'Native diagnostic / NCD-045 / qualification' ||
       inputs.card == 'NCD-045' && inputs.scope == 'smoke-live-cursors' && 'Live smoke cursors / NCD-045' ||
@@ -121,6 +122,7 @@ on:
             NCD-008,
             NCD-010,
             NCD-035,
+            NCD-036,
             NCD-029,
             NCD-032,
             NCD-030,
@@ -147,6 +149,7 @@ on:
           [
             qualification,
             preflight,
+            raster-remaining,
             console-qualification,
             console-qualification-continue,
             console-stock-guardian,
@@ -807,6 +810,147 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
           --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~GetOutputTail_Catalog_PublishesClosedArgumentsWithUnboundedIntegerLinesAndDefault50'
+
+  raster-qualification:
+    name: NCD-036 / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-036' && (inputs.scope == 'qualification' || inputs.scope == 'raster-remaining')
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      RASTER_SCOPE: ${{ inputs.scope }}
+    steps:
+      - name: Reject unsupported raster platform
+        shell: pwsh
+        env:
+          RASTER_PLATFORM: ${{ inputs.install_platform }}
+        run: |
+          if ($env:RASTER_PLATFORM -cnotin @('all', 'windows-x64')) {
+            throw 'NCD-036 qualification requires windows-x64 or all.'
+          }
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Bind the exact hosted job
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:RUNNER_ARCH -ne 'X64' -or
+              $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) {
+            throw 'NCD-036 requires the first attempt on an interactive GitHub-hosted Windows x64 VM.'
+          }
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($jobs.total_count -ne $jobs.jobs.Count) { throw 'Incomplete job listing.' }
+          $match = @($jobs.jobs | Where-Object { $_.name -ceq 'NCD-036 / windows-x64' -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
+          if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Wrong raster run/job identity.' }
+          "RASTER_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
+          "RASTER_ROOT=$env:RUNNER_TEMP/ncd-036-raster-windows-x64-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_ENV
+      - name: Install observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 Pillow==12.2.0
+      - name: Verify hosted display admission without changing the desktop
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        run: ./tests/Test-HostedDisplayJobBinding.ps1
+      - name: Prepare both packages and desktop fixtures
+        if: inputs.scope == 'qualification'
+        id: raster-prepare
+        shell: pwsh
+        run: python -m tests.native_raster_qualification prepare $env:RASTER_ROOT $env:RASTER_JOB_ID
+      - name: Observe both installed peers and restore the guest display
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          PARITY_CARD: NCD-036
+          PARITY_MODE: qualification
+          NCD031_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          NCD031_DISPLAY_MODE: guest-publisher
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          try {
+            ./tests/Invoke-HostedDisplayTopology.ps1 -Mode guest-publisher
+          } finally {
+            $trace = Join-Path $env:RUNNER_TEMP 'ncd-031-display-topology.json'
+            if (Test-Path -LiteralPath $trace -PathType Leaf) {
+              $evidence = Join-Path $env:RASTER_ROOT 'evidence'
+              $null = New-Item -ItemType Directory -Path $evidence -Force
+              Copy-Item -LiteralPath $trace -Destination $evidence
+            }
+          }
+      - name: Authenticate the original core archives
+        if: inputs.scope == 'raster-remaining'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m tests.native_raster_qualification fetch-originals $env:RASTER_ROOT $env:RASTER_JOB_ID
+      - name: Observe only the remaining routes on the original package
+        if: inputs.scope == 'raster-remaining'
+        shell: pwsh
+        run: python -m tests.native_raster_qualification capture-remaining $env:RASTER_ROOT $env:RASTER_JOB_ID
+      - name: Replay original raster observations before publication
+        shell: pwsh
+        run: python -m tests.native_raster_receipt capture "$env:RASTER_ROOT/evidence" "$env:RASTER_ROOT/packages/netcoredbg-mcp-native-windows-x64.zip" $env:RASTER_JOB_ID
+      - name: Retain original raster qualification evidence
+        id: raster-evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-036-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RASTER_ROOT }}/evidence
+          if-no-files-found: error
+          overwrite: false
+      - name: Retain the exact candidate package
+        id: raster-package
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-036-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RASTER_ROOT }}/packages/netcoredbg-mcp-native-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: false
+      - name: Bind the raster receipt to both uploaded archives
+        shell: pwsh
+        env:
+          RASTER_ARCHIVE_DIGEST: ${{ steps.raster-evidence.outputs.artifact-digest }}
+          RASTER_PACKAGE_ARCHIVE_DIGEST: ${{ steps.raster-package.outputs.artifact-digest }}
+        run: python -m tests.native_raster_receipt receipt "$env:RASTER_ROOT/evidence" "$env:RASTER_ROOT/packages/netcoredbg-mcp-native-windows-x64.zip" $env:RASTER_JOB_ID
+      - name: Retain failed observations without qualification status
+        if: ${{ !cancelled() && failure() && env.RASTER_ROOT != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-036-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.RASTER_ROOT }}/evidence
+            ${{ env.RASTER_ROOT }}/work/prepared.json
+          if-no-files-found: warn
+          overwrite: false
+      - name: Retain the exact package for a failed qualification
+        if: ${{ !cancelled() && failure() && steps.raster-prepare.outcome == 'success' && steps.raster-package.outcome != 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-package-NCD-036-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RASTER_ROOT }}/packages/netcoredbg-mcp-native-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: false
+      - name: Remove this run's retained scratch after upload
+        if: ${{ always() && env.RASTER_ROOT != '' }}
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath $env:RASTER_ROOT) {
+            Remove-Item -LiteralPath $env:RASTER_ROOT -Recurse -Force -ErrorAction Stop
+          }
 
   smoke-cursor-qualification:
     name: NCD-045 / ${{ matrix.platform }}

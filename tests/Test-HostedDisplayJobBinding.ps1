@@ -18,6 +18,7 @@ $hosted = [ordered]@{
     PARITY_MODE = 'owned-reads'; PARITY_JOB_ID = ''; PARITY_POINTER_CASE = 'physical-click'; PARITY_READ_PROFILE = 'primary'
     NCD031_DISPLAY_MODE = 'guest-publisher'; GITHUB_RUN_ATTEMPT = '1'; RUNNER_OS = 'Windows'
     RUNNER_ARCH = 'X64'; ImageOS = 'win25'; RUNNER_TEMP = 'C:\NoStageInThisCheck'
+    RASTER_JOB_ID = ''; RASTER_ROOT = ''
 }
 $prior = @{}
 $Mode = 'guest-publisher'
@@ -63,10 +64,38 @@ try
             { throw 'The controller or staging child admitted qualification without an exact numeric job ID.' }
         }
     }
+    $raster = @{
+        GITHUB_JOB = 'raster-qualification'; PARITY_CARD = 'NCD-036'; PARITY_MODE = 'qualification'
+        RASTER_JOB_ID = '147731915199'; RASTER_ROOT = 'C:\NoStageInThisCheck\raster'
+        PARITY_JOB_ID = '147731915198'; PARITY_POINTER_CASE = ''; PARITY_READ_PROFILE = ''
+    }
+    foreach ($name in $raster.Keys)
+    { [Environment]::SetEnvironmentVariable($name, $raster[$name])
+    }
+    foreach ($boundary in $boundaries)
+    {
+        if (& $boundary)
+        { throw 'A valid raster job was rejected by its controller or staging child.'
+        }
+    }
+    $badRaster = @{ GITHUB_JOB = 'parity'; PARITY_CARD = 'NCD-031'; PARITY_MODE = 'owned-reads';
+        RASTER_JOB_ID = '0'; RASTER_ROOT = ''; GITHUB_RUN_ATTEMPT = '2'; NCD031_RUNNER_ENVIRONMENT = 'self-hosted' }
+    foreach ($name in $badRaster.Keys)
+    {
+        [Environment]::SetEnvironmentVariable($name, $badRaster[$name])
+        foreach ($boundary in $boundaries)
+        {
+            if (!(& $boundary))
+            { throw "The controller or staging child admitted the wrong raster $name."
+            }
+        }
+        $original = if ($raster.ContainsKey($name)) { $raster[$name] } else { $hosted[$name] }
+        [Environment]::SetEnvironmentVariable($name, $original)
+    }
 } finally
 {
     foreach ($name in $prior.Keys)
     { [Environment]::SetEnvironmentVariable($name, $prior[$name])
     }
 }
-Write-Output 'Controller and staging child agree on two admitted and seven refused hosted inputs.'
+Write-Output 'Controller and staging child admit the exact pointer and raster jobs and reject mismatched hosted inputs.'

@@ -645,13 +645,13 @@ async def raster_geometry_journey(wire, original, cover, target, artifacts, size
     return sha
 
 
-def verify_annotation_pixels(data, encoding, size, boxes, *, marked):
+def verify_annotation_pixels(data, encoding, size, boxes, *, marked, numbered=True, expected_marker=INITIAL):
     with Image.open(io.BytesIO(data)) as image:
         require(image.format == encoding and image.size == size, "wrong annotated image encoding or dimensions")
         rgb = image.convert("RGB")
         center = rgb.getpixel((rgb.width // 2, rgb.height // 2))
-        require(max(abs(a - b) for a, b in zip(center, INITIAL, strict=True)) <= 20,
-                "the annotated picture does not show the original fixture")
+        require(max(abs(a - b) for a, b in zip(center, expected_marker, strict=True)) <= 20,
+                f"wrong annotated visual state at center: {center}; expected {expected_marker}")
         require(not any(color == COVER for color in rgb.getdata()), "capture contains cover pixels")
 
         def red(x, y):
@@ -671,7 +671,7 @@ def verify_annotation_pixels(data, encoding, size, boxes, *, marked):
             for px, py in border:
                 require(any(red(px + dx, py + dy) for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)))
                         == marked, f"unexpected box pixels at the independently mapped coordinate {px, py}")
-            if not marked:
+            if not (marked and numbered):
                 continue
             plate_y = top - 14
             band = range(left - 1, min(right, left + len(numbers) * 18))
@@ -688,11 +688,19 @@ def verify_annotation_pixels(data, encoding, size, boxes, *, marked):
                 strokes = [tuple(px for px in columns if min(rgb.getpixel((px, py))) >= threshold)
                            for py in range(top - 12, top - 2)]
                 ink = [row for row in strokes if row]
-                # In this fixture, 1 has a narrow lower stem and 2 has a wide foot.
-                require(len(ink) >= 7 and (
-                    (number == 1 and max(map(len, ink[-2:])) <= 2) or
-                    (number == 2 and len(ink[-1]) >= 3)
-                ), f"badge above {left, top} does not show element number {number}")
+                bottom = ink[-1] if ink else ()
+                if len(ink) < 7:
+                    matches = False
+                elif number == 1:
+                    matches = max(map(len, ink[-2:])) <= 2
+                elif number in (2, 3) and len(bottom) >= 3:
+                    midpoint = (bottom[0] + bottom[-1]) / 2
+                    lower = ink[-2]
+                    matches = (sum(lower) / len(lower) < midpoint if number == 2
+                               else sum(lower) / len(lower) > midpoint)
+                else:
+                    matches = False
+                require(matches, f"badge above {left, top} does not show element number {number}")
 
 
 async def raster_annotated_click_journey(wire, app, cover_root, original, cover, target, artifacts, evidence, captures):
@@ -991,10 +999,13 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
                 await asyncio.sleep(0.08)
 
     async def stop(target):
-        captures.append({"stage": "stop", "requestId": wire.next_id, "pid": target.pid})
+        row = {"stage": "stop", "requestId": wire.next_id, "pid": target.pid,
+               "filesBefore": sorted(path.relative_to(artifacts).as_posix() for path in files())}
+        captures.append(row)
         stopped = envelope(await tool_call(wire, "stop_debug"))
         require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left screenshot files")
         await asyncio.to_thread(target.wait, 10)
+        row.update(filesAfter=[], survivors=[])
 
     def files():
         return {path for path in artifacts.rglob("*") if path.is_file()}
@@ -1090,6 +1101,8 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
                 and metadata["sha256"] == digest and hd == raw and raw_path != hd_path, str(metadata))
         if args.evidence is not None:
             (args.evidence / f"{label}-raw.png").write_bytes(raw)
+            (args.evidence / f"{label}-hd.png").write_bytes(hd)
+            row["media"] = {"raw": f"{label}-raw.png", "hd": f"{label}-hd.png"}
         row.update(rawSha256=digest)
         return compositor["frame_time_ticks"], digest, {raw_path, hd_path}
 
@@ -1133,7 +1146,10 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
             row.update(affinity=0x11, refusal=error)
             require(error.get("code") == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
                     and "policy forbids" in error["error"] and not files(), str(error))
+            row.update(filesBefore=[], filesAfter=[])
             await stop(target)
+            if args.raster_compositor == "protected":
+                return None
 
         if args.raster_compositor == "full":
             await verify_printwindow(cover)
@@ -1283,18 +1299,35 @@ async def raster_bitblt_journey(wire, parent, args, root, seen, captures):
         verify_pixels(raw, "PNG", size, INITIAL)
         if args.evidence is not None:
             (args.evidence / "diagnostic-bitblt-raw.png").write_bytes(raw)
+            (args.evidence / "diagnostic-bitblt-hd.png").write_bytes(hd)
             (args.evidence / "diagnostic-bitblt-preview.webp").write_bytes(inline)
+            captures[-1]["media"] = {"raw": "diagnostic-bitblt-raw.png", "hd": "diagnostic-bitblt-hd.png"}
+        before = sorted(path.relative_to(artifacts).as_posix() for path in files())
         compositor = await take("opt-in-compositor-never-bitblt", dict(settings, compositor_fallback=True),
                                 ["primary-black-injected", "compositor"])
         if len(compositor["content"]) == 1:
             require(envelope(compositor, refused=True)["code"] == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
                     and files() == {raw_path, hd_path}, "compositor refusal retained files")
         else:
-            compositor_response(compositor, captures[-1], args.evidence)
-        captures.append({"stage": "stop", "requestId": wire.next_id, "pid": target_pid})
+            routed, _ = compositor_response(compositor, captures[-1], args.evidence)
+            frame = routed["compositor"]["frame_content_size"]
+            captures[-1]["rasterSize"] = [frame["width"], frame["height"]]
+            if args.evidence is not None:
+                media = {}
+                for role in ("raw", "hd"):
+                    _, data = retained_raster(routed[f"{role}_path"], artifacts, "PNG")
+                    label = f"opt-in-compositor-{role}.png"
+                    (args.evidence / label).write_bytes(data)
+                    media[role] = label
+                captures[-1]["media"] = media
+        after = sorted(path.relative_to(artifacts).as_posix() for path in files())
+        captures[-1].update(filesBefore=before, filesAfter=after)
+        row = {"stage": "stop", "requestId": wire.next_id, "pid": target_pid, "filesBefore": after}
+        captures.append(row)
         stopped = envelope(await tool_call(wire, "stop_debug"))
         require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left capture files")
         await asyncio.to_thread(child.wait, 10)
+        row.update(filesAfter=[], survivors=[])
     return raw_sha
 
 

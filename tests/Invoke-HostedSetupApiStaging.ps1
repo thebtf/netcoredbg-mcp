@@ -7,11 +7,13 @@ $ErrorActionPreference = 'Stop'
 
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
     $env:GITHUB_REPOSITORY -ne 'thebtf/netcoredbg-mcp' -or $env:NCD031_RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_JOB -cne 'parity' -or $env:PARITY_CARD -cne 'NCD-031' -or
-    $env:PARITY_MODE -cnotin @('owned-reads', 'qualification') -or
-    ($env:PARITY_MODE -ceq 'qualification' -and $env:PARITY_JOB_ID -cnotmatch '^[1-9][0-9]*$') -or
-    $env:PARITY_POINTER_CASE -cne 'physical-click' -or
-    $env:PARITY_READ_PROFILE -cne 'primary' -or $env:NCD031_DISPLAY_MODE -cne 'guest-publisher' -or
+    !(($env:GITHUB_JOB -ceq 'parity' -and $env:PARITY_CARD -ceq 'NCD-031' -and
+            $env:PARITY_MODE -cin @('owned-reads', 'qualification') -and
+            ($env:PARITY_MODE -cne 'qualification' -or $env:PARITY_JOB_ID -cmatch '^[1-9][0-9]*$') -and
+            $env:PARITY_POINTER_CASE -ceq 'physical-click' -and $env:PARITY_READ_PROFILE -ceq 'primary') -or
+        ($env:GITHUB_JOB -ceq 'raster-qualification' -and $env:PARITY_CARD -ceq 'NCD-036' -and
+        $env:PARITY_MODE -ceq 'qualification' -and $env:RASTER_JOB_ID -cmatch '^[1-9][0-9]*$' -and $env:RASTER_ROOT)) -or
+    $env:NCD031_DISPLAY_MODE -cne 'guest-publisher' -or
     $env:GITHUB_RUN_ATTEMPT -cne '1' -or
     $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:ImageOS -or !$env:RUNNER_TEMP)
 {

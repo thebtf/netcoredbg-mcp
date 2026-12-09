@@ -5,10 +5,13 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
     $env:GITHUB_REPOSITORY -ne 'thebtf/netcoredbg-mcp' -or $env:NCD031_RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $Mode -cne 'guest-publisher' -or $env:GITHUB_JOB -cne 'parity' -or
-    $env:PARITY_CARD -cne 'NCD-031' -or $env:PARITY_MODE -cnotin @('owned-reads', 'qualification') -or
-    ($env:PARITY_MODE -ceq 'qualification' -and $env:PARITY_JOB_ID -cnotmatch '^[1-9][0-9]*$') -or
-    $env:PARITY_POINTER_CASE -cne 'physical-click' -or $env:PARITY_READ_PROFILE -cne 'primary' -or
+    $Mode -cne 'guest-publisher' -or
+    !(($env:GITHUB_JOB -ceq 'parity' -and $env:PARITY_CARD -ceq 'NCD-031' -and
+            $env:PARITY_MODE -cin @('owned-reads', 'qualification') -and
+            ($env:PARITY_MODE -cne 'qualification' -or $env:PARITY_JOB_ID -cmatch '^[1-9][0-9]*$') -and
+            $env:PARITY_POINTER_CASE -ceq 'physical-click' -and $env:PARITY_READ_PROFILE -ceq 'primary') -or
+        ($env:GITHUB_JOB -ceq 'raster-qualification' -and $env:PARITY_CARD -ceq 'NCD-036' -and
+        $env:PARITY_MODE -ceq 'qualification' -and $env:RASTER_JOB_ID -cmatch '^[1-9][0-9]*$' -and $env:RASTER_ROOT)) -or
     $env:NCD031_DISPLAY_MODE -cne $Mode -or
     $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:ImageOS -or !$env:RUNNER_TEMP -or
     $env:GITHUB_RUN_ATTEMPT -cne '1')
@@ -16,6 +19,8 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -n
     throw 'NO_TOPOLOGY: this operation requires the disposable hosted Windows x64 job.'
 }
 
+$raster = $env:GITHUB_JOB -ceq 'raster-qualification'
+$observedStatus = if ($raster) { 'INSTALLED_RASTER_OBSERVED' } else { 'INSTALLED_CLICK_OBSERVED' }
 $evidencePath = Join-Path $env:RUNNER_TEMP 'ncd-031-display-topology.json'
 $cleanupStarted = $false
 $evidence = [ordered]@{
@@ -28,7 +33,7 @@ $evidence = [ordered]@{
         imageVersion = $env:ImageVersion; os = [Runtime.InteropServices.RuntimeInformation]::OSDescription
         architecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
         session = $null; sha = $env:GITHUB_SHA; runId = $env:GITHUB_RUN_ID
-        attempt = $env:GITHUB_RUN_ATTEMPT; job = $env:GITHUB_JOB; jobId = $env:PARITY_JOB_ID
+        attempt = $env:GITHUB_RUN_ATTEMPT; job = $env:GITHUB_JOB; jobId = $(if ($raster) { $env:RASTER_JOB_ID } else { $env:PARITY_JOB_ID })
     }
     archive = [ordered]@{ version = '26.12.3'; assetId = 825458097; sha256 = $null; signatures = @() }
     pnp = [ordered]@{
@@ -884,31 +889,41 @@ try
     {
         $probeStatus = 'TOPOLOGY_ADMITTED'
         $evidence.reason = 'The new descriptor reached the offset monitor, its real HWND has different DPI, and the primary is unchanged.'
-        Invoke-Stage 'pointer.installed-click' {
+        $stage = if ($raster) { 'raster.installed-capture' } else { 'pointer.installed-click' }
+        Invoke-Stage $stage {
             $env:NCD031_LIVE_TOPOLOGY = ConvertTo-Json -InputObject $pair -Depth 5 -Compress
             try
             {
-                if ($env:PARITY_MODE -ceq 'qualification')
+                if ($raster)
+                { & python -m tests.native_raster_qualification capture $env:RASTER_ROOT $env:RASTER_JOB_ID
+                } elseif ($env:PARITY_MODE -ceq 'qualification')
                 { & python -m tests.native_pointer_qualification capture-offset
                 } else
                 { & python -m tests.native_pointer_scroll_consumer
                 }
                 if ($LASTEXITCODE -ne 0)
-                { throw "Installed mixed-DPI click exited $LASTEXITCODE."
+                { throw "Installed display observation ($stage) exited $LASTEXITCODE."
                 }
             } finally
             {
                 Remove-Item Env:NCD031_LIVE_TOPOLOGY
             }
-            $afterClick = @(Observe-Layout)
-            if ((Get-LayoutKey $afterClick) -cne (Get-LayoutKey $evidence.during))
-            {
-                throw 'The live topology changed during the installed click.'
+            $afterCapture = @(Observe-Layout)
+            if ((Get-LayoutKey $afterCapture) -cne (Get-LayoutKey $evidence.during))
+            { throw "The live topology changed during $stage."
             }
-            $evidence.afterClick = $afterClick
+            if ($raster)
+            { $evidence.afterRaster = $afterCapture
+            } else
+            { $evidence.afterClick = $afterCapture
+            }
         }
-        $probeStatus = 'INSTALLED_CLICK_OBSERVED'
-        $evidence.reason = 'Observed the installed click at distinct DPI before removing the exact display fixture.'
+        $probeStatus = $observedStatus
+        $evidence.reason = if ($raster)
+        { 'Observed the installed raster journeys on the exact guest display before removing it.'
+        } else
+        { 'Observed the installed click at distinct DPI before removing the exact display fixture.'
+        }
     }
 } catch
 {
@@ -1124,6 +1139,6 @@ try
 }
 
 Write-Host "$($evidence.status): $($evidence.reason)"
-if ($evidence.status -ne 'INSTALLED_CLICK_OBSERVED')
+if ($evidence.status -cne $observedStatus)
 { exit 1
 }

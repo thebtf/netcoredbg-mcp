@@ -29,7 +29,8 @@ internal static class Program
         var controlledBlackPrimary = Environment.GetEnvironmentVariable(ControlledBlackPrimaryEnvironmentVariable) == "1";
         using var scope = ScreenshotCommands.PushCaptureTransportForTesting(
             new TestCaptureTransport(traceFile, controlledNullPrimary, scenePipe && controlledBlackPrimary));
-        if (controlledNullPrimary || controlledBlackPrimary)
+        var controlledUnknownAffinity = scenePipe && Environment.GetEnvironmentVariable("NETCOREDBG_TEST_COMPOSITOR_MODE") == "unknown";
+        if (controlledNullPrimary || controlledBlackPrimary || controlledUnknownAffinity)
         {
             await FlaUIBridge.Program.Main(args);
             return;
