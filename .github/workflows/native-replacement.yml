@@ -126,6 +126,7 @@ on:
             NCD-006,
             NCD-027,
             NCD-028,
+            NCD-007,
             NCD-008,
             NCD-010,
             NCD-035,
@@ -482,6 +483,85 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo 'NCD-043 qualification requires install_platform=all for the paired Windows/Linux run.' >&2; exit 1
+
+  debugger-qualification:
+    name: NCD-007 / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-007' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'all'
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    env:
+      NCD007_CARD: ${{ inputs.card }}
+      NCD007_SCOPE: ${{ inputs.scope }}
+      NCD007_MODE: ${{ inputs.mode }}
+      NCD007_INSTALL_PLATFORM: ${{ inputs.install_platform }}
+      NCD007_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Install Windows mux namespace support
+        if: runner.os == 'Windows'
+        run: python -m pip install pywin32==311
+      - name: Resolve the exact hosted qualification job
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          $exact = @($pages | ForEach-Object { $_.jobs } | Where-Object {
+            $_.name -ceq "NCD-007 / $env:NCD007_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and
+            $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and
+            $_.status -ceq 'in_progress'
+          })
+          if ($exact.Count -ne 1 -or $exact[0].id -le 0) { throw 'Expected exactly one current NCD-007 job' }
+          "NCD007_JOB_ID=$($exact[0].id)" >> $env:GITHUB_ENV
+      - name: Exercise the complete console contract on the installed pair
+        run: python -B -m tests.native_debugger_qualification_job ${{ matrix.platform }}
+      - name: Upload the exact installed native package
+        id: debugger-package
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-007-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-007-qual-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-${{ matrix.platform }}.zip
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload original requests and qualification observations
+        id: debugger-evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-007-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-007-qual-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+      - name: Bind the receipt to the two registered uploads
+        env:
+          NCD007_EVIDENCE_DIGEST: ${{ steps.debugger-evidence.outputs.artifact-digest }}
+          NCD007_PACKAGE_DIGEST: ${{ steps.debugger-package.outputs.artifact-digest }}
+        run: python -B -m tests.native_debugger_qualification_job ${{ matrix.platform }} --receipt
+      - name: Retain original evidence if qualification fails
+        if: failure() && steps.debugger-evidence.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-007-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-007-qual-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
 
   mcp-qualification:
     name: NCD-043 / ${{ matrix.platform }}
@@ -4221,6 +4301,13 @@ jobs:
         if: env.LIFECYCLE_JOURNEY == 'compound'
         shell: pwsh
         run: python -m tests.native_lifecycle_managed_evidence ${{ matrix.platform }} $env:NCD037_LIFECYCLE_JOB_ID
+
+      - name: Verify autonomous trace logging without a desktop
+        if: matrix.platform == 'windows-x64' && inputs.mode == 'diagnostic' && env.LIFECYCLE_JOURNEY == 'owner-tools'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves'
 
       - name: Run the two-sided lifecycle diagnostic
         if: ${{ !cancelled() && inputs.lifecycle_journey != 'attach-managed' && (success() || env.LIFECYCLE_JOURNEY == 'compound') }}

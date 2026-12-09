@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from math import isfinite
-from pathlib import Path
+from pathlib import Path, PurePath
 
 from .native_install_runner import require
 
@@ -79,8 +79,12 @@ def trace_values(rows: list[dict], phase: str, *, group_trace: bool) -> list[int
 
 
 def check_entries(
-    entries, trace_id: str, source: Path, line: int, expression: str, values: list[int]
+    entries, trace_id: str, source: PurePath, line: int, expression: str, values: list[int]
 ) -> None:
+    def normalize(file: str) -> PurePath:
+        return Path(file).resolve() if isinstance(source, Path) else type(source)(file)
+
+    expected_source = normalize(str(source))
     require(
         isinstance(entries, list) and len(entries) == len(values),
         "Missing or repeated trace evaluations",
@@ -91,7 +95,7 @@ def check_entries(
         require(
             row.get("tracepoint_id") == trace_id
             and isinstance(row.get("file"), str)
-            and Path(row["file"]).resolve() == source.resolve()
+            and normalize(row["file"]) == expected_source
             and row.get("line") == line
             and row.get("expression") == expression
             and row.get("value") == str(value)

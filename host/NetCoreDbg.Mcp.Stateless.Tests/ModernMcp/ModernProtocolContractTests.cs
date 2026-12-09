@@ -5497,7 +5497,11 @@ public sealed class ModernProtocolContractTests
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
             FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "breakpoint",
                 StackTraceResponseMode: "legacy-breakpoint-frame", NextResponseMode: "continue-ack-only"),
-            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source }));
+            AdditionalEnvironment: new Dictionary<string, string?>
+            {
+                ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source,
+                ["LOG_LEVEL"] = "DEBUG",
+            }));
         var owner = new JsonObject { ["muxSessionId"] = "tracepoint-journey-owner" };
         var tracepoint = await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
         {
@@ -5543,6 +5547,14 @@ public sealed class ModernProtocolContractTests
         {
             if (active) await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner));
         }
+
+        using var closureDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await driver.CloseClientAsync(closureDeadline.Token);
+        var closure = await driver.WaitForTransportClosureAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains(closure.StandardErrorLines, static line =>
+            line.Contains("NetCoreDbg.Mcp.LegacyTrace - DEBUG - Stage expression:", StringComparison.Ordinal));
+        Assert.Contains(closure.StandardErrorLines, static line =>
+            line.Contains("NetCoreDbg.Mcp.LegacyTrace - DEBUG - Stage trace-only-resume:", StringComparison.Ordinal));
     }
 
     [Theory]

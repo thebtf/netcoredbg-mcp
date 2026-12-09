@@ -101,6 +101,13 @@ def tool_request(call, name):
     return call.request["params"]["arguments"]
 
 
+def frame_in_source(frame, source):
+    path = frame.get("source")
+    if isinstance(path, dict):
+        path = path.get("path")
+    return isinstance(path, str) and type(source)(path) == source
+
+
 def bound_stop(continued, stack, observed, source, line, *, location_required=False):
     tool_request(continued, "continue_execution")
     tool_request(stack, "get_call_stack")
@@ -115,7 +122,7 @@ def bound_stop(continued, stack, observed, source, line, *, location_required=Fa
         and (located is None or (isinstance(located, dict)
             and type(located.get("line")) is int and located["line"] == line
             and isinstance(located.get("file"), str) and path_type(located["file"]) == source))
-        and frame["line"] == line and path_type(frame["source"]) == source
+        and frame["line"] == line and frame_in_source(frame, source)
         and continued.received < stack.sent and stack.body.get("state") == "stopped"
         and isinstance(frames, list) and bool(frames) and frames[0] == frame,
         "The continued call and bound stack did not establish the witnessed stop",
@@ -177,15 +184,24 @@ def replay(output, inputs, side, profile):
         and {entry for entry in seen if entry.stem.lower() == "netcoredbg"} == {image},
         "Observed instrumentation adapter was not the verified profile-specific copy",
     )
+    calls = bind_calls(load(path / "frames.json"), record["calls"])
+    project = path_type(inputs["project"]).parent
+    effect = replay_trial(directory, side, profile, inputs["platform"], project, record, calls)
+    return [{"request": call.request, "response": call.response} for call in calls.values()], effect
+
+
+def replay_trial(directory, side, profile, platform, project, record, calls):
+    """Check the original journey effects after the caller admits its install and fixture."""
+    path = directory / side
+    cleanup = record["cleanup"]
+    generations = [tuple(item) for item in record["generations"]]
     actual_targets = sorted(
         (row["pid"], row["birth"]) for row in cleanup["observed"] if row["target"]
     )
-    generations = [tuple(item) for item in record["generations"]]
     require(
         actual_targets == sorted(generations) and len(set(generations)) == len(generations),
         "Fixture lifetime records did not match owned process births",
     )
-    calls = bind_calls(load(path / "frames.json"), record["calls"])
     normalized = [(key.split(":", 1)[1], call) for key, call in calls.items()]
 
     def original(label):
@@ -194,8 +210,6 @@ def replay(output, inputs, side, profile):
 
     def reply(label):
         return original(label).body
-
-    project = path_type(inputs["project"]).parent
 
     nonce = record["nonce"]
     require(re.fullmatch(r"[a-f0-9]{32}", nonce), "Invalid fixture nonce")
@@ -207,7 +221,7 @@ def replay(output, inputs, side, profile):
     if raw_difference is not None:
         require(
             side == "reference"
-            and inputs["platform"] == "windows-x64"
+            and platform == "windows-x64"
             and profile == "stock"
             and raw_difference["kind"] == "stopped-after-acknowledged-file-clear"
             and raw_difference["location"]["phase"] == "second"
@@ -310,7 +324,7 @@ def replay(output, inputs, side, profile):
                 "does not advertise support" in reply("hit-count-not-advertised")["error"],
                 "The actual stock hit condition was not explicitly refused",
             )
-    return [{"request": call.request, "response": call.response} for _, call in normalized], {
+    return {
         "generations": record["generations"],
         "stops": record["stops"],
         "journal": journals,

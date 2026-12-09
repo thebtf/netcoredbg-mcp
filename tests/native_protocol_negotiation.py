@@ -519,14 +519,32 @@ PLATFORM_REFUSAL = "platform-refusal"
 TARGET_FREE = (ROOTS_FALLBACK, PROMPT_PAGINATION, CATALOG_GUIDANCE)
 PROFILES = (NEGOTIATION, ENCODING, *TARGET_FREE, PLATFORM_REFUSAL)
 MODULE = "tests.native_protocol_negotiation"
+NCD043_IDENTITY = ("NCD043_CARD", "NCD043_SCOPE", "NCD043_PLATFORM", "NCD043_JOB_ID")
+NCD007_IDENTITY = ("NCD007_CARD", "NCD007_SCOPE", "NCD007_MODE", "NCD007_INSTALL_PLATFORM",
+                   "NCD007_PLATFORM", "NCD007_JOB_ID")
 
 
 def hosted_work():
-    require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-            and os.environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp", "hosted project runner required")
-    run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+    env = os.environ
+    require(
+        env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        and env.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp",
+        "hosted project runner required",
+    )
+    platform = {"Windows": "windows-x64", "Linux": "linux-x64"}.get(env.get("RUNNER_OS"))
+    require(platform is not None, "invalid hosted platform")
+    debugger_job = env.get("GITHUB_JOB") == "debugger-qualification"
+    if debugger_job or any(key in env for key in NCD007_IDENTITY):
+        from .native_debugger_qualification_pair import LABEL, admit
+
+        require(not any(key in env for key in NCD043_IDENTITY), "conflicting card identity")
+        stamp = admit(platform, TESTS.parent)
+        work = pair.owned_scratch(LABEL, platform, stamp["runId"], stamp["attempt"])
+        require(work.is_dir() and work.resolve(strict=True) == work, "invalid NCD-007 root")
+        return platform, work
+
+    run, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
     require(run.isdecimal() and attempt.isdecimal(), "invalid hosted attempt")
-    platform = {"Windows": "windows-x64", "Linux": "linux-x64"}[os.environ["RUNNER_OS"]]
     return platform, pair.owned_scratch("043-content", platform, int(run), int(attempt)) / "work"
 
 
@@ -653,7 +671,7 @@ def capture_installed(profile, peer, arguments, workspace, adapter, retain, *, e
     command.extend(("--", *arguments))
     keys = ("GITHUB_ACTIONS", "GITHUB_REPOSITORY", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_TEMP",
             "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_EVENT_NAME", "GITHUB_JOB", "GITHUB_SHA",
-            "RUNNER_ARCH", "NCD043_CARD", "NCD043_SCOPE", "NCD043_PLATFORM", "NCD043_JOB_ID",
+            "RUNNER_ARCH", "ImageOS", "ImageVersion", *NCD043_IDENTITY, *NCD007_IDENTITY,
             "SystemRoot", "WINDIR", "PATH", "DOTNET_ROOT", "DOTNET_ROOT_X64", "LD_LIBRARY_PATH")
     env = {key: os.environ[key] for key in keys if key in os.environ}
     try:

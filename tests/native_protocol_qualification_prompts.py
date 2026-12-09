@@ -30,15 +30,20 @@ def child_count(platform):
 def capture(checkout, work, output, candidate, reference, adapter, diagnostics):
     from . import native_protocol_qualification_desktop as desktop
 
-    retain = partial(qualification.retain_original, output)
+    origin = qualification.qualification_origin(candidate, reference)
 
     def record(name, original):
-        retain(name, candidate, reference, original)
+        qualification.retain_original(output, name, origin, original)
 
+    capture_console_prompts(checkout, work, candidate.executable, reference.executable, adapter, diagnostics, record)
+    desktop.capture(checkout, work, diagnostics, candidate, reference, adapter, record)
+
+
+def capture_console_prompts(checkout, work, candidate, reference, adapter, diagnostics, record):
     for journey, prepare in ((DEBUG, runner.active_stage.prepare), (EXCEPTION, exception.prepare)):
         stage = work / journey
         stage.mkdir()
-        for side, entry in (("reference", reference.executable), ("candidate", candidate.executable)):
+        for side, entry in (("reference", reference), ("candidate", candidate)):
             workspace = stage / side
             prepared = prepare(checkout, stage / f"{side}-fixture")
             env = pair.environment(workspace, entry, adapter)
@@ -52,7 +57,6 @@ def capture(checkout, work, output, candidate, reference, adapter, diagnostics):
                 released_prompt=side == "reference", prompt_stale_example=journey == EXCEPTION,
             ))
             record(member(side, journey), original)
-    desktop.capture(checkout, work, diagnostics, candidate, reference, adapter, record)
 
 
 def binding(wire_member, anchor, **extra):
@@ -151,9 +155,7 @@ def replay_escape_hatch(reference, candidate):
     return {"method": "prompts/get", "name": "dap-escape-hatch"}, *checks
 
 
-def observers(platform):
-    from . import native_protocol_qualification_desktop as desktop
-
+def console_prompt_observers():
     _, profiles = qualification.profile_catalog()
     result: dict = {"prompt:dap-escape-hatch": (("raw/reference.json", "raw/candidate.json"), replay_escape_hatch)}
     for key, (name, _) in profiles.items():
@@ -162,4 +164,10 @@ def observers(platform):
         journey = DEBUG if name == "debug" else EXCEPTION
         result[key] = (tuple(member(side, journey) for side in runner.SIDES),
                        partial(replay_console_prompt, journey=journey, profile=name))
-    return {**result, **desktop.observers(platform)}
+    return result
+
+
+def observers(platform):
+    from . import native_protocol_qualification_desktop as desktop
+
+    return {**console_prompt_observers(), **desktop.observers(platform)}

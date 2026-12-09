@@ -5,7 +5,9 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -461,3 +463,151 @@ def test_hosted_worker_preserves_terminal_failure_but_not_transport_failure(monk
     else:
         assert negotiation.capture_installed(*args) == {"legacy": record}
         assert retained == [{"legacy": record}]
+
+
+@pytest.fixture(params=("windows-x64", "linux-x64"))
+def qualification_route(request, monkeypatch, tmp_path):
+    platform = request.param
+    windows = platform == "windows-x64"
+    source = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "HEAD"], cwd=negotiation.TESTS.parent, text=True
+    ).strip()
+    common = {
+        "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp", "GITHUB_SHA": source,
+        "GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "2", "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "Windows" if windows else "Linux", "RUNNER_ARCH": "X64",
+        "ImageOS": "test-image", "ImageVersion": "test-version", "RUNNER_TEMP": str(tmp_path),
+        "GH_TOKEN": "must-not-cross-the-boundary",
+    }
+    routes = {
+        "NCD-007": {
+            "GITHUB_JOB": "debugger-qualification", "NCD007_CARD": "NCD-007",
+            "NCD007_SCOPE": "qualification", "NCD007_MODE": "qualification",
+            "NCD007_INSTALL_PLATFORM": "all", "NCD007_PLATFORM": platform, "NCD007_JOB_ID": "123",
+        },
+        "NCD-043": {
+            "GITHUB_JOB": "mcp-qualification", "NCD043_CARD": "NCD-043",
+            "NCD043_SCOPE": "qualification", "NCD043_PLATFORM": platform, "NCD043_JOB_ID": "456",
+        },
+    }
+    marker_keys = set().union(*routes.values())
+
+    def unexpected_launch(*_, **__):
+        pytest.fail("invalid route reached a process boundary")
+
+    monkeypatch.setattr(negotiation, "subprocess", SimpleNamespace(
+        run=unexpected_launch, PIPE=subprocess.PIPE, SubprocessError=subprocess.SubprocessError
+    ))
+    monkeypatch.setattr(negotiation, "consumer_family", unexpected_launch)
+    monkeypatch.setattr(negotiation.asyncio, "create_subprocess_exec", unexpected_launch)
+    machine = "AMD64" if windows else "x86_64"
+    monkeypatch.setattr(negotiation.pair.platform, "machine", lambda: machine)
+    monkeypatch.setattr(sys, "platform", "win32" if windows else "linux")
+
+    def prepare(card, side):
+        for key in marker_keys:
+            monkeypatch.delenv(key, raising=False)
+        for key, value in (common | routes[card]).items():
+            monkeypatch.setenv(key, value)
+        root = f"ncd-007-qual-{platform}-77-2" if card == "NCD-007" else (
+            f"ncd-043-content-{platform}-77-2/work"
+        )
+        work = tmp_path.resolve() / root
+        if side == "candidate":
+            entry = "install/NetCoreDbg.Mcp.Stateless" + (".exe" if windows else "")
+            arguments = ["--legacy-compat"]
+        else:
+            script = "Scripts/netcoredbg-mcp.exe" if windows else "bin/netcoredbg-mcp"
+            entry = f"reference/env/{script}"
+            arguments = []
+        peer = work / entry
+        adapter = work / "stock" / ("netcoredbg.exe" if windows else "netcoredbg")
+        for path in (peer, adapter):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        return work, peer, arguments, adapter
+
+    return prepare
+
+
+@pytest.mark.parametrize("card", ("NCD-007", "NCD-043"))
+@pytest.mark.parametrize("side", ("candidate", "reference"))
+def test_qualification_route_reaches_peer_boundary(qualification_route, card, side, monkeypatch):
+    work, peer, arguments, adapter = qualification_route(card, side)
+    profile = negotiation.ROOTS_FALLBACK
+    workspace = work / "run" / f"{side}-{profile}"
+    launches = []
+
+    class PeerBoundaryReachedError(Exception):
+        pass
+
+    async def no_launch(executable, *args, cwd, env, **_):
+        launches.append((executable, args, cwd, env))
+        raise PeerBoundaryReachedError
+
+    def worker(command, *, env, **_):
+        assert command[2:] == [
+            "-m", negotiation.MODULE, profile, str(workspace), str(peer), str(adapter),
+            "--", *arguments,
+        ]
+        assert "GH_TOKEN" not in env
+        with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", command[3:]):
+            negotiation.main()
+
+    monkeypatch.setattr(negotiation.asyncio, "create_subprocess_exec", no_launch)
+    monkeypatch.setattr(negotiation, "consumer_family", lambda **_: nullcontext())
+    peer_env = {"PATH": str(adapter.parent)}
+    monkeypatch.setattr(negotiation.pair, "environment", lambda *_: peer_env)
+    monkeypatch.setattr(negotiation, "subprocess", SimpleNamespace(
+        run=worker, PIPE=subprocess.PIPE, SubprocessError=subprocess.SubprocessError,
+        CREATE_NO_WINDOW=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ))
+    with pytest.raises(PeerBoundaryReachedError):
+        negotiation.capture_installed(profile, peer, arguments, workspace, adapter, pytest.fail)
+    assert launches == [(str(peer), tuple(arguments), workspace, peer_env)]
+
+
+@pytest.mark.parametrize(("key", "value"), (
+    ("GITHUB_JOB", "mcp-qualification"), ("GITHUB_EVENT_NAME", "push"), ("NCD007_CARD", "NCD-043"),
+    ("NCD007_SCOPE", "preflight"), ("NCD007_MODE", "diagnostic"),
+    ("NCD007_INSTALL_PLATFORM", "linux-x64"),
+    ("NCD007_PLATFORM", "other"), ("NCD007_JOB_ID", "0"), ("RUNNER_ARCH", "ARM64"),
+    ("GITHUB_RUN_ID", "78"),
+    ("GITHUB_RUN_ATTEMPT", "3"), ("GITHUB_SHA", "f" * 40), ("NCD043_CARD", "NCD-043"),
+))
+def test_qualification_route_refuses_conflicts(qualification_route, key, value, monkeypatch):
+    work, peer, arguments, adapter = qualification_route("NCD-007", "candidate")
+    monkeypatch.setenv(key, value)
+    profile = negotiation.ROOTS_FALLBACK
+    workspace = work / "run/candidate-roots-fallback"
+    with pytest.raises(ValueError):
+        negotiation.capture_installed(profile, peer, arguments, workspace, adapter, pytest.fail)
+    with pytest.raises(ValueError):
+        negotiation.observe_worker(profile, workspace, peer, adapter, arguments, None)
+    assert not workspace.exists()
+
+
+@pytest.mark.parametrize("card", ("NCD-007", "NCD-043"))
+@pytest.mark.parametrize("defect", ("cross-card", "outside", "wrong-entry", "args"))
+def test_qualification_route_refuses_foreign_entry(qualification_route, card, defect):
+    other = "NCD-043" if card == "NCD-007" else "NCD-007"
+    _, foreign, _, _ = qualification_route(other, "candidate")
+    work, peer, arguments, adapter = qualification_route(card, "candidate")
+    if defect == "cross-card":
+        peer = foreign
+    elif defect == "outside":
+        peer = work.parent / peer.name
+        peer.touch()
+    elif defect == "wrong-entry":
+        peer = peer.with_name("other-entry")
+        peer.touch()
+    else:
+        arguments = []
+    profile = negotiation.ROOTS_FALLBACK
+    workspace = work / "run/candidate-roots-fallback"
+    with pytest.raises(ValueError, match="installed MCP registration entries"):
+        negotiation.capture_installed(profile, peer, arguments, workspace, adapter, pytest.fail)
+    with pytest.raises(ValueError, match="installed MCP registration entries"):
+        negotiation.observe_worker(profile, workspace, peer, adapter, arguments, None)
+    assert not workspace.exists()

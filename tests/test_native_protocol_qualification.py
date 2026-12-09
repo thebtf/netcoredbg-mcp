@@ -145,7 +145,7 @@ def test_receipt_rejects_reference_install_changed_after_capture(staged, monkeyp
     candidate, reference, output = staged
     installed, evidence = pinned_reference(reference, monkeypatch)
     save(output / "origin.json", qualification.qualification_origin(candidate, reference))
-    qualification.retain_original(output, "raw/reference-install.json", candidate, reference,
+    qualification.retain_original(output, "raw/reference-install.json", qualification.qualification_origin(candidate, reference),
                                   evidence)
     path = reference.executable if changed == "entry" else installed
     path.write_bytes(b"substituted installed bytes")
@@ -172,7 +172,7 @@ def test_original_cannot_be_replayed_from_a_different_job_or_install(staged, fie
     origin = qualification.qualification_origin(candidate, reference)
     save(output / "origin.json", origin)
     save(output / "raw/candidate.json", {"origin": {**origin, field: "different"}, "capture": {}})
-    archive = qualification.Originals(output, candidate, reference)
+    archive = qualification.Originals(output, qualification.qualification_origin(candidate, reference))
     with pytest.raises(ValueError, match="Foreign original member"):
         archive.read("raw/candidate.json")
 
@@ -183,7 +183,7 @@ def test_original_diagnostic_cannot_stand_in_for_fresh_capture(staged):
     save(output / "origin.json", origin)
     save(output / "raw/candidate.json", {"origin": {**origin, "scope": "console-qualification"}, "capture": {}})
     with pytest.raises(ValueError, match="Foreign original member"):
-        qualification.Originals(output, candidate, reference).read("raw/candidate.json")
+        qualification.Originals(output, qualification.qualification_origin(candidate, reference)).read("raw/candidate.json")
 
 
 def test_writer_refuses_original_modified_during_replay(staged):
@@ -192,7 +192,7 @@ def test_writer_refuses_original_modified_during_replay(staged):
     save(output / "origin.json", origin)
     name = "raw/candidate.json"
     save(output / name, {"origin": origin, "capture": {"frames": []}})
-    archive = qualification.Originals(output, candidate, reference)
+    archive = qualification.Originals(output, qualification.qualification_origin(candidate, reference))
     archive.read(name)
     with (output / name).open("ab") as stream:
         stream.write(b" ")
@@ -208,7 +208,7 @@ def test_archived_success_flag_is_not_runtime_evidence(staged):
     for name in names:
         save(output / name, {"origin": origin, "capture": {"legacy": {"passed": True}}})
     with pytest.raises(ValueError, match="used a different install"):
-        qualification.Originals(output, candidate, reference).paired_protocol(names, qualification.replay_roots_fallback)
+        qualification.Originals(output, qualification.qualification_origin(candidate, reference)).paired_protocol(names, qualification.replay_roots_fallback)
 
 
 @pytest.mark.parametrize("member", (None, b'{"different":true}\n', b'{"original":true}\n'))
@@ -371,9 +371,9 @@ def test_console_replay_requires_terminal_family_even_when_peer_closes_cleanly(s
                 capture["processFamily"]["dialect"] = "modern"
             elif family_defect == "foreign-wire":
                 capture["frames"][0] = frame("sent", id=30, method="ping")
-        qualification.retain_original(output, f"raw/{side}-negotiation.json", candidate, reference, {"legacy": capture})
+        qualification.retain_original(output, f"raw/{side}-negotiation.json", qualification.qualification_origin(candidate, reference), {"legacy": capture})
 
-    replayed = qualification.replay_console(qualification.Originals(output, candidate, reference))
+    replayed = qualification.replay_console(qualification.Originals(output, qualification.qualification_origin(candidate, reference)))
     if family_defect not in (None, "exited-handle"):
         assert "roots-eof" not in replayed["observations"]
         if family_defect == "foreign-workspace":
@@ -411,7 +411,7 @@ def test_prompt_use_requires_the_literal_receiver_selector(staged, index):
             frame("received", id=6, result={"structuredContent": {"invoked": True}, "isError": False}),
         ],
     }})
-    archive = qualification.Originals(output, candidate, reference)
+    archive = qualification.Originals(output, qualification.qualification_origin(candidate, reference))
     catalog = {"tools": {tool: {}}, "prompts": {}, "resources": {}}
     fresh = {"3": {"response": {"result": render}}}
     runtime = {"originals": {name: None}, "actual": {"promptUses": [
@@ -465,7 +465,7 @@ def test_repeated_prompt_call_uses_original_context_and_real_handle(staged, faul
         runtime["actual"]["promptUses"].pop()
     fresh = {"1": {"response": {"result": render}}}
     catalog = {"tools": {"get_variables": {}}, "prompts": {}, "resources": {}}
-    archive = qualification.Originals(output, candidate, reference)
+    archive = qualification.Originals(output, qualification.qualification_origin(candidate, reference))
     if fault is None:
         uses = qualification.bind_prompt_uses(archive, "prompt:debug-mistakes", fresh, runtime, catalog)
         assert [(use["line"], use["arguments"]["variables_reference"], use["refusal"]) for use in uses] == [
@@ -814,7 +814,7 @@ def test_receipt_budgets_total_referenced_trace_bytes_before_writing(
                          "ownedChildren": qualification.console_child_count() + 1},
            "stock-input": {"adapter": str(reference.wheel), "sha256": digest}}
     for name, value in raw.items():
-        qualification.retain_original(output, f"raw/{name}.json", candidate, reference, value)
+        qualification.retain_original(output, f"raw/{name}.json", qualification.qualification_origin(candidate, reference), value)
 
     profile = "resource:debug://state"
     required = {*qualification.PROTOCOL, "prompt:debug-mistakes", profile}

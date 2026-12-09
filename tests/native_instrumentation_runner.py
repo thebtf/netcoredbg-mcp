@@ -216,20 +216,20 @@ class Journey:
         require(launch.get("success") is True, "Stock adapter did not start the owned fixture")
         await self.generation()
 
-    async def exercise_programmable(self):
+    async def exercise_programmable(self, *, explicit_hit_default=False):
         src = self.source
         function_line, conditional_line = marker(src, "FUNCTION"), marker(src, "CHECKPOINT")
         function = "NativeInstrumentApp.Program.FunctionSite"
         condition = 'phase == "second"'
+        options = {"hit_condition": None} if explicit_hit_default else {}
+        function_point = await self.call(
+            "add_function_breakpoint", function_name=function, condition=None, **options
+        )
         require(
-            (await self.call("add_function_breakpoint", function_name=function, condition=None))[
-                "function"
-            ]
-            == function,
-            "Could not set the fixture function breakpoint",
+            function_point["function"] == function, "Could not set the fixture function breakpoint"
         )
         conditional = await self.call(
-            "add_breakpoint", file=str(src), line=conditional_line, condition=condition
+            "add_breakpoint", file=str(src), line=conditional_line, condition=condition, **options
         )
         require(
             conditional.get("condition") == condition, "Could not admit the fixture line condition"
@@ -634,14 +634,13 @@ class Journey:
         first_only = await self.call(
             "get_trace_delta", "filtered-limit-one", cursor=filtered_cursor, limit=1
         )
-        check_entries(
-            first_only["entries"],
-            trace_id,
-            src,
-            trace_line,
-            "counter",
-            trace_values(rows, "first", group_trace=False)[:1],
-        )
+        direct_values = trace_values(rows, "first", group_trace=False)
+        check_entries(first_only["entries"], trace_id, src, trace_line, "counter", direct_values[:1])
+        next_cursor = first_only.get("next_cursor")
+        require(isinstance(next_cursor, dict) and next_cursor != filtered_cursor
+                and next_cursor.get("tracepoint_id") == trace_id, "The direct trace cursor did not advance")
+        next_page = await self.call("get_trace_delta", "filtered-next-page", cursor=next_cursor, limit=1)
+        check_entries(next_page["entries"], trace_id, src, trace_line, "counter", direct_values[1:2])
         cleared = await self.call("instrumentation_group_clear", name=GROUP)
         require(cleared["status"] == "PASS", "Group clear did not settle")
         await self.continue_to(*primary("first"))
