@@ -2,6 +2,7 @@ name: Native replacement
 
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest boot diagnostic / NCD-051' ||
+      github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'preflight' && inputs.install_platform == 'windows-x64' && 'Clean Windows MCP transport / NCD-051' ||
       inputs.card == 'NCD-050' && 'Clean Linux MCP transport / NCD-050' ||
       inputs.card == 'NCD-044' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope != 'smoke-plan-files' && format('Native diagnostic / NCD-044 / {0}', inputs.scope || 'preflight') ||
@@ -439,6 +440,116 @@ jobs:
         with:
           name: NCD-051-windows-x64-boot-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-051-boot-evidence/
+          retention-days: 7
+          if-no-files-found: error
+
+  clean-windows-probe-inputs:
+    name: Build independent Windows guest inputs
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'preflight' && inputs.install_platform == 'windows-x64'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      archive-id: ${{ steps.upload.outputs.artifact-id }}
+      archive-digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Publish the standalone SDK client and WPF receiver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = Join-Path $env:RUNNER_TEMP 'ncd-051-build'
+          dotnet publish tests/fixtures/CleanWindowsMcpProbe/CleanWindowsMcpProbe.csproj -c Release -r win-x64 --self-contained true -o (Join-Path $root 'client')
+          dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o (Join-Path $root 'fixture')
+      - uses: actions/upload-artifact@v7
+        id: upload
+        with:
+          name: NCD-051-observer-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-051-build/
+          if-no-files-found: error
+          retention-days: 7
+
+  clean-windows-interactive:
+    name: NCD-051 / windows-x64
+    needs: clean-windows-probe-inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Authenticate the guest inputs and registered Windows package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ARTIFACT_ID: ${{ needs.clean-windows-probe-inputs.outputs.archive-id }}
+          BUILD_ARTIFACT_DIGEST: ${{ needs.clean-windows-probe-inputs.outputs.archive-digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          proof="$RUNNER_TEMP/ncd-051-host-inputs"
+          payload="$RUNNER_TEMP/ncd-051-payload"
+          mkdir "$proof" "$payload"
+          [[ "$BUILD_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          build_sha="${BUILD_ARTIFACT_DIGEST#sha256:}"
+          [[ "$build_sha" =~ ^[0-9a-f]{64}$ ]]
+          build_api="repos/$GITHUB_REPOSITORY/actions/artifacts/$BUILD_ARTIFACT_ID"
+          gh api "$build_api" > "$proof/observer-upload.json"
+          jq -e --arg sha "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" --arg digest "sha256:$build_sha" \
+            '.workflow_run.head_sha == $sha and .workflow_run.id == $run and .digest == $digest and .expired == false' \
+            "$proof/observer-upload.json"
+          gh api "$build_api/zip" > "$RUNNER_TEMP/ncd051-observers.zip"
+          printf '%s  %s\n' "$build_sha" "$RUNNER_TEMP/ncd051-observers.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/ncd051-observers.zip" -d "$payload"
+          package_api="repos/$GITHUB_REPOSITORY/actions/artifacts/15860226205"
+          gh api "$package_api" > "$proof/source-package.json"
+          jq -e '
+            .id == 15860226205 and .expired == false and .size_in_bytes == 122433079 and
+            .name == "package-NCD-046-windows-x64-47370887181-1" and
+            .workflow_run.id == 47370887181 and .workflow_run.head_sha == "2f1b50d67b43bdb3588fd3692e1f753774531b4f" and
+            .digest == "sha256:dc0489bf20077d3c21355f480af611c261518f258ede5daaac572496ad5d0585"
+          ' "$proof/source-package.json"
+          gh api "$package_api/zip" > "$RUNNER_TEMP/ncd051-package.zip"
+          python3 -m tests.native_clean_windows_payload "$RUNNER_TEMP/ncd051-package.zip" "$payload"
+          stock="$RUNNER_TEMP/ncd051-stock.zip"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://github.com/Samsung/netcoredbg/releases/download/3.2.0-1092/netcoredbg-win64.zip' -o "$stock"
+          printf '%s  %s\n' '3c410a45fa502415203a94fcb88654af65bf8e3dac158a5527a722e7a6b9274a' "$stock" | sha256sum --check
+          unzip -q "$stock" -d "$RUNNER_TEMP/ncd051-stock"
+          mapfile -d '' -t stock_entries < <(find "$RUNNER_TEMP/ncd051-stock" -type f -name netcoredbg.exe -print0)
+          [[ "${#stock_entries[@]}" == 1 ]]
+          mv "$(dirname "${stock_entries[0]}")" "$payload/stock"
+          (cd "$payload" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$proof/payload-members.sha256"
+      - name: Run the ordinary Windows guest MCP journey
+        env:
+          BOOT_CARD: ${{ inputs.card }}
+          BOOT_SCOPE: ${{ inputs.scope }}
+          BOOT_MODE: ${{ inputs.mode }}
+          BOOT_PLATFORM: ${{ inputs.install_platform }}
+        shell: bash
+        run: python3 -m tests.native_clean_windows_boot --interactive "$RUNNER_TEMP/ncd-051-payload"
+      - name: Retain original input and guest observations
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-051-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ncd-051-host-inputs/
+            ${{ runner.temp }}/ncd-051-interactive-evidence/
           retention-days: 7
           if-no-files-found: error
 
