@@ -96,6 +96,7 @@ try
             pid = $digestProcess.Id
             exitCode = $digestExit
             workspaceEmpty = $workspaceEmpty
+            workspace = $controlWorkspace
         })
     if ($null -eq $digestExit -or $digestExit -eq 0 -or -not $workspaceEmpty -or
         (@(Get-ChildItem -LiteralPath $controlEvidence -Force -Name | Sort-Object) -join ',') -cne 'failure.json,package-digest.json')

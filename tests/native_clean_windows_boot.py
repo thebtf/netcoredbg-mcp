@@ -487,6 +487,12 @@ def observed_path(value):
     return path
 
 
+def within_windows(path, root):
+    path, root = PureWindowsPath(path), PureWindowsPath(root)
+    return (path.is_absolute() and root.is_absolute() and ".." not in path.parts
+            and ".." not in root.parts and path.is_relative_to(root))
+
+
 def observe_guest_desktop(receipts, evidence, account):
     guest = evidence.get("guest_completion", {})
     windows = read_observation(receipts / "windows.json")
@@ -539,6 +545,9 @@ def require_payload_receipts(receipts, staged, control, client):
     scratch = observed_path(control["workingDirectory"])
     require(scratch.name == "NCD051Probe" and observed_path(control["executable"]) == scratch / "python.exe",
             "The interpreter control did not target the known-absent executable in the probe scratch directory")
+    refusal = observed_path(wrapper.get("workspace"))
+    require(refusal.parent == scratch and refusal.name == "digest-control",
+            "The wrong-digest control did not refuse in its own probe scratch workspace")
     workspace = scratch / "client"
     identities = {
         "host": (workspace / "installed/NetCoreDbg.Mcp.Stateless.exe", staged["installed_executables"]["host"]),
@@ -560,6 +569,7 @@ def require_payload_receipts(receipts, staged, control, client):
     paths = {role: path for role, (path, _) in identities.items()}
     paths["workspace"] = workspace
     paths["client"] = client_image
+    paths["refusal"] = refusal
     setup = read_observation(receipts / "client/setup.stdout.json")["mcpServers"]["netcoredbg"]
     require(observed_path(setup["command"]) == paths["host"] and setup["args"] == ["--legacy-compat", "--project-from-cwd"]
             and {name: observed_path(value) for name, value in setup["env"].items()} == {
@@ -728,6 +738,8 @@ def require_process_audit(receipts, guest, session, consumer, processes, rejecte
     product_images = {paths[role] for role in ("host", "fixture", "stock", "bridge")}
     require(not any(PureWindowsPath(event["image"]) in product_images and child_of(event, rejected) for event in starts),
             "The wrong-digest process started a product child")
+    require(not any(within_windows(event["image"], paths["refusal"]) for event in starts),
+            "The audited launch came from the wrong-digest refusal workspace")
     adapters = [event for event in starts if matches(event, paths["stock"]) and child_of(event, peer) and child_of(fixture, event)]
     require(len(adapters) == 1, "Windows process audit did not join the MCP peer, stock adapter and owned fixture")
     require(any(matches(event, paths["bridge"]) and child_of(event, peer) and fixture["recordId"] < event["recordId"]

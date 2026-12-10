@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
@@ -98,7 +98,8 @@ def completed_receipts(output):
         "process-audit.json": dict(clientImageSha256=client_sha, clientImagePath=client_image, successEventId=4688,
                                    firstRecordId=100, endRecordId=109, eventCount=len(starts), powershellImagePath=powershell),
         "user-completion.json": dict(status="completed", sessionId=1, wrapperPid=11, launcherPid=12, clientPid=14, clientExitCode=0),
-        "digest-control.json": dict(pid=13, exitCode=1, workspaceEmpty=True),
+        "digest-control.json": dict(pid=13, exitCode=1, workspaceEmpty=True,
+                                    workspace=scratch + r"\digest-control"),
         "digest-control/package-digest.json": dict(path=package, expected="0" + digest[1:], actual=digest, accepted=False),
         "digest-control/failure.json": dict(error="System.IO.InvalidDataException: Candidate archive SHA-256 mismatch. No payload was extracted or started."),
         "client/package-digest.json": dict(path=package, expected=digest, actual=digest, accepted=True),
@@ -149,10 +150,50 @@ def completed_receipts(output):
 
 
 class GuestRouteTests(unittest.TestCase):
+    def audited_launch(self, output, image):
+        media, evidence, receipts, _, _ = completed_receipts(output)
+        starts = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8"))
+        audit = boot.read_observation(receipts / "process-audit.json")
+        starts.append({**starts[2], "recordId": 110, "pid": 20, "image": image,
+                       "createdUtc": "2026-12-10T00:00:10.0000000Z",
+                       "parentPid": 13, "parentImage": starts[2]["image"]})
+        audit["endRecordId"] = 110
+        audit["eventCount"] = len(starts)
+        write_receipt(receipts, "process-starts.json", starts)
+        write_receipt(receipts, "process-audit.json", audit)
+        return media, evidence
+
+    def test_process_audit_refuses_a_product_launch_from_the_digest_control_workspace(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            control = r"c:/USERS/ncd0510123456789/appdata/LOCAL/ncd051probe/Digest-Control"
+            for mutation, image in (
+                ("installed product", control + r"\installed\NetCoreDbg.Mcp.Stateless.exe"),
+                ("case-aliased product", control + r"/installed/netcoredbg.mcp.stateless.EXE"),
+            ):
+                with self.subTest(mutation=mutation):
+                    output = Path(root) / mutation.replace(" ", "-")
+                    media, evidence = self.audited_launch(output, image)
+                    with self.assertRaisesRegex(RuntimeError, "wrong-digest refusal workspace"):
+                        boot.require_guest_completion(media, output, evidence)
+
+    def test_process_audit_admits_launches_from_adjacent_workspaces(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            adjacent = r"c:/USERS/ncd0510123456789/appdata/LOCAL/ncd051probe/Digest-Control-Cache"
+            for mutation, image in (
+                ("adjacent cache", adjacent + r"\installed\NetCoreDbg.Mcp.Stateless.exe"),
+                ("adjacent sidecar",
+                 r"C:\Users\ncd0510123456789\AppData\Local\NCD051Probe\digest-control.sha256"),
+            ):
+                with self.subTest(mutation=mutation):
+                    output = Path(root) / mutation.replace(" ", "-")
+                    media, evidence = self.audited_launch(output, image)
+                    boot.require_guest_completion(media, output, evidence)
+
     def test_missing_or_substituted_originals_cannot_pass_a_completed_guest(self):
         with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
-            for mutation in ("empty wire", "missing digest", "missing ready", "duplicate Invoke", "unbound reply CID",
-                             "receiver PID mismatch", "wrong apphost hash"):
+            for mutation in ("empty wire", "missing digest", "missing ready", "duplicate Invoke",
+                             "unbound reply CID", "receiver PID mismatch", "wrong apphost hash",
+                             "control workspace drift"):
                 with self.subTest(mutation=mutation):
                     output = Path(root) / mutation
                     media, evidence, receipts, requests, replies = completed_receipts(output)
@@ -171,6 +212,12 @@ class GuestRouteTests(unittest.TestCase):
                     elif mutation == "receiver PID mismatch":
                         receiver = boot.read_observation(receipts / "client/receiver-after.json")
                         write_receipt(receipts, "client/receiver-after.json", {**receiver, "pid": 99})
+                    elif mutation == "control workspace drift":
+                        wrapper = boot.read_observation(receipts / "digest-control.json")
+                        drifted = (PureWindowsPath(wrapper["workspace"])
+                                   .with_name("digest-control-cache"))
+                        write_receipt(receipts, "digest-control.json",
+                                      {**wrapper, "workspace": str(drifted)})
                     else:
                         inputs = boot.read_observation(receipts / "client/inputs.json")
                         inputs["host"]["sha256"] = "0" * 64
