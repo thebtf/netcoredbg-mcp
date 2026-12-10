@@ -3,9 +3,10 @@ param([Parameter(Mandatory)][ValidatePattern('^ncd051[a-f0-9]{10}$')][string]$Ac
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\GuestEvidence.ps1"
 
-function Get-ProcessStartAudit($FirstRecord)
+function Get-ProcessStartAudit($FirstRecord, $LastRecord)
 {
-    $records = @(Get-WinEvent -LogName Security -FilterXPath "*[System[(EventID=4688) and (EventRecordID > $FirstRecord)]]" -MaxEvents 10000)
+    $filter = "*[System[Provider[@Name='Microsoft-Windows-Security-Auditing'] and (EventID=4688) and (EventRecordID > $FirstRecord) and (EventRecordID <= $LastRecord)]]"
+    $records = @(Get-WinEvent -LogName Security -FilterXPath $filter -MaxEvents 10000)
     if ($records.Count -eq 10000)
     { throw 'Process creation audit exceeded the evidence bound'
     }
@@ -65,6 +66,7 @@ try
     }
     $result.consoleSessionId = $console
     $result.explorerPid = $shell.ProcessId
+    $result.userSid = $user.Sid.Value
     if (Get-LocalGroupMember -SID 'S-1-5-32-544' | Where-Object SID -eq $user.Sid)
     {
         throw 'The disposable account is in the local Administrators group'
@@ -148,8 +150,19 @@ try
         } until ($finished -or (Get-Date) -ge $deadline)
     } finally
     {
-        $starts = @(Get-ProcessStartAudit $firstRecord)
+        $lastRecord = (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
+        $starts = @(Get-ProcessStartAudit $firstRecord $lastRecord)
         Write-Evidence (Join-Path $evidence 'process-starts.json') $starts
+        $installedClient = Join-Path (Split-Path -Parent $PSScriptRoot) 'payload\client\CleanWindowsMcpProbe.exe'
+        Write-Evidence (Join-Path $evidence 'process-audit.json') ([ordered]@{
+                successEventId = 4688
+                firstRecordId = $firstRecord
+                endRecordId = $lastRecord
+                eventCount = $starts.Count
+                clientImagePath = $installedClient
+                clientImageSha256 = (Get-FileHash -LiteralPath $installedClient -Algorithm SHA256).Hash.ToLowerInvariant()
+                powershellImagePath = $powershell
+            })
     }
     if (-not $finished)
     { throw 'The standard-user task did not leave a terminal receipt'
@@ -160,25 +173,6 @@ try
     if ($taskResult -ne 0 -or $consumer.status -ne 'completed' -or $consumer.sessionId -ne $console)
     {
         throw 'The standard-user task did not complete on the admitted console session'
-    }
-    if ($starts | Where-Object { [IO.Path]::GetFileName($_.image) -match $InterpreterName })
-    {
-        throw 'Process creation auditing observed an interpreter launch'
-    }
-    $probe = Get-Content -LiteralPath (Join-Path $evidence 'client\terminal.json') -Raw | ConvertFrom-Json
-    foreach ($process in $probe.client, $probe.peer, $probe.fixture)
-    {
-        if ($process.sessionId -ne $console -or -not ($starts | Where-Object {
-                    $_.pid -eq $process.pid -and $_.image -eq $process.imagePath -and $_.creatorSid -eq $user.Sid.Value
-                }))
-        { throw 'Missing independent process start or same-session evidence for the client, peer or receiver'
-        }
-    }
-    if (-not ($starts | Where-Object { $_.pid -eq $consumer.launcherPid -and $_.parentPid -eq $consumer.wrapperPid -and $_.image -eq $powershell }) -or
-        $consumer.clientPid -ne $probe.client.pid -or -not ($starts | Where-Object {
-                $_.pid -eq $consumer.clientPid -and $_.parentPid -eq $consumer.wrapperPid
-            }))
-    { throw 'Missing process parent evidence for the interpreter control or consumer'
     }
     $result.status = 'completed'
 } catch

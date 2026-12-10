@@ -20,7 +20,10 @@ import urllib.request
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from zipfile import BadZipFile, ZipFile
+
+from tests.native_clean_windows_payload import CANDIDATE_SHA256
 
 PUBLISHER = "https://www.microsoft.com/en-us/evalcenter/download-windows-server-2025"
 DOWNLOAD = "https://go.microsoft.com/fwlink/?linkid=2345826&clcid=0x409&culture=en-us&country=us"
@@ -45,6 +48,7 @@ KVM = Path("/dev/kvm")
 PACKAGES = ("acl", "ovmf", "qemu-system-x86", "qemu-utils", "swtpm")
 INTERACTIVE_PACKAGES = ("dosfstools", "mtools", "xorriso")
 PUBLISHED_VHDX_SHA256 = "2d175924c8e647969a82e36f931b22397108bd94a030e0e947b7e66e47e0be9a"
+ORIGINAL_APPHOST_SHA256 = "73f7f989fae34e185cbd7f83d74a44b9582f1c026e2fda80365efd1337efd86d"
 INTERACTIVE_OVERLAY_LIMIT = 8 * GIB
 INTERACTIVE_SECONDS = 14 * 60
 RESULT_BYTES = 128 * 1024**2
@@ -375,10 +379,33 @@ def stage_payload(source, destination):
     return files
 
 
+def installed_executable_hashes(archive):
+    members = {"host": "NetCoreDbg.Mcp.Stateless.exe", "bridge": "bridge/FlaUIBridge.exe"}
+    hashes = {}
+    try:
+        with ZipFile(archive) as package:
+            for role, name in members.items():
+                if package.namelist().count(name) != 1 or not 0 < package.getinfo(name).file_size <= PAYLOAD_LIMIT:
+                    raise ValueError(f"Expected one nonempty installed executable: {name}")
+                with package.open(name) as stream:
+                    digest = hashlib.sha256()
+                    while chunk := stream.read(1024 * 1024):
+                        digest.update(chunk)
+                    hashes[role] = digest.hexdigest()
+    except BadZipFile as error:
+        raise ValueError("Invalid installed package archive") from error
+    if hashes["host"] != ORIGINAL_APPHOST_SHA256:
+        raise ValueError("Staged apphost does not match the original installed apphost SHA-256")
+    return hashes
+
+
 def prepare_guest_media(payload, scratch, output, evidence):
     input_tree = scratch / "input"
     account = "ncd051" + secrets.token_hex(5)
     files = stage_payload(payload, input_tree / "payload")
+    if files["candidate.zip"]["sha256"] != CANDIDATE_SHA256:
+        raise ValueError("Staged archive does not match the authenticated historical package")
+    executables = installed_executable_hashes(input_tree / "payload" / "candidate.zip")
     scripts = input_tree / "guest"
     scripts.mkdir()
     for name in GUEST_SCRIPTS:
@@ -406,6 +433,7 @@ def prepare_guest_media(payload, scratch, output, evidence):
         "answer_template_sha256": file_sha256(GUEST_FILES / "Autounattend.xml"),
         "results_volume": "NCD051OUT",
         "payload_files": files,
+        "installed_executables": executables,
         "guest_script_sha256": {name: file_sha256(GUEST_FILES / name) for name in GUEST_SCRIPTS},
     }
     return GuestMedia(input_iso, results_disk, account)
@@ -432,69 +460,329 @@ def export_guest_results(media, output, evidence):
     record = receipts / "guest-completion.json"
     if record.exists():
         evidence["guest_completion"] = read_observation(record)
+        if all((receipts / name).is_file() for name in ("windows.json", "interactive-session.json")):
+            try:
+                observe_guest_desktop(receipts, evidence, media.account)
+            except (OSError, ValueError, RuntimeError) as error:
+                evidence["desktop_observation_failure"] = str(error)
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def positive_int(value):
+    return type(value) is int and value > 0
+
+
+def zero_exit(value):
+    return type(value) is int and value == 0
+
+
+def observed_path(value):
+    path = PureWindowsPath(value)
+    require(path.is_absolute() and len(path.drive) == 2 and ".." not in path.parts,
+            "Guest did not record an absolute local Windows path")
+    return path
+
+
+def observe_guest_desktop(receipts, evidence, account):
+    guest = evidence.get("guest_completion", {})
+    windows = read_observation(receipts / "windows.json")
+    session = read_observation(receipts / "interactive-session.json")
+    session_id = guest.get("consoleSessionId")
+    licenses = windows.get("licenses")
+    require(
+        guest.get("account") == account and positive_int(guest.get("explorerPid")) and positive_int(session_id)
+        and windows.get("installationType") == "Server" and windows.get("is64Bit") is True
+        and str(windows.get("editionId", "")).endswith("DatacenterEval")
+        and isinstance(licenses, list) and len(licenses) == 1 and isinstance(licenses[0], dict)
+        and (licenses[0].get("LicenseStatus") == 1 or (
+            licenses[0].get("LicenseStatus") == 2 and positive_int(licenses[0].get("GracePeriodRemaining"))))
+        and str(session.get("user", "")).partition("\\")[2].casefold() == account
+        and isinstance(session.get("userSid"), str) and re.fullmatch(r"S-1-5-21-(?:[0-9]+-){3}[0-9]+", session["userSid"])
+        and session["userSid"] == guest.get("userSid") and isinstance(session.get("groupSids"), list)
+        and "S-1-5-32-545" in session["groupSids"] and "S-1-5-32-544" not in session["groupSids"]
+        and positive_int(session.get("pid")) and session.get("sessionId") == session_id
+        and session.get("consoleSessionId") == session_id and session.get("desktop") == "Default"
+        and session.get("windowStation") == "WinSta0" and session.get("userInteractive") is True,
+        "Guest observations do not establish the interactive Desktop Experience session",
+    )
+    evidence["desktop_experience"] = "observed-in-standard-user-console-session"
+    return session
+
+
+def require_payload_receipts(receipts, staged, control, client):
+    inputs = read_observation(receipts / "client/inputs.json")
+    positive = read_observation(receipts / "client/package-digest.json")
+    negative = read_observation(receipts / "digest-control/package-digest.json")
+    reject = read_observation(receipts / "digest-control/failure.json")
+    wrapper = read_observation(receipts / "digest-control.json")
+    files = staged["payload_files"]
+    digest = files["candidate.zip"]["sha256"]
+    client_image = observed_path(client["imagePath"])
+    media = client_image.parent.parent
+    candidate = media / "candidate.zip"
+    require(client_image == PureWindowsPath(media.anchor) / "payload" / PAYLOAD_FILES[4]
+            and observed_path(positive["path"]) == observed_path(negative["path"]) == candidate,
+            "Digest receipts do not name the candidate on the admitted client input media")
+    require(positive.get("accepted") is True and positive.get("actual") == positive.get("expected") == digest
+            and inputs.get("packageSha256") == digest,
+            "The successful package receipt does not match the staged candidate")
+    wrong_digest = ("1" if digest.startswith("0") else "0") + digest[1:]
+    require(negative.get("accepted") is False and negative.get("actual") == digest and negative.get("expected") == wrong_digest
+            and positive_int(wrapper.get("pid")) and type(wrapper.get("exitCode")) is int and wrapper["exitCode"] == 1
+            and wrapper.get("workspaceEmpty") is True
+            and "Candidate archive SHA-256 mismatch. No payload was extracted or started." in reject["error"],
+            "Missing the separate wrong-digest admission rejection and empty workspace receipt")
+    scratch = observed_path(control["workingDirectory"])
+    require(scratch.name == "NCD051Probe" and observed_path(control["executable"]) == scratch / "python.exe",
+            "The interpreter control did not target the known-absent executable in the probe scratch directory")
+    workspace = scratch / "client"
+    identities = {
+        "host": (workspace / "installed/NetCoreDbg.Mcp.Stateless.exe", staged["installed_executables"]["host"]),
+        "bridge": (workspace / "installed/bridge/FlaUIBridge.exe", staged["installed_executables"]["bridge"]),
+        "stock": (workspace / PAYLOAD_FILES[2], files[PAYLOAD_FILES[2]]["sha256"]),
+        "fixture": (workspace / PAYLOAD_FILES[3], files[PAYLOAD_FILES[3]]["sha256"]),
+    }
+    for role, (path, sha) in identities.items():
+        identity = inputs[role]
+        require(observed_path(identity["path"]) == path and identity["sha256"] == sha,
+                f"Guest {role} identity does not match the staged executable")
+    for role in ("stock", "fixture"):
+        actual = inputs[role + "Files"]
+        expected_files = {PureWindowsPath(name.split("/", 1)[1]): entry["sha256"]
+                          for name, entry in files.items() if name.startswith(role + "/")}
+        actual_files = {PureWindowsPath(entry["relativePath"]): entry["sha256"] for entry in actual}
+        require(len(actual) == len(actual_files) and actual_files == expected_files,
+                f"Guest {role} file set does not match the staged input tree")
+    paths = {role: path for role, (path, _) in identities.items()}
+    paths["workspace"] = workspace
+    paths["client"] = client_image
+    setup = read_observation(receipts / "client/setup.stdout.json")["mcpServers"]["netcoredbg"]
+    require(observed_path(setup["command"]) == paths["host"] and setup["args"] == ["--legacy-compat", "--project-from-cwd"]
+            and {name: observed_path(value) for name, value in setup["env"].items()} == {
+                "NETCOREDBG_PATH": paths["stock"], "FLAUI_BRIDGE_PATH": paths["bridge"]},
+            "Public setup did not name the admitted apphost, adapter, and bridge")
+    return paths, wrapper["pid"]
+
+
+def read_sdk_wire(path):
+    raw = path.read_bytes()
+    require(raw.endswith(b"\n"), f"Empty or incomplete original SDK stream: {path.name}")
+    frames = [json.loads(line.decode("utf-8")) for line in raw[:-1].split(b"\n")]
+    require(all(isinstance(frame, dict) and frame.get("jsonrpc") == "2.0" for frame in frames),
+            f"Invalid JSON-RPC frame: {path.name}")
+    return frames
+
+
+def content_envelope(result):
+    content = result["content"]
+    require(result.get("isError") in (None, False) and len(content) == 1 and content[0]["type"] == "text",
+            "Original SDK tool reply is not a successful text envelope")
+    return json.loads(content[0]["text"])
+
+
+def require_sdk_journey(receipts, paths):
+    outgoing = read_sdk_wire(receipts / "client/stdio.client-to-server.jsonl")
+    incoming = read_sdk_wire(receipts / "client/stdio.server-to-client.jsonl")
+    require([frame.get("method") for frame in outgoing] == [
+        "initialize", "notifications/initialized", "tools/list", "tools/call", "tools/call", "tools/call"],
+        "Expected one original SDK sequence with initialize, tools/list, and three scoped tool calls")
+    initialize, initialized, catalog, launch, invoke, stop = outgoing
+    require("id" not in initialized and initialize["params"]["protocolVersion"] == "2025-11-25"
+            and initialize["params"]["clientInfo"]["name"] == "CleanWindowsMcpProbe",
+            "Original SDK initialization does not identify the expected client and protocol")
+    tool_names = ("start_debug", "ui_invoke", "stop_debug")
+    launch_params, invoke_params, stop_params = (frame["params"] for frame in (launch, invoke, stop))
+    require(tuple(params.get("name") for params in (launch_params, invoke_params, stop_params)) == tool_names
+            and invoke_params["arguments"] == {"automation_id": "PatternInvoke"}
+            and stop_params.get("arguments") in (None, {}), "Missing the one exact original PatternInvoke request")
+    arguments = launch_params["arguments"]
+    require(observed_path(arguments["program"]) == paths["fixture"] and observed_path(arguments["cwd"]) == paths["fixture"].parent
+            and arguments.get("pre_build") is False and arguments.get("stop_at_entry") is False
+            and arguments["env"]["NATIVE_DISCOVERY_PATTERNS"] == "1"
+            and observed_path(arguments["env"]["NATIVE_DISCOVERY_ORACLE_DIR"]) == paths["workspace"] / "oracle",
+            "Original SDK launch does not target the admitted receiver and private oracle")
+    request_ids = [frame["id"] for frame in (initialize, catalog, launch, invoke, stop)]
+    require(all(type(cid) in (int, str) for cid in request_ids) and len(set(request_ids)) == len(request_ids),
+            "Original SDK requests do not have distinct correlation IDs")
+    replies = []
+    for frame in incoming:
+        if "id" not in frame and str(frame.get("method", "")).startswith("notifications/"):
+            continue
+        require("method" not in frame and "error" not in frame and "result" in frame,
+                "Original SDK stream contains an unexpected server request or error")
+        replies.append(frame)
+    seen_ids = [frame["id"] for frame in replies]
+    require(all(type(cid) in (int, str) for cid in seen_ids) and seen_ids == request_ids,
+            "Original SDK replies do not match the request correlation IDs")
+    ready, tools, launched, invoked, stopped = (frame["result"] for frame in replies)
+    catalog_names = [tool["name"] for tool in tools["tools"]]
+    require(ready["protocolVersion"] == "2025-11-25" and tools.get("nextCursor") is None
+            and all(catalog_names.count(name) == 1 for name in tool_names),
+            "Original SDK initialize and tools/list replies do not admit the journey")
+    start = content_envelope(launched)["data"]
+    result = content_envelope(invoked)["data"]
+    end = content_envelope(stopped)
+    require(start["success"] is True and observed_path(start["program"]) == paths["fixture"],
+            "Original SDK start_debug reply does not identify the receiver")
+    require(result.get("invoked") is True and result.get("automationId") == "PatternInvoke"
+            and result.get("name") == "Pattern action" and result.get("controlType") == "Button"
+            and result.get("method") == "InvokePattern", "Original SDK Invoke reply does not confirm the scoped button")
+    require(end.get("state") == "idle" and end["data"].get("success") is True,
+            "Original SDK stop_debug reply did not confirm a clean stop")
+
+
+def require_receiver(receipts, fixture, hwnd):
+    require(positive_int(hwnd), "Terminal receipt did not identify a live receiver HWND")
+    counters = None
+    for seq, name in enumerate(("ready", "before", "after", "exit")):
+        original = read_observation(receipts / f"client/receiver-{name}.json")
+        require(original["pid"] == fixture["pid"] and original["processStartTicks"] == fixture["startTicks"]
+                and original["schemaVersion"] == 1 and original["seq"] == seq and original["rejections"] == [],
+                f"Raw receiver {name} does not match the owned fixture PID, lifetime and sequence")
+        if seq:
+            command = read_observation(receipts / f"client/receiver-command-{seq}.json")
+            require(command == {"seq": seq, "action": "exit" if name == "exit" else "pattern-sample"},
+                    f"Raw receiver {name} is not paired to the original command")
+        if name == "exit":
+            require(original["phase"] == "exited" and original["exitRequested"] is True and original["windows"] == []
+                    and original["cleanup"] == "closed-all", "Original receiver did not close its window voluntarily")
+        else:
+            windows = original["windows"]
+            require(original["phase"] == "main" and original["exitRequested"] is False and len(windows) == 1,
+                    f"Raw receiver {name} does not show one live window")
+            window = windows[0]
+            require(window["handle"] == str(hwnd) and window["role"] == "main" and window["title"] == "Discovery Main"
+                    and window["visible"] is True and window["identityKind"] == "hwnd"
+                    and window["root"]["automationId"] == "ScopedRoot", f"Raw receiver {name} HWND or root changed")
+        controls = original["patternControls"]
+        require(all(type(controls[key]) is int and controls[key] == expected for key, expected in (
+            ("invokeCount", int(seq >= 2)), ("buttonPointerCount", 0), ("replacementInvokeCount", 0))),
+            f"Raw receiver {name} does not show one original Invoke and zero pointer presses")
+        if counters is None:
+            counters = controls
+        require(controls == {**counters, "invokeCount": int(seq >= 2)}, f"Raw receiver {name} changed another control")
+
+
+def require_process_audit(receipts, guest, session, consumer, processes, rejected_pid, paths, staged):
+    audit = read_observation(receipts / "process-audit.json")
+    starts = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8-sig"))
+    start_id, end_id = guest["auditStartRecordId"], audit["endRecordId"]
+    require(audit["successEventId"] == 4688 and audit["firstRecordId"] == start_id
+            and audit["clientImageSha256"] == staged["payload_files"][PAYLOAD_FILES[4]]["sha256"]
+            and observed_path(audit["clientImagePath"]) == paths["client"] and audit["eventCount"] == len(starts)
+            and isinstance(starts, list) and 0 < len(starts) < 10000 and positive_int(start_id) and positive_int(end_id),
+            "Missing bounded successful-process audit for the staged SDK client")
+    by_pid = {}
+    event_ids = set()
+    for event in starts:
+        record_id = event["recordId"]
+        require(type(record_id) is int and start_id < record_id <= end_id and record_id not in event_ids
+                and positive_int(event["pid"]), "Invalid or duplicated Windows process start record")
+        event_ids.add(record_id)
+        by_pid.setdefault(event["pid"], []).append(event)
+        require(not re.fullmatch(r"(?:python[0-9.]*w?|pyw?|pypy[0-9.]*|ipy|micropython|graalpy)\.(exe|com|cmd|bat)",
+                                 PureWindowsPath(event["image"]).name, re.IGNORECASE),
+                "Windows Event 4688 recorded a successful interpreter start")
+
+    sid = session["userSid"]
+
+    def matches(event, image):
+        actor = event["targetSid"]
+        return (PureWindowsPath(event["image"]) == image and event["integritySid"] == "S-1-16-8192"
+                and (actor if actor not in (None, "", "S-1-0-0") else event["creatorSid"]) == sid)
+
+    def known(pid, image, ticks=None):
+        candidates = [event for event in by_pid.get(pid, []) if matches(event, image)]
+        if ticks is not None:
+            born = int(ticks)
+            candidates = [event for event in candidates if abs(windows_ticks(event["createdUtc"]) - born) <= 20_000_000]
+        require(len(candidates) == 1, f"Missing unique successful start for PID {pid} ({image.name})")
+        return candidates[0]
+
+    def child_of(event, parent):
+        return (event["parentPid"] == parent["pid"] and PureWindowsPath(event["parentImage"]) == PureWindowsPath(parent["image"])
+                and parent["recordId"] < event["recordId"]
+                and not any(parent["recordId"] < other["recordId"] < event["recordId"] for other in by_pid[parent["pid"]]))
+
+    powershell = observed_path(audit["powershellImagePath"])
+    require(powershell == PureWindowsPath(powershell.anchor) / r"Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "Audit did not identify the guest Windows PowerShell executable")
+    wrapper = known(session["pid"], powershell)
+    launcher = known(consumer["launcherPid"], powershell)
+    rejected = known(rejected_pid, paths["client"])
+    client = known(processes["client"]["pid"], paths["client"], processes["client"]["startTicks"])
+    peer = known(processes["peer"]["pid"], paths["host"], processes["peer"]["startTicks"])
+    fixture = known(processes["fixture"]["pid"], paths["fixture"], processes["fixture"]["startTicks"])
+    setup = read_observation(receipts / "client/setup-process.json")
+    require(observed_path(setup["imagePath"]) == paths["host"] and zero_exit(setup["exitCode"]),
+            "The setup process did not exit successfully from the admitted apphost")
+    setup_start = known(setup["pid"], paths["host"])
+    require(all(child_of(child, wrapper) for child in (launcher, rejected, client))
+            and launcher["recordId"] < rejected["recordId"] < client["recordId"]
+            and child_of(setup_start, client) and child_of(peer, client) and setup_start["recordId"] < peer["recordId"],
+            "Windows process audit did not bind the separate controls, setup and MCP peer to the original launches")
+    product_images = {paths[role] for role in ("host", "fixture", "stock", "bridge")}
+    require(not any(PureWindowsPath(event["image"]) in product_images and child_of(event, rejected) for event in starts),
+            "The wrong-digest process started a product child")
+    adapters = [event for event in starts if matches(event, paths["stock"]) and child_of(event, peer) and child_of(fixture, event)]
+    require(len(adapters) == 1, "Windows process audit did not join the MCP peer, stock adapter and owned fixture")
+    require(any(matches(event, paths["bridge"]) and child_of(event, peer) and fixture["recordId"] < event["recordId"]
+                for event in starts), "Windows process audit did not bind the admitted FlaUI bridge to the installed peer")
+
+
+def windows_ticks(timestamp):
+    elapsed = datetime.fromisoformat(timestamp) - datetime(1, 1, 1, tzinfo=UTC)
+    return (elapsed.days * 86400 + elapsed.seconds) * 10_000_000 + elapsed.microseconds * 10
 
 
 def require_guest_completion(media, output, evidence):
-    guest = evidence.get("guest_completion", {})
     receipts = output / "guest" / "evidence"
-    required = (
-        "specialize.json",
-        "observer-start.json",
-        "windows.json",
-        "interactive-session.json",
-        "interpreter-machine.json",
-        "interpreter-user.json",
-        "interpreter-launch-control.json",
-        "process-starts.json",
-        "user-completion.json",
-        "client/inputs.json",
-        "client/setup-process.json",
-        "client/stdio.client-to-server.jsonl",
-        "client/stdio.server-to-client.jsonl",
-        "client/receiver-before.json",
-        "client/receiver-after.json",
-        "client/receiver-exit.json",
-        "client/terminal.json",
-    )
-    if guest.get("status") != "completed" or guest.get("account") != media.account:
-        raise RuntimeError(f"Guest did not complete the admitted journey: {guest.get('phase', 'no receipt')}")
-    missing = [name for name in required if not (receipts / name).is_file()]
-    if missing:
-        raise RuntimeError(f"Guest completion is missing original evidence: {', '.join(missing)}")
-    windows = read_observation(receipts / "windows.json")
-    session = read_observation(receipts / "interactive-session.json")
-    consumer = read_observation(receipts / "user-completion.json")
-    control = read_observation(receipts / "interpreter-launch-control.json")
-    terminal = read_observation(receipts / "client" / "terminal.json")
-    session_id = guest.get("consoleSessionId")
-    if (
-        windows.get("installationType") != "Server"
-        or not isinstance(session_id, int)
-        or session_id <= 0
-        or session.get("sessionId") != session_id
-        or session.get("consoleSessionId") != session_id
-        or session.get("desktop") != "Default"
-        or session.get("windowStation") != "WinSta0"
-        or session.get("userInteractive") is not True
-    ):
-        raise RuntimeError("Guest observations do not establish the interactive Desktop Experience session")
-    evidence["desktop_experience"] = "observed-in-standard-user-console-session"
-    if (
-        control.get("createdProcess") is not False
-        or control.get("nativeErrorCode") != 2
-        or control.get("sessionId") != session_id
-        or not control.get("launcherPid")
-        or control.get("launcherPid") != consumer.get("launcherPid")
-    ):
-        raise RuntimeError("Missing attributed Windows interpreter launch failure")
-    if (
-        terminal.get("stdinClosed") is not True
-        or terminal.get("stdoutEof") is not True
-        or terminal.get("forcedCleanup") is not False
-        or terminal.get("peerExitCode") != 0
-        or terminal.get("fixtureExitCode") != 0
-    ):
-        raise RuntimeError("Original consumer evidence does not establish natural EOF and fixture retirement")
+    try:
+        session = observe_guest_desktop(receipts, evidence, media.account)
+        guest = evidence["guest_completion"]
+        require(guest.get("status") == "completed" and guest.get("taskLogonType") == "Interactive"
+                and guest.get("taskRunLevel") == "Limited" and zero_exit(guest.get("lastTaskResult")),
+                f"Guest did not complete the admitted journey: {guest.get('phase', 'no receipt')}")
+        specialize = read_observation(receipts / "specialize.json")
+        require(specialize["account"] == media.account and specialize["observer"] == "LocalSystem"
+                and specialize["inputVolume"] == "NCD051IN" and specialize["outputVolume"] == "NCD051OUT"
+                and positive_int(read_observation(receipts / "observer-start.json")["observerPid"]),
+                "Missing the original LocalSystem setup and observer receipts")
+        consumer = read_observation(receipts / "user-completion.json")
+        control = read_observation(receipts / "interpreter-launch-control.json")
+        require(consumer["status"] == "completed" and consumer["wrapperPid"] == session["pid"]
+                and consumer["sessionId"] == session["sessionId"] and zero_exit(consumer["clientExitCode"]),
+                "Standard-user wrapper did not finish on the observed desktop")
+        require(control["createdProcess"] is False and control["nativeErrorCode"] == 2
+                and control["sessionId"] == session["sessionId"] and positive_int(control["launcherPid"])
+                and control["launcherPid"] == consumer["launcherPid"] and control["method"] == "Process.Start (UseShellExecute=false)",
+                "Missing attributed Windows interpreter launch failure")
+        for name in ("machine", "user"):
+            inventory = read_observation(receipts / f"interpreter-{name}.json")
+            require(inventory["pathMatches"] == inventory["registryMatches"] == [] and inventory["pathSearchExitCode"] == 1
+                    and (name == "user" or (inventory["volumeMatches"] == [] and inventory["volumeSearchExitCode"] == 1)),
+                    f"An interpreter was found or the {name} inventory is incomplete")
+        terminal = read_observation(receipts / "client/terminal.json")
+        processes = {role: read_observation(receipts / f"client/{role}-process.json") for role in ("client", "peer", "fixture")}
+        paths, rejected_pid = require_payload_receipts(receipts, evidence["media"], control, processes["client"])
+        for role, process in processes.items():
+            require(process == terminal[role] and positive_int(process["pid"]) and process["sessionId"] == session["sessionId"]
+                    and re.fullmatch(r"[1-9][0-9]{17}", process["startTicks"])
+                    and observed_path(process["imagePath"]) == paths["host" if role == "peer" else role],
+                    f"Original {role} lifetime is not bound to the terminal receipt and admitted image")
+        require(consumer["clientPid"] == processes["client"]["pid"], "Wrapper did not start the original SDK client")
+        require_sdk_journey(receipts, paths)
+        require_receiver(receipts, processes["fixture"], terminal["receiverHwnd"])
+        require_process_audit(receipts, guest, session, consumer, processes, rejected_pid, paths, evidence["media"])
+        require(terminal["stdinClosed"] is True and terminal["stdoutEof"] is True and terminal["forcedCleanup"] is False
+                and zero_exit(terminal["peerExitCode"]) and zero_exit(terminal["fixtureExitCode"]),
+                "Original consumer evidence does not establish natural EOF and fixture retirement")
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
+        raise RuntimeError(f"Missing or malformed original guest evidence: {error}") from error
 
 
 def wait_for_guest_shutdown(monitor, process, output, evidence):

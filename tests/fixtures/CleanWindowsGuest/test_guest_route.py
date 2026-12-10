@@ -6,7 +6,9 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 from tests import native_clean_windows_boot as boot
 
@@ -20,13 +22,207 @@ def prepared_payload(path):
         member = path / name
         member.parent.mkdir(parents=True, exist_ok=True)
         member.write_bytes(name.encode())
+    with ZipFile(path / "candidate.zip", "w") as archive:
+        archive.writestr("NetCoreDbg.Mcp.Stateless.exe", b"fixture apphost")
+        archive.writestr("bridge/FlaUIBridge.exe", b"fixture bridge")
     (path / "candidate.sha256").write_text(
         hashlib.sha256((path / "candidate.zip").read_bytes()).hexdigest() + "\n", encoding="utf-8"
     )
     return path
 
 
+def write_receipt(root, name, value):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def write_wire(root, name, records):
+    (root / "client" / f"stdio.{name}.jsonl").write_bytes(
+        b"".join(json.dumps(record).encode() + b"\n" for record in records)
+    )
+
+
+def completed_receipts(output):
+    receipts = output / "guest" / "evidence"
+    scratch = r"C:\Users\ncd0510123456789\AppData\Local\NCD051Probe"
+    workspace = scratch + r"\client"
+    apphost = workspace + r"\installed\NetCoreDbg.Mcp.Stateless.exe"
+    bridge = workspace + r"\installed\bridge\FlaUIBridge.exe"
+    stock = workspace + r"\stock\netcoredbg.exe"
+    fixture_image = workspace + r"\fixture\ProviderAttachFixture.exe"
+    client_image = r"D:\payload\client\CleanWindowsMcpProbe.exe"
+    package = r"D:\payload\candidate.zip"
+    sid = "S-1-5-21-1-2-3-1001"
+    ticks = 639324576000000000
+    client = dict(pid=14, sessionId=1, imagePath=client_image, startTicks=str(ticks + 40_000_000))
+    peer = dict(pid=16, sessionId=1, imagePath=apphost, startTicks=str(ticks + 60_000_000))
+    fixture = dict(pid=18, sessionId=1, imagePath=fixture_image, startTicks=str(ticks + 80_000_000))
+    powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    scheduler = r"C:\Windows\System32\svchost.exe"
+    images = {
+        3: scheduler, 11: powershell, 12: powershell, 13: client_image, 14: client_image,
+        15: apphost, 16: apphost, 17: stock, 18: fixture_image, 19: bridge,
+    }
+    starts = [dict(recordId=100 + i, createdUtc=f"2026-12-10T00:00:{i:02d}.0000000Z", pid=pid, parentPid=parent,
+                   image=images[pid], parentImage=images[parent], creatorSid=sid if i > 1 else "S-1-5-18",
+                   targetSid="S-1-0-0" if i > 1 else sid, integritySid="S-1-16-8192")
+              for i, (pid, parent) in enumerate(((11, 3), (12, 11), (13, 11), (14, 11), (15, 14), (16, 14),
+                                                 (17, 16), (18, 17), (19, 16)), 1)]
+    digest = "a" * 64
+    host_sha = "b" * 64
+    bridge_sha = "c" * 64
+    fixture_sha = "d" * 64
+    stock_sha = "e" * 64
+    client_sha = "f" * 64
+    guest = dict(status="completed", account=ACCOUNT, consoleSessionId=1, explorerPid=10, userSid=sid,
+                 auditStartRecordId=100, taskLogonType="Interactive", taskRunLevel="Limited", lastTaskResult=0)
+    identities = dict(packageSha256=digest, host=dict(path=apphost, sha256=host_sha),
+                      bridge=dict(path=bridge, sha256=bridge_sha), stock=dict(path=stock, sha256=stock_sha),
+                      fixture=dict(path=fixture_image, sha256=fixture_sha),
+                      stockFiles=[dict(relativePath="netcoredbg.exe", sha256=stock_sha)],
+                      fixtureFiles=[dict(relativePath="ProviderAttachFixture.exe", sha256=fixture_sha)])
+    records = {
+        "specialize.json": dict(account=ACCOUNT, observer="LocalSystem", inputVolume="NCD051IN", outputVolume="NCD051OUT"),
+        "observer-start.json": dict(observerPid=9),
+        "windows.json": dict(installationType="Server", editionId="ServerDatacenterEval", is64Bit=True,
+                             licenses=[dict(LicenseStatus=2, GracePeriodRemaining=100)]),
+        "interactive-session.json": dict(user="GUEST\\" + ACCOUNT, userSid=sid, groupSids=["S-1-5-32-545"], pid=11,
+                                         sessionId=1, consoleSessionId=1, desktop="Default", windowStation="WinSta0", userInteractive=True),
+        "interpreter-machine.json": dict(pathMatches=[], registryMatches=[], volumeMatches=[], volumeSearchExitCode=1, pathSearchExitCode=1),
+        "interpreter-user.json": dict(pathMatches=[], registryMatches=[], pathSearchExitCode=1),
+        "interpreter-launch-control.json": dict(createdProcess=False, nativeErrorCode=2, sessionId=1, launcherPid=12,
+                                                executable=scratch + r"\python.exe", workingDirectory=scratch,
+                                                method="Process.Start (UseShellExecute=false)"),
+        "process-starts.json": starts,
+        "process-audit.json": dict(clientImageSha256=client_sha, clientImagePath=client_image, successEventId=4688,
+                                   firstRecordId=100, endRecordId=109, eventCount=len(starts), powershellImagePath=powershell),
+        "user-completion.json": dict(status="completed", sessionId=1, wrapperPid=11, launcherPid=12, clientPid=14, clientExitCode=0),
+        "digest-control.json": dict(pid=13, exitCode=1, workspaceEmpty=True),
+        "digest-control/package-digest.json": dict(path=package, expected="0" + digest[1:], actual=digest, accepted=False),
+        "digest-control/failure.json": dict(error="System.IO.InvalidDataException: Candidate archive SHA-256 mismatch. No payload was extracted or started."),
+        "client/package-digest.json": dict(path=package, expected=digest, actual=digest, accepted=True),
+        "client/inputs.json": identities,
+        "client/setup-process.json": dict(pid=15, imagePath=apphost, exitCode=0),
+        "client/setup.stdout.json": dict(mcpServers=dict(netcoredbg=dict(command=apphost, args=["--legacy-compat", "--project-from-cwd"],
+                                                                       env=dict(NETCOREDBG_PATH=stock, FLAUI_BRIDGE_PATH=bridge)))),
+        "client/client-process.json": client,
+        "client/peer-process.json": peer,
+        "client/fixture-process.json": fixture,
+        "client/terminal.json": dict(client=client.copy(), peer=peer.copy(), fixture=fixture.copy(), receiverHwnd=500,
+                                     stdinClosed=True, stdoutEof=True, forcedCleanup=False, peerExitCode=0, fixtureExitCode=0),
+    }
+    for seq, name in enumerate(("ready", "before", "after", "exit")):
+        records[f"client/receiver-{name}.json"] = dict(
+            schemaVersion=1, seq=seq, pid=18, processStartTicks=fixture["startTicks"], rejections=[],
+            phase="exited" if seq == 3 else "main", exitRequested=seq == 3, cleanup="closed-all" if seq == 3 else "none",
+            windows=[] if seq == 3 else [dict(role="main", title="Discovery Main", identityKind="hwnd", handle="500", visible=True,
+                                              root=dict(automationId="ScopedRoot"))],
+            patternControls=dict(invokeCount=int(seq >= 2), buttonPointerCount=0, replacementInvokeCount=0),
+        )
+        if seq:
+            records[f"client/receiver-command-{seq}.json"] = dict(seq=seq, action="exit" if seq == 3 else "pattern-sample")
+    for name, value in records.items():
+        write_receipt(receipts, name, value)
+    names = ("start_debug", "ui_invoke", "stop_debug")
+    params = [dict(name="start_debug", arguments=dict(program=fixture_image, cwd=workspace + r"\fixture",
+                   pre_build=False, stop_at_entry=False, env=dict(NATIVE_DISCOVERY_ORACLE_DIR=workspace + r"\oracle", NATIVE_DISCOVERY_PATTERNS="1"))),
+              dict(name="ui_invoke", arguments=dict(automation_id="PatternInvoke")), dict(name="stop_debug")]
+    requests = [dict(jsonrpc="2.0", id=1, method="initialize", params={"protocolVersion": "2025-11-25",
+                     "clientInfo": {"name": "CleanWindowsMcpProbe", "version": "1.0.0"}}),
+                dict(jsonrpc="2.0", method="notifications/initialized"), dict(jsonrpc="2.0", id=2, method="tools/list")]
+    requests.extend(dict(jsonrpc="2.0", id=i, method="tools/call", params=value) for i, value in enumerate(params, 3))
+    invoke = dict(invoked=True, automationId="PatternInvoke", method="InvokePattern", name="Pattern action", controlType="Button")
+    replies = [dict(protocolVersion="2025-11-25"), dict(tools=[dict(name=name) for name in names])]
+    replies.extend(dict(content=[dict(type="text", text=json.dumps(envelope))]) for envelope in (
+        dict(data=dict(success=True, program=fixture_image)), dict(data=invoke), dict(state="idle", data=dict(success=True)),
+    ))
+    write_wire(receipts, "client-to-server", requests)
+    write_wire(receipts, "server-to-client", [dict(jsonrpc="2.0", id=i, result=reply) for i, reply in enumerate(replies, 1)])
+    sha_map = dict(zip(("candidate.zip", "stock/netcoredbg.exe", "fixture/ProviderAttachFixture.exe", "client/CleanWindowsMcpProbe.exe"),
+                       (digest, stock_sha, fixture_sha, client_sha), strict=True))
+    evidence: dict[str, Any] = dict(guest_completion=guest, desktop_experience="not-assessed", media={
+        "payload_files": {name: {"sha256": sha} for name, sha in sha_map.items()},
+        "installed_executables": {"host": host_sha, "bridge": bridge_sha},
+    })
+    return boot.GuestMedia(Path("input.iso"), Path("result.img"), ACCOUNT), evidence, receipts, requests, replies
+
+
 class GuestRouteTests(unittest.TestCase):
+    def test_missing_or_substituted_originals_cannot_pass_a_completed_guest(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            for mutation in ("empty wire", "missing digest", "missing ready", "duplicate Invoke", "unbound reply CID",
+                             "receiver PID mismatch", "wrong apphost hash"):
+                with self.subTest(mutation=mutation):
+                    output = Path(root) / mutation
+                    media, evidence, receipts, requests, replies = completed_receipts(output)
+                    if mutation == "empty wire":
+                        write_wire(receipts, "client-to-server", [])
+                    elif mutation == "missing digest":
+                        (receipts / "digest-control/package-digest.json").unlink()
+                    elif mutation == "missing ready":
+                        (receipts / "client/receiver-ready.json").unlink()
+                    elif mutation == "duplicate Invoke":
+                        write_wire(receipts, "client-to-server", [*requests[:5], {**requests[4], "id": 99}, requests[5]])
+                    elif mutation == "unbound reply CID":
+                        frames = [dict(jsonrpc="2.0", id=i, result=reply) for i, reply in enumerate(replies, 1)]
+                        frames[3]["id"] = "4"
+                        write_wire(receipts, "server-to-client", frames)
+                    elif mutation == "receiver PID mismatch":
+                        receiver = boot.read_observation(receipts / "client/receiver-after.json")
+                        write_receipt(receipts, "client/receiver-after.json", {**receiver, "pid": 99})
+                    else:
+                        inputs = boot.read_observation(receipts / "client/inputs.json")
+                        inputs["host"]["sha256"] = "0" * 64
+                        write_receipt(receipts, "client/inputs.json", inputs)
+                    with self.assertRaises(RuntimeError):
+                        boot.require_guest_completion(media, output, evidence)
+                    self.assertEqual(evidence["desktop_experience"], "observed-in-standard-user-console-session")
+
+    def test_process_audit_must_join_the_original_product_children(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            for mutation in ("wrong fixture parent", "missing bridge", "wrong peer lifetime",
+                             "successful interpreter start", "negative launched product"):
+                with self.subTest(mutation=mutation):
+                    output = Path(root) / mutation
+                    media, evidence, receipts, _, _ = completed_receipts(output)
+                    starts = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8"))
+                    audit = boot.read_observation(receipts / "process-audit.json")
+                    if mutation == "wrong fixture parent":
+                        starts[7].update(parentPid=16, parentImage=starts[5]["image"])
+                    elif mutation == "missing bridge":
+                        starts.pop()
+                    elif mutation == "wrong peer lifetime":
+                        starts[5]["createdUtc"] = "2026-12-10T00:05:00Z"
+                    else:
+                        event = {**starts[4], "recordId": 110, "pid": 20, "parentPid": 13,
+                                 "parentImage": starts[2]["image"]}
+                        if mutation == "successful interpreter start":
+                            event["image"] = r"C:\tools\python3.exe"
+                        starts.append(event)
+                        audit["endRecordId"] = 110
+                    audit["eventCount"] = len(starts)
+                    write_receipt(receipts, "process-starts.json", starts)
+                    write_receipt(receipts, "process-audit.json", audit)
+                    with self.assertRaises(RuntimeError):
+                        boot.require_guest_completion(media, output, evidence)
+
+    def test_complete_originals_describe_the_admitted_journey(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            output = Path(root)
+            media, evidence, _, _, _ = completed_receipts(output)
+            boot.require_guest_completion(media, output, evidence)
+            self.assertEqual(evidence["desktop_experience"], "observed-in-standard-user-console-session")
+
+    def test_late_journey_failure_preserves_desktop_observation(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            output = Path(root)
+            media, evidence, receipts, _, _ = completed_receipts(output)
+            evidence["guest_completion"].update(status="incomplete", phase="interactive-task")
+            (receipts / "client/terminal.json").unlink()
+            with self.assertRaises(RuntimeError):
+                boot.require_guest_completion(media, output, evidence)
+            self.assertEqual(evidence["desktop_experience"], "observed-in-standard-user-console-session")
     def test_wrong_attempt_or_job_cannot_enter_kvm_route(self):
         env = {
             "GITHUB_ACTIONS": "true",
@@ -107,6 +303,8 @@ class GuestRouteTests(unittest.TestCase):
 
             with (
                 patch.object(boot, "command", side_effect=command) as builder,
+                patch.object(boot, "CANDIDATE_SHA256", (source / "candidate.sha256").read_text(encoding="utf-8").strip()),
+                patch.object(boot, "ORIGINAL_APPHOST_SHA256", hashlib.sha256(b"fixture apphost").hexdigest()),
                 patch.object(boot.secrets, "token_hex", side_effect=["0123456789", "ab" * 24, "cd" * 24]),
             ):
                 media = boot.prepare_guest_media(source, scratch, output, evidence)
