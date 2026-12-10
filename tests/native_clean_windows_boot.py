@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
 import platform
+import re
+import secrets
 import shutil
 import signal
 import socket
@@ -15,6 +18,7 @@ import traceback
 import urllib.parse
 import urllib.request
 from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -39,6 +43,34 @@ FRAME_TIMES = (0, 15, 45, 120, 210)
 FIRMWARE = Path("/usr/share/OVMF")
 KVM = Path("/dev/kvm")
 PACKAGES = ("acl", "ovmf", "qemu-system-x86", "qemu-utils", "swtpm")
+INTERACTIVE_PACKAGES = ("dosfstools", "mtools", "xorriso")
+PUBLISHED_VHDX_SHA256 = "2d175924c8e647969a82e36f931b22397108bd94a030e0e947b7e66e47e0be9a"
+INTERACTIVE_OVERLAY_LIMIT = 8 * GIB
+INTERACTIVE_SECONDS = 14 * 60
+RESULT_BYTES = 128 * 1024**2
+PAYLOAD_LIMIT = GIB
+GUEST_FILES = Path(__file__).resolve().parent / "fixtures" / "CleanWindowsGuest"
+GUEST_SCRIPTS = (
+    "GuestEvidence.ps1",
+    "Register-GuestObserver.ps1",
+    "Observe-Guest.ps1",
+    "Invoke-GuestProbe.ps1",
+    "Measure-MissingInterpreter.ps1",
+)
+PAYLOAD_FILES = (
+    "candidate.zip",
+    "candidate.sha256",
+    "stock/netcoredbg.exe",
+    "fixture/ProviderAttachFixture.exe",
+    "client/CleanWindowsMcpProbe.exe",
+)
+
+
+@dataclass(frozen=True)
+class GuestMedia:
+    input_iso: Path
+    results_disk: Path
+    account: str
 
 
 def utc_now():
@@ -291,7 +323,212 @@ class Monitor:
                 return reply["return"]
 
 
-def boot(stack, scratch, output, evidence, cleanup):
+def render_answer(account, user_password, admin_password):
+    template = (GUEST_FILES / "Autounattend.xml").read_text(encoding="utf-8")
+    return (
+        template.replace("@ACCOUNT@", account)
+        .replace("@USER_PASSWORD@", user_password)
+        .replace("@ADMIN_PASSWORD@", admin_password)
+    )
+
+
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def stage_payload(source, destination):
+    if not source.is_dir() or source.is_symlink():
+        raise ValueError("Expected the prepared regular payload directory")
+    files = {}
+    total = 0
+    for child in sorted(source.rglob("*")):
+        relative = child.relative_to(source).as_posix()
+        if child.is_symlink() or relative.split("/")[0] not in {
+            "candidate.zip",
+            "candidate.sha256",
+            "stock",
+            "fixture",
+            "client",
+        }:
+            raise ValueError(f"Unexpected path in the prepared payload: {relative}")
+        if child.is_dir():
+            continue
+        if not child.is_file():
+            raise ValueError(f"Expected a regular payload file: {relative}")
+        size = child.stat().st_size
+        total += size
+        if total > PAYLOAD_LIMIT:
+            raise ValueError("Prepared guest payload exceeds its media bound")
+        staged = destination / relative
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(child, staged)
+        files[relative] = {"bytes": size, "sha256": file_sha256(staged)}
+    if any(not files.get(name, {}).get("bytes") for name in PAYLOAD_FILES):
+        raise ValueError("Missing a required candidate, stock adapter, fixture, or client input")
+    checksum = destination / "candidate.sha256"
+    if checksum.stat().st_size > 128:
+        raise ValueError("Invalid candidate SHA-256 sidecar size")
+    digest = checksum.read_text(encoding="utf-8-sig").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", digest) or digest.lower() != files["candidate.zip"]["sha256"]:
+        raise ValueError("Prepared candidate does not match the trusted host SHA-256 sidecar")
+    return files
+
+
+def prepare_guest_media(payload, scratch, output, evidence):
+    input_tree = scratch / "input"
+    account = "ncd051" + secrets.token_hex(5)
+    files = stage_payload(payload, input_tree / "payload")
+    scripts = input_tree / "guest"
+    scripts.mkdir()
+    for name in GUEST_SCRIPTS:
+        shutil.copyfile(GUEST_FILES / name, scripts / name)
+    answer = render_answer(account, "N1!" + secrets.token_hex(24), "N1!" + secrets.token_hex(24))
+    (input_tree / "Autounattend.xml").write_text(answer, encoding="utf-8")
+    input_iso = scratch / "input.iso"
+    command(
+        output / "input-media.log",
+        ["xorriso", "-as", "mkisofs", "-J", "-R", "-V", "NCD051IN", "-o", str(input_iso), str(input_tree)],
+        60,
+    )
+    input_iso.chmod(0o400)
+    shutil.rmtree(input_tree)
+    results_disk = scratch / "results.img"
+    with results_disk.open("xb") as stream:
+        stream.truncate(RESULT_BYTES)
+    command(output / "results-format.log", ["mkfs.fat", "-F", "32", "-n", "NCD051OUT", str(results_disk)], 10)
+    command(output / "results-init.log", ["mmd", "-i", str(results_disk), "::/evidence"], 10)
+    evidence["media"] = {
+        "setup": "implicit removable read-only Autounattend.xml (specialize, oobeSystem)",
+        "account": account,
+        "input_volume": "NCD051IN",
+        "input_iso_sha256": file_sha256(input_iso),
+        "answer_template_sha256": file_sha256(GUEST_FILES / "Autounattend.xml"),
+        "results_volume": "NCD051OUT",
+        "payload_files": files,
+        "guest_script_sha256": {name: file_sha256(GUEST_FILES / name) for name in GUEST_SCRIPTS},
+    }
+    return GuestMedia(input_iso, results_disk, account)
+
+
+def read_observation(path):
+    value = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a guest observation object in {path.name}")
+    return value
+
+
+def export_guest_results(media, output, evidence):
+    if not isinstance(evidence["cleanup"].get("qemu", {}).get("exit_code"), int):
+        raise RuntimeError("Cannot export guest evidence without an observed QEMU exit")
+    export = output / "guest"
+    export.mkdir()
+    command(
+        output / "results-export.log",
+        ["mcopy", "-i", str(media.results_disk), "-s", "::/evidence", str(export)],
+        30,
+    )
+    receipts = export / "evidence"
+    record = receipts / "guest-completion.json"
+    if record.exists():
+        evidence["guest_completion"] = read_observation(record)
+
+
+def require_guest_completion(media, output, evidence):
+    guest = evidence.get("guest_completion", {})
+    receipts = output / "guest" / "evidence"
+    required = (
+        "specialize.json",
+        "observer-start.json",
+        "windows.json",
+        "interactive-session.json",
+        "interpreter-machine.json",
+        "interpreter-user.json",
+        "interpreter-launch-control.json",
+        "process-starts.json",
+        "user-completion.json",
+        "client/inputs.json",
+        "client/setup-process.json",
+        "client/stdio.client-to-server.jsonl",
+        "client/stdio.server-to-client.jsonl",
+        "client/receiver-before.json",
+        "client/receiver-after.json",
+        "client/receiver-exit.json",
+        "client/terminal.json",
+    )
+    if guest.get("status") != "completed" or guest.get("account") != media.account:
+        raise RuntimeError(f"Guest did not complete the admitted journey: {guest.get('phase', 'no receipt')}")
+    missing = [name for name in required if not (receipts / name).is_file()]
+    if missing:
+        raise RuntimeError(f"Guest completion is missing original evidence: {', '.join(missing)}")
+    windows = read_observation(receipts / "windows.json")
+    session = read_observation(receipts / "interactive-session.json")
+    consumer = read_observation(receipts / "user-completion.json")
+    control = read_observation(receipts / "interpreter-launch-control.json")
+    terminal = read_observation(receipts / "client" / "terminal.json")
+    session_id = guest.get("consoleSessionId")
+    if (
+        windows.get("installationType") != "Server"
+        or not isinstance(session_id, int)
+        or session_id <= 0
+        or session.get("sessionId") != session_id
+        or session.get("consoleSessionId") != session_id
+        or session.get("desktop") != "Default"
+        or session.get("windowStation") != "WinSta0"
+        or session.get("userInteractive") is not True
+    ):
+        raise RuntimeError("Guest observations do not establish the interactive Desktop Experience session")
+    evidence["desktop_experience"] = "observed-in-standard-user-console-session"
+    if (
+        control.get("createdProcess") is not False
+        or control.get("nativeErrorCode") != 2
+        or control.get("sessionId") != session_id
+        or not control.get("launcherPid")
+        or control.get("launcherPid") != consumer.get("launcherPid")
+    ):
+        raise RuntimeError("Missing attributed Windows interpreter launch failure")
+    if (
+        terminal.get("stdinClosed") is not True
+        or terminal.get("stdoutEof") is not True
+        or terminal.get("forcedCleanup") is not False
+        or terminal.get("peerExitCode") != 0
+        or terminal.get("fixtureExitCode") != 0
+    ):
+        raise RuntimeError("Original consumer evidence does not establish natural EOF and fixture retirement")
+
+
+def wait_for_guest_shutdown(monitor, process, output, evidence):
+    started = time.monotonic()
+    monitor.execute("cont")
+    for seconds in (240, INTERACTIVE_SECONDS):
+        while monitor.failure_event is None and time.monotonic() < started + seconds:
+            try:
+                monitor.receive(started + seconds)
+            except TimeoutError:
+                break
+        event = monitor.failure_event
+        if event is not None:
+            status = monitor.execute("query-status")
+            evidence["guest_stop"] = {"event": event, "status": status}
+            if (
+                event.get("event") != "SHUTDOWN"
+                or event.get("data", {}).get("guest") is not True
+                or event.get("data", {}).get("reason") != "guest-shutdown"
+                or status.get("status") != "shutdown"
+                or status.get("running") is not False
+            ):
+                raise RuntimeError("Guest stopped without an orderly Windows shutdown")
+            monitor.execute("quit")
+            if process.wait(timeout=10) != 0:
+                raise RuntimeError("QEMU did not exit successfully after guest shutdown")
+            return
+        frame = output / f"frame-{seconds:03d}.png"
+        monitor.execute("screendump", filename=str(frame), format="png")
+        evidence["frames"].append({"file": frame.name, "sha256": file_sha256(frame)})
+    raise TimeoutError("No guest shutdown within the bounded interactive setup and observation window")
+
+
+def boot(stack, scratch, output, evidence, cleanup, media=None):
     base = scratch / "evaluation.vhdx"
     overlay = scratch / "writes.qcow2"
     command(
@@ -326,9 +563,10 @@ def boot(stack, scratch, output, evidence, cleanup):
             raise RuntimeError(f"swtpm did not open its private socket; exit={swtpm.poll()}")
         time.sleep(0.1)
     qmp_socket = scratch / "qmp.sock"
+    limit = OVERLAY_LIMIT if media is None else INTERACTIVE_OVERLAY_LIMIT
     argv = [
         "prlimit",
-        f"--fsize={OVERLAY_LIMIT}:{OVERLAY_LIMIT}",
+        f"--fsize={limit}:{limit}",
         "--",
         "qemu-system-x86_64",
         "-machine",
@@ -368,6 +606,21 @@ def boot(stack, scratch, output, evidence, cleanup):
         "-S",
         "-no-shutdown",
     ]
+    if media is not None:
+        argv.extend(
+            [
+                "-drive",
+                f"if=none,id=inputs,format=raw,media=cdrom,readonly=on,file={media.input_iso}",
+                "-device",
+                "ide-cd,drive=inputs,bus=ide.1",
+                "-device",
+                "qemu-xhci,id=xhci",
+                "-drive",
+                f"if=none,id=results,format=raw,file={media.results_disk},rerror=stop,werror=stop",
+                "-device",
+                "usb-storage,bus=xhci.0,drive=results,removable=on",
+            ]
+        )
     evidence["qemu_command"] = argv
     process = start_owned(stack, output, scratch, cleanup, "qemu", argv)
     with (
@@ -381,7 +634,13 @@ def boot(stack, scratch, output, evidence, cleanup):
         evidence["kvm"] = monitor.execute("query-kvm")
         if not evidence["kvm"]["enabled"]:
             raise RuntimeError("QEMU did not enable KVM")
-        monitor.execute("query-block")
+        blocks = monitor.execute("query-block")
+        if media is not None:
+            inserted = {node["inserted"]["file"]: node["inserted"]["ro"] for node in blocks if "inserted" in node}
+            if inserted.get(str(media.input_iso)) is not True or inserted.get(str(media.results_disk)) is not False:
+                raise RuntimeError("QMP did not confirm read-only input and read-write results media")
+            wait_for_guest_shutdown(monitor, process, output, evidence)
+            return
         start = time.monotonic()
         monitor.execute("cont")
         for seconds in FRAME_TIMES:
@@ -407,24 +666,45 @@ def boot(stack, scratch, output, evidence, cleanup):
                 raise RuntimeError(f"QEMU stopped: {status}; event={monitor.failure_event}")
 
 
-def main():
+def host_admission(env, system, machine, interactive):
     required = {
         "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp",
         "GITHUB_EVENT_NAME": "workflow_dispatch",
-        "GITHUB_JOB": "clean-windows-boot",
+        "GITHUB_JOB": "clean-windows-interactive" if interactive else "clean-windows-boot",
         "GITHUB_RUN_ATTEMPT": "1",
         "BOOT_CARD": "NCD-051",
         "BOOT_SCOPE": "preflight",
-        "BOOT_MODE": "diagnostic",
+        "BOOT_MODE": "preflight" if interactive else "diagnostic",
         "BOOT_PLATFORM": "windows-x64",
     }
-    if (
-        platform.system() != "Linux"
-        or platform.machine() != "x86_64"
-        or any(os.environ.get(key) != value for key, value in required.items())
-    ):
-        raise SystemExit("This probe runs only on the first exact NCD-051 hosted boot dispatch")
+    if interactive:
+        required.update(
+            RUNNER_OS="Linux",
+            RUNNER_ARCH="X64",
+            RUNNER_ENVIRONMENT="github-hosted",
+            ImageOS="ubuntu24",
+        )
+        ref = env.get("GITHUB_REF", "")
+        workflow = f"thebtf/netcoredbg-mcp/.github/workflows/native-replacement.yml@{ref}"
+        if (
+            not re.fullmatch(r"[1-9][0-9]*", env.get("GITHUB_RUN_ID", ""))
+            or not ref.startswith("refs/heads/")
+            or env.get("GITHUB_WORKFLOW_REF") != workflow
+            or not re.fullmatch(r"[0-9a-f]{40}", env.get("GITHUB_SHA", ""))
+        ):
+            raise SystemExit("Missing exact branch dispatch identity for the NCD-051 interactive job")
+    if system != "Linux" or machine != "x86_64" or any(env.get(key) != value for key, value in required.items()):
+        raise SystemExit("This probe runs only on the first exact NCD-051 hosted dispatch for its selected mode")
+    return required
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--interactive", type=Path, metavar="PAYLOAD_DIRECTORY")
+    payload = parser.parse_args().interactive
+    interactive = payload is not None
+    required = host_admission(os.environ, platform.system(), platform.machine(), interactive)
 
     def interrupted(signum, _frame):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -438,7 +718,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGALRM, transfer_deadline)
     runner_temp = Path(os.environ["RUNNER_TEMP"])
-    output = runner_temp / "ncd-051-boot-evidence"
+    output = runner_temp / ("ncd-051-interactive-evidence" if interactive else "ncd-051-boot-evidence")
     output.mkdir(mode=0o700)
     identity = {
         key: os.environ.get(key)
@@ -468,6 +748,11 @@ def main():
         "started_utc": utc_now(),
         "desktop_experience": "not-assessed",
     }
+    if interactive:
+        identity["GITHUB_REF"] = os.environ["GITHUB_REF"]
+        image["expected_sha256"] = PUBLISHED_VHDX_SHA256
+    overlay_limit = INTERACTIVE_OVERLAY_LIMIT if interactive else OVERLAY_LIMIT
+    packages = PACKAGES + INTERACTIVE_PACKAGES if interactive else PACKAGES
     stage = "checkout"
     scratch = None
     try:
@@ -486,33 +771,55 @@ def main():
                 "kvm_device_present": KVM.exists(),
                 "free_bytes_before_provision": free,
                 "reserved_bytes": RESERVE,
-                "overlay_file_limit_bytes": OVERLAY_LIMIT,
+                "overlay_file_limit_bytes": overlay_limit,
             }
             if not KVM.exists():
                 raise RuntimeError("The hosted runner has no /dev/kvm")
             command(output / "apt-update.log", ["sudo", "-n", "apt-get", "update"], 75)
             command(
                 output / "apt-install.log",
-                ["sudo", "-n", "apt-get", "install", "-y", "--no-install-recommends", *PACKAGES],
+                ["sudo", "-n", "apt-get", "install", "-y", "--no-install-recommends", *packages],
                 120,
             )
-            command(output / "host-packages.log", ["dpkg-query", "-W", *PACKAGES], 10)
+            command(output / "host-packages.log", ["dpkg-query", "-W", *packages], 10)
             allow_kvm(stack, output)
             free = shutil.disk_usage(scratch).free
             evidence["host"]["free_bytes_before_transfer"] = free
-            if free < IMAGE_BYTES + RESERVE:
-                raise RuntimeError(
-                    f"Free scratch {free} bytes is below image plus reserve {IMAGE_BYTES + RESERVE}"
-                )
+            needed = IMAGE_BYTES + RESERVE
+            if payload is not None:
+                needed += overlay_limit + 2 * PAYLOAD_LIMIT + RESULT_BYTES
+            if free < needed:
+                raise RuntimeError(f"Free scratch {free} bytes is below image and reserves {needed}")
+            media = None
+            if payload is not None:
+                stage = "guest-media"
+                if payload != runner_temp / "ncd-051-payload" or payload.resolve() != payload:
+                    raise ValueError("Interactive inputs must be at the owned runner temp payload path")
+                media = prepare_guest_media(payload, scratch, output, evidence)
             stage = "publisher-image"
             stage_image(scratch / "evaluation.vhdx", image)
+            if media is not None and image.get("local_sha256") != PUBLISHED_VHDX_SHA256:
+                raise ValueError("Complete VHDX SHA-256 differs from the admitted original boot observation")
             stage = "guest-observation"
-            boot(stack, scratch, output, evidence, evidence["cleanup"])
+            if media is None:
+                boot(stack, scratch, output, evidence, evidence["cleanup"])
+            else:
+                try:
+                    with ExitStack() as guest_stack:
+                        boot(guest_stack, scratch, output, evidence, evidence["cleanup"], media)
+                finally:
+                    if "qemu" in evidence["cleanup"]:
+                        try:
+                            export_guest_results(media, output, evidence)
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                            evidence["results_export_failure"] = str(error)
+                stage = "guest-evidence"
+                require_guest_completion(media, output, evidence)
             stage = "cleanup"
-        evidence["outcome"] = "observation-window-ended"
+        evidence["outcome"] = "interactive-transport-observed" if interactive else "observation-window-ended"
         return 0
     except (OSError, EOFError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        evidence["outcome"] = "diagnostic-stopped"
+        evidence["outcome"] = "interactive-incomplete" if interactive else "diagnostic-stopped"
         evidence["failure"] = {"stage": stage, "type": type(error).__name__, "message": str(error)}
         trace = traceback.format_exc()
         (output / "failure.log").write_text(trace, encoding="utf-8")
