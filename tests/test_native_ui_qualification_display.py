@@ -115,6 +115,7 @@ class DataController:
     def __init__(self, root):
         self.root = root
         self.ready_identity = IDENTITY.copy()
+        self.pair = observed_pair()
         self.mutate_trace = None
         self.exit_override = None
         self.exited = None
@@ -123,7 +124,7 @@ class DataController:
     def start(self, *_args, **_kwargs):
         write_json(
             self.root / "ready.json",
-            {"identity": self.ready_identity, "pair": observed_pair(), "deadline": time.perf_counter() + 500},
+            {"identity": self.ready_identity, "pair": self.pair, "deadline": time.perf_counter() + 500},
         )
         return self
 
@@ -171,6 +172,24 @@ def test_one_live_pair_until_caller_releases_and_reads_restored_trace(hosted_dat
     assert controller.release == {"identity": IDENTITY, "state": "completed"}
     assert active.trace == output / "display-topology.json"
     assert json.loads(active.trace.read_bytes())["after"] == observed_pair()[:1]
+
+
+@pytest.mark.parametrize("geometry", [{"Dpi": 144}, {"Right": 3584}])
+def test_display_rejects_pointer_ready_topology_that_cannot_supply_raster(hosted_data, geometry):
+    prepared, output, controller = hosted_data
+    controller.pair[1].update(geometry)
+
+    def retain_observed_layout(trace):
+        trace["lifetime"]["pair"] = trace["lifetime"]["afterRelease"] = trace["during"] = controller.pair
+
+    controller.mutate_trace = retain_observed_layout
+    with pytest.raises(ValueError, match="offset 3840x2160 secondary at 288 DPI") as failure:
+        with display.live_display(prepared, output):
+            pytest.fail("ineligible display reached the integrated capture")
+    assert failure.value.__cause__ is None
+    assert controller.release == {"identity": IDENTITY, "state": "aborted"}
+    trace = json.loads((output / "display-topology.json").read_bytes())
+    assert trace["during"] == controller.pair and trace["after"] == controller.pair[:1]
 
 
 def test_caller_exception_signals_abort_waits_and_preserves_trace(hosted_data):

@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from .installed_reference_consumer import require
 from .native_physical_click_consumer import Display, require_extended_pair
-from .native_raster_receipt import _display_cleanup, _display_layout
+from .native_raster_receipt import _display_cleanup, _display_layout, prepared_display
 from .native_ui_qualification_pair import PreparedPair, admitted_run
 
 _CONTROLLER = Path(__file__).resolve().with_name("Invoke-HostedDisplayTopology.ps1")
@@ -234,6 +234,7 @@ def live_display(prepared: PreparedPair, output: Path):
     try:
         pair, expires = _wait_for_pair(controller, root / "ready.json", identity)
         active = _live_layout(pair)
+        prepared_display(pair)
         yield LiveDisplay((pair[0], pair[1]), trace, controller, expires)
     except BaseException as error:
         try:
