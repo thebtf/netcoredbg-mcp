@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-050' && 'Clean Linux MCP transport / NCD-050' ||
+  ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest boot diagnostic / NCD-051' ||
+      inputs.card == 'NCD-050' && 'Clean Linux MCP transport / NCD-050' ||
       inputs.card == 'NCD-044' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope != 'smoke-plan-files' && format('Native diagnostic / NCD-044 / {0}', inputs.scope || 'preflight') ||
       inputs.card == 'NCD-043' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'all' && 'Native replacement / NCD-043' ||
@@ -147,6 +148,7 @@ on:
             NCD-045,
             NCD-046,
             NCD-050,
+            NCD-051,
           ]
         default: NCD-027
         required: true
@@ -411,6 +413,35 @@ permissions:
   contents: read
 
 jobs:
+  clean-windows-boot:
+    name: NCD-051 / windows-x64 boot diagnostic
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Observe the Microsoft evaluation guest boot
+        env:
+          BOOT_CARD: ${{ inputs.card }}
+          BOOT_SCOPE: ${{ inputs.scope }}
+          BOOT_MODE: ${{ inputs.mode }}
+          BOOT_PLATFORM: ${{ inputs.install_platform }}
+        shell: bash
+        run: python3 -m tests.native_clean_windows_boot
+      - name: Retain original boot observations
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-051-windows-x64-boot-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-051-boot-evidence/
+          retention-days: 7
+          if-no-files-found: error
+
   clean-linux-transport:
     name: NCD-050 / linux-x64
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-050' && inputs.scope == 'preflight' && inputs.install_platform == 'linux-x64'
