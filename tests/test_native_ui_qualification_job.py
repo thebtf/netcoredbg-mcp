@@ -170,6 +170,8 @@ def test_downstream_capture_retains_only_raw_evidence_and_stops_on_unconfirmed_c
     monkeypatch.setattr(physical, "DesktopWitness", lambda: nullcontext(desktop))
 
     def capture_composed(prepared, debugger, root):
+        assert job.load(root.parent / "pointer/display-topology.json") == {"restored": True}
+        assert (root.parent / "pointer/restored.json").is_file()
         root.mkdir()
         (root / "wire.json").write_text("composed original", encoding="utf-8")
         if failure == "composed":
@@ -193,12 +195,16 @@ def test_downstream_capture_retains_only_raw_evidence_and_stops_on_unconfirmed_c
         if failure == "display":
             raise ValueError("display restoration unconfirmed")
 
+    leases = {}
+
     def capture_offset(prepared, debugger, root, identity, active):
         assert active.active and not active.trace.exists()
+        leases["pointer"] = active
         (root / "offset.json").write_text(identity["original"], encoding="utf-8")
 
     def capture_raster(prepared, debugger, root, *, controlled, calibration, lease):
-        assert lease.active and (lease.trace.parent / "offset.json").is_file()
+        assert lease.active
+        leases["raster"] = lease
         assert controlled.is_file() and calibration.read_bytes() == b"calibration"
         root.mkdir()
         (root / "pixels.png").write_bytes(b"raster original")
@@ -227,10 +233,12 @@ def test_downstream_capture_retains_only_raw_evidence_and_stops_on_unconfirmed_c
     assert provenance["runnerImage"] == "win25-vs2026:20261207.335.1"
     assert set(provenance["fixtures"]) == {"wpf", "winforms", "avalonia", "calibration"}
     assert provenance["package"]["sha256"] == job.sha256(package)
-    assert (raw / "composed/wire.json").exists() == (failure != "input")
-    assert (raw / "composed/diagnostic-replay.json").exists() == (failure not in ("input", "composed"))
-    assert (raw / "raster/pixels.png").exists() == (failure not in ("input", "composed"))
-    assert (raw / "pointer/restored.json").exists() == (failure is None)
+    assert (raw / "composed/wire.json").exists() == (failure not in ("input", "display"))
+    assert (raw / "composed/diagnostic-replay.json").exists() == (failure is None)
+    if failure != "input":
+        assert leases["pointer"] is leases["raster"]
+    assert (raw / "raster/pixels.png").exists() == (failure != "input")
+    assert (raw / "pointer/restored.json").exists() == (failure not in ("input", "display"))
     assert not any((raw / name).exists() for name in ("profiles.json", "traces", "provider", "clipboard"))
     assert not (scratch / "evidence").exists() and not (scratch / job.PENDING).exists()
     with pytest.raises(ValueError, match="Only formal qualification"):

@@ -5,6 +5,7 @@ import base64
 import hashlib
 import io
 import json
+from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -212,6 +213,90 @@ def exchange(ident, method, params, result):
             for direction, message in [('sent', start), ('received', reply)]]
 
 
+@pytest.mark.parametrize(('record', 'field', 'value', 'error'), [
+    ('decoy', 'childEvents.focus', 2, None),
+    ('decoy', 'events.activated', 2, None),
+    ('decoy', 'events.focus', 2, None),
+    ('decoy', 'events.activated', 0, 'input effect'),
+    ('decoy', 'events.focus', True, 'input effect'),
+    ('decoy', 'childEvents.focus', 0, 'input effect'),
+    ('decoy', 'events.key', 1, 'input effect'),
+    ('decoy', 'events.mouse', 1, 'input effect'),
+    ('decoy', 'events.invoke', 1, 'input effect'),
+    ('decoy', 'events.other', 1, 'input effect'),
+    ('decoy', 'childEvents.mouse', 1, 'input effect'),
+    ('decoy', 'keyboard.packets', [{'vk': 17}], 'input effect'),
+    ('decoy', 'pid', 99, 'foreign lifetime'),
+    ('decoy', 'processStartTicks', '0', 'foreign lifetime'),
+    ('decoy', 'handle', '999', 'foreign lifetime'),
+    ('target', 'hwnd', '999', 'foreign lifetime'),
+    ('desktop', 'owner', 56, 'survived peer retirement'),
+    ('peer', 'forced', True, 'did not retire'),
+])
+def test_composed_retirement_accepts_only_focus_and_activation_drift(
+    monkeypatch, tmp_path, record, field, value, error,
+):
+    target = sample()
+    owner = composed.identity(target['fixture'])
+    decoy = {'pid': 56, 'processStartTicks': '638983064568770001', 'handle': '334',
+             'events': {'activated': 1, 'focus': 1, 'key': 0, 'mouse': 0, 'invoke': 0},
+             'childEvents': {'focus': 1, 'mouse': 0}, 'keyboard': {'packets': []}}
+    target_tail, decoy_tail = deepcopy(target['fixture']), deepcopy(decoy)
+    program, entry, debugger = (tmp_path / name for name in ('fixture.dll', 'mcp.exe', 'netcoredbg.exe'))
+    prepared = SimpleNamespace(work=tmp_path / 'work', fixture_runtime=tmp_path / 'runtime.exe')
+
+    def process(pid, inventory):
+        return dict(pid=pid, inventory=inventory, exit_code=0, forced=False, remaining_observed_processes=0)
+
+    def inventory(pid, image, parent, ticks):
+        return dict(pid=pid, imagePath=str(image), parent=parent,
+                    birth=(int(ticks) - 621355968000000000) / 10_000_000)
+
+    peer = process(10, [inventory(10, entry, 1, owner[1]), inventory(11, debugger, 10, owner[1]),
+                        inventory(owner[0], program.with_suffix('.exe'), 11, owner[1])])
+    other = process(56, [inventory(56, program.with_suffix('.exe'), 1, decoy['processStartTicks'])])
+    desktop = SimpleNamespace(owner=lambda _: value if record == 'desktop' else 0)
+    if record == 'decoy':
+        group, separator, key = field.partition('.')
+        if separator:
+            decoy_tail[group][key] = value
+        else:
+            decoy_tail[group] = value
+    elif record == 'target':
+        target_tail['windows'][0]['handle'] = value
+    elif record == 'peer':
+        peer[field] = value
+
+    async def capture_side(side, framework, paths, workspace, output, proof, profile, *, journey, **unused):
+        await journey(None, program, workspace / 'fixture', None, framework, side)
+        stem = output / 'winforms-reference-'
+        for name, data in (
+            ('processes', {'peer': peer, 'decoy': other}), ('observation', target_tail), ('decoy', decoy_tail),
+            ('wire', exchange(1, 'tools/call', {'name': 'stop_debug', 'arguments': {}},
+                              {'structuredContent': {'state': 'idle'}})),
+        ):
+            composed.save(stem.with_name(stem.name + name + '.json'), data)
+        for name in ('fixture', 'decoy'):
+            stem.with_name(stem.name + name + '-witnesses.jsonl').touch()
+
+    async def observed_journey(*args):
+        return owner, decoy, target
+
+    monkeypatch.setattr(composed, 'capture_side', capture_side)
+    monkeypatch.setattr(composed, 'journey', observed_journey)
+    monkeypatch.setattr(composed, 'DesktopWitness', lambda: nullcontext(desktop))
+    monkeypatch.setattr(composed, 'Live', lambda *args: SimpleNamespace(last=target))
+    monkeypatch.setattr(composed.held, 'pressed', lambda _: [])
+
+    outcome = composed.capture_cell(prepared, debugger, tmp_path, framework='winforms', profile='primary',
+                                    side='reference', fixture=program, entry=entry, bridge=None)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            asyncio.run(outcome)
+    else:
+        assert asyncio.run(outcome)['decoy'] == {'pid': 56, 'birth': decoy['processStartTicks'], 'hwnd': 334}
+
+
 def sample_at(seq, request_id, label, action):
     target = sample()
     target['fixture'].update(seq=seq, appliedActions=[action])
@@ -310,6 +395,10 @@ def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tm
         assert len(replay.origins[composed.keys.TOOL]) == 1
 
     asyncio.run(replay_cell(wire))
+    decoy[-1]['observation']['childEvents'] = {'focus': 1, 'mouse': 0}
+    with pytest.raises(ValueError, match='decoy received'):
+        asyncio.run(replay_cell(wire))
+    decoy[-1]['observation']['childEvents'] = other['childEvents']
     retry_id = len(wire) // 2 + 1
     retry = exchange(retry_id, 'tools/call', {'name': composed.keys.TOOL, 'arguments': {}}, {})
     with pytest.raises(ValueError, match='extra or missing operations'):

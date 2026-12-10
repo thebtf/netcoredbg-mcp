@@ -116,6 +116,29 @@ def check_decoy(owner, before, after):
             'the independent decoy received an effect or changed identity')
 
 
+def check_retirement(owner, decoy, target_tail, decoy_tail, desktop):
+    require(desktop == {'receiverOwner': 0, 'decoyOwner': 0, 'pressed': [], 'files': {}},
+            'original HWNDs, input or retained files survived peer retirement')
+    main = [window['handle'] for window in target_tail['windows'] if window['role'] == 'main']
+    identity_fields = ('pid', 'processStartTicks', 'handle')
+    require((target_tail['pid'], target_tail['processStartTicks']) == owner[:2] and main == [owner[2]]
+            and all(decoy_tail[field] == decoy[field] for field in identity_fields),
+            'a foreign lifetime appeared during retirement')
+
+    # Stopping the main window can give the decoy activation and focus without delivering input.
+    error = 'a decoy input effect or invalid counter appeared during retirement'
+    for section, input_fields, focus_fields in (
+        ('events', {'key', 'mouse', 'invoke'}, {'activated', 'focus'}),
+        ('childEvents', {'mouse'}, {'focus'}),
+    ):
+        before, after = decoy[section], decoy_tail[section]
+        require(before.keys() == after.keys() == input_fields | focus_fields
+                and all(type(count) is int and type(after[field]) is int and 0 <= count
+                        and (count <= after[field] if field in focus_fields else count == after[field])
+                        for field, count in before.items()), error)
+    require(decoy_tail.get('keyboard', {}).get('packets') == decoy.get('keyboard', {}).get('packets'), error)
+
+
 def raster_arguments(sample) -> dict[str, Any]:
     bounds, _, dpi = sample['desktop']['geometry']
     x, y = sample['fixture']['composedCapture']['marker']
@@ -516,16 +539,7 @@ async def capture_cell(prepared, debugger, root, *, framework, profile, side, fi
             'cleanup did not cover the original receiver and independent decoy')
     require_process(peer, owner[0], receivers[0]['imagePath'], birth_ticks=owner[1], parents=debugger_pids)
     require_process(decoy, other['pid'], fixture.with_suffix('.exe'), birth_ticks=other['processStartTicks'])
-    target_tail, decoy_tail = load(files['finalReceiver']), load(files['finalDecoy'])
-    require((target_tail['pid'], target_tail['processStartTicks']) == owner[:2]
-            and (decoy_tail['pid'], decoy_tail['processStartTicks'], decoy_tail['handle']) ==
-                (other['pid'], other['processStartTicks'], other['handle'])
-            and all(decoy_tail['events'][key] == other['events'][key] for key in ('key', 'mouse', 'invoke'))
-            and decoy_tail['childEvents'] == other['childEvents']
-            and decoy_tail.get('keyboard', {}).get('packets') == other.get('keyboard', {}).get('packets'),
-            'a foreign lifetime or input effect appeared during retirement')
-    require(retired == {'receiverOwner': 0, 'decoyOwner': 0, 'pressed': [], 'files': {}},
-            'original HWNDs, input or retained files survived peer retirement')
+    check_retirement(owner, other, load(files['finalReceiver']), load(files['finalDecoy']), retired)
     files['retirement'] = output / 'retirement.json'
     if profile == 'primary':
         files.update(raw=output / 'raw.png', crop=output / 'crop.png')

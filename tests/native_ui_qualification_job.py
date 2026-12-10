@@ -205,13 +205,13 @@ def capture_downstream(prepared, debugger: Path, output: Path) -> None:
     save(output / "starting-input.json", {"pressed": down})
     require(not down, "The downstream diagnostic requires a clean input state")
 
-    # Composed runs before the display changes. Its capture must prove cleanup before pointer starts.
+    # Match formal qualification: confirm display retirement before opening composed windows.
+    capture_pointer_raster(prepared, debugger, output)
     case_root = output / "composed"
     case = capture_composed(prepared, debugger, case_root)
     save(case_root / "diagnostic-replay.json", {
         field: case[field] for field in ("request", "reference", "actual")
     })
-    capture_pointer_raster(prepared, debugger, output)
 
 
 def capture(boundary: dict) -> None:
