@@ -26,6 +26,7 @@ from .native_physical_click_consumer import DesktopWitness, foreground_observer
 from .native_raster_qualification import inventory
 from .native_replacement_verify import frozen, load, require, save, sha256
 from .native_target_binding_consumer import require_runner
+from .native_text_keys_consumer import check_batch_topology
 from .native_ui_qualification_pair import CARD, PLATFORM, PreparedPair, attachment_identity, staged_file
 from .native_ui_qualification_receipt import CASES
 from .native_window_discovery_consumer import (
@@ -76,12 +77,10 @@ def sample_contract(first, sample, *, physical, affinity=0):
     if 'keyboard' in report:
         keyboard = report['keyboard']
         sibling = keyboard['sibling']
-        topology = sibling['topology']
         require(keyboard['hwnd'] == keyboard['foreground'] == hwnd and sibling['hwnd'] != hwnd
-                and desktop['siblingOwner'] == pid and not sibling['packets']
-                and topology == {'ownedByPrimary': True, 'separateNativeRoots': True, 'sameProcess': True,
-                                 'nestedInPrimaryUia': True, 'duplicateEditors': 2, 'siblingEditors': 1},
+                and desktop['siblingOwner'] == pid and not sibling['packets'],
                 'the original WPF root or its independent same-ID sibling was not proved')
+        check_batch_topology(keyboard)
 
 
 def keyboard(sample):

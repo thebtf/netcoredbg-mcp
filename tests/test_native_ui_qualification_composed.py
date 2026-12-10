@@ -34,6 +34,31 @@ def sample():
             'files': {}, 'foregroundEvents': []}
 
 
+@pytest.mark.parametrize(('change', 'accepted'), [
+    ({'ownedByPrimary': False}, True),
+    ({'separateNativeRoots': False}, False),
+    ({'sameProcess': False}, False),
+    ({'nestedInPrimaryUia': False}, False),
+    ({'duplicateEditors': 1}, False),
+    ({'siblingEditors': True}, False),
+])
+def test_wpf_sibling_topology_is_independent_of_ancestor_owner(change, accepted):
+    report = sample()
+    report['desktop']['siblingOwner'] = 55
+    report['fixture']['keyboard'] = {
+        'hwnd': '333', 'foreground': '333',
+        'sibling': {'hwnd': '334', 'packets': [], 'topology': {
+            'ownedByPrimary': True, 'separateNativeRoots': True, 'sameProcess': True,
+            'nestedInPrimaryUia': True, 'duplicateEditors': 2, 'siblingEditors': 1, **change,
+        }},
+    }
+    if accepted:
+        composed.sample_contract(report, report, physical=())
+    else:
+        with pytest.raises(ValueError):
+            composed.sample_contract(report, report, physical=())
+
+
 def encoded(image, codec):
     with io.BytesIO() as stream:
         image.save(stream, format=codec)
