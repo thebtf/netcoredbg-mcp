@@ -1,4 +1,4 @@
-"""Stage, capture and publish the single installed Windows NCD-006 qualification."""
+"""Capture the installed NCD-006 qualification or its downstream diagnostic."""
 
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ from . import native_installed_pair as pair
 from . import native_ui_qualification_receipt as evidence
 from .installed_python_reference import WHEEL, fetch_wheel, install_reference, run
 from .native_replacement_verify import frozen, load, require, save, sha256
-from .native_ui_qualification_pair import admitted_run, attachment_identity, prepared_pair, staged_file
+from .native_ui_qualification_pair import (
+    DOWNSTREAM, admitted_run, attachment_identity, prepared_pair, staged_file,
+)
 from .native_window_discovery_runner import fixture_runtime
 
 FIXTURES = {
@@ -89,9 +91,13 @@ def catalog_owners() -> dict:
 
 
 def stage(checkout: Path, boundary: dict) -> None:
-    catalog_owners()
+    downstream = boundary["purpose"] == DOWNSTREAM
+    if not downstream:
+        catalog_owners()
     scratch = boundary["scratch"]
     fetch_wheel(scratch)
+    if downstream:
+        return
     installed = pair.dotnet_host()
     require(installed is not None, "The selection-removal fixture needs the hosted .NET 10 runtime")
     runtime = fixture_runtime(installed, scratch / "fixture-runtime-10", major=10)
@@ -116,13 +122,10 @@ def add_family(groups: dict, root: Path, output: Path, rows: dict) -> None:
 
 def capture_families(prepared, debugger: Path, output: Path) -> dict:
     from . import native_grid_qualification as grid
-    from . import native_pointer_qualification as pointer
     from . import native_provider_qualification_matrix as provider
-    from . import native_raster_qualification as raster
     from . import native_keyboard_qualification as keyboard
     from . import native_ui_monitor_qualification as monitor
     from . import native_ui_qualification_composed as composed
-    from . import native_ui_qualification_display as display_controller
     from . import native_ui_text_clipboard_qualification as text
     from . import native_window_discovery_runner as discovery
     from . import native_window_life_qualification as window
@@ -152,20 +155,9 @@ def capture_families(prepared, debugger: Path, output: Path) -> dict:
         root = output / name
         keep(root, capture(prepared, debugger, root, **extra))
 
-    pointer_root, raster_root = output / "pointer", output / "raster"
-    pointer_identity = pointer.capture_prepared_pointer_base(prepared, debugger, pointer_root)
-    with display_controller.live_display(prepared, pointer_root) as display:
-        pointer.capture_prepared_pointer_offset(
-            prepared, debugger, pointer_root, pointer_identity, display
-        )
-        raster_capture = raster.capture_prepared_raster(
-            prepared, debugger, raster_root, controlled=scratch / CONTROLLED,
-            calibration=Path(prepared.fixtures["calibration"]["dll"]), lease=display
-        )
-    restored = load(display.trace)
-    pointer.capture_prepared_pointer_restored(prepared, debugger, pointer_root, pointer_identity)
-    keep(pointer_root, pointer.replay_prepared_pointer(pointer_root, pointer_identity, restored))
-    keep(raster_root, raster_capture)
+    pointer_rows, raster_rows = capture_pointer_raster(prepared, debugger, output)
+    keep(output / "pointer", pointer_rows)
+    keep(output / "raster", raster_rows)
 
     case_root = output / "composed"
     case = composed.capture_composed(prepared, debugger, case_root)
@@ -182,22 +174,71 @@ def capture_families(prepared, debugger: Path, output: Path) -> dict:
     return groups
 
 
+def capture_pointer_raster(prepared, debugger: Path, output: Path) -> tuple[dict, dict]:
+    from . import native_pointer_qualification as pointer
+    from . import native_raster_qualification as raster
+    from . import native_ui_qualification_display as display_controller
+
+    scratch = prepared.scratch
+    pointer_root, raster_root = output / "pointer", output / "raster"
+    pointer_identity = pointer.capture_prepared_pointer_base(prepared, debugger, pointer_root)
+    with display_controller.live_display(prepared, pointer_root) as display:
+        pointer.capture_prepared_pointer_offset(
+            prepared, debugger, pointer_root, pointer_identity, display
+        )
+        raster_capture = raster.capture_prepared_raster(
+            prepared, debugger, raster_root, controlled=scratch / CONTROLLED,
+            calibration=Path(prepared.fixtures["calibration"]["dll"]), lease=display
+        )
+    restored = load(display.trace)
+    pointer.capture_prepared_pointer_restored(prepared, debugger, pointer_root, pointer_identity)
+    return pointer.replay_prepared_pointer(pointer_root, pointer_identity, restored), raster_capture
+
+
+def capture_downstream(prepared, debugger: Path, output: Path) -> None:
+    from .native_held_modifier_consumer import pressed
+    from .native_physical_click_consumer import DesktopWitness
+    from .native_ui_qualification_composed import capture_composed
+
+    with DesktopWitness() as desktop:
+        down = pressed(desktop)
+    save(output / "starting-input.json", {"pressed": down})
+    require(not down, "The downstream diagnostic requires a clean input state")
+
+    # Composed runs before the display changes. Its capture must prove cleanup before pointer starts.
+    case_root = output / "composed"
+    case = capture_composed(prepared, debugger, case_root)
+    save(case_root / "diagnostic-replay.json", {
+        field: case[field] for field in ("request", "reference", "actual")
+    })
+    capture_pointer_raster(prepared, debugger, output)
+
+
 def capture(boundary: dict) -> None:
     scratch = boundary["scratch"]
+    downstream = boundary["purpose"] == DOWNSTREAM
     package = staged_file(Path(os.environ["PARITY_PACKAGE"]), scratch, "candidate package")
     debugger = staged_file(Path(os.environ["PARITY_DEBUGGER"]), scratch, "stock adapter")
     wheel, bridge = scratch / WHEEL, scratch / "reference-bridge/FlaUIBridge.exe"
-    fixtures = {name: scratch / relative for name, relative in FIXTURES.items()}
-    for relative in (CONTROLLED, RUNTIME10, TEXT_REFERENCE, "clipboard-host-admission.json"):
-        staged_file(scratch / relative, scratch, relative)
-    output = scratch / "evidence"
+    names = ("wpf", "winforms", "avalonia", "calibration") if downstream else FIXTURES
+    fixtures = {name: scratch / FIXTURES[name] for name in names}
+    staged_file(scratch / CONTROLLED, scratch, CONTROLLED)
+    if not downstream:
+        for relative in (RUNTIME10, TEXT_REFERENCE, "clipboard-host-admission.json"):
+            staged_file(scratch / relative, scratch, relative)
+    output = scratch / (DOWNSTREAM if downstream else "evidence")
     output.mkdir()
     with prepared_pair(boundary["sourceSha"], package, wheel, bridge, fixtures) as prepared:
         save(output / "prepared-pair.json", prepared.record)
-        groups = capture_families(prepared, debugger, output)
+        if downstream:
+            capture_downstream(prepared, debugger, output)
+        else:
+            groups = capture_families(prepared, debugger, output)
     for profile in (prepared.primary, prepared.fallback):
         attachment_identity(profile.root, prepared.identity["members"])
     require(sha256(package) == prepared.identity["packageSha256"], "Candidate ZIP changed")
+    if downstream:
+        return
     member_hashes = prepared.identity["members"]
     stamp = {
         **boundary,
@@ -206,17 +247,21 @@ def capture(boundary: dict) -> None:
         "packageMembers": {name: member_hashes[name] for name in evidence.MEMBERS},
     }
     receipt = evidence.write_evidence(output, stamp, groups, owned_cleanup=True)
-    save(scratch / PENDING, receipt)
+    save(scratch / PENDING, {**receipt, "purpose": boundary["purpose"]})
 
 
 def linked_receipt(boundary: dict, pending: dict, archive: str, package_archive: str) -> dict:
+    require(boundary["purpose"] == pending.get("purpose") == "qualification",
+            "Only formal qualification can publish an evidence receipt")
     require(all(pending.get(key) == boundary[key] for key in (
         "card", "platform", "sourceSha", "runId", "attempt", "jobId",
     )), "The qualification receipt belongs to another job")
-    return evidence.link_upload(pending, archive.removeprefix("sha256:"), package_archive.removeprefix("sha256:"))
+    receipt = {key: value for key, value in pending.items() if key != "purpose"}
+    return evidence.link_upload(receipt, archive.removeprefix("sha256:"), package_archive.removeprefix("sha256:"))
 
 
 def emit(boundary: dict) -> None:
+    require(boundary["purpose"] == "qualification", "Only formal qualification can publish an evidence receipt")
     result = linked_receipt(
         boundary,
         load(boundary["scratch"] / PENDING),

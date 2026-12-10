@@ -282,7 +282,8 @@ HOSTED = {
     "GITHUB_EVENT_NAME": "workflow_dispatch",
     "GITHUB_JOB": "parity",
     "GITHUB_RUN_ID": "77",
-    "GITHUB_RUN_ATTEMPT": "2",
+    "GITHUB_RUN_ATTEMPT": "1",
+    "PARITY_RUN_TITLE": "Native replacement / NCD-006",
     "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp",
     "RUNNER_ENVIRONMENT": "github-hosted",
     "RUNNER_OS": "Windows",
@@ -314,7 +315,7 @@ def hosted_run(monkeypatch, tmp_path, **overrides):
             monkeypatch.setenv(key, value)
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("PARITY_SCRATCH", scratch)
-    (tmp_path / "native-replacement-77-2").mkdir()
+    (tmp_path / f"native-replacement-77-{overrides.get('GITHUB_RUN_ATTEMPT', '1')}").mkdir()
     (tmp_path / "elsewhere").mkdir(exist_ok=True)
     monkeypatch.setattr(hosted.subprocess, "check_output", lambda *args, **kwargs: "a" * 40 + "\n")
     monkeypatch.setattr(hosted.sys, "platform", "win32")
@@ -327,9 +328,40 @@ def test_admitted_run_accepts_the_exact_hosted_dispatch(monkeypatch, tmp_path):
     assert boundary["card"] == "NCD-006"
     assert boundary["platform"] == "windows-x64"
     assert boundary["sourceSha"] == "a" * 40
-    assert boundary["runId"] == 77 and boundary["attempt"] == 2
+    assert boundary["runId"] == 77 and boundary["attempt"] == 1
     assert boundary["jobId"] == 9123
-    assert boundary["scratch"] == (tmp_path / "native-replacement-77-2").resolve()
+    assert boundary["purpose"] == "qualification"
+    assert boundary["scratch"] == (tmp_path / "native-replacement-77-1").resolve()
+
+
+DOWNSTREAM = {
+    "PARITY_MODE": "ui-downstream",
+    "PARITY_DISPATCH_MODE": "diagnostic",
+    "PARITY_RUN_TITLE": "Native diagnostic / NCD-006 / ui-downstream",
+}
+
+
+def test_admitted_run_accepts_registered_first_attempt_downstream(monkeypatch, tmp_path):
+    boundary = hosted_run(monkeypatch, tmp_path, **DOWNSTREAM)
+    assert (boundary["purpose"], boundary["runId"], boundary["attempt"], boundary["jobId"]) == (
+        "ui-downstream", 77, 1, 9123,
+    )
+
+
+@pytest.mark.parametrize("override", [
+    {"PARITY_MODE": "qualification"},
+    {"PARITY_DISPATCH_MODE": "qualification"},
+    {"PARITY_RUN_TITLE": HOSTED["PARITY_RUN_TITLE"]},
+    {"PARITY_MODE": "qualification", "PARITY_DISPATCH_MODE": "qualification"},
+    {"PARITY_INSTALL_PLATFORM": "all"},
+    {"PARITY_READ_PROFILE": "primary"},
+    {"GITHUB_RUN_ATTEMPT": "2"},
+    {"ImageOS": "win22"},
+    {"PARITY_JOB_ID": "09123"},
+])
+def test_downstream_refuses_relabels_and_foreign_hosted_cells(monkeypatch, tmp_path, override):
+    with pytest.raises(ValueError):
+        hosted_run(monkeypatch, tmp_path, **(DOWNSTREAM | override))
 
 
 @pytest.mark.parametrize(
@@ -367,8 +399,9 @@ BOUNDARY = {
     "sourceSha": "a" * 40,
     "runnerImage": "win25:20261203.1",
     "runId": 77,
-    "attempt": 2,
+    "attempt": 1,
     "jobId": 9123,
+    "purpose": "qualification",
 }
 
 
@@ -446,6 +479,7 @@ def test_provenance_record_names_both_profiles_and_no_acceptance_status(tmp_path
         "runId",
         "attempt",
         "jobId",
+        "purpose",
         "package",
         "wheel",
         "referenceBridge",
@@ -541,8 +575,8 @@ def test_provenance_record_refuses_changed_fixture_bytes(tmp_path):
 # ── the whole prepared pair ──────────────────────────────────────────────
 
 
-def qualification_inputs(monkeypatch, tmp_path):
-    boundary = hosted_run(monkeypatch, tmp_path)
+def qualification_inputs(monkeypatch, tmp_path, **dispatch):
+    boundary = hosted_run(monkeypatch, tmp_path, **dispatch)
     scratch = boundary["scratch"]
     package = candidate_zip(scratch / "native.zip")
     wheel = scratch / "frozen.whl"

@@ -65,6 +65,7 @@ __all__ = [
     "BRIDGE",
     "CARD",
     "CORECLR",
+    "DOWNSTREAM",
     "HOST",
     "MEMBERS",
     "PLATFORM",
@@ -87,6 +88,11 @@ __all__ = [
 
 CARD = "NCD-006"
 PLATFORM = "windows-x64"
+DOWNSTREAM = "ui-downstream"
+_RUN_TITLES = {
+    ("qualification", "qualification"): "Native replacement / NCD-006",
+    (DOWNSTREAM, "diagnostic"): "Native diagnostic / NCD-006 / ui-downstream",
+}
 HOST = "NetCoreDbg.Mcp.Stateless.exe"
 ASSEMBLY = "NetCoreDbg.Mcp.Stateless.dll"
 CORECLR = "coreclr.dll"
@@ -141,7 +147,7 @@ def _numeric(value: str | None, label: str) -> int:
         number = int(value or "")
     except ValueError:
         raise ValueError(f"missing {label}") from None
-    require(number > 0, f"missing {label}")
+    require(number > 0 and value == str(number), f"missing {label}")
     return number
 
 
@@ -158,17 +164,21 @@ def admitted_run(source_sha: str) -> dict:
         "the qualification must run in the formal parity job",
     )
     require(env.get("GITHUB_SHA") == source_sha, "the checkout is not the registered run source")
-    expected = {
-        "PARITY_CARD": CARD,
-        "PARITY_MODE": "qualification",
-        "PARITY_DISPATCH_MODE": "qualification",
-        "PARITY_INSTALL_PLATFORM": PLATFORM,
-        "PARITY_READ_PROFILE": "both",
-    }
-    require(all(env.get(key) == value for key, value in expected.items()),
-            "the dispatch is not the integrated Windows qualification")
+    purpose = env.get("PARITY_MODE", "")
+    title = _RUN_TITLES.get((purpose, env.get("PARITY_DISPATCH_MODE", "")))
+    require(
+        env.get("PARITY_CARD") == CARD
+        and env.get("PARITY_INSTALL_PLATFORM") == PLATFORM
+        and env.get("PARITY_READ_PROFILE") == "both"
+        and title is not None
+        and env.get("PARITY_RUN_TITLE") == title,
+        "the dispatch is not the integrated Windows qualification or registered downstream diagnostic",
+    )
+    require(env.get("ImageOS") == "win25" and bool(env.get("ImageVersion")),
+            "the installed pair needs the Windows 2025 runner image")
     run_id = _numeric(env.get("GITHUB_RUN_ID"), "run identity")
     attempt = _numeric(env.get("GITHUB_RUN_ATTEMPT"), "run identity")
+    require(attempt == 1, "the installed pair requires the first hosted attempt")
     job_id = _numeric(env.get("PARITY_JOB_ID"), "running job identity")
     stamp = admission(
         CARD,
@@ -185,7 +195,7 @@ def admitted_run(source_sha: str) -> dict:
     scratch = Path(configured)
     require(scratch.is_dir(), "the run's qualification scratch is missing")
     require(scratch.resolve() == owned, "unowned qualification scratch")
-    return {**stamp, "jobId": job_id, "scratch": owned}
+    return {**stamp, "jobId": job_id, "scratch": owned, "purpose": purpose}
 
 
 def staged_file(path: Path, scratch: Path, label: str) -> Path:
@@ -398,6 +408,7 @@ def provenance_record(
         "runId": boundary["runId"],
         "attempt": boundary["attempt"],
         "jobId": boundary["jobId"],
+        "purpose": boundary["purpose"],
         "package": {
             "path": str(package),
             "sha256": identity["packageSha256"],

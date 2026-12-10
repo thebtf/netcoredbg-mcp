@@ -21,7 +21,7 @@ $hosted = [ordered]@{
     NCD031_DISPLAY_MODE = 'guest-publisher'; GITHUB_RUN_ATTEMPT = '1'; RUNNER_OS = 'Windows'
     RUNNER_ARCH = 'X64'; ImageOS = 'win25'; RUNNER_TEMP = 'C:\NoStageInThisCheck'
     RASTER_JOB_ID = ''; RASTER_ROOT = ''; RUNNER_ENVIRONMENT = ''; GITHUB_RUN_ID = ''; GITHUB_SHA = ''
-    PARITY_DISPATCH_MODE = ''; PARITY_INSTALL_PLATFORM = ''; PARITY_SCRATCH = ''
+    PARITY_DISPATCH_MODE = ''; PARITY_INSTALL_PLATFORM = ''; PARITY_SCRATCH = ''; PARITY_RUN_TITLE = ''
 }
 $prior = @{}
 $Mode = 'guest-publisher'
@@ -107,6 +107,7 @@ try
     $integrated = @{
         GITHUB_JOB = 'parity'; PARITY_CARD = 'NCD-006'; PARITY_MODE = 'qualification'
         PARITY_DISPATCH_MODE = 'qualification'; PARITY_INSTALL_PLATFORM = 'windows-x64'; PARITY_READ_PROFILE = 'both'
+        PARITY_RUN_TITLE = 'Native replacement / NCD-006'
         RUNNER_ENVIRONMENT = 'github-hosted'; GITHUB_RUN_ID = '48250650099'; PARITY_JOB_ID = '148119920134'
         GITHUB_SHA = 'f6bf64a035cc2657b6b1b4cb3586c5c762e1232f'
         PARITY_SCRATCH = 'C:\NoStageInThisCheck\native-replacement-48250650099-1'
@@ -139,6 +140,34 @@ try
         $original = if ($integrated.ContainsKey($name)) { $integrated[$name] } else { $hosted[$name] }
         [Environment]::SetEnvironmentVariable($name, $original)
     }
+    $downstream = @{
+        PARITY_MODE = 'ui-downstream'; PARITY_DISPATCH_MODE = 'diagnostic'
+        PARITY_RUN_TITLE = 'Native diagnostic / NCD-006 / ui-downstream'
+    }
+    foreach ($name in $downstream.Keys)
+    { [Environment]::SetEnvironmentVariable($name, $downstream[$name]) }
+    foreach ($boundary in $boundaries)
+    {
+        if (& $boundary)
+        { throw 'The registered downstream job was rejected by its controller or staging child.' }
+    }
+    foreach ($name in $downstream.Keys)
+    {
+        [Environment]::SetEnvironmentVariable($name, $integrated[$name])
+        foreach ($boundary in $boundaries)
+        {
+            if (!(& $boundary))
+            { throw "The downstream display path admitted a mixed $name." }
+        }
+        [Environment]::SetEnvironmentVariable($name, $downstream[$name])
+    }
+    $env:GITHUB_RUN_ATTEMPT = '2'
+    foreach ($boundary in $boundaries)
+    {
+        if (!(& $boundary))
+        { throw 'The downstream display path admitted a rerun.' }
+    }
+    $env:GITHUB_RUN_ATTEMPT = '1'
     foreach ($jobId in @('', '0', '-1', '01', 'not-a-job-id', "148119920134`n"))
     {
         $env:PARITY_JOB_ID = $jobId

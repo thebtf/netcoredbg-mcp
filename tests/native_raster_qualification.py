@@ -22,7 +22,9 @@ from .native_raster_receipt import (
     prepared_display, replay_prepared_raster,
 )
 from .native_target_binding_consumer import ACTION, bundle_processes, observation, require_runner, unbound_witness
-from .native_ui_qualification_pair import BRIDGE, CARD as PREPARED_CARD, PreparedPair, attachment_identity, staged_file
+from .native_ui_qualification_pair import (
+    BRIDGE, CARD as PREPARED_CARD, PreparedPair, admitted_run, attachment_identity, staged_file,
+)
 from .native_window_discovery_runner import private_environment
 from .native_wpf_journey_consumer import envelope, foreground_observer, next_report, tool_call, window_geometry
 from . import native_wpf_journey_consumer as stock_observer
@@ -440,11 +442,7 @@ def capture_prepared_raster(prepared: PreparedPair, debugger: Path, output: Path
     )}
     require((stamp["card"], stamp["platform"]) == (PREPARED_CARD, PLATFORM), "wrong prepared raster qualification")
     require_runner(stamp["sourceSha"])
-    require(os.environ.get("GITHUB_JOB") == "parity" and os.environ.get("PARITY_CARD") == PREPARED_CARD
-            and os.environ.get("PARITY_MODE") == "qualification"
-            and os.environ.get("GITHUB_RUN_ID") == str(stamp["runId"])
-            and os.environ.get("GITHUB_RUN_ATTEMPT") == str(stamp["attempt"])
-            and os.environ.get("PARITY_JOB_ID") == str(stamp["jobId"]), "wrong live raster qualification")
+    require(admitted_run(stamp["sourceSha"]) == prepared.boundary, "wrong live raster qualification")
     scratch = prepared.scratch
     output = output.resolve()
     require(output != scratch and output.is_relative_to(scratch), "raster evidence outside run scratch")

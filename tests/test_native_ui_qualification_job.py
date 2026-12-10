@@ -3,12 +3,15 @@ import os
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
 from . import native_ui_qualification_job as job
+from .test_native_ui_qualification_pair import DOWNSTREAM, qualification_inputs
 
 
 @pytest.mark.parametrize(
@@ -18,6 +21,10 @@ from . import native_ui_qualification_job as job
             "NCD-006", "qualification", "",
             ["WinFormsSelectionTen", "ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp",
              "WpfSmokeApp"],
+        ),
+        (
+            "NCD-006", "ui-downstream", "",
+            ["ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp", "WpfSmokeApp"],
         ),
         (
             "NCD-028", "qualification", "",
@@ -106,6 +113,7 @@ def test_index_keeps_equal_wire_names_bound_to_their_original_family(tmp_path):
 def test_receipt_cannot_publish_evidence_from_a_different_attempt():
     stamp = dict(
         card="NCD-006", platform="windows-x64", sourceSha="a" * 40, runId=2, attempt=1, jobId=7,
+        purpose="qualification",
     )
     artifact = "NCD-006-windows-x64-2-1"
     pending = {**stamp, "artifact": artifact, "packageArtifact": f"package-{artifact}"}
@@ -114,3 +122,128 @@ def test_receipt_cannot_publish_evidence_from_a_different_attempt():
     assert result["packageArchiveSha256"] == "d" * 64
     with pytest.raises(ValueError, match="another job"):
         job.linked_receipt({**stamp, "attempt": 2}, pending, "c" * 64, "d" * 64)
+    assert "purpose" not in result
+
+
+@pytest.mark.parametrize(("admitted", "pending"), [
+    ("ui-downstream", "qualification"),
+    ("ui-downstream", "ui-downstream"),
+    ("qualification", "ui-downstream"),
+])
+def test_diagnostic_cannot_emit_a_formally_named_artifact_receipt(admitted, pending):
+    stamp = dict(card="NCD-006", platform="windows-x64", sourceSha="a" * 40, runId=2, attempt=1, jobId=7)
+    artifact = "NCD-006-windows-x64-2-1"
+    evidence = dict(stamp, artifact=artifact, packageArtifact=f"package-{artifact}", purpose=pending)
+    with pytest.raises(ValueError, match="Only formal qualification"):
+        job.linked_receipt(dict(stamp, purpose=admitted), evidence, "c" * 64, "d" * 64)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Uses the Windows journey imports")
+@pytest.mark.parametrize("failure", (None, "input", "composed", "display"))
+def test_downstream_capture_retains_only_raw_evidence_and_stops_on_unconfirmed_cleanup(
+    monkeypatch, tmp_path, failure,
+):
+    from . import native_physical_click_consumer as physical
+    from . import native_pointer_qualification as pointer
+    from . import native_raster_qualification as raster
+    from . import native_ui_qualification_composed as composed
+    from . import native_ui_qualification_display as display
+
+    scratch, package, wheel, reference, _, boundary = qualification_inputs(monkeypatch, tmp_path, **DOWNSTREAM)
+    monkeypatch.setattr(job, "WHEEL", wheel.name)
+    monkeypatch.setenv("PARITY_PACKAGE", str(package))
+    stock = scratch / "netcoredbg.exe"
+    stock.write_bytes(b"stock debugger")
+    monkeypatch.setenv("PARITY_DEBUGGER", str(stock))
+    reference_dir = scratch / "reference-bridge"
+    reference_dir.mkdir()
+    shutil.copyfile(reference, reference_dir / reference.name)
+    for name in ("wpf", "winforms", "avalonia", "calibration"):
+        path = scratch / job.FIXTURES[name]
+        path.parent.mkdir()
+        path.write_bytes(name.encode())
+        path.with_suffix(".exe").write_bytes(name.encode() + b"-apphost")
+    controlled = scratch / job.CONTROLLED
+    controlled.parent.mkdir()
+    controlled.write_bytes(b"controlled raster observer")
+    desktop = SimpleNamespace(user=SimpleNamespace(GetAsyncKeyState=lambda _: -1 if failure == "input" else 0))
+    monkeypatch.setattr(physical, "DesktopWitness", lambda: nullcontext(desktop))
+
+    def capture_composed(prepared, debugger, root):
+        root.mkdir()
+        (root / "wire.json").write_text("composed original", encoding="utf-8")
+        if failure == "composed":
+            raise ValueError("composed ownership unconfirmed")
+        return {"request": {"wire": "wire.json"}, "reference": {}, "actual": {}}
+
+    def capture_base(prepared, debugger, root):
+        root.mkdir()
+        (root / "base.json").write_text("baseline original", encoding="utf-8")
+        return {"original": "base.json"}
+
+    @contextmanager
+    def lease(prepared, root):
+        trace = root / "display-topology.json"
+        token = SimpleNamespace(trace=trace, active=True)
+        try:
+            yield token
+        finally:
+            token.active = False
+            job.save(trace, {"restored": failure != "display"})
+        if failure == "display":
+            raise ValueError("display restoration unconfirmed")
+
+    def capture_offset(prepared, debugger, root, identity, active):
+        assert active.active and not active.trace.exists()
+        (root / "offset.json").write_text(identity["original"], encoding="utf-8")
+
+    def capture_raster(prepared, debugger, root, *, controlled, calibration, lease):
+        assert lease.active and (lease.trace.parent / "offset.json").is_file()
+        assert controlled.is_file() and calibration.read_bytes() == b"calibration"
+        root.mkdir()
+        (root / "pixels.png").write_bytes(b"raster original")
+        return {}
+
+    def capture_restored(prepared, debugger, root, identity):
+        assert job.load(root / "display-topology.json") == {"restored": True}
+        (root / "restored.json").write_text("restored original", encoding="utf-8")
+
+    monkeypatch.setattr(composed, "capture_composed", capture_composed)
+    monkeypatch.setattr(pointer, "capture_prepared_pointer_base", capture_base)
+    monkeypatch.setattr(pointer, "capture_prepared_pointer_offset", capture_offset)
+    monkeypatch.setattr(pointer, "capture_prepared_pointer_restored", capture_restored)
+    monkeypatch.setattr(pointer, "replay_prepared_pointer", lambda *args: {})
+    monkeypatch.setattr(display, "live_display", lease)
+    monkeypatch.setattr(raster, "capture_prepared_raster", capture_raster)
+    if failure:
+        with pytest.raises(ValueError, match="clean input state|ownership unconfirmed|restoration unconfirmed"):
+            job.capture(boundary)
+    else:
+        job.capture(boundary)
+
+    raw = scratch / "ui-downstream"
+    provenance = job.load(raw / "prepared-pair.json")
+    assert provenance["purpose"] == "ui-downstream"
+    assert set(provenance["fixtures"]) == {"wpf", "winforms", "avalonia", "calibration"}
+    assert provenance["package"]["sha256"] == job.sha256(package)
+    assert (raw / "composed/wire.json").exists() == (failure != "input")
+    assert (raw / "composed/diagnostic-replay.json").exists() == (failure not in ("input", "composed"))
+    assert (raw / "raster/pixels.png").exists() == (failure not in ("input", "composed"))
+    assert (raw / "pointer/restored.json").exists() == (failure is None)
+    assert not any((raw / name).exists() for name in ("profiles.json", "traces", "provider", "clipboard"))
+    assert not (scratch / "evidence").exists() and not (scratch / job.PENDING).exists()
+    with pytest.raises(ValueError, match="Only formal qualification"):
+        job.emit(boundary)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Uses the live raster runner admission")
+def test_raster_requires_the_same_current_downstream_pair(monkeypatch, tmp_path):
+    from . import native_raster_qualification as raster
+
+    scratch, _, _, _, _, boundary = qualification_inputs(monkeypatch, tmp_path, **DOWNSTREAM)
+    prepared = SimpleNamespace(boundary=boundary, scratch=scratch)
+    with pytest.raises(ValueError, match="raster evidence outside run scratch"):
+        raster.capture_prepared_raster(prepared, scratch, tmp_path, controlled=scratch, calibration=scratch, lease=None)
+    prepared.boundary = {**boundary, "purpose": "qualification"}
+    with pytest.raises(ValueError, match="wrong live raster qualification"):
+        raster.capture_prepared_raster(prepared, scratch, tmp_path, controlled=scratch, calibration=scratch, lease=None)
