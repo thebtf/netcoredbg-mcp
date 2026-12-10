@@ -1,4 +1,8 @@
 import asyncio
+import ctypes
+import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -6,7 +10,41 @@ from .native_element_gesture_consumer import TOOLS, require_catalog, require_ele
 from .native_owned_drag_consumer import EXTERNAL_SIGNATURE, RIGHT_CTRL, require_drag, require_drift_abort
 from .native_physical_click_consumer import require_delivery, require_no_delivery
 from .native_window_read_pair import candidate_reference_frameworks
-from .native_pointer_witness_check import check, delta
+from .native_pointer_witness_check import check, command, delta
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='requires Windows file sharing')
+def test_pointer_sample_publishes_after_a_delete_sharing_reader_closes(tmp_path, monkeypatch):
+    import msvcrt
+    from ctypes import wintypes
+
+    destination = tmp_path / 'command.json'
+    previous = b'{"seq":6,"action":"pointer-sample"}'
+    destination.write_bytes(previous)
+    create = ctypes.WinDLL('kernel32', use_last_error=True).CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    generic_read, share_read, share_delete, open_existing = 0x80000000, 0x1, 0x4, 3
+    handle = create(str(destination), generic_read, share_read | share_delete, None, open_existing, 0, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    with open(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), 'rb') as reader:
+        replace = Path.replace
+
+        def release_on_collision(source, target):
+            try:
+                return replace(source, target)
+            except PermissionError as denied:
+                assert denied.winerror == 5 and reader.read() == previous
+                reader.close()
+                raise
+
+        monkeypatch.setattr(Path, 'replace', release_on_collision)
+        command(tmp_path, 7, 'pointer-sample')
+        assert reader.closed
+    assert json.loads(destination.read_bytes()) == {'seq': 7, 'action': 'pointer-sample'}
+    assert not (tmp_path / 'command.tmp').exists()
 
 
 def sample(seq, cursor, dropped, numbers):

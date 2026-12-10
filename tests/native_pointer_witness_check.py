@@ -9,6 +9,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from .native_window_discovery_consumer import publish_fixture_command
+
 
 def require(condition, message):
     if not condition:
@@ -32,7 +34,7 @@ def wait_record(process, path, match):
 def command(root, sequence, action):
     tmp = root / 'command.tmp'
     tmp.write_text(json.dumps({'seq': sequence, 'action': action}), encoding='utf-8')
-    tmp.replace(root / 'command.json')
+    publish_fixture_command(tmp, root / 'command.json')
 
 
 def delta(before, after):
