@@ -413,12 +413,13 @@ async def journey(channel, fixture, directory, framework, profile, side):
             current = opened
 
     editor_name = {'name': 'Owned keyboard editor', 'control_type': 'Edit'}
-    lookup = await channel.call(FIND, {**EDITOR, **editor_name})
+    fallback_editor = {**EDITOR, 'control_type': 'Edit'}
+    lookup = await channel.call(FIND, {**EDITOR, **editor_name} if primary else fallback_editor)
     require(not lookup.error and lookup.body.get('found', not primary) is True and
             lookup.body.get('name') == editor_name['name']
             and lookup.body.get('automationId') == keys.EDITOR,
             'the selected window did not resolve the exact named editor')
-    focused = await channel.call(FOCUS, editor_name)
+    focused = await channel.call(FOCUS, editor_name if primary else fallback_editor)
     require(not focused.error and focused.body.get('focused') is True, 'the installed tool did not accept editor focus')
     focus = await sample('editor-focus')
     expect_focus(focus)
