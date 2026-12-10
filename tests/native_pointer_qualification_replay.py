@@ -228,7 +228,8 @@ def records(cell, stage, *, side='candidate', fallback_cases=None):
                                                'contradictory-selector', 'covered')]
         return delivered + rejected + [cell.checked('stale-cache', stale_cache_refusal)]
     if stage == 'hover':
-        moves = [success(mark, hover_move) for mark in ('hover', 'automation-id', 'name-and-type')]
+        moves = [success(mark, partial(hover_move, reference=side == 'reference'))
+                 for mark in ('hover', 'automation-id', 'name-and-type')]
         if side == 'reference':
             return moves
         deadline = cell.checked(hover.DEADLINE_CASE, hover_deadline)
@@ -383,7 +384,7 @@ def element_click(reply, before, after):
     return 'signed-right-click' if right else 'signed-double-click'
 
 
-def hover_move(reply, before, after):
+def hover_move(reply, before, after, *, reference=False):
     require(reply.name == hover.TOOL and not reply.error and reply.body.get('status') == 'PASS' and
             reply.body.get('targetRootHwnd') == int(before['hwnd']) and reply.body.get('targetProcessId') == before['pid'] and
             reply.arguments.get('timeout_ms') == hover.QUALIFICATION_TIMEOUT_MS and
@@ -394,6 +395,9 @@ def hover_move(reply, before, after):
     require(point == reply.body['requestedPoint'] and all(abs(point[k] - before['buttonPoint'][k]) <= 1 for k in ('x', 'y')),
             'hover missed original control point')
     client, dpi = local(before, point)
+    if reference:
+        hover.require_released_hover(before, after, point, client=client, dpi=dpi)
+        return 'released-observed-hover-without-click'
     hover.require_hover(before, after, point, client=client, dpi=dpi)
     return 'signed-hover-without-click'
 

@@ -144,6 +144,98 @@ def test_hover_requires_observed_motion_without_focus_or_click(changed):
             require_hover(before, after, point, client=(15, 30), dpi=144)
 
 
+def hover_interval(*, signature=0, origin=(570, 341), endpoint=(480, 341), packets=None):
+    before = {**sample(2, 0, 0, []), 'dpi': 96, 'cursor': {'x': origin[0], 'y': origin[1]},
+              'focus': 'PointerHoverFocus', 'focusChanges': 3, 'foregroundHwnd': '98',
+              'mouseOverTarget': False, 'buttonClicks': 0,
+              'buttonPoint': {'x': endpoint[0], 'y': endpoint[1]}, 'clientOrigin': {'x': 228, 'y': 251}}
+    move = {'kind': 'move', 'mapped': True, 'dpi': 96, 'left': False, 'right': False, 'control': False,
+            'clientX': endpoint[0] - 228, 'clientY': endpoint[1] - 251,
+            'screenX': endpoint[0], 'screenY': endpoint[1], 'signature': signature}
+    rows = [{**move, **row, 'seq': index} for index, row in enumerate(packets or [move], 1)]
+    after = {**before, 'seq': 3, 'lastSequence': len(rows), 'packets': rows,
+             'cursor': {'x': endpoint[0], 'y': endpoint[1]}, 'mouseOverTarget': True}
+    return before, after
+
+
+def test_released_hover_observes_the_endpoint_that_the_strict_signed_rule_rejects():
+    from .native_owned_hover_consumer import require_hover, require_released_hover
+
+    before, after = hover_interval()
+    point, client = {'x': 480, 'y': 341}, (252, 90)
+    row = require_released_hover(before, after, point, client=client, dpi=96)
+    assert (row['screenX'], row['screenY'], row['signature']) == (480, 341, 0)
+    with pytest.raises(ValueError, match='exactly one signed move'):
+        require_hover(before, after, point, client=client, dpi=96)
+
+
+def test_released_hover_still_accepts_the_frozen_signed_marker_at_the_endpoint():
+    from .native_owned_hover_consumer import require_hover, require_released_hover
+
+    before, after = hover_interval(signature=0x4E434442)
+    point, client = {'x': 480, 'y': 341}, (252, 90)
+    assert require_released_hover(before, after, point, client=client, dpi=96)['signature'] == 0x4E434442
+    require_hover(before, after, point, client=client, dpi=96)
+
+
+def test_released_hover_allows_a_delayed_origin_packet_before_the_endpoint():
+    from .native_owned_hover_consumer import require_released_hover
+
+    origin = {'screenX': 570, 'screenY': 341, 'clientX': 342, 'clientY': 90}
+    endpoint = {'screenX': 480, 'screenY': 341, 'clientX': 252, 'clientY': 90}
+    before, after = hover_interval(packets=[origin, endpoint])
+    row = require_released_hover(before, after, {'x': 480, 'y': 341}, client=(252, 90), dpi=96)
+    assert (row['screenX'], row['screenY']) == (480, 341)
+    returned = hover_interval(packets=[endpoint, origin])
+    with pytest.raises(ValueError, match='drifted away'):
+        require_released_hover(*returned, {'x': 480, 'y': 341}, client=(252, 90), dpi=96)
+    alone = hover_interval(packets=[origin])
+    with pytest.raises(ValueError, match='never observed the endpoint'):
+        require_released_hover(*alone, {'x': 480, 'y': 341}, client=(252, 90), dpi=96)
+
+
+@pytest.mark.parametrize('changed', ['foreign-marker', 'wrong-coordinate', 'button', 'repeated-signed',
+                                     'signed-wrong-endpoint', 'no-movement', 'stale-hover', 'wrong-client', 'wrong-dpi'])
+def test_released_hover_refuses_every_unproved_or_foreign_reference_move(changed):
+    from .native_owned_hover_consumer import require_released_hover
+
+    before, after = hover_interval()
+    point, client = {'x': 480, 'y': 341}, (252, 90)
+    packet = after['packets'][0]
+    if changed == 'foreign-marker':
+        packet['signature'] = 0x4E434458
+    elif changed == 'wrong-coordinate':
+        packet.update(screenX=481, clientX=253)
+    elif changed == 'button':
+        packet.update(kind='left-down', left=True)
+    elif changed == 'repeated-signed':
+        packet['signature'] = 0x4E434442
+        after['packets'] = [packet, {**packet, 'seq': 2}]
+        after['lastSequence'] = 2
+    elif changed == 'signed-wrong-endpoint':
+        packet.update(signature=0x4E434442, screenX=570, clientX=342)
+        after['packets'] = [packet, {**packet, 'seq': 2, 'signature': 0, 'screenX': 480, 'clientX': 252}]
+        after['lastSequence'] = 2
+    elif changed == 'no-movement':
+        before['cursor'] = dict(point)
+    elif changed == 'stale-hover':
+        before['mouseOverTarget'] = True
+    elif changed == 'wrong-client':
+        packet['clientY'] += 1
+    else:
+        packet['dpi'] = 144
+    with pytest.raises(ValueError):
+        require_released_hover(before, after, point, client=client, dpi=96)
+
+
+def test_native_hover_never_accepts_the_released_unsigned_endpoint():
+    from .native_owned_hover_consumer import require_hover
+
+    before, after = hover_interval()
+    with pytest.raises(ValueError, match='exactly one signed move'):
+        require_hover(before, after, {'x': 480, 'y': 341}, client=(252, 90), dpi=96)
+
+
 def test_hover_selector_schedules_only_the_installed_primary_wpf_cell():
     select = candidate_reference_frameworks
     assert select('NCD-031', ('ui_hover',), ('primary',), ('wpf',), 'owned-hover', None) == ()

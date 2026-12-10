@@ -6,7 +6,9 @@ import json
 from .installed_python_reference import REFERENCE
 from .native_physical_click_consumer import DesktopWitness, SIGNATURE
 from .native_pointer_witness_check import command, delta
-from .native_window_discovery_consumer import DecoyOracle, Oracle, Recorder, call, require, wait_for_phase, witness_log
+from .native_window_discovery_consumer import (
+    DecoyOracle, ObservationError, Oracle, Recorder, call, require, wait_for_phase, witness_log,
+)
 
 TOOL = 'ui_hover'
 CASE = 'owned-hover'
@@ -67,7 +69,7 @@ async def wait_for_hover_origin(read, *, origin, hwnd, unsettled):
             unsettled(row)
 
 
-def require_hover(before, after, point, *, client, dpi):
+def require_hover_state(before, after, point):
     require(before['cursor'] is not None and before['cursor'] != point == after['cursor'] and
             before['mouseOverTarget'] is False and after['mouseOverTarget'] is True,
             'the real pointer did not move onto the WPF target')
@@ -75,16 +77,55 @@ def require_hover(before, after, point, *, client, dpi):
             bool(before['focus']) and before['focus'] == after['focus'] and before['buttonClicks'] == after['buttonClicks'] and
             before['focusChanges'] == after['focusChanges'],
             'the receiver saw a click or focus/foreground change')
+
+
+def hover_packets(before, after):
     packets = delta(before, after)
     require(all(row['kind'] == 'move' and not row['left'] and not row['right'] for row in packets),
             'hover delivered button or wheel input')
-    moves = [row for row in packets if row['signature'] == SIGNATURE]
-    require(len(moves) == 1, 'the original receiver did not observe exactly one signed move')
-    row = moves[0]
+    return packets
+
+
+def require_hover_endpoint(row, point, *, client, dpi, before, after):
     require(row['mapped'] and (row['screenX'], row['screenY']) == (point['x'], point['y']) and
             (row['clientX'], row['clientY']) == client and row['dpi'] == dpi == before['dpi'] == after['dpi'] > 0,
-            'the signed move had the wrong screen point, client mapping or DPI')
-    return row
+            'the observed move had the wrong screen point, client mapping or DPI')
+
+
+def require_hover(before, after, point, *, client, dpi):
+    require_hover_state(before, after, point)
+    moves = [row for row in hover_packets(before, after) if row['signature'] == SIGNATURE]
+    require(len(moves) == 1, 'the original receiver did not observe exactly one signed move')
+    require_hover_endpoint(moves[0], point, client=client, dpi=dpi, before=before, after=after)
+    return moves[0]
+
+
+def require_released_hover(before, after, point, *, client, dpi):
+    """The frozen bridge sets the cursor, then sends a zero-delta marker.
+
+    When that marker never reaches the receiver the real motion is still there, so an
+    exact endpoint move from the original outside point may stand in for it. The native
+    path never accepts that substitution.
+    """
+    require_hover_state(before, after, point)
+    origin = (before['cursor']['x'], before['cursor']['y'])
+    endpoint = (point['x'], point['y'])
+    reached = signed = None
+    for row in hover_packets(before, after):
+        signature = row['signature']
+        position = (row['screenX'], row['screenY'])
+        require(signature in (0, SIGNATURE), 'the receiver observed a foreign signed move')
+        if signature == 0 and position == origin and reached is None:
+            continue
+        require(position == endpoint, 'a move drifted away from the observed endpoint')
+        require_hover_endpoint(row, point, client=client, dpi=dpi, before=before, after=after)
+        if signature == SIGNATURE:
+            require(signed is None, 'the original receiver observed repeated signed moves')
+            signed = row
+        reached = row
+    if reached is None:
+        raise ObservationError('the released receiver never observed the endpoint')
+    return signed if signed is not None else reached
 
 
 async def journey(wire, fixture, directory, decoy_dir, framework, side, *, qualify=False):
@@ -192,8 +233,11 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
                 while not after['mouseOverTarget'] or after['lastSequence'] == before['lastSequence']:
                     after = await sample(mark + '/after')
             client, dpi = desktop.local(own, actual)
-            packet = require_hover(before, after, actual, client=client, dpi=dpi)
-            unchanged_decoy(other, await foreign(mark + '/after'))
+            # Bracketing the decoy first keeps both receiver journals when the target comparison fails.
+            after_foreign = await foreign(mark + '/after')
+            packet = (require_released_hover if side == 'reference' else require_hover)(
+                before, after, actual, client=client, dpi=dpi)
+            unchanged_decoy(other, after_foreign)
 
             require(desktop.user.SetPhysicalCursorPos(origin['x'], origin['y']), 'could not restore the original test point')
             return {'hwnd': own, 'pid': pid, 'birth': before['processStartTicks'], 'position': actual,
