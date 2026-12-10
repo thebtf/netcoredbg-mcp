@@ -288,8 +288,8 @@ HOSTED = {
     "RUNNER_ENVIRONMENT": "github-hosted",
     "RUNNER_OS": "Windows",
     "RUNNER_ARCH": "X64",
-    "ImageOS": "win25",
-    "ImageVersion": "20261203.1",
+    "ImageOS": "win25-vs2026",
+    "ImageVersion": "20261207.335.1",
     "PARITY_JOB_ID": "9123",
     "GITHUB_SHA": "a" * 40,
     "PARITY_CARD": "NCD-006",
@@ -323,8 +323,9 @@ def hosted_run(monkeypatch, tmp_path, **overrides):
     return pair.admitted_run("a" * 40)
 
 
-def test_admitted_run_accepts_the_exact_hosted_dispatch(monkeypatch, tmp_path):
-    boundary = hosted_run(monkeypatch, tmp_path)
+def test_admitted_run_accepts_the_legacy_hosted_image(monkeypatch, tmp_path):
+    boundary = hosted_run(monkeypatch, tmp_path, ImageOS="win25", ImageVersion="20261203.1")
+    assert boundary["runnerImage"] == "win25:20261203.1"
     assert boundary["card"] == "NCD-006"
     assert boundary["platform"] == "windows-x64"
     assert boundary["sourceSha"] == "a" * 40
@@ -341,10 +342,12 @@ DOWNSTREAM = {
 }
 
 
-def test_admitted_run_accepts_registered_first_attempt_downstream(monkeypatch, tmp_path):
-    boundary = hosted_run(monkeypatch, tmp_path, **DOWNSTREAM)
+@pytest.mark.parametrize("mode", [{}, DOWNSTREAM], ids=["qualification", "downstream"])
+def test_admitted_run_records_the_observed_hosted_image(monkeypatch, tmp_path, mode):
+    boundary = hosted_run(monkeypatch, tmp_path, **mode)
+    assert boundary["runnerImage"] == "win25-vs2026:20261207.335.1"
     assert (boundary["purpose"], boundary["runId"], boundary["attempt"], boundary["jobId"]) == (
-        "ui-downstream", 77, 1, 9123,
+        mode.get("PARITY_MODE", "qualification"), 77, 1, 9123,
     )
 
 
@@ -357,6 +360,10 @@ def test_admitted_run_accepts_registered_first_attempt_downstream(monkeypatch, t
     {"PARITY_READ_PROFILE": "primary"},
     {"GITHUB_RUN_ATTEMPT": "2"},
     {"ImageOS": "win22"},
+    {"ImageOS": "Win25"},
+    {"ImageOS": "win25-vs2026-preview"},
+    {"ImageOS": "win25,win25-vs2026"},
+    {"ImageVersion": ""},
     {"PARITY_JOB_ID": "09123"},
 ])
 def test_downstream_refuses_relabels_and_foreign_hosted_cells(monkeypatch, tmp_path, override):

@@ -24,7 +24,8 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -n
         ($env:PARITY_MODE -ceq 'ui-downstream' -and $env:PARITY_DISPATCH_MODE -ceq 'diagnostic' -and
         $env:PARITY_RUN_TITLE -ceq 'Native diagnostic / NCD-006 / ui-downstream')) -and
         $env:PARITY_INSTALL_PLATFORM -ceq 'windows-x64' -and $env:PARITY_READ_PROFILE -ceq 'both' -and
-        $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and $env:ImageOS -ceq 'win25' -and
+        $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and
+        $env:ImageOS -cin @('win25', 'win25-vs2026') -and $env:ImageVersion -and
         $env:RUNNER_OS -ceq 'Windows' -and $env:RUNNER_ARCH -ceq 'X64' -and
         $LeaseId -cmatch '\A[a-f0-9]{32}\z' -and $env:GITHUB_SHA -cmatch '\A[a-f0-9]{40}\z' -and
         $env:PARITY_JOB_ID -cmatch '\A[1-9][0-9]*\z' -and $env:GITHUB_RUN_ID -cmatch '\A[1-9][0-9]*\z' -and

@@ -97,7 +97,9 @@ def _live_layout(rows):
     return {row["Name"]: (*layout[row["Name"]], row["Monitor"]) for row in rows}
 
 
-def _verify_retirement(trace: dict, identity: dict, active: dict, state: str) -> None:
+def _verify_retirement(
+    trace: dict, identity: dict, runner_image: tuple[str, str], active: dict, state: str
+) -> None:
     expected_status = (
         "DISPLAY_LIFETIME_COMPLETED" if state == "completed" else "DISPLAY_LIFETIME_ABORTED"
     )
@@ -112,7 +114,6 @@ def _verify_retirement(trace: dict, identity: dict, active: dict, state: str) ->
         isinstance(runner, dict)
         and runner.get("job") == "parity"
         and runner.get("environment") == "github-hosted"
-        and runner.get("image") == "win25"
         and runner.get("architecture") == "X64"
         and all(runner.get(key) == identity[key] for key in ("runId", "attempt", "jobId", "sha"))
         and isinstance(lifetime, dict)
@@ -120,6 +121,10 @@ def _verify_retirement(trace: dict, identity: dict, active: dict, state: str) ->
         and lifetime.get("release") == state
     ):
         raise ValueError("final display trace is not from the caller's hosted run and controller")
+    require(
+        (runner.get("image"), runner.get("imageVersion")) == runner_image,
+        "final display trace has a different runner image or version",
+    )
     require(
         isinstance(edid, dict)
         and edid.get("admission") == "ADMITTED"
@@ -147,7 +152,8 @@ def _verify_retirement(trace: dict, identity: dict, active: dict, state: str) ->
 
 
 def _retire(
-    controller, root: Path, trace: Path, identity: dict, state: str, active: dict | None
+    controller, root: Path, trace: Path, identity: dict, runner_image: tuple[str, str],
+    state: str, active: dict | None,
 ) -> None:
     notified = controller.poll() is None
     raw = None
@@ -175,7 +181,7 @@ def _retire(
     if active is not None:
         if not notified or exit_code != (0 if state == "completed" else 1) or raw is None:
             raise ValueError("display controller did not acknowledge release and retire cleanly")
-        _verify_retirement(json.loads(raw), identity, active, state)
+        _verify_retirement(json.loads(raw), identity, runner_image, active, state)
 
 
 @contextmanager
@@ -188,8 +194,7 @@ def live_display(prepared: PreparedPair, output: Path):
     """
     boundary = prepared.boundary
     require(
-        os.environ.get("ImageOS") == "win25"
-        and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+        os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
         and os.environ.get("PARITY_JOB_ID") == str(boundary["jobId"]),
         "the display requires the first hosted Windows 2025 job with its exact job ID",
     )
@@ -197,6 +202,8 @@ def live_display(prepared: PreparedPair, output: Path):
         admitted_run(boundary["sourceSha"]) == boundary and prepared.scratch == boundary["scratch"],
         "the installed pair belongs to another hosted run",
     )
+    image, version = boundary["runnerImage"].split(":", 1)
+    runner_image = (image, version)
     root = prepared.scratch / "hosted-display"
     output = Path(output).resolve()
     require(
@@ -238,9 +245,9 @@ def live_display(prepared: PreparedPair, output: Path):
         yield LiveDisplay((pair[0], pair[1]), trace, controller, expires)
     except BaseException as error:
         try:
-            _retire(controller, root, trace, identity, "aborted", active)
+            _retire(controller, root, trace, identity, runner_image, "aborted", active)
         except Exception as retirement_error:
             raise error from retirement_error
         raise
     else:
-        _retire(controller, root, trace, identity, "completed", active)
+        _retire(controller, root, trace, identity, runner_image, "completed", active)

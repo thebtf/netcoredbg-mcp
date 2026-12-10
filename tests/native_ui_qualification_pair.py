@@ -174,8 +174,10 @@ def admitted_run(source_sha: str) -> dict:
         and env.get("PARITY_RUN_TITLE") == title,
         "the dispatch is not the integrated Windows qualification or registered downstream diagnostic",
     )
-    require(env.get("ImageOS") == "win25" and bool(env.get("ImageVersion")),
-            "the installed pair needs the Windows 2025 runner image")
+    require(
+        env.get("ImageOS") in ("win25", "win25-vs2026") and bool(env.get("ImageVersion")),
+        "the installed pair needs a known Windows 2025 runner image and its version",
+    )
     run_id = _numeric(env.get("GITHUB_RUN_ID"), "run identity")
     attempt = _numeric(env.get("GITHUB_RUN_ATTEMPT"), "run identity")
     require(attempt == 1, "the installed pair requires the first hosted attempt")

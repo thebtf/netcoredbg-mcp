@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import time
+from os import environ
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -12,6 +13,8 @@ import pytest
 from . import native_ui_qualification_display as display
 
 LEASE = "7a3cdfe21e5b4c6699ae734297d065aa"
+LEGACY_IMAGE = ("win25", "20261203.1")
+HOSTED_IMAGE = ("win25-vs2026", "20261207.335.1")
 STAMP = {"runId": 48250650099, "attempt": 1, "jobId": 148119920134, "sourceSha": "a" * 40}
 IDENTITY = {
     "leaseId": LEASE,
@@ -56,14 +59,15 @@ def observed_pair():
     ]
 
 
-def terminal_trace(state):
+def terminal_trace(state, runner_image):
     return {
         "status": "DISPLAY_LIFETIME_" + state.upper(),
         "mode": "guest-publisher",
         "runner": {
             "environment": "github-hosted",
             "job": "parity",
-            "image": "win25",
+            "image": runner_image[0],
+            "imageVersion": runner_image[1],
             "architecture": "X64",
             **{key: IDENTITY[key] for key in ("runId", "attempt", "jobId", "sha")},
         },
@@ -112,8 +116,9 @@ def write_json(path, value):
 class DataController:
     pid = 412
 
-    def __init__(self, root):
+    def __init__(self, root, runner_image=LEGACY_IMAGE):
         self.root = root
+        self.runner_image = runner_image
         self.ready_identity = IDENTITY.copy()
         self.pair = observed_pair()
         self.mutate_trace = None
@@ -134,7 +139,7 @@ class DataController:
     def wait(self, timeout):
         self.release = json.loads((self.root / "release.json").read_bytes())
         state = self.release["state"]
-        trace = terminal_trace(state)
+        trace = terminal_trace(state, self.runner_image)
         if self.mutate_trace:
             self.mutate_trace(trace)
         write_json(self.root / "display-topology.json", trace)
@@ -147,22 +152,28 @@ class DataController:
 
 
 @pytest.fixture
-def hosted_data(tmp_path, monkeypatch):
+def hosted_data(tmp_path, monkeypatch, request):
+    runner_image = getattr(request, "param", LEGACY_IMAGE)
     scratch = tmp_path / "native-replacement-48250650099-1"
     scratch.mkdir()
-    boundary = {**STAMP, "scratch": scratch}
+    boundary = {**STAMP, "scratch": scratch, "runnerImage": ":".join(runner_image)}
     prepared = SimpleNamespace(boundary=boundary, scratch=scratch)
-    controller = DataController(scratch / "hosted-display")
-    monkeypatch.setenv("ImageOS", "win25")
+    controller = DataController(scratch / "hosted-display", runner_image)
+    monkeypatch.setenv("ImageOS", runner_image[0])
+    monkeypatch.setenv("ImageVersion", runner_image[1])
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     monkeypatch.setenv("PARITY_JOB_ID", IDENTITY["jobId"])
-    monkeypatch.setattr(display, "admitted_run", lambda _: boundary.copy())
+    def admit_current_runner(_):
+        return {**boundary, "runnerImage": f'{environ["ImageOS"]}:{environ["ImageVersion"]}'}
+
+    monkeypatch.setattr(display, "admitted_run", admit_current_runner)
     monkeypatch.setattr(display, "uuid4", lambda: UUID(hex=LEASE))
     monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, raising=False)
     monkeypatch.setattr(subprocess, "Popen", controller.start)
     return prepared, scratch / "evidence", controller
 
 
+@pytest.mark.parametrize("hosted_data", [LEGACY_IMAGE, HOSTED_IMAGE], indirect=True)
 def test_one_live_pair_until_caller_releases_and_reads_restored_trace(hosted_data):
     prepared, output, controller = hosted_data
     with display.live_display(prepared, output) as active:
@@ -171,7 +182,33 @@ def test_one_live_pair_until_caller_releases_and_reads_restored_trace(hosted_dat
         assert not active.trace.exists()
     assert controller.release == {"identity": IDENTITY, "state": "completed"}
     assert active.trace == output / "display-topology.json"
-    assert json.loads(active.trace.read_bytes())["after"] == observed_pair()[:1]
+    trace = json.loads(active.trace.read_bytes())
+    assert trace["after"] == observed_pair()[:1]
+    assert f'{trace["runner"]["image"]}:{trace["runner"]["imageVersion"]}' == prepared.boundary["runnerImage"]
+
+
+@pytest.mark.parametrize(
+    "runner_image", [("win25-vs2026", "20261203.1"), ("win25", "20261207.335.1"), ("win25", None)],
+)
+def test_display_refuses_a_retired_trace_with_a_mixed_image_identity(hosted_data, runner_image):
+    prepared, output, controller = hosted_data
+    controller.mutate_trace = lambda trace: trace["runner"].update(
+        image=runner_image[0], imageVersion=runner_image[1],
+    )
+    with pytest.raises(ValueError, match="display trace.*runner image or version"):
+        with display.live_display(prepared, output) as active:
+            assert active.pair == tuple(observed_pair())
+    assert controller.release == {"identity": IDENTITY, "state": "completed"}
+    assert active.trace.read_bytes() == (controller.root / active.trace.name).read_bytes()
+
+
+def test_display_refuses_to_start_on_a_different_image_version(hosted_data, monkeypatch):
+    prepared, output, controller = hosted_data
+    monkeypatch.setenv("ImageVersion", "20261207.335.1")
+    with pytest.raises(ValueError, match="installed pair belongs to another hosted run"):
+        with display.live_display(prepared, output):
+            pytest.fail("started a display lease on a different image version")
+    assert not controller.root.exists()
 
 
 @pytest.mark.parametrize("geometry", [{"Dpi": 144}, {"Right": 3584}])

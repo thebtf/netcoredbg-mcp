@@ -224,6 +224,7 @@ def test_downstream_capture_retains_only_raw_evidence_and_stops_on_unconfirmed_c
     raw = scratch / "ui-downstream"
     provenance = job.load(raw / "prepared-pair.json")
     assert provenance["purpose"] == "ui-downstream"
+    assert provenance["runnerImage"] == "win25-vs2026:20261207.335.1"
     assert set(provenance["fixtures"]) == {"wpf", "winforms", "avalonia", "calibration"}
     assert provenance["package"]["sha256"] == job.sha256(package)
     assert (raw / "composed/wire.json").exists() == (failure != "input")

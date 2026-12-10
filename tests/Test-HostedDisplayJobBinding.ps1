@@ -19,7 +19,7 @@ $hosted = [ordered]@{
     NCD031_RUNNER_ENVIRONMENT = 'github-hosted'; GITHUB_JOB = 'parity'; PARITY_CARD = 'NCD-031'
     PARITY_MODE = 'owned-reads'; PARITY_JOB_ID = ''; PARITY_POINTER_CASE = 'physical-click'; PARITY_READ_PROFILE = 'primary'
     NCD031_DISPLAY_MODE = 'guest-publisher'; GITHUB_RUN_ATTEMPT = '1'; RUNNER_OS = 'Windows'
-    RUNNER_ARCH = 'X64'; ImageOS = 'win25'; RUNNER_TEMP = 'C:\NoStageInThisCheck'
+    RUNNER_ARCH = 'X64'; ImageOS = 'win25'; ImageVersion = ''; RUNNER_TEMP = 'C:\NoStageInThisCheck'
     RASTER_JOB_ID = ''; RASTER_ROOT = ''; RUNNER_ENVIRONMENT = ''; GITHUB_RUN_ID = ''; GITHUB_SHA = ''
     PARITY_DISPATCH_MODE = ''; PARITY_INSTALL_PLATFORM = ''; PARITY_SCRATCH = ''; PARITY_RUN_TITLE = ''
 }
@@ -110,22 +110,31 @@ try
         PARITY_RUN_TITLE = 'Native replacement / NCD-006'
         RUNNER_ENVIRONMENT = 'github-hosted'; GITHUB_RUN_ID = '48250650099'; PARITY_JOB_ID = '148119920134'
         GITHUB_SHA = 'f6bf64a035cc2657b6b1b4cb3586c5c762e1232f'
+        ImageOS = 'win25-vs2026'; ImageVersion = '20261207.335.1'
         PARITY_SCRATCH = 'C:\NoStageInThisCheck\native-replacement-48250650099-1'
         NCD031_RUNNER_ENVIRONMENT = ''; NCD031_DISPLAY_MODE = ''
         RASTER_JOB_ID = ''; RASTER_ROOT = ''; PARITY_POINTER_CASE = ''
     }
     foreach ($name in $integrated.Keys)
     { [Environment]::SetEnvironmentVariable($name, $integrated[$name]) }
-    foreach ($boundary in $boundaries)
+    $imageVersions = [ordered]@{ 'win25-vs2026' = $integrated.ImageVersion; win25 = '20261203.1' }
+    foreach ($image in $imageVersions.Keys)
     {
-        if (& $boundary)
-        { throw 'The integrated hosted job was rejected without legacy input impersonation.' }
+        $env:ImageOS = $image
+        $env:ImageVersion = $imageVersions[$image]
+        foreach ($boundary in $boundaries)
+        {
+            if (& $boundary)
+            { throw "The controller or staging child rejected the admitted integrated image $image." }
+        }
     }
+    $env:ImageOS = $integrated.ImageOS
+    $env:ImageVersion = $integrated.ImageVersion
     $badIntegrated = @{
         GITHUB_ACTIONS = 'false'; GITHUB_EVENT_NAME = 'push'; GITHUB_REPOSITORY = 'foreign/netcoredbg-mcp'
         GITHUB_JOB = 'raster-qualification'; PARITY_CARD = 'NCD-036'; PARITY_MODE = 'owned-reads'
         PARITY_DISPATCH_MODE = 'preflight'; PARITY_INSTALL_PLATFORM = 'linux-x64'; PARITY_READ_PROFILE = 'primary'
-        RUNNER_ENVIRONMENT = 'self-hosted'; RUNNER_OS = 'Linux'; RUNNER_ARCH = 'ARM64'; ImageOS = 'win22'
+        RUNNER_ENVIRONMENT = 'self-hosted'; RUNNER_OS = 'Linux'; RUNNER_ARCH = 'ARM64'; ImageOS = 'win22'; ImageVersion = ''
         GITHUB_RUN_ATTEMPT = '2'; GITHUB_RUN_ID = '0'; GITHUB_SHA = 'not-a-sha'; RUNNER_TEMP = 'C:\AnotherRunner'
         PARITY_SCRATCH = 'C:\NoStageInThisCheck\native-replacement-48250650098-1'
     }
@@ -161,6 +170,16 @@ try
         }
         [Environment]::SetEnvironmentVariable($name, $downstream[$name])
     }
+    foreach ($image in @('win22', 'Win25', 'win25-vs2026-preview', 'win25,win25-vs2026'))
+    {
+        $env:ImageOS = $image
+        foreach ($boundary in $boundaries)
+        {
+            if (!(& $boundary))
+            { throw "The downstream display path admitted the wrong image $image." }
+        }
+    }
+    $env:ImageOS = $integrated.ImageOS
     $env:GITHUB_RUN_ATTEMPT = '2'
     foreach ($boundary in $boundaries)
     {
