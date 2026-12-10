@@ -252,6 +252,38 @@ def test_downstream_capture_retains_only_raw_evidence_and_stops_on_unconfirmed_c
         job.emit(boundary)
 
 
+def test_formal_capture_leaves_no_pending_receipt_if_package_changed(monkeypatch, tmp_path):
+    scratch, package, wheel, reference, _, boundary = qualification_inputs(monkeypatch, tmp_path)
+    monkeypatch.setattr(job, "WHEEL", wheel.name)
+    monkeypatch.setenv("PARITY_PACKAGE", str(package))
+    stock = scratch / "netcoredbg.exe"
+    stock.write_bytes(b"stock debugger")
+    monkeypatch.setenv("PARITY_DEBUGGER", str(stock))
+    stage = scratch / "reference-bridge"
+    stage.mkdir()
+    shutil.copyfile(reference, stage / reference.name)
+    for relative in set(job.FIXTURES.values()):
+        fixture = scratch / relative
+        fixture.parent.mkdir(exist_ok=True)
+        fixture.write_bytes(b"fixture")
+        fixture.with_suffix(".exe").write_bytes(b"apphost")
+    for relative in (job.CONTROLLED, job.RUNTIME10, job.TEXT_REFERENCE, "clipboard-host-admission.json"):
+        path = scratch / relative
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"prerequisite")
+
+    def capture_with_changed_package(*_):
+        with package.open("ab") as stream:
+            stream.write(b"appended after the capture")
+        return {}
+
+    monkeypatch.setattr(job, "capture_families", capture_with_changed_package)
+    monkeypatch.setattr(job.evidence, "write_evidence", lambda *args, **kwargs: {})
+    with pytest.raises(ValueError, match="Candidate ZIP changed"):
+        job.capture(boundary)
+    assert not (scratch / job.PENDING).exists()
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Uses the Windows journey imports")
 @pytest.mark.parametrize("failure", (None, "input", "composed"))
 def test_composed_diagnostic_runs_only_the_composed_fallback_cells(monkeypatch, tmp_path, failure):

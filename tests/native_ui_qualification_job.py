@@ -256,6 +256,7 @@ def capture(boundary: dict) -> None:
             staged_file(scratch / relative, scratch, relative)
     output = scratch / (purpose if diagnostic else "evidence")
     output.mkdir()
+    groups = None
     with prepared_pair(boundary["sourceSha"], package, wheel, bridge, fixtures) as prepared:
         save(output / "prepared-pair.json", prepared.record)
         if purpose == COMPOSED:
@@ -263,13 +264,13 @@ def capture(boundary: dict) -> None:
         elif purpose == DOWNSTREAM:
             capture_downstream(prepared, debugger, output)
         else:
-            capture_qualification(prepared, debugger, output, boundary)
+            groups = capture_families(prepared, debugger, output)
     attest(package, prepared)
+    if groups is not None:
+        write_qualification(prepared, output, boundary, groups)
 
 
-def capture_qualification(prepared, debugger: Path, output: Path, boundary: dict) -> None:
-    """Capture every released family and write the only pending receipt formal evidence can link."""
-    groups = capture_families(prepared, debugger, output)
+def write_qualification(prepared, output: Path, boundary: dict, groups: dict) -> None:
     scratch = boundary["scratch"]
     member_hashes = prepared.identity["members"]
     stamp = {
