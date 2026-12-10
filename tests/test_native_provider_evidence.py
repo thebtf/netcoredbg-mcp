@@ -183,6 +183,123 @@ def test_matched_invoke_must_replay_the_raw_method_and_owned_activation(gap):
             replay_pattern_rows(rows, (samples, bound), "wpf", "primary", "candidate")
 
 
+def scoped_invoke_trial(first_id, *, timeout=False, gap=None):
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 20}
+    bound = state(fixture, required=("main",))
+    selector = {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"}
+    if gap == "selector":
+        selector = {**selector, "root_id": "AnotherRoot"}
+    plan = ({"automation_id": "PatternInvoke"}, {"name": "Pattern action"}, selector,
+            {"xpath": "//*[@AutomationId='PatternInvoke']"})
+    pre_effect = "Get element info timed out after 5 seconds"
+    xpath_error = ("XPath search requires FlaUI backend. "
+                   "Use automationId/name/controlType for invoke on pywinauto.")
+    button = {"automationId": "PatternInvoke", "name": "Pattern action", "controlType": "Button"}
+    body = {**button, "invoked": True, "method": "InvokePattern"}
+    calls, observations, samples = [], [], []
+    count = 0
+    controls = {"invokeCount": count, "buttonPointerCount": 0}
+    for index, args in enumerate(plan):
+        ident = first_id + index
+        samples.append({"label": "pattern-sample", "nextRequest": ident,
+                        "observation": {**fixture, "seq": 20 + index, "patternControls": controls}})
+        if index < 3 and not (gap == "missing-witness" and index == 2):
+            report = {
+                "pid": bound["pid"], "started": bound["started"],
+                "hwnd": bound["windows"]["main"]["hwnd"], "readerPid": 123, "pywinauto": "0.6.9",
+                "selector": args, "matchCount": 1, "rootRuntimeId": [7, 1],
+                "scopeRuntimeId": [7, 2] if "root_id" in args else None,
+                "receiver": {**button, "pid": bound["pid"], "wrapper": "ButtonWrapper",
+                             "runtimeId": [7, 3], "enabled": True, "hasPattern": True},
+            }
+            samples.append({"label": "owned-provider-patterns/fallback-invoke",
+                            "nextRequest": ident, "observation": report})
+        error = xpath_error if index == 3 else pre_effect if index == 2 and timeout else None
+        payload = released_envelope("running", error=error)
+        if not error:
+            payload["data"] = body
+        if index == 2 and gap == "data":
+            payload["data"] = None
+        if index == 2 and gap == "wrong-error":
+            payload = released_envelope("running", error="Invoke timed out after 5 seconds")
+        pair = exchange(ident)
+        pair["request"]["params"] = {"name": "ui_invoke", "arguments": args}
+        pair["response"]["result"] = released_tool_result(payload)
+        calls.append(pair)
+        delta = int(not error)
+        observations.append({"selector": args, "error": error,
+                             "method": None if error else "InvokePattern", "receiverDelta": delta})
+        if index == 2 and gap in ("unexpected-effect", "double-effect"):
+            delta += 1
+        if index == 2 and gap == "no-effect":
+            delta = 0
+        count += delta
+        controls = {"invokeCount": count,
+                    "buttonPointerCount": int(index >= 2 and gap == "pointer-effect")}
+    samples.append({"label": "pattern-sample", "nextRequest": first_id + len(plan),
+                    "observation": {**fixture, "seq": 20 + len(plan), "patternControls": controls}})
+    if gap == "wrong-fact":
+        observations[1]["receiverDelta"] = 0
+    return {"calls": calls, "facts": {"observations": observations}}, (samples, bound)
+
+
+@pytest.mark.parametrize(("gap", "framework", "profile", "side"), [
+    (None, "avalonia", "fallback", "reference"),
+    ("healthy", "avalonia", "fallback", "reference"),
+    ("candidate", "avalonia", "fallback", "candidate"),
+    ("primary", "avalonia", "primary", "reference"),
+    ("framework", "wpf", "fallback", "reference"),
+    *((gap, "avalonia", "fallback", "reference") for gap in (
+        "selector", "wrong-error", "data", "unexpected-effect", "pointer-effect", "missing-witness",
+        "wrong-stage",
+    )),
+])
+def test_scoped_invoke_replay_requires_the_released_timeout(gap, framework, profile, side):
+    from .native_provider_evidence import replay_pattern_rows
+
+    row, journal = scoped_invoke_trial(34, timeout=gap != "healthy", gap=gap)
+    if gap == "primary":
+        for pair in row["calls"][:2]:
+            payload = json.loads(pair["response"]["result"]["content"][0]["text"])
+            payload["data"].update(found=True, className="Button", rect={"width": 30, "height": 15})
+            pair["response"]["result"] = released_tool_result(payload)
+    stage = "tool:ui_invoke"
+    if gap == "wrong-stage":
+        stage = "edges/tool:ui_invoke"
+        row["facts"] = {"cases": row["facts"]["observations"]}
+    inputs = {stage: row}, journal, framework, profile, side
+    if gap in (None, "healthy"):
+        assert replay_pattern_rows(*inputs, qualifying=True) == {stage}
+    else:
+        reason = "ui_invoke was an error|ui_invoke receiver|pinned fallback|pre-effect timeout"
+        with pytest.raises(ValueError, match=reason):
+            replay_pattern_rows(*inputs, qualifying=True)
+
+
+@pytest.mark.parametrize("gap", [
+    None, "healthy", "same-timeout", "no-effect", "double-effect", "wrong-fact", "interposed",
+])
+def test_scoped_invoke_correction_retains_only_the_original_different_requests(gap):
+    from .native_provider_evidence import avalonia_scoped_invoke_correction
+
+    reference, reference_journal = scoped_invoke_trial(34, timeout=gap != "healthy")
+    candidate, candidate_journal = scoped_invoke_trial(56, timeout=gap == "same-timeout", gap=gap)
+    if gap == "interposed":
+        candidate["calls"][-1]["request"]["id"] += 1
+    args = reference, candidate, {"reference": reference_journal, "candidate": candidate_journal}
+    if gap is None:
+        assert avalonia_scoped_invoke_correction(*args) == {
+            "kind": "released-avalonia-scoped-invoke-timed-out-before-effect",
+            "referenceRequestId": 36, "candidateRequestId": 58,
+        }
+    else:
+        with pytest.raises(ValueError):
+            avalonia_scoped_invoke_correction(*args)
+
+
 @pytest.mark.parametrize("changed_reply", [False, True])
 def test_property_value_must_match_the_original_read_and_fixture(changed_reply):
     from .native_provider_evidence import replay_read_rows

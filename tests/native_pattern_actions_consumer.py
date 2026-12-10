@@ -1125,6 +1125,33 @@ def require_invoke_reply(body, fallback):
                 and body["rect"]["height"] > 0, "missing original control details")
 
 
+FALLBACK_SCOPED_INVOKE_TIMEOUT = "Get element info timed out after 5 seconds"
+
+
+def invoke_observation(answer, before, after, *, fallback, pinned_fallback=False):
+    from .native_provider_reads_consumer import released_envelope, require_envelope
+    from .native_pywinauto_invoke_witness import SELECTORS
+
+    args, error = answer.arguments, answer.error
+    timeout = (fallback and pinned_fallback and args == SELECTORS[2]
+               and error == FALLBACK_SCOPED_INVOKE_TIMEOUT)
+    refusal = NO_INVOKE_XPATH if fallback and "xpath" in args else None
+    if timeout:
+        refusal = FALLBACK_SCOPED_INVOKE_TIMEOUT
+    require_envelope(answer, "running", error=refusal)
+    require(error == refusal, f"unexpected invocation response: {answer.envelope}")
+    if timeout:
+        require(answer.envelope == released_envelope("running", error=refusal),
+                "pre-effect timeout did not return the exact released error without data")
+    elif not refusal:
+        require_invoke_reply(answer.body, fallback)
+    require(all(type(sample["invokeCount"]) is int and sample["invokeCount"] >= 0
+                for sample in (before, after)), "ui_invoke receiver did not report a valid count")
+    require_effect(before, after, "ui_invoke", refused=refusal is not None)
+    return {"selector": args, "error": refusal, "method": answer.body.get("method"),
+            "receiverDelta": after["invokeCount"] - before["invokeCount"]}
+
+
 def toggle_result(body, current):
     data = {k: body.get(k) for k in ("toggled", "newState", "automationId", "name", "controlType")}
     require(data["toggled"] is True and data["newState"] == ("On" if current["checked"] else "Off") and
@@ -1574,16 +1601,9 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
                         framework=recorder.framework if not fallback else None)
             answer = await call(wire, "ui_invoke", args)
             current = await oracle.sample(bound, wire.next_id)
-            xpath_refusal = fallback and "xpath" in args
-            expected_error = NO_INVOKE_XPATH if xpath_refusal else None
-            check_envelope(answer, "running", error=expected_error)
-            require(answer.error == expected_error, f"unexpected invocation response: {answer.envelope}")
-            require_effect(previous, current, "ui_invoke", refused=xpath_refusal)
-            if not xpath_refusal:
-                require_invoke_reply(answer.body, fallback)
+            facts["ui_invoke"].append(invoke_observation(
+                answer, previous, current, fallback=fallback, pinned_fallback=pinned_fallback))
             calls["ui_invoke"].append(answer)
-            facts["ui_invoke"].append({"selector": args, "error": answer.error, "method": answer.body.get("method"),
-                                       "receiverDelta": current["invokeCount"] - previous["invokeCount"]})
             previous = current
     if not selection_only and not invoke_only:
         previous = await observe_patterns(wire, oracle, bound, previous, calls, facts, fallback, check_envelope,
