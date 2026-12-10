@@ -13,7 +13,7 @@ from . import native_ui_qualification_receipt as evidence
 from .installed_python_reference import WHEEL, fetch_wheel, install_reference, run
 from .native_replacement_verify import frozen, load, require, save, sha256
 from .native_ui_qualification_pair import (
-    DOWNSTREAM, admitted_run, attachment_identity, prepared_pair, staged_file,
+    COMPOSED, DOWNSTREAM, admitted_run, attachment_identity, prepared_pair, staged_file,
 )
 from .native_window_discovery_runner import fixture_runtime
 
@@ -92,11 +92,11 @@ def catalog_owners() -> dict:
 
 def stage(checkout: Path, boundary: dict) -> None:
     downstream = boundary["purpose"] == DOWNSTREAM
-    if not downstream:
+    if boundary["purpose"] == "qualification":
         catalog_owners()
     scratch = boundary["scratch"]
     fetch_wheel(scratch)
-    if downstream:
+    if downstream or boundary["purpose"] == COMPOSED:
         return
     installed = pair.dotnet_host()
     require(installed is not None, "The selection-removal fixture needs the hosted .NET 10 runtime")
@@ -195,50 +195,82 @@ def capture_pointer_raster(prepared, debugger: Path, output: Path) -> tuple[dict
     return pointer.replay_prepared_pointer(pointer_root, pointer_identity, restored), raster_capture
 
 
-def capture_downstream(prepared, debugger: Path, output: Path) -> None:
+def diagnostic_input(output: Path) -> None:
+    """Refuse to open fixture windows while any physical key is still held."""
     from .native_held_modifier_consumer import pressed
     from .native_physical_click_consumer import DesktopWitness
-    from .native_ui_qualification_composed import capture_composed
 
     with DesktopWitness() as desktop:
         down = pressed(desktop)
     save(output / "starting-input.json", {"pressed": down})
-    require(not down, "The downstream diagnostic requires a clean input state")
+    require(not down, "The installed diagnostic requires a clean input state")
 
-    # Match formal qualification: confirm display retirement before opening composed windows.
-    capture_pointer_raster(prepared, debugger, output)
-    case_root = output / "composed"
-    case = capture_composed(prepared, debugger, case_root)
+
+def diagnostic_replay(case_root: Path, case: dict) -> None:
     save(case_root / "diagnostic-replay.json", {
         field: case[field] for field in ("request", "reference", "actual")
     })
 
 
-def capture(boundary: dict) -> None:
-    scratch = boundary["scratch"]
-    downstream = boundary["purpose"] == DOWNSTREAM
-    package = staged_file(Path(os.environ["PARITY_PACKAGE"]), scratch, "candidate package")
-    debugger = staged_file(Path(os.environ["PARITY_DEBUGGER"]), scratch, "stock adapter")
-    wheel, bridge = scratch / WHEEL, scratch / "reference-bridge/FlaUIBridge.exe"
-    names = ("wpf", "winforms", "avalonia", "calibration") if downstream else FIXTURES
-    fixtures = {name: scratch / FIXTURES[name] for name in names}
-    staged_file(scratch / CONTROLLED, scratch, CONTROLLED)
-    if not downstream:
-        for relative in (RUNTIME10, TEXT_REFERENCE, "clipboard-host-admission.json"):
-            staged_file(scratch / relative, scratch, relative)
-    output = scratch / (DOWNSTREAM if downstream else "evidence")
-    output.mkdir()
-    with prepared_pair(boundary["sourceSha"], package, wheel, bridge, fixtures) as prepared:
-        save(output / "prepared-pair.json", prepared.record)
-        if downstream:
-            capture_downstream(prepared, debugger, output)
-        else:
-            groups = capture_families(prepared, debugger, output)
+def capture_downstream(prepared, debugger: Path, output: Path) -> None:
+    from .native_ui_qualification_composed import capture_composed
+
+    diagnostic_input(output)
+
+    # Match formal qualification: confirm display retirement before opening composed windows.
+    capture_pointer_raster(prepared, debugger, output)
+    case_root = output / "composed"
+    diagnostic_replay(case_root, capture_composed(prepared, debugger, case_root))
+
+
+def capture_composed_diagnostic(prepared, debugger: Path, output: Path) -> None:
+    """Run only the composed capture and replay, with no display, pointer or raster route."""
+    from .native_ui_qualification_composed import capture_composed
+
+    diagnostic_input(output)
+    case_root = output / "composed"
+    diagnostic_replay(case_root, capture_composed(prepared, debugger, case_root, fallback_only=True))
+
+
+def attest(package: Path, prepared) -> None:
+    """Re-verify both installed profiles and the exact candidate ZIP after the capture."""
     for profile in (prepared.primary, prepared.fallback):
         attachment_identity(profile.root, prepared.identity["members"])
     require(sha256(package) == prepared.identity["packageSha256"], "Candidate ZIP changed")
-    if downstream:
-        return
+
+
+def capture(boundary: dict) -> None:
+    scratch = boundary["scratch"]
+    purpose = boundary["purpose"]
+    formal = purpose == "qualification"
+    diagnostic = purpose in (DOWNSTREAM, COMPOSED)
+    package = staged_file(Path(os.environ["PARITY_PACKAGE"]), scratch, "candidate package")
+    debugger = staged_file(Path(os.environ["PARITY_DEBUGGER"]), scratch, "stock adapter")
+    wheel, bridge = scratch / WHEEL, scratch / "reference-bridge/FlaUIBridge.exe"
+    names = ("wpf", "winforms", "avalonia", "calibration") if diagnostic else FIXTURES
+    fixtures = {name: scratch / FIXTURES[name] for name in names}
+    if purpose != COMPOSED:
+        staged_file(scratch / CONTROLLED, scratch, CONTROLLED)
+    if formal:
+        for relative in (RUNTIME10, TEXT_REFERENCE, "clipboard-host-admission.json"):
+            staged_file(scratch / relative, scratch, relative)
+    output = scratch / (purpose if diagnostic else "evidence")
+    output.mkdir()
+    with prepared_pair(boundary["sourceSha"], package, wheel, bridge, fixtures) as prepared:
+        save(output / "prepared-pair.json", prepared.record)
+        if purpose == COMPOSED:
+            capture_composed_diagnostic(prepared, debugger, output)
+        elif purpose == DOWNSTREAM:
+            capture_downstream(prepared, debugger, output)
+        else:
+            capture_qualification(prepared, debugger, output, boundary)
+    attest(package, prepared)
+
+
+def capture_qualification(prepared, debugger: Path, output: Path, boundary: dict) -> None:
+    """Capture every released family and write the only pending receipt formal evidence can link."""
+    groups = capture_families(prepared, debugger, output)
+    scratch = boundary["scratch"]
     member_hashes = prepared.identity["members"]
     stamp = {
         **boundary,

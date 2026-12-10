@@ -341,8 +341,14 @@ DOWNSTREAM = {
     "PARITY_RUN_TITLE": "Native diagnostic / NCD-006 / ui-downstream",
 }
 
+COMPOSED = {
+    "PARITY_MODE": "ui-composed",
+    "PARITY_DISPATCH_MODE": "diagnostic",
+    "PARITY_RUN_TITLE": "Native diagnostic / NCD-006 / ui-composed",
+}
 
-@pytest.mark.parametrize("mode", [{}, DOWNSTREAM], ids=["qualification", "downstream"])
+
+@pytest.mark.parametrize("mode", [{}, DOWNSTREAM, COMPOSED], ids=["qualification", "downstream", "composed"])
 def test_admitted_run_records_the_observed_hosted_image(monkeypatch, tmp_path, mode):
     boundary = hosted_run(monkeypatch, tmp_path, **mode)
     assert boundary["runnerImage"] == "win25-vs2026:20261207.335.1"
@@ -351,6 +357,7 @@ def test_admitted_run_records_the_observed_hosted_image(monkeypatch, tmp_path, m
     )
 
 
+@pytest.mark.parametrize("diagnostic", [DOWNSTREAM, COMPOSED], ids=["downstream", "composed"])
 @pytest.mark.parametrize("override", [
     {"PARITY_MODE": "qualification"},
     {"PARITY_DISPATCH_MODE": "qualification"},
@@ -366,9 +373,19 @@ def test_admitted_run_records_the_observed_hosted_image(monkeypatch, tmp_path, m
     {"ImageVersion": ""},
     {"PARITY_JOB_ID": "09123"},
 ])
-def test_downstream_refuses_relabels_and_foreign_hosted_cells(monkeypatch, tmp_path, override):
+def test_downstream_refuses_relabels_and_foreign_hosted_cells(monkeypatch, tmp_path, diagnostic, override):
     with pytest.raises(ValueError):
-        hosted_run(monkeypatch, tmp_path, **(DOWNSTREAM | override))
+        hosted_run(monkeypatch, tmp_path, **(diagnostic | override))
+
+
+@pytest.mark.parametrize(("mode", "title"), [
+    ("ui-downstream", COMPOSED["PARITY_RUN_TITLE"]),
+    ("ui-composed", DOWNSTREAM["PARITY_RUN_TITLE"]),
+])
+def test_each_diagnostic_refuses_the_other_registered_title(monkeypatch, tmp_path, mode, title):
+    with pytest.raises(ValueError, match="not the integrated Windows qualification"):
+        hosted_run(monkeypatch, tmp_path, PARITY_MODE=mode, PARITY_DISPATCH_MODE="diagnostic",
+                   PARITY_RUN_TITLE=title)
 
 
 @pytest.mark.parametrize(

@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 from . import native_ui_qualification_job as job
-from .test_native_ui_qualification_pair import DOWNSTREAM, qualification_inputs
+from .test_native_ui_qualification_pair import COMPOSED, DOWNSTREAM, qualification_inputs
 
 
 @pytest.mark.parametrize(
@@ -24,6 +24,10 @@ from .test_native_ui_qualification_pair import DOWNSTREAM, qualification_inputs
         ),
         (
             "NCD-006", "ui-downstream", "",
+            ["ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp", "WpfSmokeApp"],
+        ),
+        (
+            "NCD-006", "ui-composed", "",
             ["ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp", "WpfSmokeApp"],
         ),
         (
@@ -243,6 +247,83 @@ def test_downstream_capture_retains_only_raw_evidence_and_stops_on_unconfirmed_c
     assert not (scratch / "evidence").exists() and not (scratch / job.PENDING).exists()
     with pytest.raises(ValueError, match="Only formal qualification"):
         job.emit(boundary)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Uses the Windows journey imports")
+@pytest.mark.parametrize("failure", (None, "input", "composed"))
+def test_composed_diagnostic_runs_only_the_composed_fallback_cells(monkeypatch, tmp_path, failure):
+    from . import native_held_modifier_consumer as held
+    from . import native_physical_click_consumer as physical
+    from . import native_ui_qualification_composed as composed
+
+    scratch, package, wheel, reference, _, boundary = qualification_inputs(
+        monkeypatch, tmp_path, **COMPOSED
+    )
+    monkeypatch.setattr(job, "WHEEL", wheel.name)
+    monkeypatch.setenv("PARITY_PACKAGE", str(package))
+    stock = scratch / "netcoredbg.exe"
+    stock.write_bytes(b"stock debugger")
+    monkeypatch.setenv("PARITY_DEBUGGER", str(stock))
+    reference_dir = scratch / "reference-bridge"
+    reference_dir.mkdir()
+    shutil.copyfile(reference, reference_dir / reference.name)
+    for name in ("wpf", "winforms", "avalonia", "calibration"):
+        path = scratch / job.FIXTURES[name]
+        path.parent.mkdir()
+        path.write_bytes(name.encode())
+        path.with_suffix(".exe").write_bytes(name.encode() + b"-apphost")
+    desktop = SimpleNamespace(user=SimpleNamespace(GetAsyncKeyState=lambda _: -1 if failure == "input" else 0))
+    monkeypatch.setattr(physical, "DesktopWitness", lambda: nullcontext(desktop))
+    calls = []
+
+    def capture_pointer_raster(prepared, debugger, output):
+        raise AssertionError("the composed diagnostic must not touch pointer, display or raster")
+
+    def capture_composed(prepared, debugger, root, *, fallback_only=False):
+        calls.append(fallback_only)
+        assert fallback_only is True
+        assert job.load(root.parent / "starting-input.json") == {"pressed": []}
+        root.mkdir()
+        (root / "wire.json").write_text("composed fallback original", encoding="utf-8")
+        if failure == "composed":
+            raise ValueError("composed fallback ownership unconfirmed")
+        return {"request": {"wire": "wire.json"}, "reference": {}, "actual": {}}
+
+    monkeypatch.setattr(job, "capture_pointer_raster", capture_pointer_raster)
+    monkeypatch.setattr(job, "capture_families", lambda *args: pytest.fail("composed must not capture other families"))
+    monkeypatch.setattr(composed, "capture_composed", capture_composed)
+    if failure:
+        with pytest.raises(ValueError, match="clean input state|ownership unconfirmed"):
+            job.capture(boundary)
+    else:
+        job.capture(boundary)
+
+    raw = scratch / "ui-composed"
+    provenance = job.load(raw / "prepared-pair.json")
+    assert provenance["purpose"] == "ui-composed"
+    assert provenance["runnerImage"] == "win25-vs2026:20261207.335.1"
+    assert set(provenance["fixtures"]) == {"wpf", "winforms", "avalonia", "calibration"}
+    assert provenance["package"]["sha256"] == job.sha256(package)
+    assert calls == ([] if failure == "input" else [True])
+    assert (raw / "composed/wire.json").exists() is (failure != "input")
+    assert (raw / "composed/diagnostic-replay.json").exists() is (failure is None)
+    assert not any((raw / name).exists() for name in ("pointer", "raster", "evidence"))
+    assert job.load(raw / "starting-input.json") == {
+        "pressed": [] if failure != "input" else list(held.CHECKED)
+    }
+    assert not (scratch / "evidence").exists() and not (scratch / job.PENDING).exists()
+    with pytest.raises(ValueError, match="Only formal qualification"):
+        job.emit(boundary)
+
+
+def test_composed_staging_skips_the_families_and_the_extra_references(monkeypatch, tmp_path):
+    monkeypatch.setattr(job, "catalog_owners", lambda: pytest.fail("composed must not claim catalog owners"))
+    monkeypatch.setattr(job, "fetch_wheel", lambda scratch: scratch.mkdir())
+    monkeypatch.setattr(job.pair, "dotnet_host", lambda: pytest.fail("composed needs no .NET 10 runtime"))
+    monkeypatch.setattr(job, "stage_text_reference", lambda *args: pytest.fail("composed needs no text reference"))
+    scratch = tmp_path / "run"
+    job.stage(tmp_path, {"purpose": "ui-composed", "scratch": scratch})
+    assert scratch.is_dir() and not any(scratch.iterdir())
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Uses the live raster runner admission")

@@ -11,6 +11,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification-continue' && 'Console MCP qualification continuation / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
       inputs.card == 'NCD-006' && inputs.scope == 'ui-downstream' && 'Native diagnostic / NCD-006 / ui-downstream' ||
+      inputs.card == 'NCD-006' && inputs.scope == 'ui-composed' && 'Native diagnostic / NCD-006 / ui-composed' ||
       inputs.card == 'NCD-031' && inputs.scope == 'qualification' && 'Native replacement / NCD-031' ||
       inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || (inputs.pointer_case == 'wpf-row-hit-policy' && 'WPF row hit policy / NCD-031') || 'Pointer fixture contract / NCD-031') ||
       inputs.card == 'NCD-032' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both' && 'Native replacement / NCD-032' ||
@@ -160,6 +161,7 @@ on:
             qualification,
             preflight,
             ui-downstream,
+            ui-composed,
             raster-remaining,
             console-qualification,
             console-qualification-continue,
@@ -2020,7 +2022,8 @@ jobs:
       !(inputs.card == 'NCD-032' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary')) ||
       (inputs.pointer_case == 'click-foreground-control' && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'primary')) ||
       (inputs.scope == 'ui-downstream' && inputs.card != 'NCD-006') ||
-      (inputs.card == 'NCD-006' && !(((inputs.scope == 'qualification' && inputs.mode == 'qualification') || (inputs.scope == 'ui-downstream' && inputs.mode == 'diagnostic')) && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both' && github.run_attempt == '1')) ||
+      (inputs.scope == 'ui-composed' && inputs.card != 'NCD-006') ||
+      (inputs.card == 'NCD-006' && !(((inputs.scope == 'qualification' && inputs.mode == 'qualification') || (inputs.scope == 'ui-downstream' && inputs.mode == 'diagnostic') || (inputs.scope == 'ui-composed' && inputs.mode == 'diagnostic')) && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both' && github.run_attempt == '1')) ||
       (inputs.card == 'NCD-032' && inputs.scope == 'qualification' && !(inputs.mode == 'qualification' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both')) ||
       (inputs.card == 'NCD-031' && inputs.scope == 'qualification' && !(inputs.mode == 'guest-publisher' && inputs.read_profile == 'primary' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64' && github.run_attempt == '1')) || (inputs.scope == 'literal-prompt-open' && (inputs.card != 'NCD-043' || inputs.install_platform != 'windows-x64' || inputs.read_profile != 'primary' || inputs.pointer_case == 'decoy-exit')) || (inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && (!contains(fromJSON('["qualification","preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice != 'all'))) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
@@ -3091,7 +3094,7 @@ jobs:
          (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
          (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
          (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && contains(fromJSON('["owned-held-modifiers","owned-held-modifiers-retire"]'), inputs.scope) && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary' && !(inputs.scope == 'owned-held-modifiers-retire' && inputs.mode == 'preflight')) ||
-         (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-006' && ((inputs.scope == 'qualification' && inputs.mode == 'qualification') || (inputs.scope == 'ui-downstream' && inputs.mode == 'diagnostic')) && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both' && github.run_attempt == '1') ||
+         (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-006' && ((inputs.scope == 'qualification' && inputs.mode == 'qualification') || (inputs.scope == 'ui-downstream' && inputs.mode == 'diagnostic') || (inputs.scope == 'ui-composed' && inputs.mode == 'diagnostic')) && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both' && github.run_attempt == '1') ||
          (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both') ||
          (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), inputs.scope)) ||
          (inputs.card == 'NCD-034' && inputs.pointer_case != 'decoy-exit' && (contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice == 'all'))) ||
@@ -3254,6 +3257,8 @@ jobs:
             $run = Invoke-RestMethod -Uri $runUri -Headers $headers -Method Get -TimeoutSec 30
             $expectedTitle = if ($env:PARITY_MODE -ceq 'ui-downstream') {
               'Native diagnostic / NCD-006 / ui-downstream'
+            } elseif ($env:PARITY_MODE -ceq 'ui-composed') {
+              'Native diagnostic / NCD-006 / ui-composed'
             } else { 'Native replacement / NCD-006' }
             if ($run.display_title -cne $expectedTitle -or $run.head_sha -cne $env:GITHUB_SHA -or
                 [long]$run.id -ne [long]$env:GITHUB_RUN_ID -or [int]$run.run_attempt -ne 1 -or
@@ -3329,7 +3334,7 @@ jobs:
         env:
           POINTER_CASE: ${{ inputs.card == 'NCD-031' && inputs.pointer_case || '' }}
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-        if: (env.PARITY_CARD == 'NCD-006' && env.PARITY_MODE == 'ui-downstream') || (contains(fromJSON('["NCD-006","NCD-028","NCD-029","NCD-030","NCD-031","NCD-034"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-row-gestures","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE) || contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), env.PARITY_MODE)
+        if: (env.PARITY_CARD == 'NCD-006' && contains(fromJSON('["ui-downstream","ui-composed"]'), env.PARITY_MODE)) || (contains(fromJSON('["NCD-006","NCD-028","NCD-029","NCD-030","NCD-031","NCD-034"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-row-gestures","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE) || contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), env.PARITY_MODE)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -3369,7 +3374,9 @@ jobs:
             $fixtures += 'SmokeTestApp', 'AvaloniaSmokeApp'
           } elseif ($env:PARITY_CARD -eq 'NCD-006') {
             $fixtures += 'SmokeTestApp', 'AvaloniaSmokeApp', 'WpfSmokeApp'
-            dotnet build tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj -c Release -p:BridgeTestHost=true -o (Join-Path $scratch 'controlled')
+            if ($env:PARITY_MODE -ne 'ui-composed') {
+              dotnet build tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj -c Release -p:BridgeTestHost=true -o (Join-Path $scratch 'controlled')
+            }
           }
           foreach ($fixture in $fixtures) {
             $fixtureProperties = @()
@@ -3909,6 +3916,13 @@ jobs:
           PARITY_READ_PROFILE: ${{ inputs.read_profile }}
         run: python -m tests.native_ui_qualification_job capture
 
+      - name: Capture the installed Windows composed diagnostic
+        id: ui-composed
+        if: inputs.card == 'NCD-006' && inputs.scope == 'ui-composed'
+        env:
+          PARITY_READ_PROFILE: ${{ inputs.read_profile }}
+        run: python -m tests.native_ui_qualification_job capture
+
       - name: Capture the two-sided installed evidence
         id: capture
         env:
@@ -4065,6 +4079,25 @@ jobs:
           compression-level: 0
           overwrite: false
 
+      - name: Retain the composed originals
+        if: always() && inputs.card == 'NCD-006' && inputs.scope == 'ui-composed' && steps.ui-composed.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-006-ui-composed-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/ui-composed
+          if-no-files-found: error
+          overwrite: false
+
+      - name: Retain the exact composed candidate package
+        if: always() && inputs.card == 'NCD-006' && inputs.scope == 'ui-composed' && steps.ui-composed.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-package-NCD-006-ui-composed-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: false
+
       - name: Retain a failed integrated clipboard admission
         if: failure() && inputs.card == 'NCD-006' && inputs.scope == 'qualification' && steps.staged-console.outcome == 'failure'
         uses: actions/upload-artifact@v7
@@ -4083,7 +4116,7 @@ jobs:
           overwrite: false
 
       - name: Remove only this run's scratch
-        if: always() && (inputs.scope != 'ui-downstream' || success()) && ((env.PARITY_MODE != 'owned-reads' && env.PARITY_MODE != 'owned-window-states') || success() || (env.PARITY_CARD == 'NCD-030' && inputs.provider_slice == 'avalonia-reference-empty'))
+        if: always() && (!contains(fromJSON('["ui-downstream","ui-composed"]'), inputs.scope) || success()) && ((env.PARITY_MODE != 'owned-reads' && env.PARITY_MODE != 'owned-window-states') || success() || (env.PARITY_CARD == 'NCD-030' && inputs.provider_slice == 'avalonia-reference-empty'))
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
