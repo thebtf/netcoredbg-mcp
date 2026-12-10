@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -13,6 +14,7 @@ namespace ProviderAttachFixture;
 internal sealed class KeyboardScene
 {
     private static readonly JsonSerializerOptions PacketJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    private readonly long _packetClockStart = Stopwatch.GetTimestamp();
     private readonly List<Packet> _packets = [];
     private readonly TextBox _editor = new() { AcceptsReturn = true, Height = 45, TabIndex = 1 };
     private readonly TextBox _next = new() { Height = 24, TabIndex = 2 };
@@ -30,7 +32,7 @@ internal sealed class KeyboardScene
     private const string SiblingOnlyId = "ScopedKeysSiblingOnly";
 
     private readonly record struct Packet(string Hwnd, long Vk, long Scan, bool Extended, bool Down, long Signature,
-        string Focus, long ObservedMs, string Foreground);
+        string Focus, long ObservedMs, string Foreground, long ReceivedTicks);
 
     internal void AddControls(Panel panel)
     {
@@ -153,10 +155,11 @@ internal sealed class KeyboardScene
         if (handled || message.message is not (0x0100 or 0x0101 or 0x0104 or 0x0105)) return;
         var recipient = _sibling != 0 && GetAncestor(message.hwnd, 2) == _sibling ? _siblingPackets : _packets;
         if (recipient == _packets && message.hwnd != _main && GetAncestor(message.hwnd, 3) != _main) return;
+        var receivedTicks = Stopwatch.GetElapsedTime(_packetClockStart).Ticks;
         var bits = message.lParam.ToInt64();
         recipient.Add(new Packet(DiscoveryContract.HandleText(message.hwnd), message.wParam.ToInt64(), (bits >> 16) & 0xFF,
             (bits & (1L << 24)) != 0, message.message is 0x0100 or 0x0104, GetMessageExtraInfo().ToInt64(), FocusId(),
-            Environment.TickCount64, DiscoveryContract.HandleText(GetForegroundWindow())));
+            Environment.TickCount64, DiscoveryContract.HandleText(GetForegroundWindow()), receivedTicks));
         var packet = recipient[^1];
         if (_activateSibling is { } activate && recipient == _packets && message.hwnd == _main &&
             packet is { Vk: 0x77, Scan: 0x42, Extended: false, Down: false, Signature: 0x4E434442, Focus: "ScopedKeysNext" })

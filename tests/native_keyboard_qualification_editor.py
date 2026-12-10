@@ -277,7 +277,8 @@ def check_wheel_step(label, reply, before, after, primary):
                 after['text'].replace('\r\n', '\n') == before['text'].replace('\r\n', '\n') + '\n\n',
                 'released batch did not produce both line breaks on the original editor')
         packets = text.received(before, after, scoped.EDITOR, scoped.pair(13, 0x1C) + scoped.pair(13, 0x1C, True))
-        require(packets[2]['observedMs'] - packets[0]['observedMs'] >= delay - 5, 'released batch ignored its delay')
+        gaps = text.batch_gaps_ms(packets, (0, 2))
+        require(gaps[0] >= delay - 5, f'released batch ignored its delay: {gaps}')
 
 
 async def released_fallback(wire, fixture, directory, decoy_directory, framework, side):
