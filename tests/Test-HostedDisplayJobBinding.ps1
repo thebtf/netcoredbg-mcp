@@ -11,6 +11,8 @@ $boundaries = foreach ($script in @('Invoke-HostedDisplayTopology.ps1', 'Invoke-
     }
     if ($script -ceq 'Invoke-HostedDisplayTopology.ps1')
     { $controllerAst = $ast }
+    else
+    { $stagingAst = $ast }
     $entry = $ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] } | Select-Object -First 1
     [scriptblock]::Create($entry.Clauses[0].Item1.Extent.Text)
 }
@@ -234,3 +236,47 @@ foreach ($json in $invalid)
     { throw 'The controller accepted a malformed or foreign release signal.' }
 }
 Write-Output 'Controller release reader accepts same-run completion and abort and rejects foreign or malformed signals.'
+
+$guard = $stagingAst.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.IfStatementAst] -and
+    $_.Clauses[0].Item1.Extent.Text -ceq '$env:PARITY_CARD -ceq ''NCD-006'''
+}
+$validateSource = [scriptblock]::Create('& ' + $guard.Clauses[0].Item2.Extent.Text)
+$root = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
+$originalRunnerTemp, $originalParityScratch = $env:RUNNER_TEMP, $env:PARITY_SCRATCH
+try
+{
+    $env:RUNNER_TEMP = $root
+    $env:PARITY_SCRATCH = Join-Path $root 'native-replacement-48480170016-1'
+    $display = Join-Path $env:PARITY_SCRATCH 'hosted-display'
+    $driver = Join-Path $display 'setup\driver'
+    $null = [IO.Directory]::CreateDirectory($driver)
+    [IO.File]::WriteAllText((Join-Path $display 'controller.lock'), '')
+    $expectedSha256 = '2CB2BBF71A3174BC37E5E12BE245EB8B767B6B3AAC0AB2B36DA55CCC61F943B9'
+    $infPath = $source = Join-Path $driver 'MttVDD.inf'
+    [IO.File]::WriteAllText($source, '')
+    & $validateSource
+
+    $external = [IO.Directory]::CreateDirectory((Join-Path $root 'outside'))
+    [IO.File]::WriteAllText((Join-Path $external.FullName 'MttVDD.inf'), '')
+    $link = Join-Path $driver 'linked'
+    $null = New-Item -ItemType Junction -Path $link -Target $external.FullName
+    $infPath = $source = Join-Path $link 'MttVDD.inf'
+    $linkRefused = $false
+    try
+    { & $validateSource }
+    catch
+    {
+        if ($_.Exception.Message -cne 'The integrated display staging source traverses a reparse point.')
+        { throw }
+        $linkRefused = $true
+    }
+    if (!$linkRefused)
+    { throw 'The staging guard accepted a junction in the driver ancestry.' }
+} finally
+{
+    $env:RUNNER_TEMP, $env:PARITY_SCRATCH = $originalRunnerTemp, $originalParityScratch
+    if ([IO.Directory]::Exists($root))
+    { Remove-Item -LiteralPath $root -Recurse -Force }
+}
+Write-Output 'Staging source accepts the owned directory ancestry and rejects a real junction before SetupAPI.'

@@ -51,7 +51,7 @@ if ($env:PARITY_CARD -ceq 'NCD-006')
     {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
         { throw 'The integrated display staging source traverses a reparse point.' }
-        $item = if ($item.PSIsContainer) { $item.Parent } else { $item.Directory }
+        $item = if ($item -is [IO.DirectoryInfo]) { $item.Parent } else { $item.Directory }
     }
     if (!$item)
     { throw 'The integrated display staging source left the runner scratch.' }
