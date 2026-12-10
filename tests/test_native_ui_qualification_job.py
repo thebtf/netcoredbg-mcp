@@ -132,7 +132,10 @@ def test_receipt_cannot_publish_evidence_from_a_different_attempt():
 @pytest.mark.parametrize(("admitted", "pending"), [
     ("ui-downstream", "qualification"),
     ("ui-downstream", "ui-downstream"),
+    ("ui-composed", "qualification"),
+    ("ui-composed", "ui-composed"),
     ("qualification", "ui-downstream"),
+    ("qualification", "ui-composed"),
 ])
 def test_diagnostic_cannot_emit_a_formally_named_artifact_receipt(admitted, pending):
     stamp = dict(card="NCD-006", platform="windows-x64", sourceSha="a" * 40, runId=2, attempt=1, jobId=7)
