@@ -554,7 +554,7 @@ async def capture_cell(prepared, debugger, root, *, framework, profile, side, fi
             **({'popupFixtureLimitation': NO_MENU_FIXTURE} if framework != 'wpf' else {})}
 
 
-def capture_composed(prepared: PreparedPair, debugger: Path, output: Path) -> dict:
+def capture_composed(prepared: PreparedPair, debugger: Path, output: Path, *, fallback_only: bool = False) -> dict:
     """Capture and replay AC-006-2 beneath the existing hosted prepared-pair boundary."""
     boundary = prepared.boundary
     require((boundary['card'], boundary['platform']) == (CARD, PLATFORM), 'wrong composed qualification')
@@ -598,6 +598,8 @@ def capture_composed(prepared: PreparedPair, debugger: Path, output: Path) -> di
                                  'debuggerSha256': sha256(debugger)})
     actual, reference = {}, {}
     for name, profile in profiles.items():
+        if fallback_only and name != 'fallback':
+            continue
         for framework, fixture in fixtures.items():
             key = f'{name}-{framework}'
             for side, installed, selected_bridge, cells in (
@@ -606,8 +608,10 @@ def capture_composed(prepared: PreparedPair, debugger: Path, output: Path) -> di
             ):
                 cells[key] = asyncio.run(capture_cell(prepared, debugger, output, framework=framework, profile=name,
                                                        side=side, fixture=fixture, entry=installed, bridge=selected_bridge))
+    wire_cells = {key: {'wire': cell['files']['wire'], 'requestIds': cell['requestIds']} for key, cell in actual.items()}
+    result = {'request': {'inputs': 'inputs.json', 'cells': wire_cells}, 'reference': reference, 'actual': actual}
+    if fallback_only:
+        return result
     return {'id': CASES[1], 'status': 'PRODUCT_WORKS',
             'observed': 'Selected owned HWNDs, WPF popup Enter, modifier refusal and release, physical crops and guarded capture refusal',
-            'request': {'inputs': 'inputs.json', 'cells': {key: {'wire': cell['files']['wire'], 'requestIds': cell['requestIds']}
-                                                          for key, cell in actual.items()}},
-            'reference': reference, 'actual': actual}
+            **result}

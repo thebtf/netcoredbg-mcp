@@ -405,6 +405,34 @@ def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tm
         asyncio.run(replay_cell([*wire, *retry]))
 
 
+def test_composed_diagnostic_records_only_fallback_peers_without_an_acceptance_claim(monkeypatch, tmp_path):
+    from . import native_ui_qualification_pair as pair
+    from .test_native_ui_qualification_pair import qualification_inputs
+
+    monkeypatch.chdir(tmp_path)
+    scratch, package, wheel, reference, fixtures, boundary = qualification_inputs(monkeypatch, tmp_path)
+    debugger = scratch / composed.STOCK[composed.PLATFORM][2]
+    debugger.write_bytes(b'debugger')
+    for framework in set(composed.FRAMEWORKS) - fixtures.keys():
+        fixtures[framework] = scratch / f'{framework}.dll'
+        fixtures[framework].write_bytes(framework.encode())
+        fixtures[framework].with_suffix('.exe').write_bytes(framework.encode())
+    monkeypatch.setattr(composed, 'require_runner', lambda source: None)
+    monkeypatch.setattr(composed, 'DIGEST', composed.sha256(wheel))
+
+    async def observed_cell(prepared, debugger, output, *, framework, profile, side, fixture, entry, bridge):
+        return {'files': {'wire': f'{profile}-{framework}-{side}/wire.json'}, 'requestIds': [8],
+                'bridge': bridge}
+
+    monkeypatch.setattr(composed, 'capture_cell', observed_cell)
+    with pair.prepared_pair(boundary['sourceSha'], package, wheel, reference, fixtures) as prepared:
+        diagnostic = composed.capture_composed(prepared, debugger, scratch / 'diagnostic', fallback_only=True)
+    assert set(diagnostic) == {'request', 'reference', 'actual'}
+    for side in ('actual', 'reference'):
+        assert diagnostic[side].keys() == {f'fallback-{name}' for name in composed.FRAMEWORKS}
+        assert all(cell['bridge'] is None for cell in diagnostic[side].values())
+
+
 def test_capture_refuses_non_hosted_execution_before_starting_a_fixture(monkeypatch, tmp_path):
     monkeypatch.delenv('GITHUB_ACTIONS', raising=False)
     prepared = SimpleNamespace(boundary={'card': composed.CARD, 'platform': composed.PLATFORM, 'sourceSha': 'a' * 40})
