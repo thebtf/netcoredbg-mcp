@@ -11,25 +11,23 @@ internal static class Payload
     internal const string FixtureName = "ProviderAttachFixture.exe";
     internal const string StockName = "netcoredbg.exe";
 
-    internal static StagedPayload Stage(string media, string workspace, Evidence evidence)
+    internal static StagedPayload Stage(string media, string workspace, Evidence evidence, string? digestControlSidecar)
     {
         var archivePath = Path.Combine(media, "candidate.zip");
-        var digestFile = File.ReadAllBytes(Path.Combine(media, "candidate.sha256"));
-        Probe.Require(digestFile.Length == 65 && digestFile[64] == '\n' &&
-            digestFile.Take(64).All(c => c is >= (byte)'0' and <= (byte)'9' or >= (byte)'a' and <= (byte)'f'),
-            "candidate.sha256 must contain 64 lowercase hex digits and a newline.");
+        var sidecarPath = digestControlSidecar ?? Path.Combine(media, "candidate.sha256");
+        var digestFile = File.ReadAllBytes(sidecarPath);
+        if (digestFile.Length != 65 || digestFile[64] != '\n' ||
+            !digestFile.Take(64).All(c => c is >= (byte)'0' and <= (byte)'9' or >= (byte)'a' and <= (byte)'f'))
+            throw new InvalidDataException($"{Path.GetFileName(sidecarPath)} must contain 64 lowercase hex digits and a newline.");
         var expected = System.Text.Encoding.ASCII.GetString(digestFile, 0, 64);
 
         using var archive = File.OpenRead(archivePath);
         var actual = Hash(archive);
-        archive.Position = 0;
-        var wrong = (actual[0] == '0' ? "1" : "0") + actual[1..];
-        var wrongAccepted = MatchesDigest(actual, wrong);
-        evidence.Json("digest-control.json", new { expected = wrong, actual, accepted = wrongAccepted });
-        Probe.Require(!wrongAccepted, "The deliberate wrong digest was accepted.");
-        var accepted = MatchesDigest(actual, expected);
+        var accepted = actual == expected;
         evidence.Json("package-digest.json", new { path = archivePath, expected, actual, accepted });
         Probe.Require(accepted, "Candidate archive SHA-256 mismatch. No payload was extracted or started.");
+        Probe.Require(digestControlSidecar is null, "The digest control sidecar unexpectedly matched. No payload was extracted or started.");
+        archive.Position = 0;
 
         var installed = Path.Combine(workspace, "installed");
         using (var zip = new ZipArchive(archive, ZipArchiveMode.Read, leaveOpen: true))
@@ -58,8 +56,6 @@ internal static class Payload
             "Publish the fixture as a self-contained single file. The public debugger would redirect a loose apphost to its DLL.");
         return staged;
     }
-
-    private static bool MatchesDigest(string actual, string expected) => actual == expected;
 
     private static string CopyDirectory(string media, string workspace, string name, string executable)
     {

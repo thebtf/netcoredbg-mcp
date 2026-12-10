@@ -44,9 +44,8 @@ try
     }
 
     $receipt.phase = 'interpreter-failure-control'
-    $workspace = Join-Path $env:LOCALAPPDATA 'NCD051Probe'
-    New-Item -Path $workspace -ItemType Directory | Out-Null
-    $missing = Join-Path $workspace 'python.exe'
+    $scratch = (New-Item -Path (Join-Path $env:LOCALAPPDATA 'NCD051Probe') -ItemType Directory).FullName
+    $missing = Join-Path $scratch 'python.exe'
     $controlResult = Join-Path $evidence 'interpreter-launch-control.json'
     $powershell = Join-Path $PSHOME 'powershell.exe'
     $controlArgs = "-NoProfile -NonInteractive -File `"$PSScriptRoot\Measure-MissingInterpreter.ps1`" `"$missing`" `"$controlResult`""
@@ -65,9 +64,51 @@ try
         throw 'The separate interpreter launcher did not report the expected Win32 file-not-found failure'
     }
 
-    $receipt.phase = 'ordinary-mcp-client'
+    $receipt.phase = 'package-digest-control'
     $payload = Join-Path (Split-Path -Parent $PSScriptRoot) 'payload'
     $client = Join-Path $payload 'client\CleanWindowsMcpProbe.exe'
+    $digest = Get-Content -LiteralPath (Join-Path $payload 'candidate.sha256') -Raw
+    if ($digest -cnotmatch '\A[0-9a-f]{64}\n\z')
+    { throw 'The stock candidate.sha256 is not a canonical SHA-256 sidecar'
+    }
+    $prefix = '0'
+    if ($digest[0] -eq '0')
+    { $prefix = '1'
+    }
+    $wrongDigest = $prefix + $digest.Substring(1, 63)
+    $sidecar = Join-Path $scratch 'digest-control.sha256'
+    [IO.File]::WriteAllText($sidecar, "$wrongDigest`n", [Text.Encoding]::ASCII)
+    $controlWorkspace = (New-Item -Path (Join-Path $scratch 'digest-control') -ItemType Directory).FullName
+    $controlEvidence = (New-Item -Path (Join-Path $evidence 'digest-control') -ItemType Directory).FullName
+    $controlArguments = '"{0}" "{1}" "{2}" --digest-control "{3}"' -f $payload, $controlWorkspace, $controlEvidence, $sidecar
+    $digestProcess = Start-Process -FilePath $client -ArgumentList $controlArguments -PassThru `
+        -WorkingDirectory $controlWorkspace `
+        -RedirectStandardOutput (Join-Path $evidence 'digest-control.stdout.log') `
+        -RedirectStandardError (Join-Path $evidence 'digest-control.stderr.log')
+    $digestExit = $null
+    if ($digestProcess.WaitForExit(30000))
+    {
+        $digestProcess.Refresh()
+        $digestExit = $digestProcess.ExitCode
+    }
+    $workspaceEmpty = @(Get-ChildItem -LiteralPath $controlWorkspace -Force).Count -eq 0
+    Write-Evidence (Join-Path $evidence 'digest-control.json') ([ordered]@{
+            pid = $digestProcess.Id
+            exitCode = $digestExit
+            workspaceEmpty = $workspaceEmpty
+        })
+    if ($null -eq $digestExit -or $digestExit -eq 0 -or -not $workspaceEmpty -or
+        (@(Get-ChildItem -LiteralPath $controlEvidence -Force -Name | Sort-Object) -join ',') -cne 'failure.json,package-digest.json')
+    { throw 'The separate digest control did not refuse before staging and setup'
+    }
+    $packageDigest = Get-Content -LiteralPath (Join-Path $controlEvidence 'package-digest.json') -Raw | ConvertFrom-Json
+    if ($packageDigest.path -cne (Join-Path $payload 'candidate.zip') -or $packageDigest.actual -cne $digest.Substring(0, 64) -or
+        $packageDigest.expected -cne $wrongDigest -or $packageDigest.accepted -isnot [bool] -or $packageDigest.accepted)
+    { throw 'The separate digest control did not record rejection of the altered sidecar for the stock candidate.zip'
+    }
+
+    $receipt.phase = 'ordinary-mcp-client'
+    $workspace = (New-Item -Path (Join-Path $scratch 'client') -ItemType Directory).FullName
     $clientEvidence = (New-Item -Path (Join-Path $evidence 'client') -ItemType Directory).FullName
     $arguments = "`"$payload`" `"$workspace`" `"$clientEvidence`""
     $process = Start-Process -FilePath $client -ArgumentList $arguments -PassThru `

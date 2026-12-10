@@ -7,19 +7,21 @@ internal static class Probe
 {
     private static async Task<int> Main(string[] args)
     {
-        if (args is not [var mediaArg, var workspaceArg, var evidenceArg] ||
-            !args.All(Path.IsPathFullyQualified))
+        if (args is not ([_, _, _] or [_, _, _, "--digest-control", _]) ||
+            !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[2]) ||
+            (args.Length == 5 && !Path.IsPathFullyQualified(args[4])))
         {
-            Console.Error.WriteLine("Usage: CleanWindowsMcpProbe.exe <payload-root> <local-owned-workspace> <evidence-dir>");
+            Console.Error.WriteLine("Usage: CleanWindowsMcpProbe.exe <payload-root> <local-owned-workspace> <evidence-dir> [--digest-control <alternate-sidecar>]");
             return 2;
         }
 
         Evidence? evidence = null;
         try
         {
-            var media = Path.TrimEndingDirectorySeparator(Path.GetFullPath(mediaArg));
-            var workspace = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceArg));
-            var output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(evidenceArg));
+            var media = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[0]));
+            var workspace = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[1]));
+            var output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[2]));
+            var digestControlSidecar = args.Length == 5 ? Path.GetFullPath(args[4]) : null;
             Require(!Within(workspace, media) && !Within(media, workspace) && !Within(output, media) &&
                 !Within(media, output) && !Within(output, workspace) && !Within(workspace, output),
                 "Payload, workspace, and evidence must be disjoint directories.");
@@ -29,7 +31,7 @@ internal static class Probe
                 "The client requires a new or empty evidence directory.");
             evidence = new Evidence(Directory.CreateDirectory(output).FullName);
             Directory.CreateDirectory(workspace);
-            var staged = Payload.Stage(media, workspace, evidence);
+            var staged = Payload.Stage(media, workspace, evidence, digestControlSidecar);
 
             using var current = Process.GetCurrentProcess();
             var client = ProcessIdentity.Read(current);
