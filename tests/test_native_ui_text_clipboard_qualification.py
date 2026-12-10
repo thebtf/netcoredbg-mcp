@@ -1,8 +1,9 @@
 """Data-only checks for NCD-006 provider replay. No peer or desktop is opened."""
 
 import json
+import os
 import subprocess
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from zipfile import ZipFile
 
 import pytest
@@ -148,7 +149,8 @@ def test_restarted_write_receiver_must_match_its_own_inventory_entry(tmp_path, s
             _replay_cell(*args)
 
 
-@pytest.mark.parametrize("defect", [None, "wrong-stage-root", "wrong-digest", "alive", "no-wait", "stage-remains"])
+@pytest.mark.parametrize("defect", [None, "profile-root", "mismatched-root", "missing-root", "relative-root",
+                                    "wrong-stage-root", "wrong-digest", "alive", "no-wait", "stage-remains"])
 def test_native_attach_uses_the_verified_staged_image_and_its_own_retirement(tmp_path, stamp, defect):
     from .native_ui_text_clipboard_qualification import _replay_cleanup
 
@@ -157,8 +159,13 @@ def test_native_attach_uses_the_verified_staged_image_and_its_own_retirement(tmp
     group.mkdir()
     stamp["debuggerSha256"] = "2" * 64
     stamp["profiles"]["primary"] = {"entry": stamp["profiles"]["fallback"]["entry"], "bridge": r"D:\run\FlaUIBridge.exe"}
-    root = rf"{stamp['work']}\writes\{key}" if defect != "wrong-stage-root" else r"D:\elsewhere"
-    adapter = {"pid": 500, "birth": 6.0, "image": rf"{root}\.native-passive-stage-{'a' * 32}\netcoredbg.exe",
+    workspace, profile = rf"{stamp['work']}\writes\{key}", r"C:\Users\runneradmin\AppData\Local"
+    recorded = {"profile-root": profile, "mismatched-root": profile, "missing-root": None,
+                "relative-root": rf"writes\{key}"}.get(defect, workspace)
+    adapter_root = {"profile-root": profile, "wrong-stage-root": r"D:\elsewhere",
+                    "mismatched-root": workspace}.get(defect, workspace)
+    adapter = {"pid": 500, "birth": 6.0,
+               "image": rf"{adapter_root}\.native-passive-stage-{'a' * 32}\netcoredbg.exe",
                "sha256": "3" * 64 if defect == "wrong-digest" else stamp["debuggerSha256"]}
     owner = {"sample": {"pid": 320, "processStartTicks": "621355968100000000"}, "image": stamp["fixture"]["exe"]}
     observed = [{"pid": 61, "image": stamp["profiles"]["primary"]["entry"], "birth": 5.0}, adapter,
@@ -168,12 +175,61 @@ def test_native_attach_uses_the_verified_staged_image_and_its_own_retirement(tmp
                    "attached": {"pid": 320, "exitCode": 0},
                    "attachedAdapter": {**adapter, "stageRemoved": defect != "stage-remains"}}
     (group / f"{key}-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
-    args = (group, key, "attach", "native", "primary", stamp, owner, {"observed": observed, "waits": waits}, None)
-    if defect is None:
+    processes = {"observed": observed, "waits": waits}
+    if recorded is not None:
+        processes["stagingParent"] = recorded
+    args = (group, key, "attach", "native", "primary", stamp, owner, processes, None)
+    if defect in (None, "profile-root"):
         _replay_cleanup(*args)
     else:
-        with pytest.raises(ValueError, match="stock adapter|passive adapter"):
+        with pytest.raises(ValueError, match="staging parent|stock adapter|passive adapter"):
             _replay_cleanup(*args)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the staging lookup is a Windows product path")
+def test_staging_parent_is_measured_in_the_peer_environment(tmp_path, monkeypatch):
+    from . import native_provider_fields as fields
+
+    shell = tmp_path / "pwsh.exe"
+    shell.write_bytes(b"")
+    seen = {}
+
+    def run(command, **options):
+        seen.update(command=command, **options)
+        return subprocess.CompletedProcess(command, 0, r"C:\Users\Élodie\AppData\Local".encode("utf-8"), b"")
+
+    monkeypatch.setattr(fields.shutil, "which", lambda name: str(shell) if name == "pwsh" else None)
+    monkeypatch.setattr(fields.subprocess, "run", run)
+    env = {"SystemRoot": r"C:\Windows", "WINDIR": r"C:\Windows", "PATH": rf"{tmp_path};C:\Windows\System32",
+           "LOCALAPPDATA": rf"{tmp_path}\peer-home"}
+    cwd = tmp_path / "fixture"
+    cwd.mkdir()
+    assert fields.staging_parent(env, cwd) == PureWindowsPath(r"C:\Users\Élodie\AppData\Local")
+    assert seen["command"] == [str(shell), "-NoProfile", "-NonInteractive", "-Command",
+                               fields.STAGING_PARENT_QUERY]
+    assert seen["env"] is env and seen["cwd"] == cwd
+    assert seen["stdin"] is subprocess.DEVNULL and seen["capture_output"] is True
+    assert seen["creationflags"] == subprocess.CREATE_NO_WINDOW
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the staging lookup is a Windows product path")
+@pytest.mark.parametrize("defect", ["missing", "failed", "stderr", "empty", "relative", "multiline",
+                                    "trailing-space", "undecodable"])
+def test_staging_parent_refuses_an_untrusted_lookup(tmp_path, monkeypatch, defect):
+    from . import native_provider_fields as fields
+
+    shell = tmp_path / "pwsh.exe"
+    shell.write_bytes(b"")
+    monkeypatch.setattr(fields.shutil, "which", lambda name: None if defect == "missing" else str(shell))
+    reply = {"failed": (1, b"", b"boom"), "stderr": (0, b"C:\\Users\\runneradmin\\AppData\\Local\r\n", b"warning"),
+             "empty": (0, b"\r\n", b""), "relative": (0, b"AppData\\Local\r\n", b""),
+             "multiline": (0, b"C:\\Users\\a\r\nC:\\Users\\b\r\n", b""),
+             "trailing-space": (0, b"C:\\Users\\runneradmin\\AppData\\Local \r\n", b""),
+             "undecodable": (0, b"\xff\xfe\r\n", b"")}.get(defect, (0, b"", b""))
+    monkeypatch.setattr(fields.subprocess, "run", lambda command, **options: subprocess.CompletedProcess(
+        command, *reply))
+    with pytest.raises(ValueError, match="staging lookup|staging parent"):
+        fields.staging_parent({"SystemRoot": r"C:\Windows"}, tmp_path)
 
 
 @pytest.mark.parametrize("defect", [None, "missing", "foreign", "alternate-operation"])

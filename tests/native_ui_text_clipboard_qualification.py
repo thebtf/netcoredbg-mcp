@@ -15,7 +15,7 @@ from .installed_python_reference import DIGEST, RELEASE
 from .installed_reference_consumer import PROTOCOL
 from .native_provider_clipboard import observation as observe_clipboard
 from .native_provider_clipboard import require_host_admission
-from .native_provider_fields import FIELD, MAINTAINED, MODE, provider_schemas, run_cell, staged_provider_adapter
+from .native_provider_fields import FIELD, MAINTAINED, MODE, checked_staging_parent, provider_schemas, run_cell, staged_provider_adapter
 from .native_provider_qualification import calls, clipboard, load, result_body, text
 from .native_provider_reads import compare_cell
 from .native_provider_reads import observation as observe_text
@@ -252,8 +252,8 @@ def _replay_cleanup(group, key, lifecycle, side, profile, stamp, owner, processe
             f"wrong installed peer: {key}")
     debugger = PureWindowsPath(stamp["debugger"])
     if side == "native" and lifecycle == "attach":
-        workspace = PureWindowsPath(stamp["work"]) / group.name / key
-        adapters = [row for row in inventory if staged_provider_adapter(row["image"], debugger, workspace)]
+        recorded = checked_staging_parent(processes.get("stagingParent"))
+        adapters = [row for row in inventory if staged_provider_adapter(row["image"], debugger, recorded)]
         require(len(adapters) == 1 and type(adapters[0].get("pid")) is int and adapters[0]["pid"] > 0
                 and type(birth := adapters[0].get("birth")) in (int, float) and math.isfinite(birth) and birth > 0
                 and adapters[0].get("sha256") == stamp["debuggerSha256"], f"wrong staged stock adapter: {key}")

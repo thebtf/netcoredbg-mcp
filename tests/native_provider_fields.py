@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path, PureWindowsPath
@@ -103,11 +104,46 @@ def check_stop(stopped, *, launched, published, native=False):
         require("detach" in reason and "unconfirmed" in reason, f"unknown attach stop: {stopped}")
 
 
-def staged_provider_adapter(image, debugger, workspace):
+def checked_staging_parent(value):
+    require(isinstance(value, str) and value == value.strip() and not any(char in value for char in "\0\r\n"),
+            "missing or malformed measured staging parent")
+    path = PureWindowsPath(value)
+    require(path.is_absolute() and ".." not in path.parts, "measured staging parent is not an absolute Windows directory")
+    return path
+
+
+def staged_provider_adapter(image, debugger, parent):
     image = PureWindowsPath(image)
-    return (image.parent.parent == PureWindowsPath(workspace)
+    return (image.parent.parent == parent
             and image.name.casefold() == PureWindowsPath(debugger).name.casefold()
             and re.fullmatch(r"\.native-passive-stage-[0-9a-f]{32}", image.parent.name) is not None)
+
+
+STAGING_PARENT_QUERY = ("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                        "[Console]::Write([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData))")
+
+
+def staging_parent(env, cwd):
+    """Resolve the effective Windows staging root the way the installed peer resolves it.
+
+    The shell is found on the external runner PATH, then run headless inside the same
+    scrubbed environment and working directory as the cell it observes.
+    """
+    shell = shutil.which("pwsh")
+    require(shell is not None, "staging lookup shell is unavailable")
+    try:
+        result = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-Command", STAGING_PARENT_QUERY],
+            cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError("staging lookup did not complete") from error
+    require(result.returncode == 0 and result.stderr == b"", "staging lookup was not clean")
+    try:
+        value = result.stdout.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError("staging lookup is not UTF-8") from error
+    return checked_staging_parent(value)
 
 
 async def restart_field(call, oracle, peer, target, old, record, facts):
@@ -259,7 +295,7 @@ def process_session(process):
     return session.value if process.is_running() else None
 
 
-async def finish_cell(watcher, driver, existing, inventory, facts, output, label):
+async def finish_cell(watcher, driver, existing, inventory, facts, output, label, staging=None):
     observer_error = None
     if watcher is not None:
         watcher.cancel()
@@ -272,7 +308,10 @@ async def finish_cell(watcher, driver, existing, inventory, facts, output, label
     try:
         remaining, waits = await wait_windows_processes(inventory, inventory)
         unknown = [p.pid for p in driver.children() if p not in existing and p.is_running()]
-        save(output / f"{label}-processes.json", {"observed": list(inventory.values()), "waits": waits, "newDirectChildren": unknown})
+        observed = {"observed": list(inventory.values()), "waits": waits, "newDirectChildren": unknown}
+        if staging is not None:
+            observed["stagingParent"] = str(staging)
+        save(output / f"{label}-processes.json", observed)
         save(output / f"{label}-fields.json", facts)
     except Exception as error:
         raise UnsafeToContinue(f"{label} cleanup could not be checked") from error
@@ -316,6 +355,7 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
     launched = lifecycle == "launch"
     implementation = side.split("-", 1)[0]
     staged = integrated and implementation == "native" and not launched
+    staging = staging_parent(env, fixture.parent) if staged else None
     peer_cleanup = {} if integrated else None
     async with attached_target(fixture, oracle, child_env, launched) as attached:
         with (output / f"{label}.jsonl").open("x", encoding="utf-8") as stream, (output / f"{label}.stderr").open("w", encoding="utf-8") as err:
@@ -342,7 +382,7 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                             if p not in inventory:
                                 try:
                                     row = {"pid": p.pid, "birth": p.create_time(), "image": p.exe()}
-                                    if staged and staged_provider_adapter(row["image"], debugger, root):
+                                    if staged and staged_provider_adapter(row["image"], debugger, staging):
                                         row["sha256"] = sha256(Path(row["image"]))
                                     if clipboard and (p == peer or (bridge and Path(row["image"]) == bridge)):
                                         actual = process_session(p)
@@ -398,11 +438,11 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                 record({"failure": repr(error)})
                 raise
             finally:
-                await finish_cell(watcher, driver, existing, inventory, facts, output, label)
+                await finish_cell(watcher, driver, existing, inventory, facts, output, label, staging)
     exit_record = {"peer": peer_cleanup,
                    "attached": {"pid": attached.pid, "exitCode": attached.returncode} if attached else None}
     if staged:
-        adapters = [row for row in inventory.values() if staged_provider_adapter(row["image"], debugger, root)]
+        adapters = [row for row in inventory.values() if staged_provider_adapter(row["image"], debugger, staging)]
         require(len(adapters) == 1 and adapters[0].get("sha256") == sha256(debugger),
                 f"missing or changed staged stock adapter in {label}")
         adapter = adapters[0]
