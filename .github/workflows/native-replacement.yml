@@ -417,7 +417,7 @@ jobs:
     name: NCD-051 / windows-x64 boot diagnostic
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:

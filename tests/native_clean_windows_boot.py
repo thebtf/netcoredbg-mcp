@@ -129,7 +129,11 @@ def verify_prefix(data, evidence):
 def stage_image(destination, evidence):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), PublisherRedirect())
     request = urllib.request.Request(DOWNLOAD, headers={"Accept-Encoding": "identity"})
-    signal.alarm(300)
+    limit_seconds = 30 * 60
+    transfer: dict[str, int | float] = {"limit_seconds": limit_seconds}
+    evidence["transfer"] = transfer
+    started = time.monotonic()
+    signal.alarm(limit_seconds)
     try:
         with opener.open(request, timeout=20) as response:
             admit_response(response, evidence["responses"])
@@ -151,6 +155,8 @@ def stage_image(destination, evidence):
         evidence["local_sha256"] = sha.hexdigest()
     finally:
         signal.alarm(0)
+        transfer["elapsed_seconds"] = round(time.monotonic() - started, 2)
+        transfer["bytes_staged"] = destination.stat().st_size if destination.exists() else 0
 
 
 def command(log, argv, timeout):
@@ -426,7 +432,7 @@ def main():
         raise InterruptedError(signal.Signals(signum).name)
 
     def transfer_deadline(_signum, _frame):
-        raise TimeoutError("Publisher transfer exceeded 300 seconds")
+        raise TimeoutError("Publisher transfer exceeded its deadline")
 
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
