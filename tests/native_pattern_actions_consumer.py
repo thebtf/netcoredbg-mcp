@@ -1341,17 +1341,20 @@ async def inspect_pinned_fallback_receiver(bound, selector, site_packages):
     return await asyncio.to_thread(collect)
 
 
-async def require_released_invoke(report, selector, bound, refresh):
+async def require_released_invoke(report, selector, bound, refresh, *, framework=None):
     require_invoke_window(report, bound)
     if refresh is not None and not can_invoke_released_button(report, selector):
         button = report.get("button", {})
         unscoped = {key: value for key, value in selector.items() if key != "root_id"}
         ids, names, roots, scoped = (button.get(key) for key in ("ids", "names", "roots", "scoped"))
         if all(type(count) is int for count in (ids, names, roots, scoped)):
-            incomplete_global = (ids, names, roots, scoped) == (0, 1, 1, 1) and button.get("receiver") is None
+            counts = (ids, names, roots, scoped)
+            incomplete_global = counts == (0, 1, 1, 1) and button.get("receiver") is None
+            empty_avalonia = (framework == "avalonia" and selector == {"automation_id": "PatternInvoke"}
+                              and counts == (0, 0, 0, 0) and button.get("receiver") is None)
             incomplete_scope = ("root_id" in selector and roots in (0, 1) and scoped == 0 and
                                 can_invoke_released_button(report, unscoped))
-            if incomplete_global or incomplete_scope:
+            if incomplete_global or empty_avalonia or incomplete_scope:
                 report = await refresh()
                 require_invoke_window(report, bound)
     require(can_invoke_released_button(report, selector),
@@ -1567,7 +1570,8 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
                     witness_log(directory, PRIMARY_INVOKE_SCOPE_WITNESS, {"readers": readers}, next_request=wire.next_id)
                 else:
                     invoke_witness = await require_released_invoke(
-                        invoke_witness, args, bound, refresh_invoke_witness if can_refresh else None)
+                        invoke_witness, args, bound, refresh_invoke_witness if can_refresh else None,
+                        framework=recorder.framework if not fallback else None)
             answer = await call(wire, "ui_invoke", args)
             current = await oracle.sample(bound, wire.next_id)
             xpath_refusal = fallback and "xpath" in args
