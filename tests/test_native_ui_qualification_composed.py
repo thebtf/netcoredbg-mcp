@@ -362,7 +362,7 @@ def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tm
     respond('ui_switch_window', {'name': TITLES['main']}, {'error': composed.SWITCH_REASON})
     observe('selected')
     editor_name = {'name': 'Owned keyboard editor', 'control_type': 'Edit'}
-    selector = {**composed.EDITOR, 'control_type': 'Edit'}
+    selector = {**composed.EDITOR, 'control_type': 'Edit', 'root_id': 'ScopedRoot'}
     respond(composed.FIND, selector, {'data': {'name': editor_name['name'], 'automationId': composed.keys.EDITOR}})
     respond(composed.FOCUS, selector, {'data': {'focused': True}})
     observe('editor-focus')

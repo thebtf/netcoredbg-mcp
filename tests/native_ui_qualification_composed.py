@@ -30,7 +30,7 @@ from .native_text_keys_consumer import check_batch_topology
 from .native_ui_qualification_pair import CARD, PLATFORM, PreparedPair, attachment_identity, staged_file
 from .native_ui_qualification_receipt import CASES
 from .native_window_discovery_consumer import (
-    FRAMEWORKS, TITLES, Call, DecoyOracle, Oracle, call, read_observation, state, switch_facts, witness_log,
+    FRAMEWORKS, ROOT_ID, TITLES, Call, DecoyOracle, Oracle, call, read_observation, state, switch_facts, witness_log,
 )
 from .native_window_discovery_runner import capture_side
 from .native_window_fallback_consumer import FIND_MISSING_REASON, SWITCH_REASON
@@ -413,7 +413,7 @@ async def journey(channel, fixture, directory, framework, profile, side):
             current = opened
 
     editor_name = {'name': 'Owned keyboard editor', 'control_type': 'Edit'}
-    fallback_editor = {**EDITOR, 'control_type': 'Edit'}
+    fallback_editor = {**EDITOR, 'control_type': 'Edit', 'root_id': ROOT_ID}
     lookup = await channel.call(FIND, {**EDITOR, **editor_name} if primary else fallback_editor)
     require(not lookup.error and lookup.body.get('found', not primary) is True and
             lookup.body.get('name') == editor_name['name']
