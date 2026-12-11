@@ -81,6 +81,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.card == 'NCD-010' && inputs.scope == 'reference-attach' && 'Frozen POSIX reference attach / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach' && 'Installed Linux ARM64 attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-startup-pair' && 'Linux arm64 launch startup pair / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'darwin-stock-attach' && (inputs.mode == 'preflight' && 'Darwin gated attach control / NCD-010' || 'Installed Darwin stock attach / NCD-010') ||
       inputs.card == 'NCD-010' && inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'posix-provision-choice' && 'POSIX debugger provisioning / NCD-010' ||
@@ -275,6 +276,7 @@ on:
             linux-arm64-attach,
             darwin-clr-custody,
             darwin-stock-attach,
+            linux-arm64-startup-pair,
             posix-provision-choice,
             posix-native-path,
             posix-qualification,
@@ -1788,6 +1790,49 @@ jobs:
         with:
           name: diagnostic-NCD-010-darwin-stock-attach-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+          overwrite: false
+
+  linux-arm64-startup-pair:
+    name: NCD-010 / Linux arm64 startup pair
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-startup-pair' && inputs.mode == 'diagnostic' && inputs.install_platform == 'linux-arm64'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.405
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external process observation dependency
+        run: python -m pip install psutil==7.2.2
+      - name: Fetch the exact failed package and its launch evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16529374972/zip" > "$RUNNER_TEMP/ncd010-arm64-package.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16531237270/zip" > "$RUNNER_TEMP/ncd010-arm64-failure.zip"
+      - name: Compare one installed start with one direct stock start
+        run: >-
+          python -m tests.native_install_arm64_startup
+          "$RUNNER_TEMP/ncd010-arm64-package.zip" "$RUNNER_TEMP/ncd010-arm64-failure.zip"
+      - name: Retain the original launch phase observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-linux-arm64-startup-pair-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/observation.json
           if-no-files-found: warn
           overwrite: false
 
