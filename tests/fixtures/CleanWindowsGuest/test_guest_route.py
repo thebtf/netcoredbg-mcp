@@ -1007,20 +1007,91 @@ class GuestRouteTests(unittest.TestCase):
             "[void][System.Management.Automation.Language.Parser]::ParseInput(@'\n"
             f"{inline}\n'@\n,[ref]$null,[ref]$errors); if ($errors) {{throw ($errors | Out-String)}}"
         )
-        subprocess.run([*command, "-Command", parse_script], cwd=boot.GUEST_FILES, check=True, timeout=15)
+        subprocess.run(
+            [*command, "-Command", parse_script],
+            cwd=boot.GUEST_FILES,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            check=True,
+            timeout=15,
+        )
         with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
-            evidence = Path(root) / "launcher.json"
-            executable = Path(root) / "python.exe"
-            launcher = subprocess.Popen(
-                [*command, "-File", str(boot.GUEST_FILES / "Measure-MissingInterpreter.ps1"), str(executable), str(evidence)],
+            scratch = Path(root)
+            evidence = scratch / "launcher.json"
+            executable = scratch / "python.exe"
+            nonzero = scratch / "nonzero.ps1"
+            nonzero.write_text(
+                "$bytes = [byte[]]::new(131073); $bytes[0] = 255; $bytes[-1] = 128; "
+                "[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length); $bytes[0] = 254; "
+                "[Console]::OpenStandardError().Write($bytes, 0, $bytes.Length); exit 37\n",
+                encoding="ascii",
             )
-            with launcher:
-                self.assertEqual(launcher.wait(timeout=15), 0)
-                observation = json.loads(evidence.read_text(encoding="utf-8"))
-                self.assertEqual(observation["launcherPid"], launcher.pid)
-            self.assertEqual(Path(observation["executable"]), executable)
+            (scratch / "blocked.ps1").write_text(
+                "$deadline = [Diagnostics.Stopwatch]::StartNew(); "
+                "while (-not (Test-Path -LiteralPath 'release')) { "
+                "if ($deadline.ElapsedMilliseconds -ge 5000) { exit 1 }; Start-Sleep -Milliseconds 20 }; exit 19\n",
+                encoding="ascii",
+            )
+            launch = r'''
+$ErrorActionPreference = 'Stop'
+. .\GuestEvidence.ps1
+$exe = Join-Path $PSHOME 'powershell.exe'
+$scratch = $env:NCD051_TEST_SCRATCH
+$measure = Join-Path (Get-Location) 'Measure-MissingInterpreter.ps1'
+$missing = Join-Path $scratch 'python.exe'
+$receipt = Join-Path $scratch 'launcher.json'
+$controlArgs = '-NoProfile -NonInteractive -File "{0}" "{1}" "{2}"' -f $measure, $missing, $receipt
+$nonzeroArgs = '-NoProfile -NonInteractive -File "{0}"' -f (Join-Path $scratch 'nonzero.ps1')
+$results = foreach ($case in @(@('control', $controlArgs), @('nonzero', $nonzeroArgs))) {
+    $name, $arguments = $case
+    Invoke-GuestProcess $exe $arguments $scratch (Join-Path $scratch $name) 15000
+}
+$blockedArgs = '-NoProfile -NonInteractive -File "{0}"' -f (Join-Path $scratch 'blocked.ps1')
+$blocked = Invoke-GuestProcess $exe $blockedArgs $scratch (Join-Path $scratch 'blocked') 50
+$child = [Diagnostics.Process]::GetProcessById($blocked.pid)
+try {
+    [void]$child.Handle
+    [IO.File]::WriteAllText((Join-Path $scratch 'release'), '')
+    if (-not $child.WaitForExit(6000)) { throw 'The timed-out child did not exit after release' }
+    $blockedExit = $child.ExitCode
+} finally {
+    $child.Dispose()
+}
+[ordered]@{
+    version = $PSVersionTable.PSVersion.ToString()
+    parentSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    control = $results[0]
+    nonzero = $results[1]
+    blocked = $blocked
+    blockedExit = $blockedExit
+} | ConvertTo-Json -Compress
+'''
+            result = subprocess.run(
+                [*command, "-Command", launch],
+                cwd=boot.GUEST_FILES,
+                env={**os.environ, "NCD051_TEST_SCRATCH": str(scratch)},
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=20,
+            )
+            observed = json.loads(result.stdout)
+            observation = json.loads(evidence.read_text(encoding="utf-8"))
+            self.assertEqual(observation["launcherPid"], observed["control"]["pid"])
+            self.assertEqual(observation["sessionId"], observed["parentSession"])
+            self.assertEqual(observation["executable"], str(executable))
             self.assertEqual(observation["nativeErrorCode"], 2)
             self.assertIs(observation["createdProcess"], False)
+            self.assertEqual(
+                (observed["control"]["exitCode"], observed["nonzero"]["exitCode"]), (0, 37), result.stdout
+            )
+            self.assertEqual((observed["control"]["status"], observed["nonzero"]["status"]), ("exited", "exited"))
+            self.assertEqual(observed["blocked"]["status"], "timeout")
+            self.assertIsNone(observed["blocked"]["exitCode"])
+            self.assertEqual(observed["blockedExit"], 19)
+            payload = bytes(131071) + b"\x80"
+            self.assertEqual((scratch / "nonzero.stdout.log").read_bytes(), b"\xff" + payload)
+            self.assertEqual((scratch / "nonzero.stderr.log").read_bytes(), b"\xfe" + payload)
 
 
 if __name__ == "__main__":

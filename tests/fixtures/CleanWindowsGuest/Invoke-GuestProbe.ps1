@@ -46,16 +46,15 @@ try
     $controlResult = Join-Path $evidence 'interpreter-launch-control.json'
     $powershell = Join-Path $PSHOME 'powershell.exe'
     $controlArgs = "-NoProfile -NonInteractive -File `"$PSScriptRoot\Measure-MissingInterpreter.ps1`" `"$missing`" `"$controlResult`""
-    $launcher = Start-Process -FilePath $powershell -ArgumentList $controlArgs -PassThru `
-        -RedirectStandardOutput (Join-Path $evidence 'interpreter-launch.stdout.log') `
-        -RedirectStandardError (Join-Path $evidence 'interpreter-launch.stderr.log')
-    $receipt.launcherPid = $launcher.Id
-    if (-not $launcher.WaitForExit(15000))
-    { throw 'Interpreter control launcher did not exit'
+    $launcher = Invoke-GuestProcess $powershell $controlArgs $PWD.ProviderPath (Join-Path $evidence 'interpreter-launch') 15000
+    $receipt.launcherPid = $launcher.pid
+    $receipt.launcherStatus = $launcher.status
+    $receipt.launcherExitCode = $launcher.exitCode
+    if ($launcher.status -ne 'exited' -or $launcher.exitCode -ne 0)
+    { throw 'Interpreter control launcher did not exit successfully'
     }
-    $launcher.Refresh()
     $control = Get-Content -LiteralPath $controlResult -Raw | ConvertFrom-Json
-    if ($launcher.ExitCode -ne 0 -or $control.launcherPid -ne $launcher.Id -or $control.sessionId -ne $session -or
+    if ($control.launcherPid -ne $launcher.pid -or $control.sessionId -ne $session -or
         $control.executable -cne $missing -or $control.createdProcess -ne $false -or $control.nativeErrorCode -ne 2)
     {
         throw 'The separate interpreter launcher did not report the expected Win32 file-not-found failure'
@@ -78,24 +77,16 @@ try
     $controlWorkspace = (New-Item -Path (Join-Path $scratch 'digest-control') -ItemType Directory).FullName
     $controlEvidence = (New-Item -Path (Join-Path $evidence 'digest-control') -ItemType Directory).FullName
     $controlArguments = '"{0}" "{1}" "{2}" --digest-control "{3}"' -f $payload, $controlWorkspace, $controlEvidence, $sidecar
-    $digestProcess = Start-Process -FilePath $client -ArgumentList $controlArguments -PassThru `
-        -WorkingDirectory $controlWorkspace `
-        -RedirectStandardOutput (Join-Path $evidence 'digest-control.stdout.log') `
-        -RedirectStandardError (Join-Path $evidence 'digest-control.stderr.log')
-    $digestExit = $null
-    if ($digestProcess.WaitForExit(30000))
-    {
-        $digestProcess.Refresh()
-        $digestExit = $digestProcess.ExitCode
-    }
+    $digestProcess = Invoke-GuestProcess $client $controlArguments $controlWorkspace (Join-Path $evidence 'digest-control') 30000
     $workspaceEmpty = @(Get-ChildItem -LiteralPath $controlWorkspace -Force).Count -eq 0
     Write-Evidence (Join-Path $evidence 'digest-control.json') ([ordered]@{
-            pid = $digestProcess.Id
-            exitCode = $digestExit
+            pid = $digestProcess.pid
+            exitCode = $digestProcess.exitCode
+            status = $digestProcess.status
             workspaceEmpty = $workspaceEmpty
             workspace = $controlWorkspace
         })
-    if ($null -eq $digestExit -or $digestExit -eq 0 -or -not $workspaceEmpty -or
+    if ($digestProcess.status -ne 'exited' -or $digestProcess.exitCode -eq 0 -or -not $workspaceEmpty -or
         (@(Get-ChildItem -LiteralPath $controlEvidence -Force -Name | Sort-Object) -join ',') -cne 'failure.json,package-digest.json')
     { throw 'The separate digest control did not refuse before staging and setup'
     }
@@ -109,17 +100,14 @@ try
     $workspace = (New-Item -Path (Join-Path $scratch 'client') -ItemType Directory).FullName
     $clientEvidence = (New-Item -Path (Join-Path $evidence 'client') -ItemType Directory).FullName
     $arguments = "`"$payload`" `"$workspace`" `"$clientEvidence`""
-    $process = Start-Process -FilePath $client -ArgumentList $arguments -PassThru `
-        -WorkingDirectory $workspace `
-        -RedirectStandardOutput (Join-Path $evidence 'client.stdout.log') `
-        -RedirectStandardError (Join-Path $evidence 'client.stderr.log')
-    $receipt.clientPid = $process.Id
-    if (-not $process.WaitForExit(270000))
-    { throw 'The consumer did not exit within its task budget'
+    $process = Invoke-GuestProcess $client $arguments $workspace (Join-Path $evidence 'client') 270000
+    $receipt.clientPid = $process.pid
+    $receipt.clientStatus = $process.status
+    $receipt.clientExitCode = $process.exitCode
+    if ($process.status -ne 'exited')
+    { throw 'The consumer did not produce a verified exit within its task budget'
     }
-    $process.Refresh()
-    $receipt.clientExitCode = $process.ExitCode
-    if ($process.ExitCode -ne 0)
+    if ($process.exitCode -ne 0)
     { throw 'The consumer returned a failure'
     }
     $receipt.status = 'completed'

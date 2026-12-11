@@ -26,6 +26,50 @@ function Write-Evidence($Path, $Value)
     Move-Item -LiteralPath "$Path.pending" -Destination $Path
 }
 
+function Invoke-GuestProcess($Executable, $Arguments, $WorkingDirectory, $LogPrefix, [int]$TimeoutMs)
+{
+    $start = [Diagnostics.ProcessStartInfo]::new($Executable, $Arguments)
+    $start.WorkingDirectory = $WorkingDirectory
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $stdout = $stderr = $process = $null
+    $stdoutPipe = $stderrPipe = $null
+    try
+    {
+        $stdout = [IO.File]::Create("$LogPrefix.stdout.log")
+        $stderr = [IO.File]::Create("$LogPrefix.stderr.log")
+        $process = [Diagnostics.Process]::Start($start)
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $stdoutPipe = $process.StandardOutput.BaseStream
+        $stderrPipe = $process.StandardError.BaseStream
+        $copies = [Threading.Tasks.Task[]]@($stdoutPipe.CopyToAsync($stdout), $stderrPipe.CopyToAsync($stderr))
+        $result = @{ pid = $process.Id; status = 'timeout'; exitCode = $null }
+        if ($process.WaitForExit([int][Math]::Max(0L, $TimeoutMs - $clock.ElapsedMilliseconds)))
+        {
+            $result.exitCode = $process.ExitCode
+            $remaining = [int][Math]::Max(0L, $TimeoutMs - $clock.ElapsedMilliseconds)
+            if (-not [Threading.Tasks.Task]::WaitAll($copies, $remaining))
+            { $result.status = 'log-timeout'
+            } elseif ($result.exitCode -isnot [int])
+            { $result.status = 'exit-unavailable'
+            } else
+            { $result.status = 'exited'
+            }
+        }
+        return $result
+    } finally
+    {
+        foreach ($resource in @($stdoutPipe, $stderrPipe, $process, $stdout, $stderr))
+        {
+            if ($null -ne $resource)
+            { $resource.Dispose()
+            }
+        }
+    }
+}
+
 function Import-DesktopObservation
 {
     Add-Type -TypeDefinition @'
