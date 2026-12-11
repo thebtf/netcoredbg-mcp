@@ -71,12 +71,44 @@ internal static class ProbeChecks
             Probe.Require(adapter.ExitCode == 0, "The headless adapter did not observe the required request sequence.");
         }
         Console.WriteLine("DAP request order, out-of-order replies, and startup EOF with and without a partial frame observed on real pipes.");
+        await CheckReceiverStartupAsync(deadline.Token);
         if (OperatingSystem.IsWindows())
         {
             await CheckWindowsJobAsync(deadline.Token);
             await CheckStockFirstAsync();
         }
         return 0;
+    }
+
+    private static async Task CheckReceiverStartupAsync(CancellationToken token)
+    {
+        var scratch = Directory.CreateTempSubdirectory("ncd051-direct-ready-");
+        try
+        {
+            var receiver = new Receiver(scratch.FullName, new Evidence(scratch.FullName));
+            foreach (var role in new[] { "dap-target-exit", "dap-target-eof", "dap-target-pending" })
+            {
+                using var adapter = StartChild(role);
+                using var dap = new StockFrames(adapter.StandardInput.BaseStream, adapter.StandardOutput.BaseStream, token);
+                await dap.InitializeAsync(token);
+                await dap.LaunchAsync("fixture.exe", "direct-oracle", token);
+                using var readyDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                if (role == "dap-target-pending") readyDeadline.CancelAfter(200);
+                try
+                {
+                    var ready = await DirectStock.WaitForReadyAsync(receiver, dap, readyDeadline.Token);
+                    Probe.Require(role == "dap-target-exit" && ready.Observation is null &&
+                        ready.TargetExit is { Pid: 4528, ExitCode: 2 } && !adapter.HasExited && !dap.Completion.IsCompleted,
+                        "An accepted launch did not distinguish early target exit from adapter EOF.");
+                }
+                catch (EndOfStreamException) when (role == "dap-target-eof") { }
+                catch (OperationCanceledException) when (role == "dap-target-pending" && !token.IsCancellationRequested) { }
+                finally { adapter.StandardInput.Close(); await adapter.WaitForExitAsync(token); }
+                Probe.Require(adapter.ExitCode == 0, "The headless target-exit adapter did not retire naturally.");
+            }
+        }
+        finally { scratch.Delete(recursive: true); }
+        Console.WriteLine("Accepted target exit, adapter EOF and pending readiness distinguished on real pipes.");
     }
 
     private static async Task CheckStockFirstAsync()
@@ -173,7 +205,8 @@ internal static class ProbeChecks
             Console.WriteLine(descendant.Id);
             return await Console.In.ReadLineAsync() is null ? 0 : 1;
         }
-        if (role is not ("dap-ok" or "dap-eof" or "dap-partial-header" or "dap-partial-payload")) return 1;
+        if (role is not ("dap-ok" or "dap-eof" or "dap-partial-header" or "dap-partial-payload" or
+            "dap-target-exit" or "dap-target-eof" or "dap-target-pending")) return 1;
         using var input = Console.OpenStandardInput();
         using var output = Console.OpenStandardOutput();
         using var initialize = ReadRequest(input, "initialize", 1);
@@ -198,6 +231,13 @@ internal static class ProbeChecks
         }
         WriteReply(output, """{"type":"response","request_seq":3,"command":"configurationDone","success":true}""");
         WriteReply(output, """{"type":"response","request_seq":2,"command":"launch","success":true}""");
+        if (role is "dap-target-exit" or "dap-target-pending")
+        {
+            WriteReply(output, """{"type":"event","event":"process","body":{"name":"fixture.exe","systemProcessId":4528,"isLocalProcess":true,"startMethod":"launch"}}""");
+            if (role == "dap-target-exit")
+                WriteReply(output, """{"type":"event","event":"exited","body":{"exitCode":2}}""");
+            return input.ReadByte() == -1 ? 0 : 1;
+        }
         return 0;
     }
 

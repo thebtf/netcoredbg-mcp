@@ -53,6 +53,7 @@ internal static class DirectStock
         var stderr = CopyStderrAsync(adapter.StandardError.BaseStream, errorLog, io.Token);
         ProcessIdentity? adapterIdentity = null, targetIdentity = null;
         Process? target = null;
+        StockTargetExit? targetExit = null;
         bool assigned = false, receiverReady = false, receiverExited = false, forced = false, retired = false;
         bool timedOut = false;
         string phase = "adapter-identity", outcome = "inconclusive";
@@ -69,7 +70,14 @@ internal static class DirectStock
             phase = "launch-configuration";
             await dap.LaunchAsync(staged.Fixture, oracle, startup.Token);
             phase = "receiver-ready";
-            var ready = await receiver.WaitAsync("direct-receiver-ready.json", startup.Token);
+            var startupResult = await WaitForReadyAsync(receiver, dap, startup.Token);
+            targetExit = startupResult.TargetExit;
+            if (targetExit is not null)
+            {
+                outcome = "target-exited-before-ready";
+                throw new InvalidDataException($"DAP reported PID {targetExit.Pid} exited with code {targetExit.ExitCode} before receiver readiness.");
+            }
+            var ready = startupResult.Observation!;
             phase = "receiver-identity";
             target = Process.GetProcessById(ready.Pid);
             targetIdentity = ProcessIdentity.Read(target);
@@ -97,6 +105,8 @@ internal static class DirectStock
             timedOut = error is OperationCanceledException && startup.IsCancellationRequested;
             if (phase == "launch-configuration" && dap.ConfigurationWritten && error is EndOfStreamException && responses.Eof.IsCompletedSuccessfully)
                 outcome = "launch-configuration-eof";
+            else if (phase == "receiver-ready" && error is EndOfStreamException && responses.Eof.IsCompletedSuccessfully)
+                outcome = "adapter-eof-before-ready";
             failure = $"{error.GetType().Name}: {error.Message}";
         }
         finally
@@ -128,7 +138,7 @@ internal static class DirectStock
                 evidence.Json("direct-comparison.json", new
                 {
                     outcome, phase, failure, cleanupFailure, startedUtc, endedUtc = DateTime.UtcNow,
-                    client, adapter = adapterIdentity, target = targetIdentity, staged.Stock, staged.Fixture, oracle,
+                    client, adapter = adapterIdentity, target = targetIdentity, targetExit, staged.Stock, staged.Fixture, oracle,
                     dap.ConfigurationWritten, replies = dap.ReplySuccesses(), timedOut, receiverReady, receiverExited,
                     adapterExitedBeforeCleanup,
                     stdoutEofBeforeCleanup, stdoutEof = responses.Eof.IsCompletedSuccessfully,
@@ -141,6 +151,17 @@ internal static class DirectStock
         }
         return retired && cleanupFailure is null && responses.Eof.IsCompletedSuccessfully &&
             phase is not ("adapter-identity" or "receiver-identity");
+    }
+
+    internal static async Task<(Observation? Observation, StockTargetExit? TargetExit)> WaitForReadyAsync(
+        Receiver receiver, StockFrames dap, CancellationToken token)
+    {
+        var terminal = Task.WhenAny(dap.TargetExit, dap.Completion);
+        var ready = await receiver.WaitUntilAsync("direct-receiver-ready.json", terminal, token);
+        if (ready is not null) return (ready, null);
+        if (dap.TargetExit.IsCompletedSuccessfully) return (null, await dap.TargetExit);
+        await dap.Completion;
+        throw new EndOfStreamException("Direct stock stdout ended before the receiver was ready.");
     }
 
     internal static bool Admitted(JsonElement witness, int clientPid) =>

@@ -1011,6 +1011,41 @@ class GuestRouteTests(unittest.TestCase):
                     write_receipt(receipts, "client/direct-comparison.json", {**result, **mutation})
                     boot.require_guest_completion(media, output, evidence, stock_first=True)
 
+    def test_stock_first_binds_post_configuration_target_exit_to_wire_and_audit(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            output = Path(root)
+            media, evidence, receipts, direct, starts, _, _, replies = self.stock_first_receipts(output)
+            adapter = starts[-1]
+            fixture = {**adapter, "recordId": 588, "pid": 4528, "image": direct["fixture"],
+                       "parentPid": adapter["pid"], "parentImage": adapter["image"],
+                       "createdUtc": "2026-12-10T00:00:08.0000000Z"}
+            self.write_stock_audit(receipts, [*starts, fixture])
+            target_exit = {"pid": 4528, "exitCode": 2}
+            result = {**direct, "phase": "receiver-ready", "outcome": "target-exited-before-ready",
+                      "failure": "InvalidDataException: DAP reported a target exit.", "adapterExitCode": 0,
+                      "adapterExitedBeforeCleanup": False, "stdoutEofBeforeCleanup": False,
+                      "targetExit": target_exit, "replies": {**direct["replies"], "launch": True, "configurationDone": True}}
+            write_receipt(receipts, "client/direct-comparison.json", result)
+            process = dict(type="event", event="process", body=dict(name=direct["fixture"], systemProcessId=4528,
+                           isLocalProcess=True, startMethod="launch"))
+            launch = dict(type="response", request_seq=2, command="launch", success=True)
+            configured = dict(type="response", request_seq=3, command="configurationDone", success=True)
+            exited = dict(type="event", event="exited", body=dict(exitCode=2))
+            self.write_stock_wire(receipts, "from", [*replies, launch, process, configured, exited])
+            observed = boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.assertEqual(observed["outcome"], "target-exited-before-ready")
+            self.assertEqual(observed["dapCapture"]["postConfigurationTargetExit"], target_exit)
+            self.assertIsNone(observed["targetExitCode"])
+            for frames in ([launch, process, exited, configured], [launch, configured, exited],
+                           [launch, process, configured, {**exited, "body": {"exitCode": 3}}]):
+                self.write_stock_wire(receipts, "from", [*replies, *frames])
+                with self.assertRaises(RuntimeError):
+                    boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.write_stock_wire(receipts, "from", [*replies, launch, process, configured, exited])
+            self.write_stock_audit(receipts, [*starts, {**fixture, "pid": 4529}])
+            with self.assertRaises(RuntimeError):
+                boot.require_guest_completion(media, output, evidence, stock_first=True)
+
     def test_stock_first_does_not_require_disconnect_from_an_adapter_that_already_exited(self):
         with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
             output = Path(root)

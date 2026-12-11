@@ -17,7 +17,10 @@ internal sealed class Receiver(string oracle, Evidence evidence, string prefix =
     private readonly string _snapshot = Path.Combine(oracle, "observation.json");
     private int _seq;
 
-    internal async Task<Observation> WaitAsync(string name, CancellationToken cancellationToken)
+    internal async Task<Observation> WaitAsync(string name, CancellationToken cancellationToken) =>
+        (await WaitUntilAsync(name, null, cancellationToken))!;
+
+    internal async Task<Observation?> WaitUntilAsync(string name, Task? terminal, CancellationToken cancellationToken)
     {
         while (true)
         {
@@ -34,7 +37,11 @@ internal sealed class Receiver(string oracle, Evidence evidence, string prefix =
                     return new Observation(root.Clone());
                 }
             }
-            await Task.Delay(80, cancellationToken);
+            if (terminal?.IsCompleted == true)
+                return null;
+            var delay = Task.Delay(80, cancellationToken);
+            if (terminal is null) await delay;
+            else await Task.WhenAny(delay, terminal).WaitAsync(cancellationToken);
         }
     }
 

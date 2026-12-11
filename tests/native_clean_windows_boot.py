@@ -845,6 +845,9 @@ def require_process_audit(
         if target := direct["target"]:
             fixture_start = known(target["pid"], paths["fixture"], target["startTicks"])
             require(fixtures == [fixture_start], "Stock-first receiver differs from audited fixture")
+        if reported_exit := direct["dapCapture"].get("postConfigurationTargetExit"):
+            fixture_start = known(reported_exit["pid"], paths["fixture"])
+            require(fixtures == [fixture_start], "Direct reported target exit differs from the audited fixture")
         return [{"recordId": event["recordId"], "pid": event["pid"], "exitStatus": "unobserved"}
                 for event in auxiliary]
 
@@ -989,6 +992,7 @@ def require_direct_wire(directory, direct, paths):
 
     replies = dict.fromkeys(commands)
     configured_adapter = initialized = False
+    target_pid = reported_exit = None
     for frame in incoming:
         if frame["type"] == "response":
             seq = frame.get("request_seq")
@@ -999,8 +1003,20 @@ def require_direct_wire(directory, direct, paths):
             if seq == 1 and frame["success"]:
                 configured_adapter = isinstance(frame.get("body"), dict) and frame["body"].get(
                     "supportsConfigurationDoneRequest") is True
-        elif frame["type"] == "event" and frame.get("event") == "initialized":
-            initialized = True
+        elif frame["type"] == "event":
+            kind, body = frame.get("event"), frame.get("body")
+            if kind == "initialized":
+                initialized = True
+            elif isinstance(body, dict):
+                image, pid = body.get("name"), body.get("systemProcessId")
+                if (kind == "process" and isinstance(image, str) and image.casefold() == str(paths["fixture"]).casefold()
+                        and body.get("isLocalProcess") is True and body.get("startMethod") == "launch" and positive_int(pid)):
+                    require(target_pid is None, "Duplicate direct DAP launch process event")
+                    target_pid = pid
+                elif (kind == "exited" and target_pid is not None and replies["launch"] is True
+                        and replies["configurationDone"] is True and type(body.get("exitCode")) is int):
+                    require(reported_exit is None, "Duplicate direct DAP exit event")
+                    reported_exit = {"pid": target_pid, "exitCode": body["exitCode"]}
     require(replies == direct["replies"], "Direct DAP replies disagree with the original pipe")
     require(direct["configurationWritten"] == (writes >= 3), "Direct configuration write disagrees with the original pipe")
 
@@ -1030,6 +1046,20 @@ def require_direct_wire(directory, direct, paths):
                 or (replies["configurationDone"] is True and replies["launch"] is None)),
                 "Direct startup EOF disagrees with the original replies or cleanup boundary")
         outcome = "launch-configuration-eof"
+    capture = {"outboundTail": outbound_tail, "inboundTail": inbound_tail}
+    if phase == "receiver-ready" and reported_exit is not None:
+        require(not (directory / "direct-receiver-ready.json").exists(),
+                "Direct target-exit evidence also contains a receiver-ready observation")
+        capture["postConfigurationTargetExit"] = reported_exit
+    if direct.get("targetExit") is not None:
+        claimed = direct["targetExit"]
+        require(phase == "receiver-ready" and isinstance(claimed, dict) and positive_int(claimed.get("pid"))
+                and type(claimed.get("exitCode")) is int and claimed == reported_exit
+                and failure_kind == "InvalidDataException", "Direct target-exit receipt disagrees with the original pipe")
+        outcome = "target-exited-before-ready"
+    elif phase == "receiver-ready" and failure_kind == "EndOfStreamException":
+        require(direct["stdoutEofBeforeCleanup"], "Direct readiness EOF was not observed before cleanup")
+        outcome = "adapter-eof-before-ready"
     target_exit = direct["targetExitCode"]
     require(direct["outcome"] == outcome and direct["receiverReady"] is receiver_ready
             and (direct["target"] is not None) == receiver_ready
@@ -1037,7 +1067,7 @@ def require_direct_wire(directory, direct, paths):
             and (phase not in ("disconnect", "done") or type(target_exit) is int)
             and direct["receiverExited"] == (phase in ("disconnect", "done") and zero_exit(target_exit)),
             "Direct DAP outcome disagrees with observed progress")
-    return {"outboundTail": outbound_tail, "inboundTail": inbound_tail}
+    return capture
 
 
 def require_direct_observation(receipts, session, paths, client):
