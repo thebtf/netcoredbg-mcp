@@ -1150,7 +1150,7 @@ def check_admission(data, source, plan, name):
         )
 
 
-async def execute(peer, project, evidence, plan, name, mode, index):
+async def execute(peer, project, evidence, plan, name, mode, index, *, cleanup_blocked=False):
     path = project / f"{name}.json"
     install.save(path, plan)
     (evidence / path.name).write_bytes(path.read_bytes())
@@ -1162,6 +1162,10 @@ async def execute(peer, project, evidence, plan, name, mode, index):
     entry = {"file": smoke.RUN, "start": START, "direct": DIRECT}[mode]
     index["runRequest"], result = await tool(peer, entry, **args)
     run_id = result.get("run_id")
+    if cleanup_blocked:
+        check_cleanup_contamination(result, source, plan, name)
+        index.update(runId=None, route=entry, status="BLOCKED")
+        return result, None
     if mode != "direct":
         require(bool(run_id), f"{name}: no run ID for the original request")
         require(
@@ -1391,6 +1395,7 @@ async def observe_cell(receiver, decoy, desktop, project, evidence, cell, rows):
 async def headless(peer, project, evidence, rows):
     marker = project / "headless-sentinel.json"
     install.save(marker, {"marker": "unchanged"})
+    (evidence / "sentinel-before.json").write_bytes(marker.read_bytes())
     for name, operands, mode in (
         ("noop-literal", {"kind": "noop"}, "file"),
         ("ui-noop-literal", NOOP, "direct"),
@@ -1435,25 +1440,53 @@ async def headless(peer, project, evidence, rows):
     ):
         name = f"wait-refuses-{label}"
         cell = Cell(name, {"kind": "wait", "idle_ms": value})
-        path = project / f"{name}.json"
-        install.save(path, cell.plan())
-        (evidence / path.name).write_bytes(path.read_bytes())
-        ids = []
-        for endpoint in (smoke.VALIDATE, smoke.RUN):
-            key, data = await tool(peer, endpoint, plan_path=str(path))
-            require(
-                data.get("status") == "BLOCKED"
-                and data.get("can_run") is False
-                and not data.get("run_id")
-                and data.get("run_created") is not True
-                and data.get("plan_source") == smoke.plan_source(path, "json")
-                and data.get("reason", "").startswith(
-                    "wait idle_ms must be a non-negative integer"
-                ),
-                f"{name}: invalid wait lost its typed no-run admission refusal: {data}",
-            )
-            ids.append(key)
-        rows[name] = {"observed": True, "status": "BLOCKED", "requestIds": ids, "plan": path.name}
+        plan = cell.plan()
+        deadline = label == "ceiling"
+        if deadline:
+            plan["budgets"] = {"max_elapsed_seconds": 1}
+        row = rows[name] = {}
+        result, run_id = await execute(peer, project, evidence, plan, name, "file", row)
+        check_wait_refusal(name, result, run_id, deadline=deadline)
+        row["observed"] = True
+    (evidence / "sentinel-after.json").write_bytes(marker.read_bytes())
+
+
+def check_wait_refusal(name, result, run_id, *, deadline):
+    require(
+        result.get("run_id") == run_id and result["cleanup"]["status"] == "PASS",
+        f"{name}: wait lost its original run or clean completion",
+    )
+    if deadline:
+        require(
+            result["status"] == "IMPASSE"
+            and result["reason"] == "elapsed time budget exhausted"
+            and result["action_count"] == 0
+            and not any(tr["actions"] for case in result["cases"] for tr in case["transitions"]),
+            f"{name}: admitted oversized wait did not expire before completing",
+        )
+        return
+    (case,) = result["cases"]
+    (transition,) = case["transitions"]
+    (action,) = transition["actions"]
+    require(
+        result["status"] == case["status"] == transition["status"] == action["status"] == "BLOCKED"
+        and case["id"] == transition["id"] == name
+        and action["kind"] == "wait"
+        and action["reason"] == "invalid wait duration",
+        f"{name}: missing typed invalid wait action",
+    )
+
+
+def check_cleanup_contamination(result, source, plan, name):
+    require(
+        result.get("status") == "BLOCKED"
+        and result.get("contaminated") is True
+        and result.get("reason") == "runtime smoke cleanup is unconfirmed"
+        and result.get("run_created") is False
+        and result.get("run_id") is None,
+        "later no-op did not refuse contaminated cleanup before allocating a run",
+    )
+    check_admission(result.get("validation", {}), source, plan, name)
 
 
 PROFILE_TEARDOWN = "isolated_profile.teardown"
@@ -1528,12 +1561,16 @@ async def profile_refusal(peer, project, evidence, rows):
             "attemptIndex": index,
         }
     control = rows[CLEANUP_CONTROL] = {}
-    result, next_run = await execute(
-        peer, project, evidence, plans[CLEANUP_CONTROL], CLEANUP_CONTROL, "file", control
+    await execute(
+        peer,
+        project,
+        evidence,
+        plans[CLEANUP_CONTROL],
+        CLEANUP_CONTROL,
+        "file",
+        control,
+        cleanup_blocked=True,
     )
-    require(next_run != run_id, "later no-op reused the cleanup refusal run")
-    _, action = check_result(Cell(CLEANUP_CONTROL, NOOP), result, next_run)
-    require(action["route"] == "noop", "later run did not execute its own no-op")
     control.update(observed=True, previousRunId=run_id)
 
 
@@ -1968,12 +2005,17 @@ async def exercise(peer, owned, program, wpf_fixture, project, scratch, evidence
                 receiver = Receiver(peer, owned, directory, evidence, program, profile, nonce=nonce)
                 if profile is GRID_PROFILE:
                     receiver.launch["env"][NONCE] = nonce
-                _, started = await tool(peer, "start_debug", **receiver.launch, stealth_mode=False)
+                launch_id, started = await tool(
+                    peer, "start_debug", **receiver.launch, stealth_mode=False
+                )
                 require(
                     started.get("success") is True,
                     f"{name}: installed launcher refused the original fixture",
                 )
-                report["fixtures"][name] = await receiver.bind(desktop)
+                report["fixtures"][name] = {
+                    **await receiver.bind(desktop),
+                    "launchRequest": launch_id,
+                }
                 if profile is DRAG:
                     raw = await receiver.sample("drag-geometry")
                     start, end = (raw["pointer"]["drag"][key] for key in ("start", "end"))

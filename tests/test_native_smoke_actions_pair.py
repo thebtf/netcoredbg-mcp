@@ -6,8 +6,10 @@ from .native_smoke_actions_pair import (
     CUE_SOURCE,
     CUE_TARGET,
     PROFILE_TEARDOWN,
+    check_cleanup_contamination,
     check_cue_effect,
     check_profile_refusal,
+    check_wait_refusal,
 )
 
 
@@ -92,3 +94,30 @@ def test_profile_cleanup_must_attempt_explicit_and_default_on_the_same_run():
     result["cleanup"]["attempted"].reverse()
     with pytest.raises(ValueError, match="reverse order"):
         check_profile_refusal(result, "cleanup-run")
+
+
+def test_oversized_wait_must_expire_without_completing_an_action():
+    result = {
+        "run_id": "same",
+        "status": "IMPASSE",
+        "reason": "elapsed time budget exhausted",
+        "action_count": 0,
+        "cleanup": {"status": "PASS"},
+        "cases": [],
+    }
+    check_wait_refusal("wait-refuses-ceiling", result, "same", deadline=True)
+    result["action_count"] = 1
+    with pytest.raises(ValueError, match="expire before completing"):
+        check_wait_refusal("wait-refuses-ceiling", result, "same", deadline=True)
+
+
+def test_cleanup_hold_does_not_count_an_old_run_as_a_new_refusal():
+    result = {
+        "status": "BLOCKED",
+        "contaminated": True,
+        "run_created": False,
+        "run_id": "old",
+        "reason": "runtime smoke cleanup is unconfirmed",
+    }
+    with pytest.raises(ValueError, match="before allocating a run"):
+        check_cleanup_contamination(result, None, {}, "cleanup-profile-teardown-following-noop")
