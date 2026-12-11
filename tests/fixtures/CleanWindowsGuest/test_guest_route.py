@@ -787,85 +787,215 @@ class GuestRouteTests(unittest.TestCase):
             boot.require_guest_completion(media, output, evidence)
             self.assertEqual(evidence["desktop_experience"], "observed-in-standard-user-console-session")
 
-    def test_stock_first_observes_failure_without_qualifying_for_acceptance(self):
+    def stock_first_receipts(self, output):
+        media, evidence, receipts, _, _ = completed_receipts(output)
+        client = boot.read_observation(receipts / "client/client-process.json")
+        inputs = boot.read_observation(receipts / "client/inputs.json")
+        adapter = dict(pid=17, sessionId=1, imagePath=inputs["stock"]["path"],
+                       startTicks="639324576070000000")
+        fixture = PureWindowsPath(inputs["fixture"]["path"])
+        oracle = fixture.parents[1] / "direct-oracle"
+        direct: dict[str, Any] = dict(
+            client=client, adapter=adapter, target=None, stock=adapter["imagePath"],
+            fixture=str(fixture), oracle=str(oracle), outcome="launch-configuration-eof",
+            phase="launch-configuration", failure="EndOfStreamException: Direct stock stdout ended",
+            startedUtc="2026-12-10T00:00:06Z", endedUtc="2026-12-10T00:00:19Z",
+            configurationWritten=True, timedOut=False, stdoutEof=True,
+            stdoutEofBeforeCleanup=True, adapterExitedBeforeCleanup=True,
+            adapterExitCode=1, targetExitCode=None, retired=True, forced=False,
+            receiverReady=False, receiverExited=False, cleanupFailure=None,
+            replies=dict(initialize=True, launch=None, configurationDone=None, disconnect=None),
+        )
+        evidence["guest_completion"]["status"] = "stock-first-observed"
+        consumer = boot.read_observation(receipts / "user-completion.json")
+        write_receipt(receipts, "user-completion.json", {**consumer, "status": "stock-first-observed"})
+        starts = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8"))
+        setup, peer = starts[4:6]
+        starts = [*starts[:4], {**starts[6], "parentPid": client["pid"], "parentImage": client["imagePath"],
+                               "recordId": 587}]
+        self.write_stock_audit(receipts, starts)
+        write_receipt(receipts, "client/direct-comparison.json", direct)
+        providers = {name: {"status": "unobserved", "reason": "no-attributable-record"}
+                     for name in ("Application Error", ".NET Runtime", "Windows Error Reporting")}
+        write_receipt(receipts, "client/launch-application-events.json",
+                      {"direct": {"status": "unobserved", "providers": providers}})
+        ordinary = ("setup", "stdio", "peer", "fixture", "receiver", "terminal")
+        for original in (receipts / "client").iterdir():
+            if original.name.startswith(ordinary):
+                original.unlink()
+        requests: list[dict[str, Any]] = [
+            dict(type="request", seq=seq, command=command)
+            for seq, command in enumerate(("initialize", "launch", "configurationDone"), 1)
+        ]
+        requests[1]["arguments"] = dict(program=str(fixture), cwd=str(fixture.parent), stopAtEntry=False,
+                                        env={"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle), "NATIVE_DISCOVERY_PATTERNS": "1"})
+        replies = [dict(type="response", request_seq=1, command="initialize", success=True,
+                        body={"supportsConfigurationDoneRequest": True}), dict(type="event", event="initialized")]
+        self.write_stock_wire(receipts, "to", requests)
+        self.write_stock_wire(receipts, "from", replies)
+        (receipts / "client/direct-stock.stderr.log").touch()
+        return media, evidence, receipts, direct, starts, (setup, peer), requests, replies
+
+    @staticmethod
+    def write_stock_audit(receipts, starts):
+        audit = boot.read_observation(receipts / "process-audit.json")
+        write_receipt(receipts, "process-audit.json", {**audit, "eventCount": len(starts),
+                      "endRecordId": max(event["recordId"] for event in starts)})
+        write_receipt(receipts, "process-starts.json", starts)
+
+    @staticmethod
+    def write_stock_wire(receipts, direction, frames, tail=b""):
+        wire = bytearray()
+        for frame in frames:
+            payload = json.dumps(frame).encode()
+            wire.extend(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+        (receipts / f"client/direct-dap-{direction}-stock.bin").write_bytes(wire + tail)
+
+    def test_stock_first_observes_failure_with_a_same_image_descendant(self):
         with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
             output = Path(root)
-            media, evidence, receipts, _, _ = completed_receipts(output)
-            client = boot.read_observation(receipts / "client/client-process.json")
-            inputs = boot.read_observation(receipts / "client/inputs.json")
-            adapter = dict(pid=17, sessionId=1, imagePath=inputs["stock"]["path"],
-                           startTicks="639324576070000000")
-            oracle = PureWindowsPath(adapter["imagePath"]).parents[1] / "direct-oracle"
-            direct = dict(
-                client=client, adapter=adapter, target=None, stock=adapter["imagePath"],
-                fixture=inputs["fixture"]["path"], oracle=str(oracle),
-                outcome="launch-configuration-eof", phase="launch-configuration",
-                startedUtc="2026-12-10T00:00:06Z", endedUtc="2026-12-10T00:00:09Z",
-                configurationWritten=True, timedOut=False, stdoutEof=True,
-                stdoutEofBeforeCleanup=True, adapterExitedBeforeCleanup=True,
-                adapterExitCode=1, targetExitCode=None, retired=True, forced=False,
-                cleanupFailure=None,
-                replies=dict(initialize=True, launch=None, configurationDone=None, disconnect=None),
-            )
-            evidence["guest_completion"]["status"] = "stock-first-observed"
-            consumer = boot.read_observation(receipts / "user-completion.json")
-            consumer["status"] = "stock-first-observed"
-            write_receipt(receipts, "user-completion.json", consumer)
-            starts = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8"))
-            setup, peer = starts[4:6]
-            del starts[4:6]
-            starts[4].update(parentPid=client["pid"], parentImage=client["imagePath"])
-            starts.pop()  # Diagnostic does not start the bridge.
-            audit = boot.read_observation(receipts / "process-audit.json")
-            write_receipt(receipts, "process-audit.json", {**audit, "eventCount": len(starts)})
-            write_receipt(receipts, "process-starts.json", starts)
-            write_receipt(receipts, "client/direct-comparison.json", direct)
-            names = ("Application Error", ".NET Runtime", "Windows Error Reporting")
-            providers = {name: {"status": "unobserved", "reason": "no-attributable-record"}
-                         for name in names}
-            write_receipt(receipts, "client/launch-application-events.json",
-                          {"direct": {"status": "unobserved", "providers": providers}})
-            ordinary = ("setup", "stdio", "peer", "fixture", "receiver", "terminal")
-            for original in (receipts / "client").iterdir():
-                if original.name.startswith(ordinary):
-                    original.unlink()
-            def dap_frames(records):
-                frames = [json.dumps(record).encode() for record in records]
-                return b"".join(
-                    f"Content-Length: {len(frame)}\r\n\r\n".encode() + frame for frame in frames
-                )
-
-            directory = receipts / "client"
-            (directory / "direct-dap-to-stock.bin").write_bytes(dap_frames([
-                dict(type="request", seq=seq, command=command)
-                for seq, command in enumerate(("initialize", "launch", "configurationDone"), 1)]))
-            (directory / "direct-dap-from-stock.bin").write_bytes(dap_frames([
-                dict(type="response", request_seq=1, command="initialize", success=True)]))
-            (directory / "direct-stock.stderr.log").touch()
-
+            media, evidence, receipts, direct, starts, ordinary, _, _ = self.stock_first_receipts(output)
+            adapter = starts[-1]
+            helper = {**adapter, "recordId": 594, "pid": 6384, "parentPid": adapter["pid"],
+                      "parentImage": adapter["image"], "createdUtc": "2026-12-10T00:00:11.0000000Z",
+                      "creatorSid": "S-1-5-18", "targetSid": adapter["creatorSid"]}
+            wer = {**helper, "recordId": 596, "pid": 2872, "image": r"C:\Windows\System32\WerFault.exe"}
+            self.write_stock_audit(receipts, [wer, helper, *reversed(starts)])
             observed = boot.require_guest_completion(media, output, evidence, stock_first=True)
-            self.assertEqual(observed, direct)
+            self.assertEqual(observed["outcome"], "launch-configuration-eof")
+            self.assertTrue(observed["retired"])
+            self.assertEqual(observed["retirementScope"], "root-and-owned-job")
+            self.assertEqual(observed["adapterExitCode"], direct["adapterExitCode"])
+            self.assertEqual(observed["auxiliaryStockStarts"], [
+                {"recordId": 594, "pid": 6384, "exitStatus": "unobserved"},
+            ])
             with self.assertRaisesRegex(RuntimeError, "did not complete the admitted journey"):
                 boot.require_guest_completion(media, output, evidence)
-            for mutation in ({"retired": False}, {"cleanupFailure": "IOError"},
-                             {"phase": "receiver-identity"}):
+            reuse = {**wer, "recordId": 593, "pid": adapter["pid"]}
+            for extra in (
+                [{**helper, "image": r"C:\foreign\netcoredbg.exe"}],
+                [{**helper, "parentPid": 999}],
+                [{**helper, "parentPid": adapter["parentPid"], "parentImage": adapter["parentImage"]}],
+                [{**helper, "targetSid": "S-1-5-18"}],
+                [{**helper, "integritySid": "S-1-16-12288"}],
+                [reuse, helper],
+                [{**helper, "image": r"C:\foreign\ProviderAttachFixture.exe"}],
+                [{**helper, "image": r"C:\foreign\FlaUIBridge.exe"}],
+                [{**helper, "image": r"C:\tools\python.exe"}],
+                *([event] for event in ordinary),
+            ):
+                with self.subTest(extra=extra):
+                    self.write_stock_audit(receipts, [*starts, *extra])
+                    with self.assertRaises(RuntimeError):
+                        boot.require_guest_completion(media, output, evidence, stock_first=True)
+
+    def test_stock_first_refuses_a_reported_reply_absent_from_the_raw_pipe(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            output = Path(root)
+            media, evidence, receipts, direct, _, _, _, replies = self.stock_first_receipts(output)
+            result = {**direct, "outcome": "inconclusive", "failure": "InvalidDataException: Direct stock refused configurationDone.",
+                      "replies": {**direct["replies"], "configurationDone": False}}
+            write_receipt(receipts, "client/direct-comparison.json", result)
+            with self.assertRaises(RuntimeError):
+                boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.write_stock_wire(receipts, "from", [*replies, dict(type="response", request_seq=3,
+                                                                  command="configurationDone", success=False)])
+            observed = boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.assertIs(observed["replies"]["configurationDone"], False)
+
+    def test_stock_first_distinguishes_short_frames_and_timeout_from_replies(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            output = Path(root)
+            media, evidence, receipts, direct, _, _, requests, replies = self.stock_first_receipts(output)
+            for kind, tail in (
+                ("header", b"Content-Len"),
+                ("payload", b'Content-Length: 120\r\n\r\n{"type":"response","request_seq":3'),
+            ):
+                with self.subTest(kind=kind):
+                    self.write_stock_wire(receipts, "from", replies, tail)
+                    observed = boot.require_guest_completion(media, output, evidence, stock_first=True)
+                    self.assertEqual(observed["outcome"], "launch-configuration-eof")
+                    self.assertEqual(observed["dapCapture"]["inboundTail"], kind)
+                    self.assertIsNone(observed["replies"]["configurationDone"])
+            timeout = {**direct, "configurationWritten": False, "outcome": "inconclusive", "timedOut": True,
+                       "failure": "TaskCanceledException: A task was canceled.", "forced": True,
+                       "stdoutEofBeforeCleanup": False, "adapterExitedBeforeCleanup": False}
+            write_receipt(receipts, "client/direct-comparison.json", timeout)
+            self.write_stock_wire(receipts, "to", requests[:2], b"Content-Length: 56\r\n\r\n")
+            observed = boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.assertEqual(observed["outcome"], "inconclusive")
+            self.assertTrue(observed["timedOut"] and observed["forced"])
+            self.assertTrue(observed["retired"])
+            self.assertEqual(observed["dapCapture"], {"outboundTail": "payload", "inboundTail": "payload"})
+            self.assertIsNone(observed["replies"]["configurationDone"])
+
+    def test_stock_first_reconciles_reversed_replies_and_rejects_replay_or_forged_progress(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            output = Path(root)
+            media, evidence, receipts, direct, _, _, requests, replies = self.stock_first_receipts(output)
+            launch = dict(type="response", request_seq=2, command="launch", success=True)
+            configured = dict(type="response", request_seq=3, command="configurationDone", success=True)
+            result = {**direct, "phase": "receiver-ready", "outcome": "inconclusive", "timedOut": True,
+                      "failure": "TaskCanceledException: A task was canceled.", "stdoutEofBeforeCleanup": False,
+                      "adapterExitedBeforeCleanup": False,
+                      "replies": {**direct["replies"], "launch": True, "configurationDone": True}}
+            write_receipt(receipts, "client/direct-comparison.json", result)
+            self.write_stock_wire(receipts, "from", [*replies, configured, launch])
+            observed = boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.assertEqual(observed["phase"], "receiver-ready")
+            self.assertEqual(observed["replies"], result["replies"])
+            for inbound in (
+                [*replies, configured, configured, launch],
+                [*replies, {**configured, "command": "launch"}, launch],
+                [*replies, {**configured, "request_seq": 4}, launch],
+                [*replies, configured],
+            ):
+                with self.subTest(inbound=inbound), self.assertRaises(RuntimeError):
+                    self.write_stock_wire(receipts, "from", inbound)
+                    boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.write_stock_wire(receipts, "from", [*replies, configured, launch])
+            self.write_stock_wire(receipts, "to", [*requests, requests[1]])
+            with self.assertRaises(RuntimeError):
+                boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.write_stock_wire(receipts, "to", requests)
+            for mutation in ({"configurationWritten": False}, {"timedOut": False},
+                             {"phase": "launch-configuration", "outcome": "launch-configuration-eof",
+                              "timedOut": False, "failure": "EndOfStreamException: Direct stock stdout ended"}):
+                with self.subTest(mutation=mutation), self.assertRaises(RuntimeError):
+                    write_receipt(receipts, "client/direct-comparison.json", {**result, **mutation})
+                    boot.require_guest_completion(media, output, evidence, stock_first=True)
+
+    def test_stock_first_does_not_require_disconnect_from_an_adapter_that_already_exited(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            output = Path(root)
+            media, evidence, receipts, direct, starts, _, _, replies = self.stock_first_receipts(output)
+            fixture = dict(pid=18, sessionId=1, imagePath=direct["fixture"], startTicks="639324576080000000")
+            adapter = starts[-1]
+            self.write_stock_audit(receipts, [*starts, {**adapter, "recordId": 588, "pid": fixture["pid"],
+                "image": fixture["imagePath"], "parentPid": adapter["pid"], "parentImage": adapter["image"],
+                "createdUtc": "2026-12-10T00:00:08.0000000Z"}])
+            self.write_stock_wire(receipts, "from", [*replies,
+                dict(type="response", request_seq=2, command="launch", success=True),
+                dict(type="response", request_seq=3, command="configurationDone", success=True)])
+            done = {**direct, "outcome": "receiver-ready", "phase": "done", "failure": None, "target": fixture,
+                    "receiverReady": True, "receiverExited": True, "targetExitCode": 0,
+                    "replies": {**direct["replies"], "launch": True, "configurationDone": True}}
+            write_receipt(receipts, "client/direct-comparison.json", done)
+            observed = boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.assertEqual(observed["phase"], "done")
+            self.assertEqual(observed["targetExitCode"], 0)
+            self.assertIsNone(observed["replies"]["disconnect"])
+            write_receipt(receipts, "client/direct-comparison.json", {**done, "adapterExitedBeforeCleanup": False})
+            with self.assertRaises(RuntimeError):
+                boot.require_guest_completion(media, output, evidence, stock_first=True)
+
+    def test_stock_first_rejects_unproved_terminal_results(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            output = Path(root)
+            media, evidence, receipts, direct, _, _, _, _ = self.stock_first_receipts(output)
+            for mutation in ({"retired": False}, {"cleanupFailure": "IOError"}, {"phase": "receiver-identity"}):
                 write_receipt(receipts, "client/direct-comparison.json", {**direct, **mutation})
                 with self.assertRaisesRegex(RuntimeError, "terminal"):
-                    boot.require_guest_completion(media, output, evidence, stock_first=True)
-            timeout = dict(timedOut=True, forced=True, stdoutEofBeforeCleanup=False,
-                           adapterExitedBeforeCleanup=False)
-            refusal = dict(replies={**direct["replies"], "configurationDone": False})
-            for variation in (timeout, refusal):
-                result = {**direct, "outcome": "inconclusive", **variation}
-                write_receipt(receipts, "client/direct-comparison.json", result)
-                observed = boot.require_guest_completion(media, output, evidence, stock_first=True)
-                self.assertEqual(observed, result)
-            write_receipt(receipts, "client/direct-comparison.json", direct)
-            for prior in (setup, peer):
-                audit["eventCount"] = len(starts) + 1
-                write_receipt(receipts, "process-audit.json", audit)
-                write_receipt(receipts, "process-starts.json", [*starts[:4], prior, *starts[4:]])
-                with self.assertRaisesRegex(RuntimeError, "ordinary MCP"):
                     boot.require_guest_completion(media, output, evidence, stock_first=True)
 
     def test_late_journey_failure_preserves_desktop_observation(self):

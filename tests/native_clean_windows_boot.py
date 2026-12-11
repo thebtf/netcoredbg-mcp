@@ -794,15 +794,34 @@ def require_process_audit(
         require(not images["host"] and not images["bridge"],
                 "Stock-first audit recorded an ordinary MCP or bridge launch")
         adapter = direct["adapter"]
-        stock = known(adapter["pid"], paths["stock"], adapter["startTicks"])
+        roots = [event for event in images["stock"] if child_of(event, client)]
+        require(len(roots) == 1, "Stock-first audit did not establish one client-parented stock root")
+        stock = roots[0]
+        require(matches(stock, paths["stock"]) and stock["pid"] == adapter["pid"]
+                and abs(windows_ticks(stock["createdUtc"]) - int(adapter["startTicks"])) <= 20_000_000,
+                "Stock-first audit did not bind the original stock root lifetime")
+        latest = {}
+        rooted = {stock["recordId"]}
+        for event in sorted(starts, key=lambda start: start["recordId"]):
+            pid, parent_pid = event["pid"], event["parentPid"]
+            parent = latest.get(parent_pid)
+            if (pid != parent_pid and parent and parent["recordId"] in rooted
+                    and PureWindowsPath(event["parentImage"] or "") == PureWindowsPath(parent["image"])):
+                rooted.add(event["recordId"])
+            latest[pid] = event
+        auxiliary = sorted((event for event in images["stock"] if event is not stock),
+                           key=lambda event: event["recordId"])
+        require(all(event["recordId"] in rooted and matches(event, paths["stock"]) for event in auxiliary),
+                "Stock-first audit recorded a foreign or unattributed stock start")
         fixtures = images["fixture"]
-        require(images["stock"] == [stock] and child_of(stock, client) and len(fixtures) <= 1
-                and all(matches(event, paths["fixture"]) and child_of(event, stock)
-                        for event in fixtures), "Stock-first audit did not establish one owned launch")
+        require(len(fixtures) <= 1 and all(matches(event, paths["fixture"]) and child_of(event, stock)
+                                           for event in fixtures),
+                "Stock-first audit recorded a foreign or unattributed fixture start")
         if target := direct["target"]:
             fixture_start = known(target["pid"], paths["fixture"], target["startTicks"])
             require(fixtures == [fixture_start], "Stock-first receiver differs from audited fixture")
-        return
+        return [{"recordId": event["recordId"], "pid": event["pid"], "exitStatus": "unobserved"}
+                for event in auxiliary]
 
     peer = known(processes["peer"]["pid"], paths["host"], processes["peer"]["startTicks"])
     fixture_process = processes["fixture"]
@@ -894,6 +913,108 @@ def require_interpreter_inventory(receipts, account, session, observer_pid, driv
             "The PATH and machine volume inventories do not corroborate the same App Installer redirects")
 
 
+def read_direct_frames(path, *, requests=False):
+    frame_limit, header_limit, payload_limit = 128, 1024, 65536
+    with path.open("rb") as capture:
+        size = os.fstat(capture.fileno()).st_size
+        require(size <= frame_limit * (header_limit + payload_limit), f"Oversized direct DAP capture: {path.name}")
+        raw = capture.read(size + 1)
+    require(len(raw) == size, f"Direct DAP capture changed while reading: {path.name}")
+    frames = []
+    offset = 0
+    while offset < len(raw):
+        end = raw.find(b"\r\n\r\n", offset, offset + header_limit)
+        if end == -1:
+            require(not requests and len(raw) - offset < header_limit, f"Invalid direct DAP header: {path.name}")
+            return frames, "header"
+        lengths = [line.partition(b":")[2].strip() for line in raw[offset:end].split(b"\r\n")
+                   if line.lower().startswith(b"content-length:")]
+        require(len(lengths) == 1 and lengths[0].isdigit() and 0 < int(lengths[0]) <= payload_limit,
+                f"Invalid direct DAP Content-Length: {path.name}")
+        start = end + 4
+        offset = start + int(lengths[0])
+        if offset > len(raw):
+            # Outbound capture records each successful write, with separate writes for header and body.
+            require(not requests or start == len(raw), "Direct DAP request body was only partially recorded")
+            return frames, "payload"
+        frame = json.loads(raw[start:offset].decode("utf-8"))
+        require(isinstance(frame, dict) and isinstance(frame.get("type"), str), f"Invalid direct DAP frame: {path.name}")
+        frames.append(frame)
+        require(len(frames) < frame_limit, f"Too many direct DAP frames: {path.name}")
+    return frames, None
+
+
+def require_direct_wire(directory, direct, paths):
+    outgoing, outbound_tail = read_direct_frames(directory / "direct-dap-to-stock.bin", requests=True)
+    incoming, inbound_tail = read_direct_frames(directory / "direct-dap-from-stock.bin")
+    commands = ("initialize", "launch", "configurationDone", "disconnect")
+    writes = len(outgoing)
+    require(writes <= len(commands) and all(frame["type"] == "request" and type(frame.get("seq")) is int
+            and frame["seq"] == seq and frame.get("command") == commands[seq - 1]
+            for seq, frame in enumerate(outgoing, 1)), "Direct DAP requests are not the original ordered sequence")
+    if writes >= 2:
+        launch = outgoing[1]["arguments"]
+        require(observed_path(launch["program"]) == paths["fixture"]
+                and observed_path(launch["cwd"]) == paths["fixture"].parent and launch["stopAtEntry"] is False
+                and launch["env"]["NATIVE_DISCOVERY_PATTERNS"] == "1"
+                and observed_path(launch["env"]["NATIVE_DISCOVERY_ORACLE_DIR"]) == paths["workspace"] / "direct-oracle",
+                "Direct DAP launch does not target the original staged fixture and oracle")
+    if writes == 4:
+        require(outgoing[3]["arguments"]["terminateDebuggee"] is False, "Direct DAP disconnect is not passive")
+
+    replies = dict.fromkeys(commands)
+    configured_adapter = initialized = False
+    for frame in incoming:
+        if frame["type"] == "response":
+            seq = frame.get("request_seq")
+            require(type(seq) is int and 1 <= seq <= writes and frame.get("command") == commands[seq - 1]
+                    and type(frame.get("success")) is bool and replies[commands[seq - 1]] is None,
+                    "Direct DAP response does not match a unique original request")
+            replies[commands[seq - 1]] = frame["success"]
+            if seq == 1 and frame["success"]:
+                configured_adapter = isinstance(frame.get("body"), dict) and frame["body"].get(
+                    "supportsConfigurationDoneRequest") is True
+        elif frame["type"] == "event" and frame.get("event") == "initialized":
+            initialized = True
+    require(replies == direct["replies"], "Direct DAP replies disagree with the original pipe")
+    require(direct["configurationWritten"] == (writes >= 3), "Direct configuration write disagrees with the original pipe")
+
+    phase = direct["phase"]
+    write_ranges = {"initialize": (0, 1), "launch-configuration": (1, 3), "receiver-ready": (3, 3),
+                    "receiver-exit": (3, 3), "disconnect": (3, 4), "done": (3, 4)}
+    require(phase in write_ranges, "Stock-first evidence has an unknown terminal phase")
+    minimum, maximum = write_ranges[phase]
+    require(minimum <= writes <= maximum and (outbound_tail is None or writes < maximum)
+            and (phase == "initialize" or (configured_adapter and initialized))
+            and (phase in ("initialize", "launch-configuration")
+                 or (replies["configurationDone"] is True and replies["launch"] is True))
+            and (phase != "done" or (outbound_tail is None and (replies["disconnect"] is True
+                 or (writes == 3 and direct["adapterExitedBeforeCleanup"])))),
+            "Direct DAP progress disagrees with the original pipe")
+
+    failure = direct["failure"]
+    require((phase == "done" and failure is None) or (phase != "done" and isinstance(failure, str) and failure),
+            "Direct DAP failure disagrees with the terminal phase")
+    failure_kind = failure.partition(":")[0] if failure else None
+    require(direct["timedOut"] == (failure_kind in ("OperationCanceledException", "TaskCanceledException")),
+            "Direct DAP timeout disagrees with the terminal failure")
+    receiver_ready = phase in ("receiver-exit", "disconnect", "done")
+    outcome = "receiver-ready" if receiver_ready else "inconclusive"
+    if phase == "launch-configuration" and direct["configurationWritten"] and failure_kind == "EndOfStreamException":
+        require(direct["stdoutEofBeforeCleanup"] and (replies["configurationDone"] is None
+                or (replies["configurationDone"] is True and replies["launch"] is None)),
+                "Direct startup EOF disagrees with the original replies or cleanup boundary")
+        outcome = "launch-configuration-eof"
+    target_exit = direct["targetExitCode"]
+    require(direct["outcome"] == outcome and direct["receiverReady"] is receiver_ready
+            and (direct["target"] is not None) == receiver_ready
+            and (target_exit is None or (receiver_ready and type(target_exit) is int))
+            and (phase not in ("disconnect", "done") or type(target_exit) is int)
+            and direct["receiverExited"] == (phase in ("disconnect", "done") and zero_exit(target_exit)),
+            "Direct DAP outcome disagrees with observed progress")
+    return {"outboundTail": outbound_tail, "inboundTail": inbound_tail}
+
+
 def require_direct_observation(receipts, session, paths, client):
     directory = receipts / "client"
     ordinary = ("setup", "stdio.", "peer-", "ordinary-", "receiver-", "terminal")
@@ -911,31 +1032,22 @@ def require_direct_observation(receipts, session, paths, client):
                 and re.fullmatch(r"[1-9][0-9]{17}", process["startTicks"])
                 and observed_path(process["imagePath"]) == paths[role],
                 f"Stock-first evidence does not establish the original {role} lifetime")
-    phases = {"initialize", "launch-configuration", "receiver-ready", "receiver-exit",
-              "disconnect", "done"}
     require(direct["retired"] is True and direct["stdoutEof"] is True
             and type(direct["forced"]) is bool
-            and type(direct["adapterExitCode"]) is int and direct["cleanupFailure"] is None
-            and direct["phase"] in phases,
+            and type(direct["adapterExitCode"]) is int and direct["cleanupFailure"] is None,
             "Stock-first evidence does not establish an owned terminal result")
-    replies = direct["replies"]
     flags = ("configurationWritten", "timedOut", "stdoutEofBeforeCleanup",
-             "adapterExitedBeforeCleanup")
-    require(replies.keys() == {"initialize", "launch", "configurationDone", "disconnect"}
-            and all(value is None or type(value) is bool for value in replies.values())
-            and all(type(direct[key]) is bool for key in flags),
+             "adapterExitedBeforeCleanup", "receiverReady", "receiverExited")
+    require(all(type(direct[key]) is bool for key in flags)
+            and all(value is None or type(value) is bool for value in direct["replies"].values()),
             "Stock-first evidence does not distinguish original replies, EOF and timeout")
-    reply_seen = any(value is not None for value in replies.values())
-    for name, nonempty in (("dap-to-stock.bin", direct["configurationWritten"]),
-                           ("dap-from-stock.bin", reply_seen), ("stock.stderr.log", False)):
-        path = directory / f"direct-{name}"
-        require(path.is_file() and (not nonempty or path.stat().st_size > 0),
-                f"Missing original direct {name}")
+    require((directory / "direct-stock.stderr.log").is_file(), "Missing original direct stock stderr")
+    capture = require_direct_wire(directory, direct, paths)
     events = read_observation(directory / "launch-application-events.json")
     require(events.keys() == {"direct"} and events["direct"]["providers"].keys() == {
         "Application Error", ".NET Runtime", "Windows Error Reporting"},
         "Missing bounded direct Application event observation for the owned launch")
-    return direct
+    return {**direct, "dapCapture": capture}
 
 
 def require_guest_completion(media, output, evidence, *, stock_first=False):
@@ -972,9 +1084,9 @@ def require_guest_completion(media, output, evidence, *, stock_first=False):
                     and re.fullmatch(r"[1-9][0-9]{17}", client["startTicks"]),
                     "Missing original stock-first client lifetime")
             direct = require_direct_observation(receipts, session, paths, client)
-            require_process_audit(receipts, guest, session, consumer, {"client": client}, rejected_pid, paths,
-                                  evidence["media"], direct=direct)
-            return direct
+            auxiliary = require_process_audit(receipts, guest, session, consumer, {"client": client}, rejected_pid,
+                                              paths, evidence["media"], direct=direct)
+            return {**direct, "retirementScope": "root-and-owned-job", "auxiliaryStockStarts": auxiliary}
         terminal = read_observation(receipts / "client/terminal.json")
         processes = {"client": client, **{role: read_observation(receipts / f"client/{role}-process.json")
                                          for role in ("peer", "fixture")}}

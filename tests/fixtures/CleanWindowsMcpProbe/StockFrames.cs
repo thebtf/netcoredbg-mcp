@@ -87,8 +87,8 @@ internal sealed class StockFrames : IDisposable
         var header = Encoding.ASCII.GetBytes(FormattableString.Invariant($"Content-Length: {payload.Length}\r\n\r\n"));
         await _requests.WriteAsync(header, token);
         await _requests.WriteAsync(payload, token);
-        await _requests.FlushAsync(token);
         _written = seq;
+        await _requests.FlushAsync(token);
     }
 
     private async Task PumpAsync(CancellationToken token)
@@ -99,11 +99,7 @@ internal sealed class StockFrames : IDisposable
             var count = 0;
             for (;;)
             {
-                if (await _responses.ReadAsync(header.AsMemory(count, 1), token) == 0)
-                {
-                    Probe.Require(count == 0, "Truncated direct DAP header.");
-                    return;
-                }
+                if (await _responses.ReadAsync(header.AsMemory(count, 1), token) == 0) return;
                 count++;
                 if (count >= 4 && header.AsSpan(count - 4, 4).SequenceEqual("\r\n\r\n"u8)) break;
                 Probe.Require(count < header.Length, "Direct DAP header exceeds the evidence bound.");
@@ -116,7 +112,7 @@ internal sealed class StockFrames : IDisposable
                 CultureInfo.InvariantCulture, out length) && length is > 0 and <= 65536, "Invalid bounded direct DAP frame length.");
             var payload = new byte[length];
             try { await _responses.ReadExactlyAsync(payload, token); }
-            catch (EndOfStreamException error) { throw new InvalidDataException("Truncated direct DAP payload.", error); }
+            catch (EndOfStreamException) { return; }
             using var frame = JsonDocument.Parse(payload);
             var message = frame.RootElement;
             if (message.GetProperty("type").GetString() == "response")

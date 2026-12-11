@@ -49,7 +49,7 @@ internal static class ProbeChecks
         Console.WriteLine("Wrong-client witness does not open the direct arm.");
 
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
-        foreach (var role in new[] { "dap-ok", "dap-eof" })
+        foreach (var role in new[] { "dap-ok", "dap-eof", "dap-partial-header", "dap-partial-payload" })
         {
             using var adapter = StartChild(role);
             using var capture = new MemoryStream();
@@ -61,14 +61,16 @@ internal static class ProbeChecks
                 await dap.LaunchAsync("fixture.exe", "direct-oracle", deadline.Token);
                 Probe.Require(role == "dap-ok", "An EOF before configuration reply passed the launch check.");
             }
-            catch (EndOfStreamException) when (role == "dap-eof")
+            catch (EndOfStreamException) when (role != "dap-ok")
             {
-                Probe.Require(stdout.Eof.IsCompletedSuccessfully && dap.ConfigurationWritten, "EOF was not observed after configuration was sent.");
+                Probe.Require(stdout.Eof.IsCompletedSuccessfully && dap.ConfigurationWritten &&
+                    dap.ReplySuccesses()["configurationDone"] is null, "EOF promoted an incomplete configuration reply.");
             }
+            await dap.Completion.WaitAsync(deadline.Token);
             await adapter.WaitForExitAsync(deadline.Token);
             Probe.Require(adapter.ExitCode == 0, "The headless adapter did not observe the required request sequence.");
         }
-        Console.WriteLine("DAP initialize/initialized, launch before configurationDone, reversed replies, and startup EOF observed on real pipes.");
+        Console.WriteLine("DAP request order, out-of-order replies, and startup EOF with and without a partial frame observed on real pipes.");
         if (OperatingSystem.IsWindows())
         {
             await CheckWindowsJobAsync(deadline.Token);
@@ -163,7 +165,7 @@ internal static class ProbeChecks
             Console.WriteLine(descendant.Id);
             return await Console.In.ReadLineAsync() is null ? 0 : 1;
         }
-        if (role is not ("dap-ok" or "dap-eof")) return 1;
+        if (role is not ("dap-ok" or "dap-eof" or "dap-partial-header" or "dap-partial-payload")) return 1;
         using var input = Console.OpenStandardInput();
         using var output = Console.OpenStandardOutput();
         using var initialize = ReadRequest(input, "initialize", 1);
@@ -176,8 +178,18 @@ internal static class ProbeChecks
             !args.GetProperty("stopAtEntry").GetBoolean(), "Direct launch options did not reach the adapter.");
         using var configuration = ReadRequest(input, "configurationDone", 3);
         if (role == "dap-eof") return 0;
-        WriteReply(output, """{"type":"response","request_seq":2,"command":"launch","success":true}""");
+        if (role == "dap-partial-header")
+        {
+            output.Write("Content-Len"u8);
+            return 0;
+        }
+        if (role == "dap-partial-payload")
+        {
+            output.Write("Content-Length: 120\r\n\r\n{\"type\":\"response\",\"request_seq\":3"u8);
+            return 0;
+        }
         WriteReply(output, """{"type":"response","request_seq":3,"command":"configurationDone","success":true}""");
+        WriteReply(output, """{"type":"response","request_seq":2,"command":"launch","success":true}""");
         return 0;
     }
 
