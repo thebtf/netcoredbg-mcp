@@ -153,6 +153,7 @@ internal sealed class LegacyRuntimeSmokeRuns
     private Run? _cleanupUnconfirmed;
     private DirectRun? _direct;
     private bool _directCleanupUnconfirmed;
+    internal Action<string> FailureDiagnostic { get; init; } = static message => Console.Error.WriteLine(message);
 
     internal LegacyRuntimeSmokeRuns() : this(LegacyRuntimeSmokeFileRunner.RunAsync, LinuxFileObservationOwnership.Shared) { }
 
@@ -770,7 +771,7 @@ internal sealed class LegacyRuntimeSmokeRuns
             result = StoppedResult(run);
             eventKind = "stopped";
         }
-        catch (Exception)
+        catch (Exception failure)
         {
             var cleanup = run.Effect?.PlanCleanupEvidence;
             result = new JsonObject
@@ -782,9 +783,25 @@ internal sealed class LegacyRuntimeSmokeRuns
                 ["evidence_refs"] = new JsonArray(),
             };
             eventKind = "failed";
+            ReportFailure(run.Id, failure);
         }
 
         Publish(run, result, eventKind);
+    }
+
+    private void ReportFailure(string runId, Exception failure)
+    {
+        var ownAssembly = typeof(LegacyRuntimeSmokeRuns).Assembly;
+        var sites = new StackTrace(failure, fNeedFileInfo: false).GetFrames()
+            .Select(frame => frame.GetMethod())
+            .Where(method => method?.DeclaringType?.Assembly == ownAssembly)
+            .Take(8)
+            .Select(method => $"{method!.DeclaringType!.Name}.{method.Name}");
+        try
+        {
+            FailureDiagnostic($"Runtime smoke run {runId} failed ({failure.GetType().Name}); host frames: {string.Join(" <- ", sites)}");
+        }
+        catch (Exception error) when (error is IOException or ObjectDisposedException) { }
     }
 
     private JsonObject StoppedResult(Execution run)
