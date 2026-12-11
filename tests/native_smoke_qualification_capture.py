@@ -622,6 +622,7 @@ def observe_worker(root: Path, identity: dict, scenario: str, side: str) -> int:
     work, archive, cell, worker = _cell_locations(root, scenario, side)
     report: dict = {"error": None, "processFamily": None}
     try:
+        work.mkdir(parents=True, exist_ok=True)
         program = None
         case = _ASSEMBLED_CASES.get(scenario)
         if scenario == state.PROBE_GUARD or case and side in case.trace_fixture_sides:
@@ -789,8 +790,7 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                     comparison["restoreVersion"] = case.restore_version
             observed_rows = {}
             for side in applicable_sides:
-                work, _, path, worker = _cell_locations(root, scenario, side)
-                work.mkdir(parents=True, exist_ok=True)
+                _, _, path, worker = _cell_locations(root, scenario, side)
                 worker.parent.mkdir(parents=True, exist_ok=True)
                 cell: dict = {"evidence": path.relative_to(evidence).as_posix()}
                 sides[side] = cell
