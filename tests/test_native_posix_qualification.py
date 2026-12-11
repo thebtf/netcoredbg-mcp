@@ -1,0 +1,189 @@
+"""Check the NCD-010 receipt binds the exact uploaded package and its two traces."""
+
+import io
+import json
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from tests import native_posix_qualification as qualification
+
+SHA = "a" * 40
+ARCHIVE_SHA = "sha256:" + "d" * 64
+UPLOAD_SHA = "e" * 64
+
+
+def member(name):
+    return f"payload of {name}".encode()
+
+
+def write_package(path: Path, label: str, *, names=None, prefix="./"):
+    names = qualification.package_members(label) if names is None else names
+    with tarfile.open(path, "w:gz") as archive:
+        for name in ("NetCoreDbg.Mcp.Stateless", *names):
+            info = tarfile.TarInfo(prefix + name)
+            data = member(name)
+            info.size, info.mode = len(data), 0o644
+            archive.addfile(info, io.BytesIO(data))
+    return path
+
+
+def launch_actual():
+    routes = {"emitted": {}, "cwd": {}, "explicit": {}, "mcp-env": {}, "server-env": {}}
+    return {"ownedCleanup": True, "observed": "installed launch observed",
+            "reference": {"routes": routes}, "actual": {"routes": routes}}
+
+
+def attach_actual(**overrides):
+    attach = {
+        "route": "attached",
+        "target": {"pid": 4242, "birth": 1.0},
+        "before": {"pid": 4242, "debuggerAttached": False},
+        "duringAttach": {"pid": 4242, "debuggerAttached": True},
+        "afterPassiveStop": {"pid": 4242, "debuggerAttached": False},
+        "managedTransition": "observed-detached",
+        "adapterExitedBeforeTarget": True,
+        "eof": {"exit_code": 0, "remaining": 0},
+    }
+    attach.update(overrides)
+    return attach
+
+
+def trace(case, *, package_sha, actual):
+    return {"card": "NCD-010", "sourceSha": SHA, "platform": "linux-arm64", "packageSha256": package_sha,
+            "records": [{"id": case, "observed": f"{case} observed",
+                         "request": {"install": "package"}, "reference": {"route": "native"},
+                         "actual": actual}]}
+
+
+def actual_for(case):
+    if case == "AC-010-1":
+        return {"launch": launch_actual(), "attach": attach_actual()}
+    return {"frozen-cold": "no-matching-latest-asset"}
+
+
+@pytest.fixture
+def capture_root(tmp_path, monkeypatch):
+    root = tmp_path / "install-7-1"
+    evidence = root / "evidence"
+    (evidence / "traces").mkdir(parents=True)
+    package = write_package(root / "candidate.tar.gz", "linux-arm64")
+    host = root / "NetCoreDbg.Mcp.Stateless"
+    host.write_bytes(member("apphost"))
+    digest = qualification.sha256(package)
+    (evidence / "inputs.json").write_text(json.dumps({
+        "platform": "linux-arm64", "sourceSha": SHA, "package": str(package),
+        "packageSha256": digest, "host": str(host), "hostSha256": qualification.sha256(host)}),
+        encoding="utf-8")
+    (evidence / "qualification.json").write_text(json.dumps({"ownedCleanup": True}), encoding="utf-8")
+    for case in qualification.CASES:
+        (evidence / "traces" / f"{case}.json").write_text(
+            json.dumps(trace(case, package_sha=digest, actual=actual_for(case))), encoding="utf-8")
+    monkeypatch.setattr(qualification, "admit", lambda label: root)
+    monkeypatch.setenv("GITHUB_SHA", SHA)
+    monkeypatch.setenv("GITHUB_RUN_ID", "7")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    return root, digest
+
+
+def rewrite_case(root: Path, case: str, payload: dict) -> None:
+    (Path(root) / "evidence/traces" / f"{case}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.mark.parametrize("platform", qualification.PLATFORMS)
+def test_package_members_match_the_assembled_package_contract(platform):
+    members = qualification.package_members(platform)
+    assert "NetCoreDbg.Mcp.Stateless" not in members
+    assert {"NetCoreDbg.Mcp.Stateless.dll", "YamlDotNet.dll"} <= set(members)
+    if platform.startswith("linux-"):
+        assert {"libcoreclr.so", *qualification.LINUX_HELPERS} <= set(members)
+        assert "libcoreclr.dylib" not in members
+    else:
+        assert "libcoreclr.dylib" in members and "libcoreclr.so" not in members
+    companion = [name for name in members if name.startswith(qualification.INTEL_COMPANION + "/")]
+    expected = [f"{qualification.INTEL_COMPANION}/netcoredbg",
+                f"{qualification.INTEL_COMPANION}/libdbgshim.dylib"]
+    assert companion == (expected if platform == "macos-x64" else [])
+
+
+def test_member_digests_read_each_member_from_the_received_archive(tmp_path):
+    package = write_package(tmp_path / "candidate.tar.gz", "macos-x64")
+    digests = qualification.member_digests(package, "macos-x64")
+    assert set(digests) == set(qualification.package_members("macos-x64"))
+    assert all(len(value) == 64 for value in digests.values())
+
+
+def test_member_digests_refuse_a_missing_or_duplicated_member(tmp_path):
+    required = qualification.package_members("linux-arm64")
+    missing = write_package(tmp_path / "missing.tar.gz", "linux-arm64", names=required[:-1])
+    with pytest.raises(ValueError, match="entries named"):
+        qualification.member_digests(missing, "linux-arm64")
+
+
+def test_receipt_names_the_exact_package_and_its_two_traces(capture_root):
+    root, digest = capture_root
+    receipt = qualification.receipt("linux-arm64", 913, ARCHIVE_SHA, digest)
+    artifact = "NCD-010-linux-arm64-7-1"
+    assert receipt["packageArtifact"] == f"package-{artifact}"
+    assert receipt["packageFile"] == "candidate.tar.gz"
+    assert receipt["packageArchiveSha256"] == digest
+    assert receipt["archiveSha256"] == ARCHIVE_SHA.removeprefix("sha256:")
+    assert receipt["artifact"] == artifact
+    assert set(receipt["packageMembers"]) == set(qualification.package_members("linux-arm64"))
+    assert [case["id"] for case in receipt["cases"]] == list(qualification.CASES)
+    assert [case["source"] for case in receipt["cases"]] == ["traces/AC-010-1.json", "traces/AC-010-2.json"]
+    assert all(case["status"] == "PRODUCT_WORKS" for case in receipt["cases"])
+
+
+def test_receipt_refuses_evidence_without_an_observed_original_lifetime(capture_root):
+    root, digest = capture_root
+    broken = trace("AC-010-1", package_sha=digest,
+                   actual={"launch": launch_actual(), "attach": attach_actual(
+                       before={"pid": 4242, "debuggerAttached": True})})
+    rewrite_case(root, "AC-010-1", broken)
+    with pytest.raises(ValueError, match="detached, attached, detached"):
+        qualification.receipt("linux-arm64", 913, ARCHIVE_SHA, digest)
+
+
+def test_receipt_refuses_an_attach_that_never_survived_the_adapter(capture_root):
+    root, digest = capture_root
+    broken = trace("AC-010-1", package_sha=digest,
+                   actual={"launch": launch_actual(), "attach": attach_actual(adapterExitedBeforeTarget=False)})
+    rewrite_case(root, "AC-010-1", broken)
+    with pytest.raises(ValueError, match="did not retire"):
+        qualification.receipt("linux-arm64", 913, ARCHIVE_SHA, digest)
+
+
+def test_receipt_refuses_a_package_that_changed_after_the_capture(capture_root):
+    root, digest = capture_root
+    package = Path(json.loads((root / "evidence/inputs.json").read_bytes())["package"])
+    write_package(package, "linux-arm64", names=qualification.package_members("linux-arm64")[:-1])
+    with pytest.raises(ValueError, match="no longer matches the capture"):
+        qualification.receipt("linux-arm64", 913, ARCHIVE_SHA, digest)
+
+
+def test_receipt_refuses_an_unconfirmed_cleanup(capture_root):
+    root, digest = capture_root
+    (root / "evidence/qualification.json").write_text(json.dumps({"ownedCleanup": False}), encoding="utf-8")
+    with pytest.raises(ValueError, match="owned cleanup"):
+        qualification.receipt("linux-arm64", 913, ARCHIVE_SHA, digest)
+
+
+@pytest.mark.parametrize("routes", [
+    {"native-path": "selected-pinned-path", "frozen-path": "not-run-stock-unavailable",
+     "frozen-cold": "no-matching-latest-asset"},
+    {"native-path": "selected-pinned-path", "frozen-path": "selected-pinned-path",
+     "frozen-cold": "inconclusive"},
+    {"native-path": "unexpected-selection", "frozen-path": "selected-pinned-path",
+     "frozen-cold": "selected-latest-asset"},
+])
+def test_provision_requires_every_route_and_a_real_cold_verdict(routes):
+    with pytest.raises(ValueError):
+        qualification.provision_assert(routes)
+
+
+def test_provision_accepts_both_selections_and_a_documented_cold_result():
+    qualification.provision_assert({"native-path": "selected-pinned-path",
+                                    "frozen-path": "selected-pinned-path",
+                                    "frozen-cold": "no-matching-latest-asset"})
