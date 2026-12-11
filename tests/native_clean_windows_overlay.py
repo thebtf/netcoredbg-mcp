@@ -310,7 +310,10 @@ def staging_dir(handle):
         return directory
     panther = resolve_directory(handle, PANTHER_COMPONENTS)
     if panther is None:
-        raise OverlayError("Overlay has no Panther directory to stage an answer in")
+        windows = resolve_directory(handle, PANTHER_COMPONENTS[:1])
+        if windows is None:
+            raise OverlayError("Overlay has no Windows directory to stage an answer in")
+        panther = f"{windows}/{PANTHER_COMPONENTS[-1]}"
     created = f"{panther}/{ANSWER_COMPONENTS[-1]}"
     handle.mkdir_p(created)
     return created

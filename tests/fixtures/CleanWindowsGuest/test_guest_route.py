@@ -246,6 +246,9 @@ class FakeHandle:
         return hashlib.sha256(self.files[path]).hexdigest().encode()
 
     def mkdir_p(self, path):
+        parent = path.rsplit('/', 1)[0] or '/'
+        if not self.is_dir(parent):
+            self.mkdir_p(parent)
         self.directories[path] = True
 
     def write(self, path, data):
@@ -309,6 +312,32 @@ class OverlayStagingTests(unittest.TestCase):
         self.assertEqual(handle.files[handle.writes[0]], ANSWER)
         self.assertEqual(handle.mounted, [("ro", "/dev/sda2", "/"), ("rw", "/dev/sda2", "/")])
         self.assertFalse(handle.hive_open)
+
+    def test_stages_answer_when_the_vendor_image_has_no_panther_directory(self):
+        handle = FakeHandle().lowercased()
+        del handle.directories["/windows/panther"]
+        del handle.files["/windows/panther/unattend.xml"]
+
+        record = self.stage(handle)
+
+        target = "/windows/Panther/Unattend/Unattend.xml"
+        self.assertEqual(handle.writes, [target])
+        self.assertEqual(handle.files[target], ANSWER)
+        self.assertEqual(record["location"], r"%WINDIR%\Panther\Unattend\Unattend.xml")
+        self.assertEqual(record["readback"], "byte-identical")
+        self.assertFalse(record["cached_panther_answer_present"])
+
+    def test_does_not_replace_a_file_named_panther(self):
+        handle = FakeHandle().lowercased()
+        del handle.directories["/windows/panther"]
+        del handle.files["/windows/panther/unattend.xml"]
+        handle.files["/windows/panther"] = b"vendor file"
+
+        with self.assertRaisesRegex(boot.overlay_answer.OverlayError, "to be a directory"):
+            self.stage(handle)
+
+        self.assertEqual(handle.files["/windows/panther"], b"vendor file")
+        self.assertEqual(handle.writes, [])
 
     def test_refuses_a_higher_precedence_registry_pointer(self):
         handle = FakeHandle(pointer=True)
