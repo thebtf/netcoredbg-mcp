@@ -292,6 +292,7 @@ def test_display_uses_the_controller_counter_not_the_uptime_clock(tmp_path, monk
 
 
 def test_expiring_display_cancels_capture_before_aborting_the_lease(hosted_data, monkeypatch):
+    monkeypatch.delattr(asyncio, "timeout", raising=False)
     prepared, output, controller = hosted_data
     entered = []
 
@@ -303,7 +304,7 @@ def test_expiring_display_cancels_capture_before_aborting_the_lease(hosted_data,
             assert not (controller.root / "release.json").exists()
             entered.append("cleanup")
 
-    with pytest.raises(TimeoutError):
+    with pytest.raises(asyncio.TimeoutError):
         with display.live_display(prepared, output) as active:
             start = active.deadline - display._CLEANUP_RESERVE_SECONDS - 0.02
             monkeypatch.setattr(display, "time", SimpleNamespace(perf_counter=lambda: start))

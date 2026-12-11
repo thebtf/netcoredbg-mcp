@@ -818,7 +818,8 @@ def test_fallback_invoke_admission_keeps_the_live_owned_button(gap):
 
 
 @pytest.mark.parametrize("gap", [None, "no-pattern", "wrong-id", "changed-runtime", "foreign-birth",
-                                  "late-read", "swapped-blocks", "duplicate", "missing", "outside-bracket"])
+                                  "late-read", "swapped-blocks", "duplicate", "missing", "outside-bracket",
+                                  "result-before-witness", "late-before-sample"])
 def test_primary_avalonia_admits_each_selector_only_with_its_original_receiver(gap):
     from .native_pattern_actions_consumer import INVOKE_XPATH, PRIMARY_INVOKE_WITNESS
     from .native_provider_evidence import replay_avalonia_primary_invoke
@@ -861,7 +862,14 @@ def test_primary_avalonia_admits_each_selector_only_with_its_original_receiver(g
             samples.insert(len(samples) - int(i == 0 and gap == "outside-bracket"), witness)
         if i == 0 and gap == "duplicate":
             samples.append(witness)
+        if i == 0 and gap == "result-before-witness":
+            samples.insert(-1, sample(ident + 2, i + 1))
+        if i == 0 and gap == "late-before-sample":
+            samples.append(sample(ident + 1, i))
         samples.append(sample(ident + 2, i + 1))
+    for seq, mark in enumerate(samples, 10):
+        if mark["label"] == "pattern-sample":
+            mark["observation"]["seq"] = seq
     wire = [{"direction": direction, "text": json.dumps(pair[field])} for pair in pairs
             for direction, field in (("sent", "request"), ("received", "response"))]
     if gap == "late-read":

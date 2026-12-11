@@ -53,7 +53,7 @@ def test_keyboard_field_with_only_a_tool_level_wheel_call_cannot_pass(tmp_path, 
 
 
 @pytest.mark.parametrize(('side', 'recipient'), [('candidate', 'ScopedKeysEditor'), ('reference', 'ScopedKeysNext')])
-@pytest.mark.parametrize('changed', [None, 'field', 'recipient', 'decoy', 'missing-packets'])
+@pytest.mark.parametrize('changed', [None, 'field', 'recipient', 'decoy', 'missing-packets', 'repeated-decoy', 'skipped-decoy'])
 def test_targeted_name_replay_requires_real_arguments_and_the_side_specific_recipient(monkeypatch, side, recipient, changed):
     case = next(case for case in editor.SELECTOR_CASES if case.label == 'targeted-name')
     monkeypatch.setattr(editor, 'SELECTOR_CASES', (case,))
@@ -75,6 +75,7 @@ def test_targeted_name_replay_requires_real_arguments_and_the_side_specific_reci
     final_decoy = deepcopy(decoy)
     if changed == 'decoy':
         final_decoy['events']['key'] += 1
+    final_decoy['sampledSeq'] = {'repeated-decoy': 1, 'skipped-decoy': 3}.get(changed, 2)
     decoys = [bracket('targeted-name-before', 12, decoy), bracket('targeted-name-after', 13, final_decoy)]
     proof = replay_proof(calls, journal, decoys)
 
@@ -82,7 +83,7 @@ def test_targeted_name_replay_requires_real_arguments_and_the_side_specific_reci
         assert qualification.replay_selectors(proof, initial, side, 'primary') == after
         assert proof.groups == {'selector:targeted-name': [12]}
     else:
-        with pytest.raises(ValueError, match='wrong original ui_send_keys dispatch|wrong packet count|independent decoy received input'):
+        with pytest.raises(ValueError, match='wrong original ui_send_keys dispatch|wrong packet count|independent decoy received input|decoy sample sequence'):
             qualification.replay_selectors(proof, initial, side, 'primary')
 
 
@@ -123,7 +124,7 @@ def test_scoped_root_replay_requires_fresh_already_focused_receiver_and_f7(monke
                    ('scoped-root-before', 38 if changed == 'wrong-bracket' else 37, 27 if changed == 'stale-sample' else 28, before),
                    ('scoped-root-after', 38, 29, after),
                ]]
-    decoys = [bracket('scoped-root-before', 37, decoy), bracket('scoped-root-after', 38, decoy)]
+    decoys = [bracket('scoped-root-before', 37, decoy), bracket('scoped-root-after', 38, dict(decoy, sampledSeq=2))]
     proof = replay_proof(calls, journal, decoys)
     current = proof.keyboard('scoped-name-after', fresh=True)
 
@@ -136,7 +137,7 @@ def test_scoped_root_replay_requires_fresh_already_focused_receiver_and_f7(monke
             qualification.replay_selectors(proof, current, 'candidate', 'primary')
 
 
-@pytest.mark.parametrize('changed', [None, 'untyped-error', 'packet', 'escaped-bracket'])
+@pytest.mark.parametrize('changed', [None, 'empty-sent-keys', 'contradictory-sent-keys', 'untyped-error', 'packet', 'escaped-bracket'])
 def test_scoped_xpath_refusal_requires_typed_zero_delivery_and_brackets(changed):
     case = next(case for case in editor.SELECTOR_CASES if case.label == 'scoped-xpath')
     owned, _ = neutral_receivers()
@@ -150,10 +151,12 @@ def test_scoped_xpath_refusal_requires_typed_zero_delivery_and_brackets(changed)
     body = {'error': reason} if changed == 'untyped-error' else {
         'status': 'FAIL', 'reason': reason, 'sent_count': 0, 'final_held_modifiers': [],
     }
+    if changed in ('empty-sent-keys', 'contradictory-sent-keys'):
+        body['sent_keys'] = ['F7'] if changed == 'contradictory-sent-keys' else []
     args = {'automation_id': 'ScopedKeysEditor', 'xpath': "//*[@AutomationId='ScopedKeysNext']", 'keys': ['F7'], 'modifiers': []}
     frames = frame_pair(12, 'ui_key_sequence', args, body)
     reply = qualification.Call('ui_key_sequence', args, frames['request'], frames['response'])
-    if changed is None:
+    if changed in (None, 'empty-sent-keys'):
         editor.check_selector_effect(case, 'candidate', reply, before, after)
     else:
         with pytest.raises(ValueError, match='wrong scoped key reply|selector did not refuse before dispatch'):
@@ -177,7 +180,7 @@ def test_wheel_fallback_name_replays_current_document_title_and_real_end(monkeyp
     after = initial | {'packets': packets}
     journal = [bracket(label, ident, owned | {'seq': ident, 'appliedActions': ['snapshot-sample'], 'rejections': [], 'keyboard': keyboard})
                for label, ident, keyboard in [('fallback-document-name-before', 12, before), ('fallback-document-name-after', 13, after)]]
-    decoys = [bracket('fallback-document-name-before', 12, decoy), bracket('fallback-document-name-after', 13, decoy)]
+    decoys = [bracket('fallback-document-name-before', 12, decoy), bracket('fallback-document-name-after', 13, dict(decoy, sampledSeq=2))]
     proof = replay_proof(calls, journal, decoys)
 
     if changed is None:
@@ -367,7 +370,7 @@ def neutral_receivers():
         'hwnd': '510', 'packets': [], 'text': '', 'nextText': '', 'sibling': None,
         'submenuOpen': False, 'submenuInvocations': 0, 'shortcutCommands': [0, 0],
     }}
-    foreign = {'pid': 43, 'processStartTicks': '1235', 'handle': '511', 'keyboard': {'hwnd': '511', 'packets': []},
+    foreign = {'pid': 43, 'processStartTicks': '1235', 'handle': '511', 'sampledSeq': 1, 'keyboard': {'hwnd': '511', 'packets': []},
                'events': {'key': 0, 'mouse': 0, 'invoke': 0}}
     return owned, foreign
 
@@ -576,6 +579,65 @@ def replay_proof(pairs, samples, decoys):
     return qualification.StageProof(requests, replies, {}, samples, decoys)
 
 
+@pytest.mark.parametrize('route', ['wheel', 'long'])
+@pytest.mark.parametrize('precise', [True, False])
+def test_current_batch_replay_does_not_credit_coarse_timing(monkeypatch, route, precise):
+    consumer = qualification.text
+    owned, foreign = neutral_receivers()
+    before = owned['keyboard'] | {'foreground': '510', 'focus': consumer.EDITOR}
+    calls, rows = [], []
+
+    def record(tool, args, body):
+        calls.append(frame_pair(len(calls) + 1, tool, args, body))
+
+    def observe(label, keyboard):
+        rows.append(bracket(label, len(calls) + 1, {**owned, 'keyboard': keyboard,
+            'seq': len(rows) + 1, 'appliedActions': ['snapshot-sample'], 'rejections': []}))
+
+    if route == 'wheel':
+        step = next(step for step in editor.wheel_steps(True) if step[0] == 'wheel-batch')
+        label, _, args = step
+        monkeypatch.setattr(editor, 'wheel_steps', lambda _: [step])
+        delay, count, text = 50, 2, '\n\n'
+        edges = qualification.scoped.pair(13, 28) + qualification.scoped.pair(13, 28, True)
+        foreign_labels = 'reference-before', 'reference-after'
+        settled = 'wheel-editor-settled'
+    else:
+        label, delay, count, text = 'long-batch-complete', consumer.LONG_BATCH_DELAY, 3, 'a\nb'
+        args = {**consumer.LONG_BATCH_ARGS, 'delay_ms': delay}
+        edges = consumer.unicode_pairs('a') + qualification.scoped.pair(13, 28) + consumer.unicode_pairs('b')
+        observe('long-batch-before', before)
+        record(consumer.BATCH, {**args, 'delay_ms': 2147483647},
+               {'error': 'The keyboard batch delay exceeds the supported operation timer range.'})
+        observe('long-batch-refused', before)
+        foreign_labels = 'text-before', 'long-batch-after'
+        settled = 'long-batch-settled'
+    record(consumer.BATCH, args, {'sent': True, 'count': count, 'delay_ms': delay, 'method': 'bridge_batch'})
+    packets = [dict(hwnd='510', foreground='510', focus=consumer.EDITOR, vk=vk, scan=scan, extended=extended,
+                    down=down, signature=SIGNATURE, observedMs=(index // 2) * delay,
+                    **({'receivedTicks': (index // 2) * delay * 10_000} if precise else {}))
+               for index, (vk, scan, extended, down) in enumerate(edges)]
+    after = before | {'text': text, 'packets': packets}
+    observe(label, after)
+    observe(settled, after)
+    final = len(calls) + 1
+    record('stop_debug', {}, {'success': True})
+    proof = replay_proof(calls, rows, [bracket(foreign_labels[0], 1, foreign), bracket(foreign_labels[1], final, foreign)])
+
+    def replay():
+        if route == 'wheel':
+            qualification.replay_wheel_editor(proof, before, primary=True)
+        else:
+            qualification.replay_editor_variant(proof, primary=True, shortcut=False)
+
+    if precise:
+        replay()
+        assert proof.groups['tool:' + consumer.BATCH][-1] == final - 1
+    else:
+        with pytest.raises(ValueError, match='missing precise keyboard time'):
+            replay()
+
+
 @pytest.mark.parametrize('changed', [None, 'debt', 'recovery-reply', 'recovery-args'])
 def test_scope_loss_replay_requires_the_original_debt_and_empty_argument_recovery(changed):
     before, failed, pending, recovered = scope_observations()
@@ -696,7 +758,7 @@ def test_held_receipt_rejects_effect_after_the_last_bracket(tmp_path, changed):
 
 
 @pytest.mark.parametrize(('primary', 'changed'), [
-    *((primary, effect) for primary in (True, False) for effect in (None, 'receiver', 'order', 'cadence')),
+    *((primary, effect) for primary in (True, False) for effect in (None, 'receiver', 'order', 'cadence', 'coarse-only')),
     *[(True, topology) for topology in ('missing-topology', 'topology-error', 'nestedInPrimaryUia',
                                        'separateNativeRoots', 'sameProcess', 'duplicateEditors', 'siblingEditors')],
 ])
@@ -722,7 +784,9 @@ def test_text_replay_requires_cross_window_duplicates_and_exact_signed_effects(p
 
     def signed(sequence, focus):
         return [dict(hwnd='510', foreground='510', vk=vk, scan=scan, extended=extended, down=down, focus=focus,
-                     signature=SIGNATURE, observedMs=tick) for vk, scan, extended, down, tick in sequence]
+                     signature=SIGNATURE, observedMs=tick,
+                     **({} if changed == 'coarse-only' else {'receivedTicks': tick * 10_000}))
+                for vk, scan, extended, down, tick in sequence]
 
     refusal = {'error': 'The requested control is not a verified keyboard recipient in the selected window.'}
     selector = {'name': 'Owned keyboard editor', 'control_type': 'Edit'} if primary else {'automation_id': first, 'control_type': 'Edit'}
@@ -785,7 +849,7 @@ def test_text_replay_requires_cross_window_duplicates_and_exact_signed_effects(p
     if changed is None:
         assert qualification.replay_text(proof, before, primary=primary) == state
     else:
-        reason = ('wrong packet count|wrong keyboard transitions|batch delay'
-                  if changed in ('receiver', 'order', 'cadence') else 'same-ID editors across separate native roots')
+        reason = ('wrong packet count|wrong keyboard transitions|batch delay|precise keyboard time'
+                  if changed in ('receiver', 'order', 'cadence', 'coarse-only') else 'same-ID editors across separate native roots')
         with pytest.raises(ValueError, match=reason):
             qualification.replay_text(proof, before, primary=primary)

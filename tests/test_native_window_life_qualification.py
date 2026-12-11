@@ -309,7 +309,59 @@ def test_shared_window_pair_requires_originals_and_drained_peers(monkeypatch, tm
         assert (output / 'raw' / 'foreground-denial' / 'summary.json').exists() is not leaked_denial
 
 
-def test_failed_framework_cell_retains_occupied_gap_instead_of_a_comparison(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+@pytest.mark.parametrize('actual_id', ['ExpectedFrameworkRoot', 'OtherFrameworkRoot'])
+async def test_framework_foreground_replay_requires_the_fixture_root_id(tmp_path, actual_id):
+    from .test_native_ui_qualification_composed import fixture
+    from .test_native_window_fallback_consumer import _decoy
+
+    program = tmp_path / 'fixture.dll'
+    directory = tmp_path / 'fixture'
+    expected_id = 'ExpectedFrameworkRoot'
+    receiver = fixture()
+    receiver['windows'][0]['automationId'] = expected_id
+    title = receiver['windows'][0]['title']
+    pid, hwnd = receiver['pid'], '333'
+    window = {'pid': pid, 'hwnd': hwnd, 'state': 'Normal'}
+    samples, decoys = [], []
+    for seq, (label, ident) in enumerate((('initial', 2), ('before-foreground', 3), ('after-foreground', 4)), 1):
+        decoy = _decoy(seq=seq)
+        minimize = label == 'before-foreground'
+        original = {'fixture': {**receiver, 'seq': seq}, 'retiredHwnd': None,
+                    'windows': {'main': dict(window, state='Minimized') if minimize else window},
+                    'foreground': [int(decoy['handle']), decoy['pid']] if minimize else [int(hwnd), pid]}
+        foreign = {'fixture': decoy, 'window': {'pid': decoy['pid'], 'hwnd': decoy['handle']}}
+        samples.append({'label': label, 'nextRequest': ident, 'observation': original})
+        decoys.append({'label': label, 'nextRequest': ident, 'observation': foreign})
+    facts = {'hwnd': int(hwnd), 'target': {'hwnd': int(hwnd), 'expected_pid': pid, 'observed_pid': pid},
+             'foreground': {'hwnd': int(hwnd), 'pid': pid}, 'foreground_matches_target': True,
+             'activation_requested': True, 'activation_attempted': True, 'activation_api_result': True,
+             'activated': True, 'stealth_mode': False}
+    launch = {'program': str(program), 'cwd': str(program.parent), 'pre_build': False, 'stop_at_entry': False,
+              'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_COMPOSED_CAPTURE': '1'},
+              'stealth_mode': False}
+    wire = {}
+    for ident, (name, args, body) in enumerate((
+        ('start_debug', launch, {'success': True}), ('get_debug_state', {}, {'debuggeePid': pid}),
+        ('ui_bring_to_front', {}, facts), ('ui_get_window_tree', {'max_depth': 1, 'max_children': 2},
+          {'count': 1, 'primary': title, 'windows': [{'name': title, 'automationId': actual_id}]}),
+        ('stop_debug', {}, {'state': 'idle'}),
+    ), 1):
+        wire[ident] = {'request': {'id': ident, 'params': {'name': name, 'arguments': args}},
+                       'response': {'id': ident, 'result': {'structuredContent': body}}}
+    replay = life.FrameworkReplay(wire, samples, decoys)
+    journey = life.framework_journey(replay, program, directory, 'winforms', 'candidate', 'primary', front=True)
+    if actual_id != expected_id:
+        with pytest.raises(ValueError, match='lost the original framework root'):
+            await journey
+    else:
+        recorder, _, _ = await journey
+        await replay.finish()
+        assert recorder.rows['tool:ui_bring_to_front']['facts']['providerRoot'] == title
+
+
+@pytest.mark.parametrize('failure', ['scenario', 'both', 'cleanup'])
+def test_failed_framework_cell_retains_occupied_gap_instead_of_a_comparison(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
     fixture_paths = {}
@@ -324,18 +376,24 @@ def test_failed_framework_cell_retains_occupied_gap_instead_of_a_comparison(tmp_
                                primary=SimpleNamespace(host=entry, bridge=bridge),
                                fallback=SimpleNamespace(host=entry, bridge=None))
 
-    async def absent_original(side, framework, profile, _paths, _workspace, output, _tools, *, front):
-        assert (side, framework, profile, front) == ('reference', 'winforms', 'primary', False)
+    async def absent_original(side, framework, paths, workspace, output, proof, profile, **options):
+        assert (side, framework, profile, options['window_stage']) == ('reference', 'winforms', 'primary', 'reads')
         save(output / 'winforms-reference-wire.json', exchange(False))
-        raise ValueError('missing close postcondition')
+        clean = {'pid': 1, 'exit_code': 0, 'forced': False, 'remaining_observed_processes': 0}
+        save(output / 'winforms-reference-processes.json', {'peer': clean, 'decoy': {**clean, 'pid': 2, 'forced': failure != 'scenario'}})
+        if failure != 'cleanup':
+            raise ValueError('missing close postcondition')
 
-    monkeypatch.setattr(life, 'capture_framework_cell', absent_original)
+    monkeypatch.setattr(life, 'capture_side', absent_original)
     output = tmp_path / 'evidence'
-    with pytest.raises(ValueError, match='missing close postcondition'):
+    error = 'cleanup unconfirmed' if failure == 'cleanup' else 'missing close postcondition'
+    with pytest.raises(ValueError, match=error):
         life.capture_frameworks(prepared, entry, entry, tmp_path / 'work', output, {}, {}, (entry, bridge), (entry, bridge))
     stage = output / 'raw/framework-controls/winforms'
     gap = load(stage / 'primary-gap.json')
-    assert gap['phase'] == 'reference' and gap['error'] == 'ValueError: missing close postcondition'
+    assert gap['phase'] == 'reference' and error in gap['error']
+    if failure == 'both':
+        assert 'cleanup unconfirmed' in gap['cleanupError']
     assert 'ui_close_window' in gap['operations'] and 'winforms-reference-wire.json' in gap['raw']
     assert not (stage / 'primary-comparison.json').exists()
 

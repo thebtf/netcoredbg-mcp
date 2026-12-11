@@ -304,6 +304,8 @@ def fallback_profile(
         yield profile
     finally:
         require(not bridge.exists() and not bridge.is_symlink(), "a replacement blocks fallback bridge restoration")
+        require(parked.is_file() and not parked.is_symlink(), 'the parked bridge is missing')
+        require(sha256(parked) == members[BRIDGE], 'parked bridge bytes differ from the exact ZIP')
         parked.rename(bridge)
         require(sha256(bridge) == members[BRIDGE], "the verified bridge was not restored at profile exit")
 
