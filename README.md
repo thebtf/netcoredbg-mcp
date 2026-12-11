@@ -154,15 +154,19 @@ The existence check is not an atomic reservation against another writer changing
 the output path or its ancestors. This is a candidate build route, not an
 installed release or proof of safe UI operation.
 
-The source-built legacy `attach_debug` route is Windows-only. It retains a
-handle to the requested process and, after a possible attach write, sends at
-most one non-terminating disconnect. An adapter acknowledgement does not prove
-CLR detach or target survival, so stop reports an unconfirmed outcome. Cleanup
-and host shutdown can remain pending until protocol work settles and the target
-exits. Safety after an unexpected host or adapter exit is not established.
-When `terminate_debug` falls back to disconnect for an attached process, it uses
-the same retained owner and unconfirmed-detach reporting. `configurationDone` is
-sent during attach only when the adapter advertises that capability.
+The native compatibility host supports `attach_debug` on Windows, Linux x64 and
+arm64, and macOS Intel and Apple Silicon. On Linux and macOS, use the matching
+stock netcoredbg and a .NET target owned by your user. The host checks the original
+target before sending attach and configuration requests. On macOS, the stock
+debugger can still look up the numeric PID after the host's check. If the original
+process exits during that interval, the host cannot guarantee which process the
+stock debugger will find.
+
+`stop_debug` detaches from an external target without requesting its termination.
+The host does not replay a possibly sent attach or disconnect request. An adapter
+acknowledgement alone is not proof of detach or target survival. When the result
+is uncertain, the host reports it as unconfirmed and retains ownership until
+cleanup can be confirmed.
 
 In this source-built mode, `cleanup_processes` reads process observations by
 default. `force=true` joins existing cleanup and requires the active session's owner;
