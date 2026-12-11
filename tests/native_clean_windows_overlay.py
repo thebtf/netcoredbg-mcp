@@ -286,6 +286,7 @@ def stage_answer(handle, answer):
         "implicit_search_order": SEARCH_ORDER,
         "bytes": len(answer),
         "sha256": expected,
+        "registry_pointer_present": False,
         "cached_panther_answer_present": bool(handle.exists(CACHED_ANSWER)),
         "competing_answers": [],
     }
@@ -329,6 +330,7 @@ def retain_setup_markers(overlay, output, answer, scratch):
     handle = guestfs_session(overlay, writable=False)
     try:
         mount_windows(handle, writable=False)
+        record["registry_pointer"] = registry_pointer(handle)
         record["answers"]["staged"] = answer_fact(handle, f"{ANSWER_DIR}/{ANSWER_NAME}")
         record["answers"]["cached"] = answer_fact(handle, CACHED_ANSWER)
         with tempfile.TemporaryDirectory(prefix="ncd051-markers-", dir=scratch) as local:

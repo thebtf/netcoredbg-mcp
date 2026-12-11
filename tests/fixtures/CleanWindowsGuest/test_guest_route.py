@@ -276,6 +276,7 @@ class OverlayStagingTests(unittest.TestCase):
         self.assertEqual(record["sha256"], hashlib.sha256(ANSWER).hexdigest())
         self.assertEqual(record["readback"], "byte-identical")
         self.assertEqual(record["cached_panther_answer_present"], True)
+        self.assertIs(record["registry_pointer_present"], False)
         self.assertEqual(handle.writes, ["/Windows/Panther/Unattend/Unattend.xml"])
         self.assertEqual(handle.files[handle.writes[0]], ANSWER)
         self.assertEqual(handle.mounted, [("ro", "/dev/sda2", "/"), ("rw", "/dev/sda2", "/")])
@@ -423,6 +424,7 @@ class OverlayStagingTests(unittest.TestCase):
                  "bytes": len(ANSWER), "sha256": hashlib.sha256(ANSWER).hexdigest()},
             )
             self.assertEqual(record["answers"]["cached"]["present"], True)
+            self.assertIsNone(record["registry_pointer"])
             self.assertEqual([source["file"] for source in record["sources"]], [
                 r"%WINDIR%\Panther\setupact.log", r"%WINDIR%\Panther\setuperr.log",
             ])
