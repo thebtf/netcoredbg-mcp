@@ -183,8 +183,8 @@ def stage_origin(root, stamp, stage, *, relative_to=None):
     text.unchanged_decoy(decoy[-1]['observation'], foreign)
     for row in fixture:
         original = row['observation'].get('fixture', row['observation'])
-        if 'pid' in original:
-            require((original['pid'], original.get('processStartTicks', original.get('birth'))) ==
+        if stage.startswith('editor-') or 'pid' in original:
+            require((original.get('pid'), original.get('processStartTicks', original.get('birth'))) ==
                     (final['pid'], final['processStartTicks']), f'{stage}: substituted original receiver')
         if stage.startswith('editor-'):
             keyboard = original['keyboard']
@@ -471,7 +471,8 @@ def replay_selectors(proof, current, side, profile):
     for case in keys.SELECTOR_CASES:
         if case.profile != profile:
             continue
-        focus = proof.take('ui_set_focus', {'automation_id': case.prior_focus})
+        focus_args = case.focus_arguments(current)
+        focus = proof.take('ui_set_focus', focus_args) if focus_args is not None else None
         before = proof.keyboard(case.before, fresh=True)
         keys.check_selector_focus(case, focus, current, before)
         decoy = proof.observe(case.before, foreign=True)

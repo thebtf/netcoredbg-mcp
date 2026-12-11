@@ -65,6 +65,10 @@ class SelectorCase:
     profile: str = 'primary'
     keystroke: str = '{F7}'
 
+    def focus_arguments(self, previous):
+        require(previous['foreground'] == previous['hwnd'], f'{self.label}: original keyboard window was not foreground')
+        return None if previous['focus'] == self.prior_focus else {'automation_id': self.prior_focus}
+
     def arguments(self, before):
         if self.tool == text.TARGETED:
             selector = self.selector if self.field in self.selector else {**self.selector, 'name': text.fallback_document_title(before)}
@@ -119,7 +123,7 @@ SELECTOR_CASES = (
 
 
 def check_selector_focus(case, reply, previous, before):
-    require(not reply.error and reply.body.get('focused') is True and previous['foreground'] == previous['hwnd'] and
+    require((reply is None or not reply.error and reply.body.get('focused') is True) and
             before == {**previous, 'focus': case.prior_focus}, f'{case.label}: failed to establish contrasting focus without input')
 
 
@@ -162,7 +166,8 @@ async def capture_selectors(wire, record, directory, observe, foreign, side, pro
     for case in SELECTOR_CASES:
         if case.profile != profile:
             continue
-        focus = await call(wire, 'ui_set_focus', {'automation_id': case.prior_focus})
+        focus_args = case.focus_arguments(current)
+        focus = await call(wire, 'ui_set_focus', focus_args) if focus_args is not None else None
         before = await observe(case.before)
         check_selector_focus(case, focus, current, before)
         decoy = await foreign(case.before)

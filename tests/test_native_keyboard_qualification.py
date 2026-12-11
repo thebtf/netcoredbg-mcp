@@ -86,6 +86,56 @@ def test_targeted_name_replay_requires_real_arguments_and_the_side_specific_reci
             qualification.replay_selectors(proof, initial, side, 'primary')
 
 
+@pytest.mark.parametrize(('changed', 'reason'), [
+    (None, None),
+    ('missing-effect', 'wrong packet count'),
+    ('wrong-focus', 'failed to establish contrasting focus'),
+    ('wrong-foreground', 'failed to establish contrasting focus'),
+    ('stale-sample', 'did not acknowledge a fresh snapshot'),
+    ('wrong-bracket', 'missing or repeated original receiver bracket'),
+    ('extra-focus', 'wrong original ui_key_sequence dispatch'),
+])
+def test_scoped_root_replay_requires_fresh_already_focused_receiver_and_f7(monkeypatch, changed, reason):
+    case = next(case for case in editor.SELECTOR_CASES if case.label == 'scoped-root')
+    monkeypatch.setattr(editor, 'SELECTOR_CASES', (case,))
+    owned, decoy = neutral_receivers()
+    hwnd = '1245538'
+    prior, recipient = 'ScopedKeysEditor', 'ScopedKeysNext'
+    packets = [dict(hwnd=hwnd, foreground=hwnd, focus=focus, vk=118, scan=65, extended=False,
+                    down=down, signature=SIGNATURE) for focus in (prior, recipient) for down in (True, False)]
+    initial = owned['keyboard'] | {'hwnd': hwnd, 'foreground': hwnd, 'focus': prior, 'packets': packets[:2]}
+    before = initial.copy()
+    if changed == 'wrong-focus':
+        before['focus'] = recipient
+    elif changed == 'wrong-foreground':
+        before['foreground'] = '511'
+    after = initial | {'focus': recipient, 'packets': initial['packets'] if changed == 'missing-effect' else packets}
+    body = {'status': 'PASS', 'sent_keys': ['F7'], 'sent_count': 1, 'final_held_modifiers': [],
+            'focused': {'automationId': recipient, 'foreground_verified': True, 'target_focus_verified': True},
+            'release_result': {'released': True}}
+    calls = [frame_pair(37, 'ui_key_sequence', {'root_id': recipient, 'keys': ['F7'], 'modifiers': []}, body),
+             frame_pair(38, 'stop_debug', {}, {'success': True})]
+    if changed == 'extra-focus':
+        calls[0] = frame_pair(37, 'ui_set_focus', {'automation_id': prior}, {'focused': True})
+    journal = [bracket(label, ident, owned | {'seq': seq, 'appliedActions': ['snapshot-sample'], 'rejections': [], 'keyboard': keyboard})
+               for label, ident, seq, keyboard in [
+                   ('scoped-name-after', 37, 27, initial),
+                   ('scoped-root-before', 38 if changed == 'wrong-bracket' else 37, 27 if changed == 'stale-sample' else 28, before),
+                   ('scoped-root-after', 38, 29, after),
+               ]]
+    decoys = [bracket('scoped-root-before', 37, decoy), bracket('scoped-root-after', 38, decoy)]
+    proof = replay_proof(calls, journal, decoys)
+    current = proof.keyboard('scoped-name-after', fresh=True)
+
+    if reason is None:
+        assert qualification.replay_selectors(proof, current, 'candidate', 'primary') == after
+        assert proof.groups == {'selector:scoped-root': [37]}
+        assert proof.take('stop_debug', {}).request['id'] == 38
+    else:
+        with pytest.raises(ValueError, match=reason):
+            qualification.replay_selectors(proof, current, 'candidate', 'primary')
+
+
 @pytest.mark.parametrize('changed', [None, 'untyped-error', 'packet', 'escaped-bracket'])
 def test_scoped_xpath_refusal_requires_typed_zero_delivery_and_brackets(changed):
     case = next(case for case in editor.SELECTOR_CASES if case.label == 'scoped-xpath')
@@ -323,7 +373,7 @@ def neutral_receivers():
 
 
 @pytest.mark.parametrize('changed', [None, 'bracket', 'packets', 'sibling', 'text', 'nextText', 'submenuOpen',
-                                    'submenuInvocations', 'shortcutCommands', 'birth', 'missing', 'missing-file'])
+                                    'submenuInvocations', 'shortcutCommands', 'birth', 'missing-owner', 'missing', 'missing-file'])
 def test_released_fallback_receipt_rejects_effect_even_with_matching_index(tmp_path, changed):
     owned, foreign = neutral_receivers()
     pairs = [frame_pair(1, 'start_debug', {}, {'success': True}), frame_pair(2, 'get_debug_state', {}, {'debuggeePid': 42})]
@@ -345,6 +395,8 @@ def test_released_fallback_receipt_rejects_effect_even_with_matching_index(tmp_p
         samples.append(bracket('reference-' + tool, i + 1, receiver))
     pairs.append(frame_pair(7, 'stop_debug', {}, {'success': True}))
     final = deepcopy(samples[-1]['observation'])
+    if changed == 'missing-owner':
+        del samples[1]['observation']['pid']
     final['keyboard'].update(foreground='0', focus='')
     packet = {'hwnd': '510', 'vk': 17, 'scan': 29, 'extended': False, 'down': True, 'signature': SIGNATURE}
     changes = {'packets': [packet], 'sibling': {'hwnd': '512', 'packets': [packet | {'hwnd': '512'}]},
