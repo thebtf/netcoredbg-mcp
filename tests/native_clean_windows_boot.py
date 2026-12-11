@@ -1449,6 +1449,11 @@ def host_admission(env, system, machine, interactive):
     scope = env.get("BOOT_SCOPE", "")
     stock_first = interactive and scope in STOCK_FIRST_SCOPES
     paired = interactive and scope == GUEST_PAIRED_SCOPE
+    mode = "diagnostic"
+    if interactive and not (stock_first or paired):
+        mode = "preflight"
+    elif paired and env.get("BOOT_MODE") == "qualification":
+        mode = "qualification"
     required = {
         "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp",
@@ -1457,7 +1462,7 @@ def host_admission(env, system, machine, interactive):
         "GITHUB_RUN_ATTEMPT": "1",
         "BOOT_CARD": "NCD-051",
         "BOOT_SCOPE": scope if stock_first or paired else "preflight",
-        "BOOT_MODE": "preflight" if interactive and not (stock_first or paired) else "diagnostic",
+        "BOOT_MODE": mode,
         "BOOT_PLATFORM": "windows-x64",
     }
     if interactive:

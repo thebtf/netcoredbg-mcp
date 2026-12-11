@@ -3,6 +3,7 @@ name: Native replacement
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest boot diagnostic / NCD-051' ||
       github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'preflight' && inputs.install_platform == 'windows-x64' && 'Clean Windows MCP transport / NCD-051' ||
+      github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'guest-paired' && inputs.mode == 'qualification' && inputs.install_platform == 'windows-x64' && 'Clean Windows MCP transport / NCD-051' ||
       github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'guest-paired' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest direct and ordinary MCP / NCD-051' ||
       github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'stock-first-loose' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest stock-first loose diagnostic / NCD-051' ||
       github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'stock-first' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest stock-first diagnostic / NCD-051' ||
@@ -451,7 +452,7 @@ jobs:
 
   clean-windows-probe-inputs:
     name: Build independent Windows guest inputs
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.install_platform == 'windows-x64' && ((inputs.scope == 'preflight' && inputs.mode == 'preflight') || ((inputs.scope == 'stock-first' || inputs.scope == 'stock-first-loose' || inputs.scope == 'guest-paired') && inputs.mode == 'diagnostic'))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.install_platform == 'windows-x64' && ((inputs.scope == 'preflight' && inputs.mode == 'preflight') || (inputs.scope == 'guest-paired' && (inputs.mode == 'diagnostic' || inputs.mode == 'qualification')) || ((inputs.scope == 'stock-first' || inputs.scope == 'stock-first-loose') && inputs.mode == 'diagnostic'))
     runs-on: windows-2025
     timeout-minutes: 15
     permissions:

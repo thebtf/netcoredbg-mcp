@@ -1285,8 +1285,11 @@ class GuestRouteTests(unittest.TestCase):
         self.assertEqual(boot.host_admission(loose, "Linux", "x86_64", True)["BOOT_SCOPE"], "stock-first-loose")
         paired = {**stock_first, "BOOT_SCOPE": boot.GUEST_PAIRED_SCOPE}
         self.assertEqual(boot.host_admission(paired, "Linux", "x86_64", True)["BOOT_SCOPE"], boot.GUEST_PAIRED_SCOPE)
-        for wrong in ({**paired, "BOOT_MODE": "qualification"},
-                      {**paired, "GITHUB_RUN_ATTEMPT": "2"},
+        qualification = {**paired, "BOOT_MODE": "qualification"}
+        self.assertEqual(boot.host_admission(qualification, "Linux", "x86_64", True)["BOOT_MODE"], "qualification")
+        for wrong in ({**paired, "BOOT_MODE": "preflight"},
+                      {**qualification, "GITHUB_RUN_ATTEMPT": "2"},
+                      {**qualification, "BOOT_SCOPE": "stock-first"},
                       {**stock_first, "BOOT_MODE": "preflight"},
                       {**stock_first, "GITHUB_RUN_ATTEMPT": "2"},
                       {**loose, "BOOT_MODE": "qualification"},
