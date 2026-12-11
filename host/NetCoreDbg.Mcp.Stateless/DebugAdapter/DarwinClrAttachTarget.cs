@@ -8,15 +8,18 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 internal sealed class DarwinClrAttachTarget
 {
     private const int ProcPidTBsdInfo = 3;
+    private const int ProcPidUniqueIdentifierInfo = 17;
     private const uint Zombie = 5;
     private const int NoSuchProcess = 3;
     private const int MaximumArgumentsSize = 1024 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly ProcessInformation _original;
+    private readonly ulong _uniqueId;
 
-    private DarwinClrAttachTarget(ProcessInformation original, string directory)
+    private DarwinClrAttachTarget(ProcessInformation original, ulong uniqueId, string directory)
     {
         _original = original;
+        _uniqueId = uniqueId;
         ClrTempDirectory = directory;
     }
 
@@ -29,18 +32,24 @@ internal sealed class DarwinClrAttachTarget
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pid);
         if (!Supported) throw new PlatformNotSupportedException("Darwin CLR target verification requires macOS x64 or arm64.");
-        if (!TryRead(pid, out var original, out _) || !SameAccount(original) || original.Status == Zombie ||
-            original.StartSeconds == 0 || original.StartMicroseconds >= 1_000_000)
+        if (ReadUniqueId(pid) is not { } uniqueId || !TryRead(pid, out var original, out _) ||
+            !SameAccount(original) || original.Status == Zombie || original.StartSeconds == 0 ||
+            original.StartMicroseconds >= 1_000_000)
             throw Refused();
-        var target = new DarwinClrAttachTarget(original, ReadTemporaryDirectory(pid));
+        var target = new DarwinClrAttachTarget(original, uniqueId, ReadTemporaryDirectory(pid));
         return target.IsCurrent() ? target : throw Refused();
     }
 
     internal bool IsCurrent() => TryRead(ProcessId, out var sampled, out _) && sampled.Status != Zombie &&
-        SameAccount(sampled) && SameBirth(sampled);
+        SameAccount(sampled) && SameBirth(sampled) && ReadUniqueId(ProcessId) == _uniqueId;
 
-    internal bool IsExited => TryRead(ProcessId, out var sampled, out var missing) ?
-        sampled.Status == Zombie || !SameBirth(sampled) : missing;
+    internal bool IsExited => TryRead(ProcessId, out var sampled, out var missing)
+        ? sampled.Status == Zombie || !SameBirth(sampled)
+        : missing || ReadUniqueId(ProcessId) is { } currentId && currentId != _uniqueId;
+
+    private static ulong? ReadUniqueId(int pid) =>
+        ReadProcessIdentity(pid, ProcPidUniqueIdentifierInfo, 0, out var identity, 56) == 56 && identity.Id != 0
+            ? identity.Id : null;
 
     private bool SameBirth(ProcessInformation sampled) => sampled.StartSeconds == _original.StartSeconds &&
         sampled.StartMicroseconds == _original.StartMicroseconds;
@@ -124,8 +133,18 @@ internal sealed class DarwinClrAttachTarget
         [FieldOffset(128)] internal ulong StartMicroseconds;
     }
 
+    // XNU proc_info_private.h: unlike PROC_PIDTBSDINFO, this flavor is not subject to the same-UID check.
+    [StructLayout(LayoutKind.Explicit, Size = 56)]
+    private struct ProcessIdentity
+    {
+        [FieldOffset(16)] internal ulong Id;
+    }
+
     [DllImport("/usr/lib/libproc.dylib", EntryPoint = "proc_pidinfo", SetLastError = true)]
     private static extern int ReadProcess(int pid, int flavor, ulong argument, out ProcessInformation result, int bufferSize);
+
+    [DllImport("/usr/lib/libproc.dylib", EntryPoint = "proc_pidinfo")]
+    private static extern int ReadProcessIdentity(int pid, int flavor, ulong argument, out ProcessIdentity result, int bufferSize);
 
     [DllImport("libc", EntryPoint = "sysctl", SetLastError = true)]
     private static extern unsafe int SysCtl(int* name, uint nameLength, byte* old, nuint* oldLength, IntPtr @new, nuint newLength);

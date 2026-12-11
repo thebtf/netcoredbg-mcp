@@ -50,9 +50,13 @@ internal sealed class DarwinClrAttachPipeLease : IDisposable
             if (!target.IsCurrent() || MakeDirectory(lease.TemporaryDirectory, OwnerDirectory) != 0)
                 throw new IOException("Could not create the private Darwin CLR FIFO directory.");
             lease._created = true;
-            if (!UnixShimFile.TryInspect(lease.TemporaryDirectory, out var directory) || !lease.IsPrivateDirectory(directory))
-                throw new IOException("The Darwin CLR FIFO directory is not owner-only.");
+            // The creation identity is captured before the mode check so a refused admission
+            // can still remove the empty directory it provably created.
+            if (!UnixShimFile.TryInspect(lease.TemporaryDirectory, out var directory) || !lease.IsOwnedDirectory(directory))
+                throw new IOException("Could not identify the created Darwin CLR FIFO directory.");
             lease._directory = directory;
+            if (!lease.IsPrivateDirectory(directory))
+                throw new IOException("The Darwin CLR FIFO directory is not owner-only.");
             lease._input.Bind();
             lease._output.Bind();
             if (!target.IsCurrent() || !lease.OriginalsAndLinksMatch() || !target.IsCurrent())
@@ -85,11 +89,18 @@ internal sealed class DarwinClrAttachPipeLease : IDisposable
             _created = false;
             return;
         }
-        if (_directory is not { } directory || !IsPrivateDirectory(current) || !SameInode(directory, current))
+        if (_directory is not { } directory || !IsOwnedDirectory(current) || !SameInode(directory, current))
             throw new IOException("The private Darwin CLR FIFO directory changed and was preserved.");
         _output.Remove();
         _input.Remove();
-        if (!DirectoryMatches()) throw new IOException("The private Darwin CLR FIFO directory changed before removal.");
+        if (!UnixShimFile.TryInspect(TemporaryDirectory, out var beforeRemoval))
+        {
+            _created = false;
+            return;
+        }
+        if (!IsOwnedDirectory(beforeRemoval) || !SameInode(directory, beforeRemoval))
+            throw new IOException("The private Darwin CLR FIFO directory changed before removal.");
+        // A non-empty directory is not ours to clear: rmdir fails and the entry is retained.
         Directory.Delete(TemporaryDirectory, recursive: false);
         _created = false;
     }
@@ -97,7 +108,8 @@ internal sealed class DarwinClrAttachPipeLease : IDisposable
     private bool DirectoryMatches() => _directory is { } original && UnixShimFile.TryInspect(TemporaryDirectory, out var current) &&
         IsPrivateDirectory(current) && SameInode(original, current);
 
-    private bool IsPrivateDirectory(FileStatus current) => current.Mode == (DirectoryType | OwnerDirectory) && current.Uid == _uid;
+    private bool IsPrivateDirectory(FileStatus current) => IsOwnedDirectory(current) && current.Mode == (DirectoryType | OwnerDirectory);
+    private bool IsOwnedDirectory(FileStatus current) => (current.Mode & Type) == DirectoryType && current.Uid == _uid;
     private static bool IsStickyTemp(FileStatus current) => current.Uid == 0 && current.Mode == (DirectoryType | StickyTemp);
     private static bool IsSafeTemp(FileStatus current, uint uid) => IsStickyTemp(current) ||
         (current.Mode & Type) == DirectoryType && current.Uid == uid && (current.Mode & 0x12) == 0;
@@ -125,6 +137,11 @@ internal sealed class DarwinClrAttachPipeLease : IDisposable
         internal FileStatus Identity { get; }
         private bool IsOwnedFifo(FileStatus current) => DarwinClrAttachPipeLease.IsOwnedFifo(current.Mode, current.Uid, _uid);
         private bool IsOriginal(FileStatus current) => IsOwnedFifo(current) && SameInode(Identity, current);
+
+        // Removal is bound to the immutable identity taken at bind time: the same FIFO inode
+        // stays ours if its access mode later changes, and another inode is never removed.
+        private bool IsOriginalFifo(FileStatus current) =>
+            (current.Mode & Type) == FifoType && current.Uid == _uid && SameInode(Identity, current);
         internal bool Matches() => _linked && UnixShimFile.TryInspect(_source, out var original) && IsOriginal(original) &&
             UnixShimFile.TryInspect(_private, out var linked) && IsOriginal(linked);
 
@@ -140,7 +157,8 @@ internal sealed class DarwinClrAttachPipeLease : IDisposable
             if (!_linked) return;
             if (UnixShimFile.TryInspect(_private, out var current))
             {
-                if (!IsOriginal(current)) throw new IOException("A Darwin CLR FIFO link changed and was preserved.");
+                if (!IsOriginalFifo(current))
+                    throw new IOException("A Darwin CLR FIFO link changed and was preserved.");
                 File.Delete(_private);
             }
             _linked = false;

@@ -310,9 +310,13 @@ internal sealed class PassiveStockAdapterStage : IDisposable
             throw new IOException("The Darwin adapter stage did not receive its owner-only mode.");
     }
 
-    private static DarwinStat ReadDarwinDirectory(string path)
+    private static DarwinStat ReadDarwinDirectory(string path) => InspectDarwinDirectory(path)
+        ?? throw new IOException("The adapter stage requires a real directory.");
+
+    private static DarwinStat? InspectDarwinDirectory(string path)
     {
-        if (!UnixShimFile.TryInspect(path, out var status) || (status.Mode & 0xf000) != 0x4000 || status.Inode == 0)
+        if (!UnixShimFile.TryInspect(path, out var status)) return null;
+        if ((status.Mode & 0xf000) != 0x4000 || status.Inode == 0)
             throw new IOException("The adapter stage requires a real directory.");
         return new DarwinStat(status.Uid, (ushort)status.Mode, (ulong)status.Inode, (ulong)status.Dev);
     }
@@ -338,7 +342,12 @@ internal sealed class PassiveStockAdapterStage : IDisposable
                 if (OperatingSystem.IsWindows()) _windowsRoot ??= OpenWindowsRoot();
                 else if (OperatingSystem.IsMacOS())
                 {
-                    var current = ReadDarwinDirectory(RootPath);
+                    if (InspectDarwinDirectory(RootPath) is not { } current)
+                    {
+                        _files.Clear();
+                        _created = false;
+                        return;
+                    }
                     if (current.Uid != EffectiveUserId() || (_darwinRoot is { } darwin &&
                         (darwin.Inode != current.Inode || darwin.Device != current.Device)))
                         throw new IOException("The private adapter stage no longer identifies its original directory.");

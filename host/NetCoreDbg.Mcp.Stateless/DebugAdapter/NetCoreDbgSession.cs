@@ -936,7 +936,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         if (IsPosixPassiveAttach && !_supportsConfigurationDone)
             throw new InvalidDataException($"The qualified {(stagedLinux ? "Linux" : "Darwin")} adapter did not advertise configurationDone.");
         var attach = await BeginRequestAsync("attach", new { processId = _attachProcessId, justMyCode = false },
-            _requestTimeout, CancellationToken.None, onWriteStarted: () => AdmitFrame(canAttach: !stagedLinux)).ConfigureAwait(false);
+            _requestTimeout, CancellationToken.None, onWriteStarted: () => AdmitFrame(canAttach: !IsPosixPassiveAttach)).ConfigureAwait(false);
         _attachFrameWritten = true;
         _attachStreamUncertain = false;
         var replyLifetime = _attachReplyLifetime?.Token ?? CancellationToken.None;

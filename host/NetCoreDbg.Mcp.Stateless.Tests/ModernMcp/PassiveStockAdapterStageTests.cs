@@ -115,6 +115,35 @@ public sealed class PassiveStockAdapterStageTests
         Assert.False(Directory.Exists(root));
     }
 
+    [Fact]
+    public void Dispose_MissingDarwinStageDoesNotRemoveAReplacementOnRetry()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+
+        using var package = new Package();
+        var stage = Assert.IsAssignableFrom<IDisposable>(package.TryCreate());
+        var root = Assert.IsType<string>(StageType.GetProperty("RootPath", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(stage));
+        var retired = root + "-retired";
+        Directory.Move(root, retired);
+        try
+        {
+            stage.Dispose();
+            Directory.CreateDirectory(root);
+            var decoy = Path.Combine(root, "unowned.txt");
+            File.WriteAllText(decoy, "replacement");
+
+            stage.Dispose();
+
+            Assert.Equal("replacement", File.ReadAllText(decoy));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            Directory.Delete(retired, recursive: true);
+        }
+    }
+
     internal sealed class Package : IDisposable
     {
         internal readonly (string Name, byte[] Bytes)[] Components =

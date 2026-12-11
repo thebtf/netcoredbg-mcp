@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using Xunit;
 
@@ -54,6 +56,69 @@ public sealed class DarwinClrAttachTargetTests
         var boundary = lease.GetMethod("IsOwnedFifo", BindingFlags.Static | BindingFlags.NonPublic)!;
         Assert.Equal(accepted, (bool)boundary.Invoke(null, [mode, (uint)owner, 501u])!);
     }
+
+    [Fact]
+    public void ReassignedPidOwnedByAnotherUser_ProvesTheOriginalExited()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+
+        var target = OpenTarget(Environment.ProcessId);
+        var type = target.GetType();
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var isExited = type.GetProperty("IsExited", instance)!;
+        Assert.False((bool)isExited.GetValue(target)!);
+        var stored = type.GetField("_original", instance)!;
+        var original = stored.GetValue(target)!;
+        // Sample a live foreign-owned PID without signalling it or forcing PID reuse.
+        original.GetType().GetField("Pid", instance)!.SetValue(original, 1u);
+        stored.SetValue(target, original);
+
+        Assert.True((bool)isExited.GetValue(target)!);
+    }
+
+    [Fact]
+    public void EndpointModeChangesAfterAdmission_DoesNotLeaveTheOwnedLeaseBehind()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+
+        var temp = Directory.CreateTempSubdirectory("darwin-pipe-test-");
+        var startInfo = new ProcessStartInfo("/bin/sleep", "30") { UseShellExecute = false };
+        startInfo.Environment["TMPDIR"] = temp.FullName;
+        using var receiver = Process.Start(startInfo)!;
+        try
+        {
+            var target = OpenTarget(receiver.Id);
+            const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+            var start = (ulong)target.GetType().GetProperty("StartSeconds", instance)!.GetValue(target)!;
+            var prefix = Path.Combine(temp.FullName, FormattableString.Invariant($"clr-debug-pipe-{receiver.Id}-{start}"));
+            Assert.Equal(0, MakeFifo(prefix + "-in", 0x180));
+            Assert.Equal(0, MakeFifo(prefix + "-out", 0x180));
+            var leaseType = target.GetType().Assembly.GetType(
+                "NetCoreDbg.Mcp.Stateless.DebugAdapter.DarwinClrAttachPipeLease", throwOnError: true)!;
+            using var lease = (IDisposable)leaseType.GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, [target])!;
+            var leaseRoot = (string)leaseType.GetProperty("TemporaryDirectory", instance)!.GetValue(lease)!;
+
+            File.SetUnixFileMode(prefix + "-out", UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead);
+            lease.Dispose();
+
+            Assert.False(Directory.Exists(leaseRoot));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead,
+                File.GetUnixFileMode(prefix + "-out"));
+        }
+        finally
+        {
+            if (!receiver.HasExited) receiver.Kill();
+            receiver.WaitForExit();
+            temp.Delete(recursive: true);
+        }
+    }
+
+    private static object OpenTarget(int pid) => TemporaryDirectory.Method.DeclaringType!
+        .GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [pid])!;
+
+    [DllImport("libc", EntryPoint = "mkfifo")]
+    private static extern int MakeFifo(string path, ushort mode);
 
     private static byte[] Args(string env) => [2, 0, 0, 0,
         .. "/usr/local/share/dotnet/dotnet\0\0\0dotnet\0TMPDIR=/not-the-environment\0"u8,

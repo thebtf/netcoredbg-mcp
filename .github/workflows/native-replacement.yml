@@ -1914,6 +1914,12 @@ jobs:
         run: python -m pip install uv==0.13.5 psutil==7.2.2 mcp==1.25.0 pytest==9.0.2
       - name: Check the receipt binding without a debugger
         run: python -m pytest -q -o addopts= tests/test_native_posix_qualification.py
+      - name: Check Darwin original-process and cleanup boundaries
+        if: runner.os == 'macOS'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~DarwinClrAttachTargetTests|FullyQualifiedName~PassiveStockAdapterStageTests'
       - name: Resolve the numeric job for this exact hosted attempt
         shell: pwsh
         env:
