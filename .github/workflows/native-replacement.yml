@@ -1932,6 +1932,13 @@ jobs:
           $match = @($jobs.jobs | Where-Object { $_.name -ceq "NCD-010 / $env:QUALIFICATION_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
           if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Expected one running job for this platform, run, attempt and SHA.' }
           "POSIX_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
+      - name: Fetch current Samsung release metadata separately from both installed peers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          metadata="$RUNNER_TEMP/ncd010-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-samsung-latest.json"
+          gh api repos/samsung/netcoredbg/releases/latest > "$metadata"
+          printf 'POSIX_LATEST_METADATA=%s\n' "$metadata" >> "$GITHUB_ENV"
       - name: Install one candidate and observe both acceptance cases
         run: python -m tests.native_posix_qualification capture "$QUALIFICATION_PLATFORM"
       - name: Retain the exact installed candidate package

@@ -14,6 +14,21 @@ ARCHIVE_SHA = "sha256:" + "d" * 64
 UPLOAD_SHA = "e" * 64
 
 
+def test_latest_metadata_uses_the_retained_api_response_without_a_second_request(tmp_path, monkeypatch):
+    source = tmp_path / "api.json"
+    original = b'{"tag_name":"3.2.0-1092","id":1,"draft":false,"prerelease":false,"assets":[]}\n'
+    source.write_bytes(original)
+
+    def rate_limited(*args, **kwargs):
+        pytest.fail("The installed observer unexpectedly repeated the release query")
+
+    monkeypatch.setattr(qualification.provision.urllib.request, "urlopen", rate_limited)
+    release = qualification.provision.live_latest(tmp_path, source=source)
+
+    assert release == {"tag_name": "3.2.0-1092", "id": 1, "assets": []}
+    assert (tmp_path / "samsung-latest.json").read_bytes() == original
+
+
 def member(name):
     return f"payload of {name}".encode()
 

@@ -135,7 +135,7 @@ def provision_evidence(label: str, inputs: dict, scratch: Path, evidence: Path) 
     """Frozen cold setup plus both explicit selections against the same installed pair."""
     evidence.mkdir()
     scratch.mkdir()
-    latest = provision.live_latest(evidence)
+    latest = provision.live_latest(evidence, source=Path(os.environ["POSIX_LATEST_METADATA"]))
     stock_record: dict = {}
     adapter = provision.stock_adapter(label, scratch, evidence, stock_record)
     routes = {}
