@@ -98,6 +98,187 @@ public sealed class NativePhysicalDragContractTests
         Assert.Equal(expected, (bool)Invoke("MatchesPrepared", request, ready)!);
     }
 
+    [Theory]
+    [InlineData(199, false)]
+    [InlineData(200, true)]
+    public void DirectDragStillAcceptsTheOriginalTwoPointResult(int duration, bool accepted)
+    {
+        var request = new JsonObject { ["tool"] = "ui_drag", ["dragRequest"] = new JsonObject
+        {
+            ["arguments"] = JsonNode.Parse(Coordinates), ["fromCache"] = null, ["toCache"] = null,
+        } };
+        var result = new JsonObject
+        {
+            ["dragged"] = true, ["x1"] = -20, ["y1"] = 31, ["x2"] = -10, ["y2"] = 31,
+            ["path_points"] = new JsonArray(Enumerable.Range(-20, 11)
+                .Select(x => (JsonNode)new JsonObject { ["x"] = x, ["y"] = 31 }).ToArray()),
+            ["final_pointer"] = new JsonObject { ["x"] = -10, ["y"] = 31 }, ["steps"] = 10, ["duration_ms"] = (long)duration,
+        };
+        Assert.Equal(accepted, (bool)Invoke("IsReport", request, result)!);
+    }
+
+    private const string Shaped = """
+        {"shape":{
+            "from":{"x":-20,"y":31,"element":{"left":-24,"top":29,"right":-14,"bottom":35,"runtimeId":[7,1]}},
+            "to":{"x":-10,"y":31,"element":null},
+            "points":[{"x":-20,"y":31,"elapsed_ms":0,"hold_ms":0},
+                      {"x":-16,"y":39,"elapsed_ms":100,"hold_ms":130},
+                      {"x":-10,"y":31,"elapsed_ms":160,"hold_ms":10}],
+            "modifiers":["ctrl","alt","win"],"escape":true,"final_delay_ms":60}}
+        """;
+
+    [Theory]
+    [InlineData("unchanged", true)]
+    [InlineData("waypoint", false)]
+    [InlineData("elapsed", false)]
+    [InlineData("hold", false)]
+    [InlineData("identity", false)]
+    [InlineData("final-delay", false)]
+    [InlineData("escape", false)]
+    public void ShapedPermitBindsOriginalElementsAndEveryPointInOrder(string change, bool accepted)
+    {
+        var request = ShapedRequest();
+        var shape = request["dragRequest"]!["shape"]!;
+        var permit = new JsonObject
+        {
+            ["receiver"] = 100L,
+            ["request"] = request["dragRequest"]!.DeepClone(),
+            ["route"] = shape["points"]!.DeepClone(),
+        };
+        switch (change)
+        {
+            case "waypoint": permit["route"]![1]!["y"] = 31; break;
+            case "elapsed": permit["route"]![1]!["elapsed_ms"] = 99; break;
+            case "hold": permit["request"]!["shape"]!["points"]![1]!["hold_ms"] = 129; break;
+            case "identity": permit["request"]!["shape"]!["from"]!["element"]!["runtimeId"]![1] = 2; break;
+            case "final-delay": permit["request"]!["shape"]!["final_delay_ms"] = 61; break;
+            case "escape": permit["request"]!["shape"]!["escape"] = false; break;
+        }
+        Assert.Equal(accepted, (bool)Invoke("MatchesPrepared", request, new JsonObject { ["physicalDrag"] = permit })!);
+        var publicArgs = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(Shaped);
+        Assert.False((bool)Invoke("ValidDragArguments", publicArgs)!);
+    }
+
+    [Theory]
+    [InlineData("outside-pin")]
+    [InlineData("different-start")]
+    [InlineData("different-end")]
+    [InlineData("backward-time")]
+    [InlineData("unbounded-hold")]
+    public void ShapedDragRefusesInvalidGeometryAndTime(string change)
+    {
+        var request = ShapedRequest()["dragRequest"]!.AsObject();
+        var shape = request["shape"]!;
+        switch (change)
+        {
+            case "outside-pin": shape["from"]!["element"]!["left"] = -19; break;
+            case "different-start": shape["points"]![0]!["y"] = 32; break;
+            case "different-end": shape["points"]![2]!["x"] = -11; break;
+            case "backward-time": shape["points"]![2]!["elapsed_ms"] = 80; break;
+            case "unbounded-hold": shape["points"]![1]!["hold_ms"] = int.MaxValue; break;
+        }
+        Assert.Null(Invoke("ReadIntent", "ui_drag", request));
+    }
+
+    [Theory]
+    [InlineData("unchanged", true)]
+    [InlineData("forged-drop", false)]
+    [InlineData("missing-abort", false)]
+    [InlineData("wrong-readback", false)]
+    [InlineData("short-hold", false)]
+    [InlineData("short-travel", false)]
+    [InlineData("mismatched-cleanup", false)]
+    public void ShapedReportRequiresTheSignedAbortAndIndependentReadback(string change, bool accepted)
+    {
+        var request = ShapedRequest();
+        var data = JsonNode.Parse("""
+            {"dragged":true,"path_points":[{"x":-20,"y":31},{"x":-16,"y":39,"hold_ms":130},{"x":-10,"y":31,"hold_ms":10}],
+             "hold_points":[{"x":-16,"y":39,"hold_ms":130},{"x":-10,"y":31,"hold_ms":10}],
+             "final_pointer":{"x":-10,"y":31,"hold_ms":10},
+             "modifier_cleanup":{"released":["CONTROL","ALT","LWIN"]},"pointer_cleanup":{"left_button_released":true},
+             "steps":2,"duration_ms":545,"cancel":{"key":"escape","sent":true},
+             "no_op":{"expected":true,"reason":"cancelled","route_attempted":true},
+             "execution":{"outcome":"aborted","travel_ms":[0,101,61],"hold_ms":[0,131,11],"final_delay_ms":61,"settle_ms":180}}
+            """)!.AsObject();
+        data["execution"]!["intent"] = request["dragRequest"]!["shape"]!.DeepClone();
+        switch (change)
+        {
+            case "forged-drop": data["execution"]!["outcome"] = "dropped"; break;
+            case "missing-abort": data.Remove("cancel"); break;
+            case "wrong-readback": data["final_pointer"]!["x"] = -11; break;
+            case "short-hold": data["execution"]!["hold_ms"]![1] = 129; break;
+            case "short-travel": data["execution"]!["travel_ms"]![2] = 59; break;
+            case "mismatched-cleanup": data["modifier_cleanup"]!["released"]!.AsArray().RemoveAt(1); break;
+        }
+        Assert.Equal(accepted, (bool)Invoke("IsReport", request, data)!);
+    }
+
+    [Theory]
+    [InlineData(-13, 34, false)]
+    [InlineData(-13, 31, true)]
+    public void ShapedSegmentChecksAnIntermediatePixelRatherThanTheStraightEndpointRoute(int coveredX, int coveredY, bool admitted)
+    {
+        var point = Drag.GetNestedType("PhysicalClick", BindingFlags.NonPublic)!;
+        var first = Activator.CreateInstance(point, -16, 39)!;
+        var last = Activator.CreateInstance(point, -10, 31)!;
+        var sample = System.Linq.Expressions.Expression.Parameter(point);
+        var covered = System.Linq.Expressions.Expression.Constant(Activator.CreateInstance(point, coveredX, coveredY), point);
+        var receives = System.Linq.Expressions.Expression.Lambda(System.Linq.Expressions.Expression.NotEqual(sample, covered), sample).Compile();
+        Assert.Equal(admitted, (bool)Invoke("AdmitsDragSegment", first, last, receives)!);
+    }
+
+    [Theory]
+    [InlineData("owned-abort", "complete", true)]
+    [InlineData("cancelled", "unknown", true)]
+    [InlineData("takeover-on-escape", "unknown", false)]
+    [InlineData("before-press", "failed", true)]
+    public void DispatchNeverReplaysAndReleasesOnlyWithOriginalOwnership(string scenario, string status, bool released)
+    {
+        var edgeType = Drag.GetNestedType("DragEdges", BindingFlags.NonPublic)!;
+        var sequence = new List<string>();
+        bool original = true, escapeDown = false;
+        Func<ushort, bool, bool> key = (code, up) =>
+        {
+            sequence.Add($"key:{code:x}:{up}");
+            if (code == 0x1b)
+            {
+                escapeDown = !up;
+                if (escapeDown && scenario == "takeover-on-escape") original = false;
+            }
+            return true;
+        };
+        Func<bool, bool> mouse = up => { sequence.Add($"left:{up}"); return true; };
+        var edges = Activator.CreateInstance(edgeType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            null, [key, mouse], null)!;
+        object? Edge(string name, params object?[] input) =>
+            edgeType.GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(edges, input);
+        Func<bool> owns = () => original;
+        Func<bool> dispatch = () =>
+        {
+            if (scenario == "before-press") return false;
+            Edge("PressKey", (ushort)0xa2);
+            Edge("PressKey", (ushort)0xa4);
+            Edge("PressKey", (ushort)0x5b);
+            Edge("PressButton");
+            return scenario != "cancelled" && (bool)Invoke("DispatchEscape", edges, owns, (Func<bool>)(() => escapeDown))!;
+        };
+        object?[] args = [edges, dispatch, owns, owns, owns, null];
+        Assert.Equal(status, Invoke("FinishDrag", args));
+        Assert.Equal(released, args[^1]);
+        string[] press = ["key:a2:False", "key:a4:False", "key:5b:False", "left:False"];
+        string[] release = ["left:True", "key:5b:True", "key:a4:True", "key:a2:True"];
+        string[] expected = scenario switch
+        {
+            "before-press" => [],
+            "cancelled" => [.. press, .. release],
+            "takeover-on-escape" => [.. press, "key:1b:False"],
+            _ => [.. press, "key:1b:False", "key:1b:True", .. release],
+        };
+        Assert.Equal(expected, sequence);
+    }
+
+    private static JsonObject ShapedRequest() => new() { ["tool"] = "ui_drag", ["dragRequest"] = JsonNode.Parse(Shaped) };
+
     private static object? Invoke(string name, params object?[] arguments) =>
         Drag.GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, arguments);
 }
