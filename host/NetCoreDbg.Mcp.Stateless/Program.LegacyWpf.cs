@@ -54,6 +54,22 @@ internal static partial class Program
             return retirement.Blocker;
         }
 
+        private NativeHeldModifiers.Failure? GetLegacyWpfScope(string id, string? owner, out LegacyWpfScope scope)
+        {
+            if (_legacyWpfScope is { } existing && existing.SessionId == id && existing.Owner == owner)
+            {
+                scope = existing;
+                return null;
+            }
+            if (RetireLegacyWpfScope() is { } blocked)
+            {
+                scope = null!;
+                return blocked;
+            }
+            Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, owner));
+            return null;
+        }
+
         private sealed class LegacyWpfScope(string sessionId, string? owner)
         {
             internal string SessionId { get; } = sessionId;
@@ -976,12 +992,24 @@ internal static partial class Program
             }
 
             if (scope.ObservedElement is not null) return LegacyError("The observed provider is unavailable.", state);
-            selectors["_uniqueForInvoke"] = true;
+            var answer = await InvokeLegacyBridgeSelectorAsync(selectors, request, scope, binding, selected: null, current, token).ConfigureAwait(false);
+            return answer.Delivery switch
+            {
+                LegacySmokeUiDelivery.Completed => RememberUiAction(LegacyResponse(answer.Data!, state)),
+                LegacySmokeUiDelivery.Unknown => RememberUiAction(LegacyUncertainError(answer.Reason!, state), answer.Reason!),
+                _ => LegacyError(answer.Reason!, state),
+            };
+        }
+
+        private static async Task<LegacySmokeUiReply> InvokeLegacyBridgeSelectorAsync(JsonObject selectors, UiActionRequest request,
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, JsonObject? selected, Func<bool> current, CancellationToken token)
+        {
+            var search = selectors.DeepClone().AsObject();
+            search["_uniqueForInvoke"] = true;
             await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
-            if (scope.InitialStateWindow is not { } original) return LegacyError("The original window is unavailable.", state);
-            var found = await binding.ObserveLegacyDiscoveryAsync("ui_find_element", selectors, scope.Window ?? original.Window,
+            if (scope.InitialStateWindow is not { } original) return LegacySmokeUiReply.Refused("The original window is unavailable.");
+            var found = await binding.ObserveLegacyDiscoveryAsync("ui_find_element", search, selected ?? scope.Window ?? original.Window,
                 original, current, token).ConfigureAwait(false);
-            selectors.Remove("_uniqueForInvoke");
             var named = found["namedObservation"] as JsonObject;
             var target = named ?? found["target"] as JsonObject;
             if (!current() || found["kind"]?.GetValue<string>() != "legacy_discovery" ||
@@ -990,25 +1018,26 @@ internal static partial class Program
                     id != "" || selectors["automation_id"] is not null || selectors["xpath"] is not null ||
                     string.IsNullOrWhiteSpace(request.Name) || request.Name != element["name"]?.GetValue<string>()) ||
                 (!string.IsNullOrEmpty(request.AutomationId) && id != request.AutomationId))
-                return LegacyError(found["error"]?.GetValue<string>() ?? found["message"]?.GetValue<string>() ??
-                    "The selector does not identify a unique invokable element in the original window.", state);
-            if ((scope.Selection ?? scope.NamedObservation) is { } pinned &&
+                return LegacySmokeUiReply.Refused(found["error"]?.GetValue<string>() ?? found["message"]?.GetValue<string>() ??
+                    "The selector does not identify a unique invokable element in the original window.");
+            if (selected is null && (scope.Selection ?? scope.NamedObservation) is { } pinned &&
                 ((named is null) != (scope.NamedObservation is null) || !JsonNode.DeepEquals(target, pinned)))
-                return LegacyError("The invocation target changed since the previous find.", state);
+                return LegacySmokeUiReply.Refused("The invocation target changed since the previous find.");
             var result = await binding.InvokeAsync(id, current, token, target, observed: true,
                 legacySelector: selectors).ConfigureAwait(false);
-            if (result["kind"]?.GetValue<string>() != "ui_invoke_observed_success")
+            var delivery = (string?)result["outcome"];
+            if ((string?)result["kind"] != "ui_invoke_observed_success" || selected is not null && !current())
             {
-                var message = result["message"]?.GetValue<string>() ?? "Invocation could not be confirmed.";
-                return result["outcome"]?.GetValue<string>() is "unknown" or "invoked"
-                    ? RememberUiAction(LegacyUncertainError(message, state), message) : LegacyError(message, state);
+                var message = (string?)result["message"] ?? "Invocation could not be confirmed.";
+                return delivery is "unknown" or "invoked" || (string?)result["kind"] == "ui_invoke_observed_success"
+                    ? LegacySmokeUiReply.Unknown(message) : LegacySmokeUiReply.Refused(message);
             }
             var payload = new JsonObject();
             foreach (var key in new[] { "found", "automationId", "name", "controlType", "className", "rect" })
                 payload[key] = element[key]?.DeepClone();
             payload["invoked"] = true;
             payload["method"] = "InvokePattern";
-            return RememberUiAction(LegacyResponse(payload, state));
+            return LegacySmokeUiReply.Completed(payload);
         }
 
         private static void AddScreenshotComparison(JsonObject metadata, JsonObject? capture, ScreenshotTargetComparison comparison,
@@ -1134,6 +1163,14 @@ internal static partial class Program
         private static CallToolResult LegacyBitBltOutcomeUnknown(ObservedBitBltOutcomeUnknownException error, string state) =>
             RememberUiAction(LegacyUncertainError(error.Message, state), error.Message);
 
+        private bool LegacyWpfOwnerCurrent(LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot) =>
+            !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
+            Volatile.Read(ref _legacyOwner) == scope.Owner && Volatile.Read(ref _legacySessionId) == scope.SessionId &&
+            ReferenceEquals(Volatile.Read(ref _legacyWpfScope), scope) &&
+            _sessions.TryGetValue(scope.SessionId, out var current) && ReferenceEquals(current, session) &&
+            _nativeSceneBindings.TryGetValue(scope.SessionId, out var active) && ReferenceEquals(active, binding) &&
+            _slots.TryGetValue(scope.SessionId, out var currentSlot) && ReferenceEquals(currentSlot, slot) && !slot.IsClosing;
+
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId,
             CancellationToken cancellationToken, JsonObject? gridRead, JsonObject? scopedKeys, ushort[]? heldModifiers)
@@ -1155,13 +1192,7 @@ internal static partial class Program
             if (name != "ui_monitor_wait")
                 cancellation.CancelAfter((gridRead is null ? null : NativeUiGridContract.RowActionBudget(gridRead)) ?? deadline);
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
-            bool OwnerCurrent() => !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
-                Volatile.Read(ref _legacyOwner) == scope.Owner && Volatile.Read(ref _legacySessionId) == scope.SessionId &&
-                ReferenceEquals(Volatile.Read(ref _legacyWpfScope), scope) &&
-                _sessions.TryGetValue(scope.SessionId, out var current) && ReferenceEquals(current, session) &&
-                _nativeSceneBindings.TryGetValue(scope.SessionId, out var active) && ReferenceEquals(active, binding) &&
-                _slots.TryGetValue(scope.SessionId, out var currentSlot) && ReferenceEquals(currentSlot, slot) &&
-                !slot.IsClosing;
+            bool OwnerCurrent() => LegacyWpfOwnerCurrent(scope, binding, session, slot);
             bool Current() => OwnerCurrent() && !cancellation.IsCancellationRequested && (!existingInputRoute || HeldInputMatches(scope));
             Task<bool> Handoff(Func<bool> preparedTargetCurrent, CancellationToken token)
             {

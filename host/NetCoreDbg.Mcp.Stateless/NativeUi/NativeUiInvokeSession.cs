@@ -176,7 +176,8 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
     }
 
     internal Task<JsonObject> ChangeControlAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, string tool, JsonObject selector,
-        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token, TimeSpan scheduledWait = default)
+        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token, TimeSpan scheduledWait = default,
+        bool smokeControl = false, JsonNode? expectedRecipient = null)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
         request["tool"] = tool;
@@ -189,14 +190,16 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         {
             ["message"] = scroll ? "The control request exceeds the private frame limit." : "The control focus request exceeds the private frame limit."
         });
-        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff, scheduledWait: scheduledWait);
+        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff, scheduledWait: scheduledWait,
+            smokeControl: smokeControl, expectedRecipient: expectedRecipient);
     }
 
     private async Task<JsonObject> RunAsync(
         string bridgePath, INativeUiProcessIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
         NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false,
-        bool packagedObserver = false, StealthRestoreHandoff? handoff = null, bool callerOwnsDeadline = false, TimeSpan scheduledWait = default)
+        bool packagedObserver = false, StealthRestoreHandoff? handoff = null, bool callerOwnsDeadline = false, TimeSpan scheduledWait = default,
+        bool smokeControl = false, JsonNode? expectedRecipient = null)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
@@ -216,7 +219,8 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         bool ApproveWindow(JsonObject window) => authorizeDispatch() && (foreground
             ? NativeForeground.MatchesPin(request, window) && IsOwnedTopLevel(new IntPtr(hwnd), target.ProcessId)
             : OwnedWindow(window) && MatchesWindowStateRequest(request, window)) && authorizeDispatch();
-        var selectorStealth = (string?)request["operation"] == NativeSelectorClickWire.Prepare && (bool?)request["stealth"] == true;
+        var selectorClick = (string?)request["operation"] == NativeSelectorClickWire.Prepare;
+        var selectorStealth = selectorClick && (bool?)request["stealth"] == true;
         NativeForeground.PinnedForeground? selectorPrior = null;
         async Task<bool> ApprovePreparedWindowAsync(JsonObject window, CancellationToken token)
         {
@@ -304,7 +308,8 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                     : bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                     : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                         : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
-                    : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApprovePreparedWindowAsync, launch.Process, operation.Token).ConfigureAwait(false)
+                    : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApprovePreparedWindowAsync, launch.Process, operation.Token,
+                        smokeControl, expectedRecipient).ConfigureAwait(false)
                     : action ? await client.SendActionAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false)
                     : await client.SendAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false);
                 if (observation)
@@ -411,11 +416,11 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             return result;
         }
         if (!cleaned && textKeys) return new JsonObject { ["status"] = "unknown", ["message"] = NativeTextKeys.Uncertain + " Keyboard helper cleanup was not confirmed." };
-        if (!cleaned && selectorStealth && (string?)result["status"] is "complete" or "unknown")
+        if (!cleaned && (selectorClick || smokeControl) && (string?)result["status"] is "complete" or "unknown")
         {
             result["status"] = "unknown";
             result.Remove("data");
-            result["message"] = "The click may have executed, but window helper cleanup was not confirmed; do not automatically retry.";
+            result["message"] = "The UI effect may have executed, but window helper cleanup was not confirmed; do not automatically retry.";
             return result;
         }
         if (!cleaned && windowState)

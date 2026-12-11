@@ -87,7 +87,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
     private bool ConnectedTo(Process expected) => !expected.HasExited && IsExpectedPipeServer(_pipe.SafePipeHandle, expected.Id) && !expected.HasExited;
 
     internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
-        Func<JsonObject, CancellationToken, Task<bool>> authorizeWindow, Process helper, CancellationToken token)
+        Func<JsonObject, CancellationToken, Task<bool>> authorizeWindow, Process helper, CancellationToken token,
+        bool smokeControl = false, JsonNode? expectedRecipient = null)
     {
         var scroll = (string?)request["tool"] == NativeProviderScroll.Tool;
         var theme = (string?)request["tool"] == "ui_send_system_event";
@@ -111,7 +112,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                     : windowPreparationApproved
                         ? "Window preparation was requested; the window may already have been restored or activated. " + message : message
             };
-            if (physical || scopedKeys) reply["status"] = "failed";
+            if (smokeControl && windowPreparationApproved) reply["status"] = "unknown";
+            else if (physical || scopedKeys) reply["status"] = "failed";
             return reply;
         }
         if (Interlocked.Exchange(ref _started, 1) != 0) return Failed("This window operation was already used.");
@@ -164,8 +166,10 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 physical && !NativePhysicalClick.MatchesPrepared(request, ready) || control && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
                 !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) ||
-                clickRestoreApproved && !JsonNode.DeepEquals(request["selectedWindow"], window) ||
-                !await authorizeWindow(window, token).ConfigureAwait(false)) return Failed("The owned window changed before dispatch.");
+                clickRestoreApproved && !JsonNode.DeepEquals(request["selectedWindow"], window)) return Failed("The owned window changed before dispatch.");
+            if (expectedRecipient is not null && !JsonNode.DeepEquals(expectedRecipient, ready["elementRuntimeId"]))
+                return Failed("The focused keyboard recipient changed before dispatch.");
+            if (!await authorizeWindow(window, token).ConfigureAwait(false)) return Failed("The owned window changed before dispatch.");
             token.ThrowIfCancellationRequested();
             commitStarted = true;
             var decision = new JsonObject { ["operation"] = foreground ? NativeForeground.Commit : "commit_window_state", ["window"] = window.DeepClone() };
@@ -185,7 +189,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 NativeSelectorClickWire.MatchesForegroundTrace(trace, request, window, (string?)reply["status"]))
                 selectorForeground = trace;
             if (tool != NativeKeySequence.Tool && reply.Count == 2 && (string?)reply["status"] == "failed" &&
-                (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
+                (string?)reply["message"] is { Length: > 0 } afterError)
+                return smokeControl ? new JsonObject { ["status"] = "unknown", ["message"] = afterError } : Failed(afterError);
             if (clickRestoreApproved && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
                 (string?)reply["message"] is NativePhysicalClick.PriorForegroundUnconfirmed or NativePhysicalClick.TargetForegroundUnconfirmed) return reply;
             if (textKeys && reply.Count == 2 && (string?)reply["status"] == "unknown" && (string?)reply["message"] is { Length: > 0 })
@@ -218,6 +223,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 if (focus)
                 {
                     reply["optionalBackend"] = (bool?)request["primary"] == false;
+                    if (smokeControl) reply["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
                     if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
                         reply["focusExecution"] = new JsonObject
                         {
@@ -251,6 +257,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         if (physical && commitStarted) return tool == NativePhysicalClick.DragTool
             ? new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " Release could not be confirmed from the helper reply." }
             : WithRestoreContext(PhysicalUncertain());
+        if (smokeControl && commitStarted) return new JsonObject { ["status"] = "unknown", ["message"] = "Focus delivery could not be confirmed; do not automatically retry." };
         if (theme && commitStarted) return Failed("Theme change could not be confirmed; do not automatically retry.");
         return Failed(commitStarted ? (scroll ? NativeProviderScroll.Unconfirmed : "Window state change could not be confirmed; do not automatically retry.")
             : "The window state provider was unavailable before dispatch.");

@@ -1,0 +1,196 @@
+using System.Linq.Expressions;
+using System.Reflection;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+
+public sealed class LegacySmokeUiBindingTests
+{
+    private const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+    private static readonly Assembly Host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(
+        RepositoryLayout.Root, Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+
+    [Theory]
+    [InlineData("Completed", "PASS")]
+    [InlineData("Refused", "BLOCKED")]
+    [InlineData("Unknown", "IMPASSE")]
+    public async Task ProtectedClickOnlyInvokesTheOriginalScopedSelector(string delivery, string expected)
+    {
+        var calls = new List<(string Command, JsonObject Arguments)>();
+        var plan = Plan("""{"kind":"ui.click","selector":{"automationId":"Play","rootAutomationId":"Media"},"input_policy":{"no_global_input":false}}""");
+        plan["input_policy"] = JsonNode.Parse("""{"no_global_input":true}""");
+        var result = await Run(plan, (command, args) =>
+        {
+            calls.Add((command, args));
+            return delivery == "Completed" ? (delivery, JsonNode.Parse("""{"invoked":true,"method":"InvokePattern"}""")!.AsObject(), null, null)
+                : (delivery, null, "original receiver could not be confirmed", null);
+        });
+        var call = Assert.Single(calls);
+        Assert.Equal("Invoke", call.Command);
+        Assert.Equal("Play", (string?)call.Arguments["automation_id"]);
+        Assert.Equal("Media", (string?)call.Arguments["root_id"]);
+        Assert.Equal(expected, (string?)result["status"]);
+        var action = ActionOf(result);
+        Assert.Equal(delivery, (string?)action["delivery"]);
+        Assert.Equal(false, (bool?)action["physical_fallback_attempted"]);
+        Assert.Equal(delivery == "Unknown" ? true : null, (bool?)action["outcome_unknown"]);
+    }
+
+    [Theory]
+    [InlineData("ui.hover")]
+    [InlineData("ui.click_verified")]
+    [InlineData("ui.input.ensure_target")]
+    [InlineData("ui.grid.right_click_row")]
+    public async Task RestrictedActionNeverOpensTheUiBinding(string kind)
+    {
+        var plan = Plan($$$"""{"kind":"{{{kind}}}","selector":{"automation_id":"Target","root_id":"Scope"},"input_policy":{"no_global_input":true},"require":{"focus":true},"row":{"index":0},"postcondition":{"op":"ui.get_property","property":"Name","equals":"Okay"}}""");
+        var result = await Run(plan, (_, _) => throw new InvalidOperationException("Physical operation was dispatched."));
+        var action = ActionOf(result);
+        Assert.Equal("BLOCKED", (string?)result["status"]);
+        Assert.Equal("Refused", (string?)action["delivery"]);
+        Assert.Equal("REQUIRES_GLOBAL_INPUT", (string?)action["input_classification"]);
+    }
+
+    [Theory]
+    [InlineData("ui.click_verified", "Click", "clicked")]
+    [InlineData("ui.right_click_verified", "RightClick", "right_clicked")]
+    [InlineData("ui.double_click_verified", "DoubleClick", "double_clicked")]
+    public async Task VerifiedClickReadsSeparateScopedPropertyAfterExactlyOneGesture(string kind, string gesture, string field)
+    {
+        var calls = new List<string>();
+        var plan = Plan($$$"""{"kind":"{{{kind}}}","selector":{"name":"Play","root_id":"Media"},"postcondition":{"op":"ui.get_property","property_name":"Value","selector":{"automationId":"Reception","rootAutomationId":"ReceiptPanel"},"equals":"one"}}""");
+        var result = await Run(plan, (command, args) =>
+        {
+            calls.Add(command);
+            Assert.Equal(command == "Property" ? "ReceiptPanel" : "Media", (string?)args["root_id"]);
+            return command switch
+            {
+                "Find" => Complete("""{"found":true,"isVisible":true,"isEnabled":true}"""),
+                "Focus" => Complete("""{"focused":true}"""),
+                "Property" => Complete("""{"value":"zero"}"""),
+                _ when command == gesture => Complete($$"""{"{{field}}":true}"""),
+                _ => throw new InvalidOperationException(command),
+            };
+        });
+        Assert.Equal(new[] { "Find", "Focus", gesture, "Property" }, calls);
+        Assert.Equal("FAIL", (string?)result["status"]);
+        var actual = ActionOf(result)["postcondition"];
+        Assert.Equal("one", (string?)actual?["expected"]);
+        Assert.Equal("zero", (string?)actual?["actual"]);
+        Assert.Equal(false, (bool?)actual?["verified"]);
+    }
+
+    [Fact]
+    public async Task Utf16PrefixCannotAuthorizeReplacement()
+    {
+        var keys = new List<string>();
+        var result = await Run(Plan("""{"kind":"ui.text.type_replace_selection","selector":{"automation_id":"Editor"},"text":"a+{}"}"""),
+            (command, args) => command switch
+            {
+                "Find" => Complete("""{"found":true}"""),
+                "Focus" => ("Completed", new JsonObject { ["focused"] = true }, null, new JsonArray(30, 4)),
+                "Keys" => Send(args),
+                "TextState" when JsonNode.DeepEquals(new JsonArray(30, 4), args["_smokeRuntimeId"]) =>
+                    Complete("""{"status":"PASS","text":"A😀","selection":{"start":0,"end":2},"focus_within":true}"""),
+                _ => throw new InvalidOperationException(command),
+            });
+        Assert.Equal(new[] { "^a" }, keys);
+        Assert.Equal("BLOCKED", (string?)result["status"]);
+        Assert.Equal(false, (bool?)ActionOf(result)["precondition"]?["selected"]);
+        return;
+
+        (string, JsonObject?, string?, JsonNode?) Send(JsonObject args)
+        {
+            Assert.True(JsonNode.DeepEquals(new JsonArray(30, 4), args["recipient"]));
+            keys.Add((string)args["keys"]!);
+            return Complete("""{"sent":"^a"}""");
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "PASS")]
+    [InlineData(true, "BLOCKED")]
+    public async Task ViewportComparisonCannotJoinAReplacementGrid(bool changedRecipient, string expected)
+    {
+        var plan = Plan("""{"kind":"ui.noop"}""");
+        plan["cases"]![0]!["transitions"]![0]!["probes"] = JsonNode.Parse("""[{"kind":"ui.grid.viewport","name":"view","selector":{"automation_id":"Queue","root_id":"Panel"},"expect":{"viewport_moved":true,"direction":"down","selected_payload_preserved":true}}]""");
+        var index = 0;
+        var result = await Run(plan, (command, args) =>
+        {
+            Assert.Equal("Grid", command);
+            Assert.Equal("Panel", (string?)args["root_id"]);
+            Assert.Equal(index == 0 ? "before" : "after", (string?)args["phase"]);
+            var first = ++index == 1 ? 1 : 2;
+            var data = JsonNode.Parse($$$"""{"status":"PASS","snapshot":{"first_visible_index":{{{first}}},"last_visible_index":8,"row_count":30,"selected_rows":[{"identity":"Selected"}],"visible_rows":[{"identity":"Visible"}]}}""")!.AsObject();
+            return ("Completed", data, null, new JsonArray(changedRecipient && index == 2 ? 99 : 17));
+        });
+        Assert.Equal(expected, (string?)result["status"]);
+        var after = result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        if (!changedRecipient) Assert.Equal(true, (bool?)after?["comparison"]?["selected_payload_preserved"]);
+        else Assert.Null(after?["comparison"]);
+    }
+
+    [Theory]
+    [InlineData("actual", "PASS")]
+    [InlineData("decoy", "BLOCKED")]
+    public async Task OraclePackComparesTheScopedUiLeaves(string second, string expected)
+    {
+        var plan = Plan("""{"kind":"ui.noop"}""");
+        plan["cases"]![0]!["transitions"]![0]!["probes"] = JsonNode.Parse("""
+            [{"id":"pack","kind":"oracle_pack","phase":"after","schema":"netcoredbg.runtime_smoke.diagnostics.v1","status":"PASS","checks":[],
+              "limits":{"max_text_length":240,"max_list_items":8,"max_json_bytes":32768},"sources":[
+                {"id":"property","probe":{"kind":"ui.property","property_name":"Name","selector":{"automationId":"One","rootAutomationId":"Scoped"}}},
+                {"id":"text","probe":{"kind":"ui.text","action":"read","selector":{"automation_id":"Two","root_id":"Scoped"}}}]}]
+            """);
+        var result = await Run(plan, (command, args) =>
+        {
+            Assert.Equal("Scoped", (string?)args["root_id"]);
+            return command switch
+            {
+                "Property" when (string?)args["property"] == "Name" && (string?)args["automation_id"] == "One" => Complete("""{"value":"actual"}"""),
+                "TextRead" when (string?)args["automation_id"] == "Two" => ("Completed", new JsonObject { ["text"] = second }, null, null),
+                _ => throw new InvalidOperationException(command),
+            };
+        });
+        Assert.Equal(expected, (string?)result["status"]);
+        var probe = result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("actual", (string?)probe?["value"]?["sources"]?[0]?["value"]);
+        Assert.Equal(second, (string?)probe?["value"]?["sources"]?[1]?["value"]);
+        if (expected == "BLOCKED") Assert.Equal("DISAGREEING_SOURCES", (string?)probe?["classification"]);
+    }
+
+    private static Type Resolve(string name) => Host.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter." + name, true)!;
+    private static JsonNode ActionOf(JsonObject result) => result["cases"]![0]!["transitions"]![0]!["actions"]![0]!;
+    private static (string, JsonObject?, string?, JsonNode?) Complete(string json) => ("Completed", JsonNode.Parse(json)!.AsObject(), null, null);
+
+    private static JsonObject Plan(string action) => JsonNode.Parse($$"""
+        {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"ui","transitions":[{"id":"step","settle":{"idle_ms":0},"action":{{action}}}]}]}
+        """)!.AsObject();
+
+    private static Task<JsonObject> Run(JsonObject plan, Func<string, JsonObject, (string Outcome, JsonObject? Data, string? Reason, JsonNode? Recipient)> provider)
+    {
+        var reply = Resolve("LegacySmokeUiReply");
+        var delivery = Resolve("LegacySmokeUiDelivery");
+        var fromResult = typeof(Task).GetMethod(nameof(Task.FromResult))!.MakeGenericMethod(reply);
+        var dispatch = Adapt(Resolve("LegacySmokeUiDispatch"), args =>
+        {
+            var value = provider(args[0].ToString()!, (JsonObject)args[1]);
+            var result = Activator.CreateInstance(reply, [Enum.Parse(delivery, value.Outcome), value.Data, value.Reason, value.Recipient]);
+            return fromResult.Invoke(null, [result])!;
+        });
+        var binding = Adapt(Resolve("LegacySmokeUiBinding"), args => ((Delegate)args[0]).DynamicInvoke(dispatch, args[1])!);
+        var effect = Activator.CreateInstance(Resolve("LegacyRuntimeSmokeEffect"), nonPublic: true)!;
+        effect.GetType().GetProperty("Ui", Any)!.SetValue(effect, binding);
+        var runs = Activator.CreateInstance(Resolve("LegacyRuntimeSmokeRuns"), nonPublic: true)!;
+        return (Task<JsonObject>)runs.GetType().GetMethod("RunDirectAsync", Any)!.Invoke(runs, [plan, null, null, effect, CancellationToken.None])!;
+    }
+
+    private static Delegate Adapt(Type signature, Func<object[], object> handler)
+    {
+        var invoke = signature.GetMethod("Invoke")!;
+        var args = invoke.GetParameters().Select(parameter => Expression.Parameter(parameter.ParameterType)).ToArray();
+        return Expression.Lambda(signature, Expression.Convert(Expression.Invoke(Expression.Constant(handler),
+            Expression.NewArrayInit(typeof(object), args.Select(arg => Expression.Convert(arg, typeof(object))))), invoke.ReturnType), args).Compile();
+    }
+}

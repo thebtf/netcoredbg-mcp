@@ -258,6 +258,7 @@ internal static class NativeUiGridContract
             "scroll_settle_ms" => byRow && TryIndex(pair.Value, out var settle) && settle is >= 0 and <= MaximumScrollSettleMs,
             "ensure_visible" => (gesture || action == "select_row") && pair.Value is JsonValue reveal && reveal.TryGetValue<bool>(out var revealRow) && revealRow,
             "phase" or "probe_name" => action == "viewport" && pair.Value is JsonValue textValue && textValue.TryGetValue<string>(out _),
+            "smoke_viewport" => action == "viewport" && pair.Value?.GetValueKind() == JsonValueKind.True,
             "expect" => action == "viewport" && pair.Value is JsonObject { Count: 1 } expected &&
                 expected[ViewportExpectation] is JsonValue requested && requested.TryGetValue<bool>(out var preserve) && preserve,
             "start_index" or "end_index" => action is "assert_range" or "select_range",
