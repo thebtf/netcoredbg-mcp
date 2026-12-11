@@ -524,6 +524,15 @@ class OverlayStagingTests(unittest.TestCase):
 
 
 class ApplianceHostTests(unittest.TestCase):
+    def test_qemu_without_enabled_kvm_is_not_admitted(self):
+        for response in ({"present": True, "enabled": False}, {"present": True}, {"present": True, "enabled": 1}):
+            with self.subTest(response=response):
+                monitor = Mock()
+                monitor.receive.return_value = {"QMP": {}}
+                monitor.execute.side_effect = [{}, response]
+                with self.assertRaisesRegex(RuntimeError, "QEMU did not enable KVM"):
+                    boot.observe_kvm(monitor)
+
     def test_root_only_runner_kernel_is_read_from_an_owned_copy(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp, patch.dict(os.environ):
             root = Path(temp)

@@ -46,6 +46,7 @@ RESERVE = 2 * GIB
 FRAME_TIMES = (0, 15, 45, 120, 210)
 FIRMWARE = Path("/usr/share/OVMF")
 KVM = Path("/dev/kvm")
+KVM_MACHINE = "q35,accel=kvm,smm=on,dump-guest-core=off"
 PACKAGES = ("acl", "ovmf", "qemu-system-x86", "qemu-utils", "swtpm")
 INTERACTIVE_PACKAGES = ("dosfstools", "guestfish", "mtools", "python3-guestfs", "xorriso")
 PUBLISHED_VHDX_SHA256 = "2d175924c8e647969a82e36f931b22397108bd94a030e0e947b7e66e47e0be9a"
@@ -872,6 +873,36 @@ def wait_for_guest_shutdown(monitor, process, output, evidence):
     raise TimeoutError("No guest shutdown within the bounded interactive setup and observation window")
 
 
+def observe_kvm(monitor):
+    if "QMP" not in monitor.receive(time.monotonic() + 10):
+        raise RuntimeError("Missing QMP greeting")
+    monitor.execute("qmp_capabilities")
+    kvm = monitor.execute("query-kvm")
+    if kvm.get("present") is not True or kvm.get("enabled") is not True:
+        raise RuntimeError("QEMU did not enable KVM")
+    return kvm
+
+
+def admit_qemu_kvm(scratch, output, cleanup):
+    qmp_socket = scratch / "kvm-admission.sock"
+    with ExitStack() as probe:
+        process = start_owned(probe, output, scratch, cleanup, "qemu-kvm-admission", [
+            "qemu-system-x86_64", "-machine", KVM_MACHINE, "-cpu", "host", "-smp", "2", "-m", "4096",
+            "-no-user-config", "-nodefaults", "-display", "none", "-nic", "none", "-S",
+            "-qmp", f"unix:{qmp_socket},server=on,wait=off",
+        ])
+        with (
+            connect_owned(qmp_socket, process) as connection,
+            (output / "qmp-kvm-admission.jsonl").open("w", encoding="utf-8") as trace,
+        ):
+            monitor = Monitor(connection, trace)
+            kvm = observe_kvm(monitor)
+            monitor.execute("quit")
+        if process.wait(timeout=10) != 0:
+            raise RuntimeError("QEMU KVM admission did not exit naturally")
+        return kvm
+
+
 def boot(stack, scratch, output, evidence, cleanup, media=None):
     base = scratch / "evaluation.vhdx"
     overlay = scratch / "writes.qcow2"
@@ -921,7 +952,7 @@ def boot(stack, scratch, output, evidence, cleanup, media=None):
         "--",
         "qemu-system-x86_64",
         "-machine",
-        "q35,accel=kvm,smm=on,dump-guest-core=off",
+        KVM_MACHINE,
         "-cpu",
         "host",
         "-smp",
@@ -979,12 +1010,7 @@ def boot(stack, scratch, output, evidence, cleanup, media=None):
         (output / "qmp.jsonl").open("w", encoding="utf-8") as trace,
     ):
         monitor = Monitor(connection, trace)
-        if "QMP" not in monitor.receive(time.monotonic() + 10):
-            raise RuntimeError("Missing QMP greeting")
-        monitor.execute("qmp_capabilities")
-        evidence["kvm"] = monitor.execute("query-kvm")
-        if not evidence["kvm"]["enabled"]:
-            raise RuntimeError("QEMU did not enable KVM")
+        evidence["kvm"] = observe_kvm(monitor)
         blocks = monitor.execute("query-block")
         if media is not None:
             inserted = {node["inserted"]["file"]: node["inserted"]["ro"] for node in blocks if "inserted" in node}
@@ -1134,6 +1160,8 @@ def main():
             )
             command(output / "host-packages.log", ["dpkg-query", "-W", *packages], 10)
             allow_kvm(stack, output)
+            stage = "qemu-kvm-admission"
+            evidence["host"]["kvm_admission"] = admit_qemu_kvm(scratch, output, evidence["cleanup"])
             if interactive:
                 stage = "guestfs-appliance"
                 kernel = platform.release()
