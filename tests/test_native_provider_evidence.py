@@ -818,7 +818,7 @@ def test_fallback_invoke_admission_keeps_the_live_owned_button(gap):
 
 
 @pytest.mark.parametrize("gap", [None, "no-pattern", "wrong-id", "changed-runtime", "foreign-birth",
-                                  "late-read", "duplicate", "missing", "outside-bracket"])
+                                  "late-read", "swapped-blocks", "duplicate", "missing", "outside-bracket"])
 def test_primary_avalonia_admits_each_selector_only_with_its_original_receiver(gap):
     from .native_pattern_actions_consumer import INVOKE_XPATH, PRIMARY_INVOKE_WITNESS
     from .native_provider_evidence import replay_avalonia_primary_invoke
@@ -866,6 +866,8 @@ def test_primary_avalonia_admits_each_selector_only_with_its_original_receiver(g
             for direction, field in (("sent", "request"), ("received", "response"))]
     if gap == "late-read":
         wire[1], wire[2] = wire[2], wire[1]
+    elif gap == "swapped-blocks":
+        wire[:8] = wire[4:8] + wire[:4]
     inputs = ({"calls": calls}, (samples, bound), original_tool_pairs(wire), wire)
     if gap is None:
         replay_avalonia_primary_invoke(*inputs)

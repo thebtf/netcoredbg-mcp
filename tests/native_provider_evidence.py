@@ -775,6 +775,9 @@ def replay_avalonia_primary_invoke(row, journal, originals, wire):
     require([request["params"] for request in requests] ==
             [{"name": "ui_invoke", "arguments": selector} for selector in (*SELECTORS, INVOKE_XPATH)],
             "missing or reordered primary Avalonia Invoke selectors")
+    ids = [ident for request in requests for ident in (request["id"] - 1, request["id"])]
+    require(all(ident in originals for ident in ids), "missing original primary Avalonia lookup or Invoke")
+    require_serial_provider_calls(wire, originals, ids, "primary Avalonia lookup and Invoke pairs were not serial")
     proofs = [(i, mark) for i, mark in enumerate(samples) if mark["label"] == PRIMARY_INVOKE_WITNESS]
     require([mark["nextRequest"] for _, mark in proofs] == [request["id"] for request in requests],
             "missing, duplicated or reordered primary Avalonia Invoke witness")
