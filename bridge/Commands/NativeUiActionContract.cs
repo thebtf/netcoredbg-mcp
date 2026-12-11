@@ -20,6 +20,7 @@ internal enum UiActionKind
     GridClick,
     GridRightClick,
     GridDoubleClick,
+    GridSelectSet,
 }
 
 /// <summary>
@@ -299,6 +300,7 @@ internal static class NativeUiActionContract
         UiActionKind.Realize => "realize_virtualized_item",
         UiActionKind.FileDialog => "file_dialog",
         UiActionKind.GridRange => "grid_select_range",
+        UiActionKind.GridSelectSet => "grid_select_set",
         UiActionKind.GridVisibility => "grid_ensure_visible",
         UiActionKind.GridSingle => "grid_select_row",
         UiActionKind.GridClick => "grid_click_row",
@@ -320,6 +322,7 @@ internal static class NativeUiActionContract
             case "realize_virtualized_item": kind = UiActionKind.Realize; return true;
             case "file_dialog": kind = UiActionKind.FileDialog; return true;
             case "grid_select_range": kind = UiActionKind.GridRange; return true;
+            case "grid_select_set": kind = UiActionKind.GridSelectSet; return true;
             case "grid_ensure_visible": kind = UiActionKind.GridVisibility; return true;
             case "grid_select_row": kind = UiActionKind.GridSingle; return true;
             case "grid_click_row": kind = UiActionKind.GridClick; return true;
@@ -358,7 +361,7 @@ internal static class NativeUiActionContract
         TryParseKind(ReadText(request, "action"), out var kind) && IsGridGesture(kind);
 
     internal static bool IsGridAction(UiActionKind kind) =>
-        IsGridGesture(kind) || kind is UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle;
+        IsGridGesture(kind) || kind is UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle or UiActionKind.GridSelectSet;
 
     internal static bool IsGridActionRequest(JsonObject request) =>
         TryParseKind(ReadText(request, "action"), out var kind) && IsGridAction(kind);

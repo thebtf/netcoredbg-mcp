@@ -158,12 +158,15 @@ public static partial class GridCommands
     }
 
     private static bool SameOwnedSingle(OwnedRange range, int[] id, JsonObject resolved) =>
-        range.Start == IntValue(resolved["index"]) &&
-        range.Rows[0].RuntimeId.AsSpan().SequenceEqual(id) &&
-        (range.Rows[0].LogicalIndex is not int logical || logical == IntValue(resolved["row_index"])) &&
-        (range.Rows[0].AutomationId ?? "") == StringValue(resolved["automation_id"]) &&
-        (range.Rows[0].Name ?? "") == StringValue(resolved["name"]) &&
-        range.Rows[0].ControlType.ToString() == StringValue(resolved["control_type"]);
+        SameOwnedSingle(range.Ordinals[0], range.Rows[range.Ordinals[0]], id, resolved);
+
+    private static bool SameOwnedSingle(int ordinal, OwnedRangeRow row, int[] id, JsonObject resolved) =>
+        ordinal == IntValue(resolved["index"]) &&
+        row.RuntimeId.AsSpan().SequenceEqual(id) &&
+        (row.LogicalIndex is not int logical || logical == IntValue(resolved["row_index"])) &&
+        (row.AutomationId ?? "") == StringValue(resolved["automation_id"]) &&
+        (row.Name ?? "") == StringValue(resolved["name"]) &&
+        row.ControlType.ToString() == StringValue(resolved["control_type"]);
 
     private static JsonObject SingleRefusal(JsonObject refusal, JsonObject request, JsonObject? resolved = null)
     {

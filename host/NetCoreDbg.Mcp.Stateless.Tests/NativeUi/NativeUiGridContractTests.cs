@@ -140,6 +140,40 @@ public sealed class NativeUiGridContractTests
     }
 
     [Theory]
+    [InlineData("\"indices\":[2,0]", true)]
+    [InlineData("\"row_identities\":[\"A\",\"C\"],\"rows\":{\"visible_only\":true},\"columns\":[\"Order\"],\"identity\":{\"column\":\"Order\"}", true)]
+    [InlineData("\"indices\":[]", false)]
+    [InlineData("\"indices\":[0,0]", false)]
+    [InlineData("\"indices\":[\"0\",2]", false)]
+    [InlineData("\"indices\":[-1]", false)]
+    [InlineData("\"indices\":[null]", false)]
+    [InlineData("\"row_identities\":[]", false)]
+    [InlineData("\"row_identities\":[\"\"]", false)]
+    [InlineData("\"row_identities\":[\"A\",\"A\"]", false)]
+    [InlineData("\"row_identities\":[\" A \" ]", false)]
+    [InlineData("\"indices\":[0],\"row_identities\":[\"A\"]", false)]
+    [InlineData("\"indices\":[0],\"row_identities\":null", false)]
+    [InlineData("\"indices\":[0],\"ensure_visible\":true", false)]
+    [InlineData("\"indices\":[0],\"xpath\":\"ignored\"", false)]
+    public void OnlyPrivateGridActionAdmitsOneNormalizedSelectionList(string members, bool admitted)
+    {
+        const string action = "select_set";
+        var request = JsonNode.Parse($$"""{"action":"{{action}}","automation_id":"Grid",{{members}}}""")!.AsObject();
+        var contract = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.NativeUiActionContract", throwOnError: true)!;
+        var read = contract.GetMethod("TryReadSelector", Static)!;
+        var kindType = read.GetParameters()[0].ParameterType;
+        var kind = Enum.Parse(kindType, "GridSelectSet");
+        var frame = new JsonObject { ["operation"] = "prepare_action", ["action"] = "grid_select_set", ["selector"] = request.DeepClone() };
+        Assert.Equal("grid_select_set", contract.GetMethod("Name", Static)!.Invoke(null, [kind]));
+        Assert.True((bool)contract.GetMethod("IsGridActionRequest", Static)!.Invoke(null, [frame])!);
+        Assert.Equal(admitted, (bool)read.Invoke(null, [kind, request, null])!);
+        Assert.False((bool)read.Invoke(null, [Enum.Parse(kindType, "GridRange"), request, null])!);
+        Assert.False(Valid(Parse(request.ToJsonString())));
+        Assert.Null(Admit(Parse("""{"action":"select_set","automation_id":"Grid"}""")).Observation);
+        Assert.False(BridgeAccepts(request));
+    }
+
+    [Theory]
     [InlineData("selectedHwnd", "99")]
     [InlineData("logicalIndex", "2")]
     [InlineData("searchRootRuntimeId", "[]")]
@@ -391,30 +425,149 @@ public sealed class NativeUiGridContractTests
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(2)]
-    [InlineData(-1)]
-    public void RangeWriteStopsWhenAnotherPreparedMemberChanges(int changedMember)
+    [InlineData("stable")]
+    [InlineData("other-active-selection")]
+    [InlineData("wrong-before-write")]
+    [InlineData("first-recycled")]
+    [InlineData("last-recycled")]
+    [InlineData("ambiguous-write")]
+    public void SparseGridSelectionReportsOnlyTheObservedOriginalSet(string control)
     {
         var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
         var apply = grid.GetMethod("ApplyOwnedRangeWrites", Static)!.MakeGenericMethod(typeof(string))
-            .CreateDelegate<Func<int, Func<int, Func<int, string?>?>, Func<bool>, Action<int, string>, bool>>();
+            .CreateDelegate<Func<int, Func<int, Func<int, string?>?>, Func<bool>, Action<int, string>, Func<JsonObject?>,
+                Func<JsonObject>, JsonObject?>>();
+        int[] requested = [2, 0];
         string[] prepared = ["A", "B", "C"];
         var current = (string[])prepared.Clone();
+        var selected = new SortedSet<int> { 1 };
         var writes = new List<string>();
-        string? BoundMember(int offset) => current[offset] == prepared[offset] ? current[offset] : null;
-        void Select(int target, string row)
+        if (control == "wrong-before-write") current[0] = "wrong peer";
+        string? BoundMember(int position)
+        {
+            var ordinal = requested[position];
+            return current[ordinal] == prepared[ordinal] ? current[ordinal] : null;
+        }
+        void Select(int position, string row)
         {
             writes.Add(row);
-            if (target == 0 && changedMember >= 0)
-                current[changedMember] = "replacement";
+            if (position == 0 && control != "other-active-selection") selected.Clear();
+            selected.Add(requested[position]);
+            if (position != 0) return;
+            if (control == "first-recycled") current[2] = "recycled C";
+            if (control == "last-recycled") current[0] = "recycled A";
+            if (control == "ambiguous-write") throw new InvalidOperationException("lost provider reply");
+        }
+        JsonObject Refused() => new() { ["status"] = "BLOCKED", ["selection_mutated"] = false };
+
+        var result = apply(requested.Length, _ => BoundMember, () => true, Select,
+            () => SetResult(grid, requested, selected), Refused);
+
+        switch (control)
+        {
+            case "stable":
+                Assert.Equal(new[] { "C", "A" }, writes);
+                Assert.True((bool?)result!["confirmed_selection"]);
+                Assert.Equal(new[] { 0, 2 }, selected);
+                Assert.True(JsonNode.DeepEquals(new JsonArray(0, 2), result["observed_selected_indices"]));
+                Assert.True(JsonNode.DeepEquals(new JsonArray(2, 0), result["selected_indices"]));
+                break;
+            case "other-active-selection":
+                Assert.Equal(new[] { "C", "A" }, writes);
+                Assert.Equal("FAIL", (string?)result!["status"]);
+                Assert.False((bool?)result["confirmed_selection"]);
+                Assert.True(JsonNode.DeepEquals(new JsonArray(0, 1, 2), result["observed_selected_indices"]));
+                break;
+            case "wrong-before-write":
+                Assert.Empty(writes);
+                Assert.Equal(new[] { 1 }, selected);
+                Assert.False((bool?)result!["selection_mutated"]);
+                break;
+            default:
+                Assert.Equal(new[] { "C" }, writes);
+                Assert.Equal(new[] { 2 }, selected);
+                Assert.Null(result);
+                break;
+        }
+    }
+
+    [Theory]
+    [InlineData("stable", null)]
+    [InlineData("ambiguous", "AMBIGUOUS")]
+    [InlineData("offscreen", "BLOCKED")]
+    public void IdentitySelectionBindsOnlyUniqueRowsInTheSameVisibleProjection(string control, string? refusal)
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var bind = grid.GetMethod("MatchOwnedSetIdentities", Static)!;
+        JsonObject?[] rows =
+        [
+            JsonNode.Parse("""{"index":0,"row_index":40,"cells":{"Label":"First","Order":"A"}}""")!.AsObject(),
+            JsonNode.Parse("""{"index":1,"row_index":41,"cells":{"Label":"Gap","Order":"B"}}""")!.AsObject(),
+            JsonNode.Parse("""{"index":2,"row_index":42,"cells":{"Label":"Third","Order":"C"}}""")!.AsObject(),
+        ];
+        if (control == "ambiguous") rows[1]!["cells"]!["Order"] = "C";
+        if (control == "offscreen") rows[2] = null;
+        object?[] operands = [new[] { "C", "A" }, rows, new List<string> { "Order" }, null, null];
+
+        var denied = (JsonObject?)bind.Invoke(null, operands);
+
+        Assert.Equal(refusal, (string?)denied?["status"]);
+        if (denied is null)
+        {
+            Assert.Equal(new[] { 2, 0 }, (int[])operands[3]!);
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""[{"index":2,"row_index":42,"identity":"C"},{"index":0,"row_index":40,"identity":"A"}]"""),
+                (JsonArray)operands[4]!));
+        }
+        else
+        {
+            Assert.False((bool?)denied["selection_mutated"]);
+            if (refusal == "AMBIGUOUS") Assert.Equal(2, denied["matches"]!.AsArray().Count);
+        }
+    }
+
+    [Fact]
+    public void GridRowBindingRejectsARecycledPeerEvenAtTheSameLogicalIndex()
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var row = grid.GetNestedType("OwnedRangeRow", BindingFlags.NonPublic)!;
+        var cell = grid.GetNestedType("OwnedRangeCell", BindingFlags.NonPublic)!;
+        var kind = Enum.Parse(row.GetConstructors().Single().GetParameters()[2].ParameterType, "DataItem");
+        var matches = row.GetMethod("Matches", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        object Bind(int peer, string value)
+        {
+            var cells = Array.CreateInstance(cell, 1);
+            cells.SetValue(Activator.CreateInstance(cell, [0, value]), 0);
+            return Activator.CreateInstance(row, [new[] { 100, peer }, 7, kind, "Row", "Order", cells])!;
         }
 
-        var completed = apply(prepared.Length, _ => BoundMember, () => true, Select);
+        var first = Bind(31, "original order");
+        Assert.True((bool)matches.Invoke(first, [Bind(31, "original order")])!);
+        Assert.False((bool)matches.Invoke(first, [Bind(32, "original order")])!);
+        Assert.False((bool)matches.Invoke(first, [Bind(31, "recycled order")])!);
+    }
 
-        string[] expected = changedMember < 0 ? prepared : ["A"];
-        Assert.Equal(changedMember < 0, completed);
-        Assert.Equal(expected, writes);
+    [Fact]
+    public void SparseGridSelectionDoesNotCreditAnEqualCountWithAWrongRow()
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var result = SetResult(grid, [0, 2], [0, 1]);
+        Assert.Equal("FAIL", (string?)result["status"]);
+        Assert.False((bool?)result["confirmed_selection"]);
+        Assert.True(JsonNode.DeepEquals(new JsonArray(0, 1), result["observed_selected_indices"]));
+    }
+
+    private static JsonObject SetResult(Type grid, int[] requested, IEnumerable<int> selected)
+    {
+        var ordinals = new JsonArray();
+        var rows = new JsonArray();
+        foreach (var index in selected)
+        {
+            ordinals.Add(index);
+            rows.Add(new JsonObject { ["index"] = index, ["selected"] = true });
+        }
+        var set = Activator.CreateInstance(grid.GetNestedType("OwnedSet", BindingFlags.NonPublic)!,
+            [requested, true, new List<string>(), null, null])!;
+        return (JsonObject)grid.GetMethod("OwnedSetResult", Static)!.Invoke(null, [set, ordinals, rows])!;
     }
 
     [Theory]
