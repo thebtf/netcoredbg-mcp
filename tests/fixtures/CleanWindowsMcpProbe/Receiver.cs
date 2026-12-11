@@ -7,6 +7,21 @@ namespace CleanWindowsMcpProbe;
 
 internal sealed record ProcessIdentity(int Pid, int SessionId, string ImagePath, string StartTicks)
 {
+    internal static Process OpenObservedReceiver(int pid)
+    {
+        var process = Process.GetProcessById(pid);
+        try
+        {
+            _ = process.SafeHandle;
+            return process;
+        }
+        catch
+        {
+            process.Dispose();
+            throw;
+        }
+    }
+
     internal static ProcessIdentity Read(Process process) => new(process.Id, process.SessionId,
         process.MainModule?.FileName ?? throw new InvalidDataException("Process image is unavailable."),
         process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture));

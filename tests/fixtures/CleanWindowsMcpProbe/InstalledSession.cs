@@ -119,7 +119,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 "The debugger did not acknowledge the owned fixture apphost.");
 
             var ready = await receiver.WaitAsync("receiver-ready.json", token);
-            fixtureProcess = Process.GetProcessById(ready.Pid);
+            fixtureProcess = ProcessIdentity.OpenObservedReceiver(ready.Pid);
             var fixture = ProcessIdentity.Read(fixtureProcess);
             evidence.Json("fixture-process.json", fixture);
             ready.RequireIdentity(fixture);

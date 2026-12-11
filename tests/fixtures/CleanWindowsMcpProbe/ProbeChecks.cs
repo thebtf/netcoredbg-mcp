@@ -79,6 +79,7 @@ internal static class ProbeChecks
         await CheckReceiverStartupAsync(deadline.Token);
         if (OperatingSystem.IsWindows())
         {
+            await CheckObservedReceiverExitAsync(deadline.Token);
             await CheckWindowsJobAsync(deadline.Token);
             await CheckStockFirstAsync();
         }
@@ -156,6 +157,20 @@ internal static class ProbeChecks
         Console.WriteLine("Stock-first and ordinary select different first executable launches. Neither invalid image produced a peer.");
     }
 
+    private static async Task CheckObservedReceiverExitAsync(CancellationToken token)
+    {
+        using var launcher = StartChild("observed-exit");
+        using var observed = ProcessIdentity.OpenObservedReceiver(launcher.Id);
+        var identity = ProcessIdentity.Read(observed);
+        launcher.StandardInput.Close();
+        await launcher.WaitForExitAsync(token);
+        launcher.Dispose();
+        await observed.WaitForExitAsync(token);
+        Probe.Require(observed.Id == identity.Pid && observed.ExitCode == 37,
+            "The observer lost the exit code of the original receiver.");
+        Console.WriteLine("The observation preserved the original receiver's nonzero exit after its launching handle closed.");
+    }
+
     private static async Task CheckWindowsJobAsync(CancellationToken token)
     {
         using var job = OwnedStockJob.Create();
@@ -202,6 +217,7 @@ internal static class ProbeChecks
     internal static async Task<int> ChildAsync(string role)
     {
         if (role == "natural") return await Console.In.ReadLineAsync() is null ? 0 : 1;
+        if (role == "observed-exit") return await Console.In.ReadLineAsync() is null ? 37 : 1;
         if (role == "hold") { await Task.Delay(TimeSpan.FromSeconds(20)); return 19; }
         if (role == "tree")
         {

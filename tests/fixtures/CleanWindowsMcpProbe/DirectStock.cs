@@ -80,7 +80,7 @@ internal static class DirectStock
             }
             var ready = startupResult.Observation!;
             phase = "receiver-identity";
-            target = Process.GetProcessById(ready.Pid);
+            target = ProcessIdentity.OpenObservedReceiver(ready.Pid);
             targetIdentity = ProcessIdentity.Read(target);
             ready.RequireIdentity(targetIdentity);
             var hwnd = ready.LiveWindow();
