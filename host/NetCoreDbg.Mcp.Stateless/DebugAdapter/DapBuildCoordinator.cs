@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Buffers;
+using System.Reflection.PortableExecutable;
 using System.Text;
+using System.Text.Json;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
@@ -187,7 +189,8 @@ internal static class DapBuildCoordinator
             {
                 var dll = Path.ChangeExtension(path, ".dll");
                 var runtimeConfig = Path.ChangeExtension(path, ".runtimeconfig.json");
-                if (File.Exists(dll) && File.Exists(runtimeConfig)) path = dll;
+                if (File.Exists(dll) && File.Exists(runtimeConfig) &&
+                    (!OperatingSystem.IsWindows() || !IsSelfContainedAppHost(path, dll, runtimeConfig))) path = dll;
             }
             resolved = path;
             return true;
@@ -196,6 +199,88 @@ internal static class DapBuildCoordinator
         {
             return false;
         }
+    }
+
+    private static bool IsSelfContainedAppHost(string executable, string assembly, string runtimeConfig)
+    {
+        try
+        {
+            var bytes = LegacyLaunchSummary.ReadBoundedProjectFile(runtimeConfig);
+            var preamble = Encoding.UTF8.Preamble;
+            using var config = JsonDocument.Parse(bytes.AsMemory(bytes.AsSpan().StartsWith(preamble) ? preamble.Length : 0));
+            var root = config.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("runtimeOptions", out var options) ||
+                options.ValueKind != JsonValueKind.Object || options.TryGetProperty("framework", out _) ||
+                options.TryGetProperty("frameworks", out _) || !options.TryGetProperty("includedFrameworks", out var frameworks) ||
+                frameworks.ValueKind != JsonValueKind.Array) return false;
+
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var framework in frameworks.EnumerateArray())
+            {
+                if (framework.ValueKind != JsonValueKind.Object || !framework.TryGetProperty("name", out var name) ||
+                    name.ValueKind != JsonValueKind.String || name.GetString() is not { Length: > 0 } frameworkName ||
+                    !names.Add(frameworkName) || !framework.TryGetProperty("version", out var version) ||
+                    version.ValueKind != JsonValueKind.String) return false;
+                var text = version.GetString().AsSpan();
+                var suffix = text.IndexOfAny('-', '+');
+                if (!Version.TryParse(suffix < 0 ? text : text[..suffix], out var parsed) || parsed.Build < 0 ||
+                    suffix == text.Length - 1) return false;
+            }
+            return names.Contains("Microsoft.NETCore.App") && IsLooseAppHost(executable, Path.GetFileName(assembly));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or
+            JsonException or BadImageFormatException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    private static unsafe bool IsLooseAppHost(string executable, string assemblyName)
+    {
+        const int maximumSectionBytes = 1024 * 1024;
+        // The SDK's apphost locator has an eight-byte bundle offset followed by its signature.
+        // A zero offset identifies the loose apphost, not a single-file bundle.
+        ReadOnlySpan<byte> looseMarker =
+        [
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20, 0x38, 0x72, 0x7b, 0x93, 0x02, 0x14, 0xd7, 0xa0, 0x32,
+            0x13, 0xf5, 0xb9, 0xe6, 0xef, 0xae, 0x33, 0x18, 0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3, 0x6a, 0xae,
+        ];
+        using var stream = NativeDbgshimCache.OpenRegularFile(executable);
+        using var image = new PEReader(stream);
+        var headers = image.PEHeaders;
+        if (headers.PEHeader is null || headers.IsDll || headers.CorHeader is not null) return false;
+        var markerFound = false;
+        var bindingFound = false;
+        foreach (var section in headers.SectionHeaders)
+        {
+            if ((section.SectionCharacteristics & SectionCharacteristics.MemWrite) == 0 ||
+                section.SizeOfRawData is <= 0 or > maximumSectionBytes) continue;
+            var block = image.GetSectionData(section.VirtualAddress);
+            var data = new ReadOnlySpan<byte>(block.Pointer, block.Length);
+            markerFound |= data.IndexOf(looseMarker) >= 0;
+            bindingFound |= HasAppHostBinding(data, assemblyName);
+            if (markerFound && bindingFound) return true;
+        }
+        return false;
+    }
+
+    private static bool HasAppHostBinding(ReadOnlySpan<byte> data, string assemblyName)
+    {
+        // The SDK writes the UTF-8 DLL name into the apphost's zero-padded 1 KiB binding field.
+        const int bindingBytes = 1024;
+        while (data.Length >= bindingBytes)
+        {
+            var start = data.IndexOfAnyExcept((byte)0);
+            if (start < 0 || data.Length - start < bindingBytes) return false;
+            data = data[start..];
+            var end = data.IndexOf((byte)0);
+            if (end < 0) return false;
+            if (end < bindingBytes && data[end..bindingBytes].IndexOfAnyExcept((byte)0) < 0 &&
+                string.Equals(Encoding.UTF8.GetString(data[..end]), assemblyName, StringComparison.OrdinalIgnoreCase)) return true;
+            data = data[(end + 1)..];
+        }
+        return false;
     }
 
     internal static async Task<DapBuildResult> BuildAsync(DapBuildPlan plan, CancellationToken cancellationToken,
