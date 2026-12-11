@@ -103,12 +103,9 @@ try
     }
 
     $result.phase = 'machine-interpreter-inventory'
-    $inventory = Get-InterpreterInventory -IncludeSystemDrive
+    $inventory = Get-InterpreterInventory -Account $Account -AccountSid $user.Sid.Value -IncludeSystemDrive
     Write-Evidence (Join-Path $evidence 'interpreter-machine.json') $inventory
-    if ($inventory.volumeMatches.Count -or $inventory.pathMatches.Count -or $inventory.registryMatches.Count)
-    {
-        throw 'An interpreter file or registration was found in the machine inventory'
-    }
+    Assert-CleanInterpreterInventory $inventory -IncludeSystemDrive
 
     $result.phase = 'process-audit'
     $subcategory = '{0cce922b-69ae-11d9-bed3-505054503030}'

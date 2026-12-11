@@ -36,12 +36,9 @@ try
     $receipt.sessionId = $session
 
     $receipt.phase = 'user-interpreter-inventory'
-    $inventory = Get-InterpreterInventory
+    $inventory = Get-InterpreterInventory -Account $Account -AccountSid $identity.User.Value
     Write-Evidence (Join-Path $evidence 'interpreter-user.json') $inventory
-    if ($inventory.pathMatches.Count -or $inventory.registryMatches.Count)
-    {
-        throw 'An interpreter path or registration was found under the consumer account'
-    }
+    Assert-CleanInterpreterInventory $inventory
 
     $receipt.phase = 'interpreter-failure-control'
     $scratch = (New-Item -Path (Join-Path $env:LOCALAPPDATA 'NCD051Probe') -ItemType Directory).FullName

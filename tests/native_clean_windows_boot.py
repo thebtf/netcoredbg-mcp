@@ -793,6 +793,75 @@ def windows_ticks(timestamp):
     return (elapsed.days * 86400 + elapsed.seconds) * 10_000_000 + elapsed.microseconds * 10
 
 
+def require_interpreter_inventory(receipts, account, session, observer_pid, drive):
+    family = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe"
+    publisher = "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    aliases = ["python.exe", "python3.exe"]
+    executable = "AppInstallerPythonRedirector.exe"
+    patterns = ["python*.exe", "py.exe", "pyw.exe", "pypy*.exe", "ipy.exe", "micropython.exe",
+                "graalpy.exe", "python*.dll", "python*.cmd", "python*.bat"]
+    root = rf"{drive}\Users\{account}\AppData\Local\Microsoft\WindowsApps"
+    allowed = {f"{directory}\\{alias}".lower() for directory in (root, f"{root}\\{family}")
+               for alias in aliases}
+    inventories = {}
+    for scope, sid, pid in (("machine", "S-1-5-18", observer_pid), ("user", session["userSid"], session["pid"])):
+        inventory = read_observation(receipts / f"interpreter-{scope}.json")
+        require(inventory["account"] == account and inventory["accountSid"] == session["userSid"]
+                and inventory["observerSid"] == sid and positive_int(inventory["observerPid"])
+                and inventory["observerPid"] == pid and inventory["systemDrive"].upper() == drive.upper()
+                and inventory["patterns"] == patterns and isinstance(inventory["path"], str),
+                f"The {scope} interpreter inventory is not bound to the admitted guest account and observer")
+        raw = {}
+        for search in ("path", "volume"):
+            matches = inventory[f"{search}Matches"]
+            search_exit = inventory[f"{search}SearchExitCode"]
+            listing_exit = inventory[f"{search}ListingExitCode"]
+            if search == "volume" and scope == "user":
+                complete = matches == [] and search_exit is None and listing_exit is None
+            elif matches:
+                complete = zero_exit(search_exit) and zero_exit(listing_exit)
+            else:
+                complete = type(search_exit) is int and search_exit == 1 and listing_exit is None
+            require(complete and isinstance(matches, list)
+                    and all(isinstance(path, str) and path.isascii() for path in matches),
+                    f"The {scope} {search} interpreter search is incomplete")
+            raw[search] = {path.lower() for path in matches}
+        hits = raw["path"] | raw["volume"]
+        package = inventory["appInstallerPackage"]
+        redirects = inventory["appInstallerRedirects"]
+        require(inventory["registryMatches"] == inventory["interpreterCandidates"]
+                == inventory["appInstallerRedirectRefusals"] == [] and hits <= allowed
+                and isinstance(redirects, list) and len(redirects) == len(hits),
+                f"The {scope} interpreter inventory has unaccounted matches or registrations")
+        inventories[scope] = (raw, package)
+        if not hits:
+            require(package is None, f"Unexpected App Installer package evidence in the {scope} inventory")
+            continue
+        require(isinstance(package, dict) and package["family"] == family and package["publisher"] == publisher
+                and package["signatureKind"] in ("Store", "System") and package["developmentMode"] is False
+                and package["status"] == "Ok" and package["applicationId"] == "PythonRedirector"
+                and package["executable"] == executable and package["entryPoint"] == "Windows.FullTrustApplication"
+                and package["aliases"] == aliases
+                and re.fullmatch(r"Microsoft\.DesktopAppInstaller_[0-9]{1,5}(?:\.[0-9]{1,5}){3}_x64__8wekyb3d8bbwe",
+                                 package["fullName"]), f"The {scope} App Installer package is not proven")
+        target = rf"{drive}\Program Files\WindowsApps\{package['fullName']}\{executable}"
+        proved = set()
+        for link in redirects:
+            require(link["path"].lower() in hits and link["path"].isascii() and link["reparseTag"] == "0x8000001b"
+                    and type(link["reparseVersion"]) is int and link["reparseVersion"] == 3
+                    and link["packageFamily"] == family and link["aumid"] == f"{family}!PythonRedirector"
+                    and link["applicationType"] == "0" and link["target"].isascii()
+                    and link["target"].lower() == target.lower(),
+                    f"The {scope} inventory does not prove an App Installer redirector")
+            proved.add(link["path"].lower())
+        require(proved == hits, f"The {scope} inventory lacks a distinct witness for each redirector")
+    machine, machine_package = inventories["machine"]
+    user, user_package = inventories["user"]
+    require((machine["path"] | user["path"]) <= machine["volume"]
+            and (user_package is None or user_package == machine_package),
+            "The PATH and machine volume inventories do not corroborate the same App Installer redirects")
+
+
 def require_guest_completion(media, output, evidence):
     receipts = output / "guest" / "evidence"
     try:
@@ -802,9 +871,10 @@ def require_guest_completion(media, output, evidence):
                 and guest.get("taskRunLevel") == "Limited" and zero_exit(guest.get("lastTaskResult")),
                 f"Guest did not complete the admitted journey: {guest.get('phase', 'no receipt')}")
         specialize = read_observation(receipts / "specialize.json")
+        observer_pid = read_observation(receipts / "observer-start.json")["observerPid"]
         require(specialize["account"] == media.account and specialize["observer"] == "LocalSystem"
                 and specialize["inputVolume"] == "NCD051IN" and specialize["outputVolume"] == "NCD051OUT"
-                and positive_int(read_observation(receipts / "observer-start.json")["observerPid"]),
+                and positive_int(observer_pid),
                 "Missing the original LocalSystem setup and observer receipts")
         consumer = read_observation(receipts / "user-completion.json")
         control = read_observation(receipts / "interpreter-launch-control.json")
@@ -815,11 +885,8 @@ def require_guest_completion(media, output, evidence):
                 and control["sessionId"] == session["sessionId"] and positive_int(control["launcherPid"])
                 and control["launcherPid"] == consumer["launcherPid"] and control["method"] == "Process.Start (UseShellExecute=false)",
                 "Missing attributed Windows interpreter launch failure")
-        for name in ("machine", "user"):
-            inventory = read_observation(receipts / f"interpreter-{name}.json")
-            require(inventory["pathMatches"] == inventory["registryMatches"] == [] and inventory["pathSearchExitCode"] == 1
-                    and (name == "user" or (inventory["volumeMatches"] == [] and inventory["volumeSearchExitCode"] == 1)),
-                    f"An interpreter was found or the {name} inventory is incomplete")
+        require_interpreter_inventory(receipts, media.account, session, observer_pid,
+                                      observed_path(control["workingDirectory"]).drive)
         terminal = read_observation(receipts / "client/terminal.json")
         processes = {role: read_observation(receipts / f"client/{role}-process.json") for role in ("client", "peer", "fixture")}
         paths, rejected_pid = require_payload_receipts(receipts, evidence["media"], control, processes["client"])

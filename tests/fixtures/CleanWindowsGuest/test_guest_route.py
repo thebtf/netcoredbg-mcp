@@ -1,6 +1,9 @@
+import base64
 import hashlib
 import json
 import os
+import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -11,7 +14,6 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from tests import native_clean_windows_boot as boot
-
 
 ACCOUNT = "ncd0510123456789"
 NS = {"u": "urn:schemas-microsoft-com:unattend"}
@@ -82,6 +84,12 @@ def completed_receipts(output):
                       fixture=dict(path=fixture_image, sha256=fixture_sha),
                       stockFiles=[dict(relativePath="netcoredbg.exe", sha256=stock_sha)],
                       fixtureFiles=[dict(relativePath="ProviderAttachFixture.exe", sha256=fixture_sha)])
+    inventory = dict(account=ACCOUNT, accountSid=sid, systemDrive="C:", path=r"C:\Windows\System32",
+                     patterns=["python*.exe", "py.exe", "pyw.exe", "pypy*.exe", "ipy.exe", "micropython.exe",
+                               "graalpy.exe", "python*.dll", "python*.cmd", "python*.bat"],
+                     volumeMatches=[], volumeListingExitCode=None, pathMatches=[], pathSearchExitCode=1,
+                     pathListingExitCode=None, registryMatches=[], appInstallerPackage=None,
+                     appInstallerRedirects=[], appInstallerRedirectRefusals=[], interpreterCandidates=[])
     records = {
         "specialize.json": dict(account=ACCOUNT, observer="LocalSystem", inputVolume="NCD051IN", outputVolume="NCD051OUT"),
         "observer-start.json": dict(observerPid=9),
@@ -89,8 +97,8 @@ def completed_receipts(output):
                              licenses=[dict(LicenseStatus=2, GracePeriodRemaining=100)]),
         "interactive-session.json": dict(user="GUEST\\" + ACCOUNT, userSid=sid, groupSids=["S-1-5-32-545"], pid=11,
                                          sessionId=1, consoleSessionId=1, desktop="Default", windowStation="WinSta0", userInteractive=True),
-        "interpreter-machine.json": dict(pathMatches=[], registryMatches=[], volumeMatches=[], volumeSearchExitCode=1, pathSearchExitCode=1),
-        "interpreter-user.json": dict(pathMatches=[], registryMatches=[], pathSearchExitCode=1),
+        "interpreter-machine.json": dict(inventory, volumeSearchExitCode=1, observerSid="S-1-5-18", observerPid=9),
+        "interpreter-user.json": dict(inventory, volumeSearchExitCode=None, observerSid=sid, observerPid=11),
         "interpreter-launch-control.json": dict(createdProcess=False, nativeErrorCode=2, sessionId=1, launcherPid=12,
                                                 executable=scratch + r"\python.exe", workingDirectory=scratch,
                                                 method="Process.Start (UseShellExecute=false)"),
@@ -605,6 +613,69 @@ class ApplianceHostTests(unittest.TestCase):
 
 
 class GuestRouteTests(unittest.TestCase):
+    def alias_route(self, output):
+        media, evidence, receipts, _, _ = completed_receipts(output)
+        machine = boot.read_observation(receipts / "interpreter-machine.json")
+        user = boot.read_observation(receipts / "interpreter-user.json")
+        family = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe"
+        full_name = "Microsoft.DesktopAppInstaller_1.30.320.0_x64__8wekyb3d8bbwe"
+        root = rf"C:\Users\{ACCOUNT}\AppData\Local\Microsoft\WindowsApps"
+        # Original 48790927031/1 where results, with the synthetic session's account.
+        paths = [root + suffix for suffix in (r"\python.exe", r"\python3.exe",
+                 rf"\{family}\python.exe", rf"\{family}\python3.exe")]
+        package = dict(fullName=full_name, family=family, signatureKind="Store", status="Ok", developmentMode=False,
+                       publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+                       applicationId="PythonRedirector", executable="AppInstallerPythonRedirector.exe",
+                       entryPoint="Windows.FullTrustApplication", aliases=["python.exe", "python3.exe"])
+        target = rf"C:\Program Files\WindowsApps\{full_name}\AppInstallerPythonRedirector.exe"
+        redirects = [dict(path=path, reparseTag="0x8000001b", reparseVersion=3, packageFamily=family,
+                          aumid=family + "!PythonRedirector", applicationType="0", target=target) for path in paths]
+        machine.update(volumeMatches=paths, volumeSearchExitCode=0, volumeListingExitCode=0,
+                       appInstallerPackage=package, appInstallerRedirects=redirects)
+        user.update(pathMatches=paths[:2], pathSearchExitCode=0, pathListingExitCode=0,
+                    appInstallerPackage=package, appInstallerRedirects=redirects[:2])
+        write_receipt(receipts, "interpreter-machine.json", machine)
+        write_receipt(receipts, "interpreter-user.json", user)
+        return media, evidence, receipts, machine, user
+
+    def test_original_four_where_matches_only_admit_proven_app_installer_redirects(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            output = Path(root)
+            media, evidence, _, _, _ = self.alias_route(output)
+            boot.require_guest_completion(media, output, evidence)
+
+    def test_missing_foreign_or_inconsistent_alias_evidence_refuses_guest(self):
+        mutations = (
+            ("unaccounted root alias", "machine", lambda row: row["appInstallerRedirects"].pop(0)),
+            ("plain executable at alias path", "machine", lambda row: row["appInstallerRedirects"][0].update(reparseTag=None)),
+            ("wrong target", "machine", lambda row: row["appInstallerRedirects"][0].update(target=r"C:\tools\python.exe")),
+            ("wrong activation", "user", lambda row: row["appInstallerRedirects"][0].update(aumid="Foreign!PythonRedirector")),
+            ("foreign signature policy", "machine", lambda row: row["appInstallerPackage"].update(signatureKind="Developer")),
+            ("missing OS package", "user", lambda row: row.pop("appInstallerPackage")),
+            ("native access denied", "machine", lambda row: row["appInstallerRedirectRefusals"].append(
+                {"path": row["volumeMatches"][0], "reason": "open-win32-5"})),
+            ("missing manifest alias", "user", lambda row: row["appInstallerPackage"]["aliases"].pop()),
+            ("foreign observer", "machine", lambda row: row.update(observerSid="S-1-5-21-1-2-3-1001")),
+            ("foreign account", "user", lambda row: row.update(accountSid="S-1-5-21-1-2-3-1002")),
+            ("replayed PID", "user", lambda row: row.update(observerPid=9)),
+            ("wrong search status", "user", lambda row: row.update(pathSearchExitCode=1)),
+            ("listing failed", "machine", lambda row: row.update(volumeListingExitCode=2)),
+            ("volume not scanned", "machine", lambda row: row.update(volumeSearchExitCode=None)),
+            ("true interpreter", "user", lambda row: row["pathMatches"].append(r"C:\tools\python.exe")),
+            ("Python registration", "user", lambda row: row["registryMatches"].append("PythonCore")),
+            ("duplicate evidence", "machine", lambda row: row["appInstallerRedirects"].append(row["appInstallerRedirects"][0])),
+        )
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            for label, scope, mutate in mutations:
+                with self.subTest(label=label):
+                    output = Path(root) / label
+                    media, evidence, receipts, machine, user = self.alias_route(output)
+                    inventory = machine if scope == "machine" else user
+                    mutate(inventory)
+                    write_receipt(receipts, f"interpreter-{scope}.json", inventory)
+                    with self.assertRaises(RuntimeError):
+                        boot.require_guest_completion(media, output, evidence)
+
     def audited_launch(self, output, image):
         media, evidence, receipts, _, _ = completed_receipts(output)
         starts = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8"))
@@ -879,6 +950,47 @@ class GuestRouteTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "without an orderly Windows shutdown"):
             boot.wait_for_guest_shutdown(transport, process, Path("evidence"), {})
         process.wait.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell headless check")
+    def test_native_metadata_distinguishes_the_store_redirector_from_an_executable(self):
+        family = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe"
+        app_id = family + "!PythonRedirector"
+        target = (r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.30.320.0_x64__8wekyb3d8bbwe"
+                  r"\AppInstallerPythonRedirector.exe")
+
+        def payload(*, fields=(family, app_id, target, "0"), tag=0x8000001B, version=3, terminated=True):
+            strings = ("\0".join(fields) + ("\0" if terminated else "")).encode("utf-16-le")
+            buffer = struct.pack("<IHHI", tag, len(strings) + 4, 0, version) + strings
+            return base64.b64encode(buffer).decode("ascii")
+
+        cases = (
+            (payload(), ""),
+            (payload(fields=(family, app_id, r"C:\tools\python.exe", "0")), "redirector-mismatch"),
+            (payload(fields=(family, app_id, target, "1")), "redirector-mismatch"),
+            (payload(tag=0xA000000C), "unsupported-reparse"),
+            (payload(version=4), "unsupported-reparse"),
+            (payload(terminated=False), "malformed-reparse"),
+        )
+        checks = "\n".join(
+            f"$bytes = [Convert]::FromBase64String('{encoded}'); "
+            f"if ([string][GuestAppExecLink]::Validate($bytes, $bytes.Length, $family, $id, $target) -cne '{expected}') "
+            f"{{ throw 'AppExecLink fixture {index} misclassified' }}"
+            for index, (encoded, expected) in enumerate(cases)
+        )
+        system = Path(os.environ["SystemRoot"]) / "System32"
+        powershell = system / "WindowsPowerShell/v1.0/powershell.exe"
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            plain = Path(root) / "python.exe"
+            shutil.copyfile(system / "where.exe", plain)
+            quoted_plain = str(plain).replace("'", "''")
+            command = (
+                "$ErrorActionPreference='Stop'; . .\\GuestEvidence.ps1; Import-DesktopObservation\n"
+                f"$family = '{family}'; $id = '{app_id}'; $target = '{target}'\n{checks}\n"
+                f"$reason = [GuestAppExecLink]::Inspect('{quoted_plain}', $family, $id, $target)\n"
+                "if ($reason -cne 'reparse-win32-4390') { throw 'A regular executable was not rejected by Win32' }"
+            )
+            subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
+                           cwd=boot.GUEST_FILES, check=True, timeout=15)
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell headless check")
     def test_windows_powershell_parses_the_guest_files_and_observes_a_native_launch_failure(self):
