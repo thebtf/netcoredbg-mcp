@@ -30,7 +30,7 @@ def write_package(path: Path, label: str, *, names=None, prefix="./"):
 
 
 def launch_actual():
-    routes = {"emitted": {}, "cwd": {}, "explicit": {}, "mcp-env": {}, "server-env": {}}
+    routes = {"emitted": {"launchMarkers": ["from-tool", "from-profile"], "remaining": []}}
     return {"ownedCleanup": True, "observed": "installed launch observed",
             "reference": {"routes": routes}, "actual": {"routes": routes}}
 
@@ -39,11 +39,12 @@ def attach_actual(**overrides):
     attach = {
         "route": "attached",
         "target": {"pid": 4242, "birth": 1.0},
-        "before": {"pid": 4242, "debuggerAttached": False},
-        "duringAttach": {"pid": 4242, "debuggerAttached": True},
-        "afterPassiveStop": {"pid": 4242, "debuggerAttached": False},
+        "before": {"pid": 4242, "startedUnixMs": 1000, "debuggerAttached": False},
+        "duringAttach": {"pid": 4242, "startedUnixMs": 1000, "debuggerAttached": True},
+        "afterPassiveStop": {"pid": 4242, "startedUnixMs": 1000, "debuggerAttached": False},
         "managedTransition": "observed-detached",
         "adapterExitedBeforeTarget": True,
+        "targetExit": {"code": 0, "forcedByObserver": False},
         "eof": {"exit_code": 0, "remaining": 0},
     }
     attach.update(overrides)
@@ -60,7 +61,8 @@ def trace(case, *, package_sha, actual):
 def actual_for(case):
     if case == "AC-010-1":
         return {"launch": launch_actual(), "attach": attach_actual()}
-    return {"frozen-cold": "no-matching-latest-asset"}
+    return {"frozen-cold": "selected-latest-asset", "frozen-path": "selected-pinned-path",
+            "native-path": "selected-pinned-path"}
 
 
 @pytest.fixture
@@ -76,7 +78,10 @@ def capture_root(tmp_path, monkeypatch):
         "platform": "linux-arm64", "sourceSha": SHA, "package": str(package),
         "packageSha256": digest, "host": str(host), "hostSha256": qualification.sha256(host)}),
         encoding="utf-8")
-    (evidence / "qualification.json").write_text(json.dumps({"ownedCleanup": True}), encoding="utf-8")
+    (evidence / "qualification.json").write_text(json.dumps({"ownedCleanup": True,
+        "platform": "linux-arm64", "sourceSha": SHA, "packageSha256": digest, "card": "NCD-010",
+        "runId": 7, "attempt": 1, "packageMembers": qualification.member_digests(package, "linux-arm64")}),
+        encoding="utf-8")
     for case in qualification.CASES:
         (evidence / "traces" / f"{case}.json").write_text(
             json.dumps(trace(case, package_sha=digest, actual=actual_for(case))), encoding="utf-8")
@@ -152,6 +157,32 @@ def test_receipt_refuses_an_attach_that_never_survived_the_adapter(capture_root)
                    actual={"launch": launch_actual(), "attach": attach_actual(adapterExitedBeforeTarget=False)})
     rewrite_case(root, "AC-010-1", broken)
     with pytest.raises(ValueError, match="did not retire"):
+        qualification.receipt("linux-arm64", 913, ARCHIVE_SHA, digest)
+
+
+def test_receipt_refuses_same_pid_at_a_different_birth(capture_root):
+    root, digest = capture_root
+    case = "AC-010-1"
+    attach = attach_actual(afterPassiveStop={"pid": 4242, "startedUnixMs": 2000, "debuggerAttached": False})
+    rewrite_case(root, case, trace(case, package_sha=digest, actual={"launch": launch_actual(), "attach": attach}))
+    with pytest.raises(ValueError, match="one original lifetime"):
+        qualification.receipt("linux-arm64", 913, ARCHIVE_SHA, digest)
+
+
+def test_mac_attach_requires_the_same_package_handoff_observation():
+    actual = {"launch": launch_actual(), "attach": attach_actual()}
+    with pytest.raises(ValueError, match="original target exit"):
+        qualification.require_attach_actual("macos-arm64", actual)
+    actual["handoff"] = {"verdict": qualification.handoff.WITNESSED}
+    qualification.require_attach_actual("macos-arm64", actual)
+
+
+def test_receipt_refuses_an_explicit_setup_route_that_was_not_run(capture_root):
+    root, digest = capture_root
+    case = "AC-010-2"
+    routes = {**actual_for(case), "frozen-path": "not-run-stock-unavailable"}
+    rewrite_case(root, case, trace(case, package_sha=digest, actual=routes))
+    with pytest.raises(ValueError, match="frozen PATH selection"):
         qualification.receipt("linux-arm64", 913, ARCHIVE_SHA, digest)
 
 

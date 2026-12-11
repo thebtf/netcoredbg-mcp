@@ -85,7 +85,7 @@ run-name: >-
       inputs.card == 'NCD-010' && inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'posix-provision-choice' && 'POSIX debugger provisioning / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'posix-native-path' && 'Native POSIX setup PATH / NCD-010' ||
-      inputs.card == 'NCD-010' && inputs.scope == 'posix-qualification' && 'Native POSIX installed qualification / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'posix-qualification' && 'Native replacement / NCD-010' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
@@ -1881,7 +1881,7 @@ jobs:
 
   posix-qualification:
     name: NCD-010 / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'posix-qualification'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'posix-qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'all'
     runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 60
     permissions:
