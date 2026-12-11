@@ -230,7 +230,7 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                 before = await sample(label + '/before')
                 other = await foreign(label + '/before')
                 point_key = 'nonInvokePoint' if counter == 'nonInvokeClicks' else 'buttonPoint'
-                point = before['childParentPoint' if label == 'independent-child' else point_key]
+                point = before['childParentPoint'] if label == 'independent-child' else before[point_key]
                 cover = int(other['handle'])
                 foreground = desktop.foreground()
                 require(not desktop.left_down(), 'left button held before click')
@@ -449,7 +449,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
             previous['horizontalExtent'] > previous['horizontalViewport'] > 0, 'not a fresh, scrollable two-axis fixture')
     calls = []
     cases = [({'automation_id': CONTROL}, 'down', 3)]
-    if side == 'candidate':
+    if side == 'candidate' or qualify:
         cases += [({'automation_id': CONTROL, 'direction': d, 'amount': n}, d, n)
                   for d, n in (('up', 3), ('up', 1), ('right', 1), ('left', 1))]
         cases += [({'automation_id': name, **extra}, None, 0) for name, extra in

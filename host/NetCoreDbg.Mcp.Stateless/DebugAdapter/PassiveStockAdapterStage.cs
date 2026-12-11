@@ -18,9 +18,13 @@ internal sealed class PassiveStockAdapterStage : IDisposable
 {
     private sealed record Component(string Name, int Size, string Sha256);
 
-    // Exact members of NativeDebuggerInstaller's pinned Samsung 3.2.0-1092 archives.
-    // dbgshim.h loads the adjacent shim. managed/interop.cpp sets APP_PATHS to the
-    // executable directory for ManagedPart, and src/CMakeLists.txt ships its four Roslyn dependencies.
+    private readonly record struct DarwinStat(uint Uid, ushort Mode, ulong Inode, ulong Device);
+
+    // Exact members of NativeDebuggerInstaller's pinned Samsung archives: 3.2.0-1092 for
+    // win64, linux and osx-arm64, and 3.1.3-1062 for osx-amd64, which has no later asset.
+    // dbgshim loads the adjacent shim from the executable directory. managed/interop.cpp sets
+    // APP_PATHS to that directory for ManagedPart, and src/CMakeLists.txt ships its four
+    // Roslyn dependencies, byte-identical in both macOS archives.
     private static readonly Component[] ManagedDependencies =
     [
         new("Microsoft.CodeAnalysis.dll", 1993728, "97553a05b1f8aad2f29349f0fc7893ceb6dd199bd769d3e1092839957c7c0cdb"),
@@ -53,12 +57,29 @@ internal sealed class PassiveStockAdapterStage : IDisposable
         .. ManagedDependencies,
     ];
 
+    private static readonly Component[] DarwinPackage =
+    [
+        new("netcoredbg", 2884312, "d3fc47b2ab894c81a8b3c8ac970c5b47ae7fc51423c1ea633ad4dece7d716020"),
+        new("libdbgshim.dylib", 380896, "771e88e0fce1c98a6ed08e1b8d87dfa76643d79d54109c0df8b9ca65b0ecf4c9"),
+        new("ManagedPart.dll", 54784, "49b89569120e40559438a871d53953d300409f40cb125072e10922fc638b6914"),
+        .. ManagedDependencies,
+    ];
+
+    private static readonly Component[] DarwinArm64Package =
+    [
+        new("netcoredbg", 2625896, "ffc51b6f716e6bb8cb93c416e352651b945269c9501f820d32f3023d4ce24ece"),
+        new("libdbgshim.dylib", 396624, "452a9778afe10f54189f9d6816e1e8250d6195a0e664b10d838f33cd8794abcb"),
+        new("ManagedPart.dll", 54784, "b25ba5bf108e9101192d00a039118e6ad424f39c703f4ea1d4ddd05cff498ca5"),
+        .. ManagedDependencies,
+    ];
+
     private const UnixFileMode OwnerDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private readonly List<string> _files = [];
     private readonly List<FileStream> _windowsReadGuards = [];
     private List<SafeFileHandle>? _windowsParents;
     private SafeFileHandle? _windowsRoot;
     private LinuxStat? _linuxRoot;
+    private DarwinStat? _darwinRoot;
     private bool _created;
 
     private PassiveStockAdapterStage(string parent, string executable)
@@ -78,6 +99,8 @@ internal sealed class PassiveStockAdapterStage : IDisposable
             "win64" => WindowsPackage,
             "linux-amd64" => LinuxPackage,
             "linux-arm64" => LinuxArm64Package,
+            "osx-amd64" => DarwinPackage,
+            "osx-arm64" => DarwinArm64Package,
             _ => null,
         };
         return package is null ? null : TryCreatePinned(debuggerPath, package, cancellationToken);
@@ -110,11 +133,12 @@ internal sealed class PassiveStockAdapterStage : IDisposable
             var sourceDirectory = Path.GetDirectoryName(Path.GetFullPath(source))!;
             var parent = OperatingSystem.IsWindows()
                 ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-                : "/tmp";
+                : OperatingSystem.IsMacOS() ? "/private/tmp" : "/tmp";
             if (!Path.IsPathFullyQualified(parent)) return null;
 
             stage = new PassiveStockAdapterStage(parent, package[0].Name);
             if (OperatingSystem.IsWindows()) stage.CreateWindowsRoot(parent);
+            else if (OperatingSystem.IsMacOS()) stage.CreateDarwinRoot(parent);
             else stage.CreateLinuxRoot(parent);
 
             var buffer = new byte[81920];
@@ -126,7 +150,7 @@ internal sealed class PassiveStockAdapterStage : IDisposable
                 stage.CopyVerified(sourcePath, part, i == 0, buffer, cancellationToken);
             }
 
-            if (OperatingSystem.IsLinux() && AccessLinux(stage.ExecutablePath, 1 /* X_OK */) != 0)
+            if (!OperatingSystem.IsWindows() && Access(stage.ExecutablePath, 1 /* X_OK */) != 0)
                 throw NativeError("The staged adapter cannot be executed");
             cancellationToken.ThrowIfCancellationRequested();
             return stage;
@@ -153,7 +177,7 @@ internal sealed class PassiveStockAdapterStage : IDisposable
         if (input.Length != part.Size) throw new IOException("The stock adapter package member has the wrong size.");
         var destination = Path.Combine(RootPath, part.Name);
         var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
-        if (OperatingSystem.IsLinux()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         using (var output = new FileStream(destination, options))
         {
             _files.Add(destination);
@@ -168,7 +192,7 @@ internal sealed class PassiveStockAdapterStage : IDisposable
             if (input.ReadByte() != -1) throw new IOException("The stock adapter package member changed while copying.");
         }
 
-        if (OperatingSystem.IsLinux())
+        if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(destination, UnixFileMode.UserRead | (executable ? UnixFileMode.UserExecute : 0));
         var read = NativeDbgshimCache.OpenRegularFile(destination);
         var keepOpen = false;
@@ -261,13 +285,40 @@ internal sealed class PassiveStockAdapterStage : IDisposable
         if (StatLinuxFileSystem(parent, out var fs) != 0 ||
             fs.Type is not (0xEF53 or 0x58465342 or 0x9123683E or 0xF2F52010 or 0x01021994 or 0x794c7630))
             throw new IOException("The Linux adapter stage requires a supported local filesystem.");
-        if (MakeDirectoryLinux(RootPath, (uint)OwnerDirectory) != 0)
+        if (MakeDirectory(RootPath, (uint)OwnerDirectory) != 0)
             throw NativeError("Could not create a private adapter stage");
         _created = true;
         var stage = ReadLinuxDirectory(RootPath);
         _linuxRoot = stage;
-        if (stage.Uid != EffectiveUserIdLinux() || (stage.Mode & 0xfff) != (uint)OwnerDirectory)
+        if (stage.Uid != EffectiveUserId() || (stage.Mode & 0xfff) != (uint)OwnerDirectory)
             throw new IOException("The Linux adapter stage did not receive its owner-only mode.");
+    }
+
+    private void CreateDarwinRoot(string parent)
+    {
+        // Root owns /private/tmp and the sticky bit protects the new private entry's name.
+        var root = ReadDarwinDirectory("/");
+        var temp = ReadDarwinDirectory(parent);
+        if (root.Uid != 0 || (root.Mode & 0x12) != 0 || temp.Uid != 0 || (temp.Mode & 0xfff) != 0x3ff)
+            throw new IOException("The Darwin adapter stage requires a root-owned sticky /private/tmp.");
+        if (MakeDirectory(RootPath, (uint)OwnerDirectory) != 0)
+            throw NativeError("Could not create a private adapter stage");
+        _created = true;
+        var stage = ReadDarwinDirectory(RootPath);
+        _darwinRoot = stage;
+        if (stage.Uid != EffectiveUserId() || (stage.Mode & 0xfff) != (uint)OwnerDirectory)
+            throw new IOException("The Darwin adapter stage did not receive its owner-only mode.");
+    }
+
+    private static DarwinStat ReadDarwinDirectory(string path) => InspectDarwinDirectory(path)
+        ?? throw new IOException("The adapter stage requires a real directory.");
+
+    private static DarwinStat? InspectDarwinDirectory(string path)
+    {
+        if (!UnixShimFile.TryInspect(path, out var status)) return null;
+        if ((status.Mode & 0xf000) != 0x4000 || status.Inode == 0)
+            throw new IOException("The adapter stage requires a real directory.");
+        return new DarwinStat(status.Uid, (ushort)status.Mode, (ulong)status.Inode, (ulong)status.Dev);
     }
 
     private static LinuxStat ReadLinuxDirectory(string path)
@@ -289,10 +340,22 @@ internal sealed class PassiveStockAdapterStage : IDisposable
             if (_created)
             {
                 if (OperatingSystem.IsWindows()) _windowsRoot ??= OpenWindowsRoot();
+                else if (OperatingSystem.IsMacOS())
+                {
+                    if (InspectDarwinDirectory(RootPath) is not { } current)
+                    {
+                        _files.Clear();
+                        _created = false;
+                        return;
+                    }
+                    if (current.Uid != EffectiveUserId() || (_darwinRoot is { } darwin &&
+                        (darwin.Inode != current.Inode || darwin.Device != current.Device)))
+                        throw new IOException("The private adapter stage no longer identifies its original directory.");
+                }
                 else
                 {
                     var current = ReadLinuxDirectory(RootPath);
-                    if (current.Uid != EffectiveUserIdLinux() || (_linuxRoot is { } root &&
+                    if (current.Uid != EffectiveUserId() || (_linuxRoot is { } root &&
                         (root.Inode != current.Inode || root.Device != current.Device)))
                         throw new IOException("The private adapter stage no longer identifies its original directory.");
                 }
@@ -365,11 +428,11 @@ internal sealed class PassiveStockAdapterStage : IDisposable
     private static extern int StatLinuxFileSystem([MarshalAs(UnmanagedType.LPUTF8Str)] string path, out LinuxFileSystem result);
 
     [DllImport("libc", EntryPoint = "mkdir", SetLastError = true)]
-    private static extern int MakeDirectoryLinux([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
+    private static extern int MakeDirectory([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
 
     [DllImport("libc", EntryPoint = "geteuid")]
-    private static extern uint EffectiveUserIdLinux();
+    private static extern uint EffectiveUserId();
 
     [DllImport("libc", EntryPoint = "access", SetLastError = true)]
-    private static extern int AccessLinux([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int mode);
+    private static extern int Access([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int mode);
 }

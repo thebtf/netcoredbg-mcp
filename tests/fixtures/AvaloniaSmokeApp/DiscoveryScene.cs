@@ -27,6 +27,9 @@ internal sealed class DiscoveryScene
     private readonly List<DiscoveryRejection> _rejections = new();
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
+    private ComposedCapture? _capture;
+    private Border? _captureMarker;
+    private TextBox? _captureEditor;
     private PatternScene? _patterns;
 
     private string _rejectionReason = string.Empty;
@@ -85,7 +88,21 @@ internal sealed class DiscoveryScene
         AutomationProperties.SetName(marker, DiscoveryContract.MarkerName(role));
 
         Control content;
-        if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
+        if (role == "main" && ComposedCapture.Enabled)
+        {
+            _capture = new ComposedCapture();
+            _captureEditor = new TextBox { IsTabStop = false, Width = 180 };
+            AutomationProperties.SetAutomationId(_captureEditor, ComposedCapture.Editor);
+            AutomationProperties.SetName(_captureEditor, ComposedCapture.EditorName);
+            _captureMarker = new Border
+            {
+                Width = 112, Height = 44, Margin = new Thickness(0, 36, 0, 0),
+                Background = new Avalonia.Media.SolidColorBrush(Avalonia.Media.Color.FromRgb(
+                    ComposedCapture.Red, ComposedCapture.Green, ComposedCapture.Blue)),
+            };
+            content = new DiscoveryRoot(role, new StackPanel { Children = { marker, _captureEditor, _captureMarker } });
+        }
+        else if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
         {
             _patterns = new PatternScene();
             var markers = new StackPanel();
@@ -120,8 +137,16 @@ internal sealed class DiscoveryScene
         {
             window.Position = new PixelPoint(240, 240);
             CaptureHandle(role, window);
+            if (role == "main" && _capture is not null)
+                Win32Properties.AddWndProcHookCallback(window, ObserveComposedKey);
         };
         return window;
+    }
+
+    private IntPtr ObserveComposedKey(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        _capture?.ObserveKey(hwnd, hwnd, message, wParam, lParam, _captureEditor?.IsFocused is true);
+        return IntPtr.Zero;
     }
 
     private Window CreateDecoyWindow(DecoySceneState state)
@@ -257,6 +282,11 @@ internal sealed class DiscoveryScene
 
         switch (command.Action)
         {
+            case DiscoveryContract.SnapshotSample when _capture is not null:
+                return true;
+            case ComposedCapture.Protect:
+                return _capture is not null && _main?.TryGetPlatformHandle() is { } captureWindow &&
+                    ComposedCapture.ProtectWindow(captureWindow.Handle) || Refuse("capture protection failed");
             case DiscoveryContract.OpenModal:
                 if (_modal is not null)
                     return Refuse("a modal dialog is already open");
@@ -441,6 +471,13 @@ internal sealed class DiscoveryScene
 
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post);
+        if (_capture is not null && _captureMarker is not null && _main?.TryGetPlatformHandle() is { } captureWindow)
+        {
+            var bounds = _captureMarker.Bounds;
+            var center = _captureMarker.PointToScreen(new Point(bounds.Width / 2, bounds.Height / 2));
+            observation["composedCapture"] = _capture.Snapshot(captureWindow.Handle, center.X, center.Y,
+                _captureEditor!.IsFocused, _captureEditor.Text ?? string.Empty);
+        }
         if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
         if (_main is not null && _emptyReadMarker is not null)
             observation["emptyReadMarker"] = new System.Text.Json.Nodes.JsonObject

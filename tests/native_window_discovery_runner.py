@@ -10,7 +10,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 
 import psutil
@@ -134,7 +134,7 @@ def private_environment(workspace, host, debugger, bridge, dotnet):
 
 
 def _confirm_windows_wait(processes, inventory):
-    """Resolve psutil's PID-based timeout against the original process incarnation."""
+    """Classify each observed incarnation independently; inaccessible is not gone."""
     import _winapi
 
     remaining, evidence = [], []
@@ -144,12 +144,14 @@ def _confirm_windows_wait(processes, inventory):
         try:
             handle = _winapi.OpenProcess(0x00100000 | 0x1000, False, process.pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
             status = _winapi.WaitForSingleObject(handle, 0)
-            if status == _winapi.WAIT_OBJECT_0:
+            birth = psutil.Process(process.pid).create_time()
+            record["current_birth"] = birth
+            if record.get("birth") not in (None, birth):
+                record["state"] = "pid_reused"
+            elif status == _winapi.WAIT_OBJECT_0:
                 record.update(state="exited", exit_code=_winapi.GetExitCodeProcess(handle))
             elif status == _winapi.WAIT_TIMEOUT:
-                current = psutil.Process(process.pid)
-                birth = current.create_time()
-                record.update(current_birth=birth, state="pid_reused" if record.get("birth") not in (None, birth) else "running")
+                record["state"] = "running"
             else:
                 record.update(state="unknown", wait_result=status)
         except psutil.NoSuchProcess:
@@ -165,6 +167,21 @@ def _confirm_windows_wait(processes, inventory):
             remaining.append(process)
         evidence.append(record)
     return remaining, evidence
+
+
+async def wait_windows_processes(processes, inventory, *, timeout=5):
+    pending, evidence = list(processes), {}
+    clock = asyncio.get_running_loop()
+    deadline = clock.time() + timeout
+    while pending:
+        sampled = pending
+        pending, rows = _confirm_windows_wait(sampled, inventory)
+        evidence.update(zip(sampled, rows, strict=True))
+        remaining = deadline - clock.time()
+        if not pending or remaining <= 0:
+            break
+        await asyncio.sleep(min(0.08, remaining))
+    return pending, list(evidence.values())
 
 
 def exited_cleanly(row):
@@ -219,6 +236,8 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
 
     async def retire():
         forced = False
+        remaining = None
+        proof.update(pid=owner.pid, wait_outcomes=waits)
         try:
             observe()
             if not is_peer and proc.returncode is None:
@@ -237,8 +256,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
                 except Exception:
                     proof["unexpectedEofOutput"] = {"bytes": len(tail), "prefix": tail[:4096].decode("utf-8", errors="replace")}
                     raise
-            _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
-            remaining, waits["beforeForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
+            remaining, waits["beforeForcedCleanup"] = await wait_windows_processes(seen, inventory)
             require(proc.returncode == 0 and not remaining, "owned process did not exit cleanly")
         finally:
             monitor.cancel()
@@ -247,25 +265,35 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
             except asyncio.CancelledError:
                 pass
             finally:
-                for process in seen:
-                    if process.is_running():
+                try:
+                    if remaining is None:
+                        remaining, waits["beforeForcedCleanup"] = _confirm_windows_wait(seen, inventory)
+                    running = {row["pid"] for row in waits["beforeForcedCleanup"] if row["state"] == "running"}
+                    for process in remaining:
+                        if process.pid != owner.pid and process.pid in running and process in inventory:
+                            try:
+                                process.kill()
+                                forced = True
+                            except psutil.NoSuchProcess:
+                                pass
+                            except psutil.AccessDenied:
+                                continue
+                    if proc.returncode is None:
                         try:
-                            process.kill()
+                            proc.kill()
                             forced = True
-                        except psutil.NoSuchProcess:
+                        except ProcessLookupError:
                             pass
-                await asyncio.wait_for(proc.wait(), 10)
-                _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
-                remaining, waits["afterForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
-                proof.update(
-                    inventory=list(inventory.values()),
-                    wait_outcomes=waits,
-                    exit_code=proc.returncode,
-                    forced=forced,
-                    remaining_observed_processes=len(remaining),
-                    images=sorted(images),
-                    pid=owner.pid,
-                )
+                        await asyncio.wait_for(proc.wait(), 10)
+                    remaining, waits["afterForcedCleanup"] = await wait_windows_processes(remaining, inventory)
+                finally:
+                    proof.update(
+                        inventory=list(inventory.values()),
+                        exit_code=proc.returncode,
+                        forced=forced,
+                        remaining_observed_processes=None if remaining is None else len(remaining),
+                        images=sorted(images),
+                    )
 
     failed = False
     try:
@@ -286,7 +314,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
                        journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False,
                       archive_held_invoke=False, reference_command=None, decoy_environment=None, literal_prompt_grid=False,
-                       before_stop=None):
+                       before_stop=None, window_stage=None):
     require(reference_command is None or side == "reference", "diagnostic launchers cannot replace the native candidate")
     if journey is None:
         if cell == "fallback":
@@ -308,7 +336,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
         pointer_qualification_click = (os.environ.get("PARITY_CARD"), os.environ.get("PARITY_MODE"),
                                        os.environ.get("PARITY_POINTER_CASE")) == ("NCD-031", "qualification", "click")
         if (pointer_qualification_click or os.environ.get("PARITY_MODE") in ("owned-reads", "grid-row-actions", "literal-prompt-open")
-            or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial")):
+            or window_stage in ("reads", "controls", "control-focus", "foreground", "foreground-denial")):
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [*(reference_command or (host,)), "--project", fixture.parent]
@@ -333,7 +361,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if literal_prompt_grid or os.environ.get("PARITY_POINTER_CASE") in ("click", "click-remaining", "click-window-name", "click-foreground-order", "click-foreground-control", "physical-click", "minimized-click", "minimized-click-corrective", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover") else {}),
                     **({"NATIVE_DISCOVERY_ELEMENT_GESTURES": "1"} if os.environ.get("PARITY_POINTER_CASE") == "element-gestures" else {}),
                     **({"NATIVE_DISCOVERY_OWNED_DRAG": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("owned-drag", "drag-modifier-drift") else {}),
-                    **({"NATIVE_DISCOVERY_FOREGROUND_GUARD": "owner"} if os.environ.get("PARITY_STATE_CASE") == "foreground-denial" else {}),
+                    **({"NATIVE_DISCOVERY_FOREGROUND_GUARD": "owner"} if window_stage == "foreground-denial" else {}),
                     "NATIVE_DISCOVERY_ORACLE_DIR": str(decoy),
                 },
                 de,
@@ -411,7 +439,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
         if holds_reply:
             require(sorted(path.name for path in oracle.glob("invoke-effect-*.json")) == ["invoke-effect-1.json"],
                     "a further provider action was observed during teardown")
-        if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("controls", "control-focus"):
+        if side == "candidate" and window_stage in ("controls", "control-focus"):
             from .native_control_focus_consumer import verify_executions
             witnesses = [json.loads(line) for line in (oracle / "witnesses.jsonl").read_text(encoding="utf-8").splitlines()]
             receipts = verify_executions(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"),
@@ -425,7 +453,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
             stderr = (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace")
             execution = bridge_foreground_order(stderr, fact, target["pid"])
             save(output / f"{label}-selector-foreground-execution.json", execution)
-        if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("foreground", "foreground-denial"):
+        if side == "candidate" and window_stage in ("foreground", "foreground-denial"):
             from .native_foreground_consumer import native_receipt
             receipt = native_receipt(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"), observations.rows['tool:ui_bring_to_front']['facts'])
             save(output / f"{label}-foreground-execution.json", receipt)
@@ -472,7 +500,7 @@ def _tool_error(result):
     raise ValueError("No stop_debug response envelope")
 
 
-def capture(args, stamp):
+def capture(args, stamp, *, prepared=None):
     require_runner(args.source_sha)
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     scratch = args.scratch_parent.resolve(strict=True)
@@ -484,17 +512,29 @@ def capture(args, stamp):
     args.output.mkdir()
     raw = args.output / "raw"
     raw.mkdir()
-    dotnet = Path(shutil.which("dotnet") or "").resolve(strict=True)
-    require(dotnet.is_file(), "fixture runtime not found")
-    with tempfile.TemporaryDirectory(dir=scratch, prefix="installed-windows-") as staging:
+    if prepared is None:
+        stage = tempfile.TemporaryDirectory(dir=scratch, prefix="installed-windows-")
+    else:
+        work = prepared.work / "discovery"
+        work.mkdir()
+        stage = nullcontext(work)
+    with stage as staging:
         root = Path(staging)
-        wheel = fetch_wheel(root)
-        captured = install_and_capture(
-            root / "released", wheel, release_dependencies(root), args.debugger
-        )
-        compare(REFERENCE, captured)
-        reference = root / "released" / "env" / "Scripts" / "netcoredbg-mcp.exe"
-        candidate = unpack(args.package, root / "candidate")
+        if prepared is None:
+            dotnet = Path(shutil.which("dotnet") or "").resolve(strict=True)
+            require(dotnet.is_file(), "fixture runtime not found")
+            wheel = fetch_wheel(root)
+            captured = install_and_capture(
+                root / "released", wheel, release_dependencies(root), args.debugger
+            )
+            compare(REFERENCE, captured)
+            reference = root / "released" / "env" / "Scripts" / "netcoredbg-mcp.exe"
+            candidate = unpack(args.package, root / "candidate")
+            runtime = fixture_runtime(dotnet, root / "runtime")
+        else:
+            reference = Path(prepared.wheel["entry"])
+            candidate = prepared.primary.host
+            runtime = prepared.fixture_runtime
         native_bridge = candidate.parent / "bridge" / "FlaUIBridge.exe"
         require(sha256(candidate) == stamp["hostSha256"], "extracted native host digest mismatch")
         require(
@@ -511,7 +551,6 @@ def capture(args, stamp):
                 "fixtureSha256": {f: sha256(getattr(args, f)) for f in FRAMEWORKS},
             },
         )
-        runtime = fixture_runtime(dotnet, root / "runtime")
         keys = [*CASES, *profiles()]
         observations = {key: [] for key in keys}
         cleanup = {framework: {} for framework in FRAMEWORKS}
@@ -573,11 +612,17 @@ def capture(args, stamp):
             )
             primaries[framework] = run(framework, "candidate", candidate, native_bridge, "primary")
             collect(references[framework], primaries[framework], keys, "primary", "primary")
-        alternate = unpack(args.package, root / "alternate")
-        require(sha256(alternate) == stamp["hostSha256"], "wrong alternate host")
-        original = alternate.parent / "bridge" / "FlaUIBridge.exe"
-        parked = root / "optional-bridge.exe"
-        original.rename(parked)
+        if prepared is None:
+            alternate = unpack(args.package, root / "alternate")
+            require(sha256(alternate) == stamp["hostSha256"], "wrong alternate host")
+            original = alternate.parent / "bridge" / "FlaUIBridge.exe"
+            parked = root / "optional-bridge.exe"
+            original.rename(parked)
+        else:
+            alternate = prepared.fallback.host
+            original = alternate.parent / "bridge" / "FlaUIBridge.exe"
+            parked = prepared.fallback.parked
+            require(parked is not None and not original.exists(), "expected the prepared bridge-less profile")
         try:
             for framework in sorted(FRAMEWORKS):
                 left = run(framework, "reference", reference, None, "fallback")
@@ -589,12 +634,43 @@ def capture(args, stamp):
                         compare_backends(left, primaries[framework], require_equal=False),
                     )
         finally:
+            if prepared is None:
+                parked.rename(original)
+        if prepared is not None:
+            require(not original.exists(), "unexpected bridge blocks discovery restoration")
             parked.rename(original)
-        require(sha256(original) == sha256(native_bridge), "restored bridge differs from package")
-        restored = run("wpf", "candidate", alternate, original, "restored")
-        collect(references["wpf"], restored, keys, "primary", "restored")
+        try:
+            require(sha256(original) == sha256(native_bridge), "restored bridge differs from package")
+            restored = run("wpf", "candidate", alternate, original, "restored")
+            collect(references["wpf"], restored, keys, "primary", "restored")
+        finally:
+            if prepared is not None:
+                require(not parked.exists(), "parked bridge was replaced during restoration")
+                original.rename(parked)
         require(not failures, "Failed installed comparisons: " + ", ".join(failures))
-    write_evidence(args.output, stamp, observations, cleanup)
+    return write_evidence(args.output, stamp, observations, cleanup)
+
+
+def capture_prepared_discovery(prepared, debugger: Path, output: Path):
+    """Capture and replay discovery using the integrated job's installed peers."""
+    from .native_ui_qualification_pair import attachment_identity
+
+    members = prepared.identity["members"]
+    primary = attachment_identity(prepared.primary.root, members)
+    attachment_identity(prepared.fallback.root, members, parked_bridge=prepared.fallback.parked)
+    stamp = {key: prepared.boundary[key] for key in ("sourceSha", "runnerImage", "runId", "attempt", "jobId", "platform")}
+    stamp.update(card=prepared.boundary["card"], packageSha256=prepared.identity["packageSha256"], hostSha256=primary["hostSha256"])
+    args = argparse.Namespace(source_sha=stamp["sourceSha"], scratch_parent=prepared.scratch, output=output,
+        package=prepared.package, debugger=debugger, reference_bridge=Path(prepared.reference_bridge["path"]),
+        **{framework: Path(prepared.fixtures[framework]["dll"]) for framework in FRAMEWORKS})
+    summary = capture(args, stamp, prepared=prepared)
+    require(summary["ownedCleanup"] is True, "discovery did not prove owned cleanup")
+    groups = {}
+    for row in load(output / "profiles.json")["rows"]:
+        record, = load(output / row["source"])["records"]
+        tool = record["id"].removeprefix("tool:").partition("/")[0]
+        groups.setdefault(tool, []).append({**record, "status": row["status"]})
+    return groups
 
 
 def main():

@@ -13,6 +13,74 @@ from .test_native_scoped_keys_consumer import packets
 from .test_native_window_fallback_consumer import FakeWire
 
 
+@pytest.mark.parametrize('actual_ms,precise,expected', [(70, True, True), (62, True, False), (70, False, False)])
+def test_current_batch_cadence_uses_fine_receiver_time(actual_ms, precise, expected):
+    from .native_text_keys_consumer import check_batch, FOCUSED_TEXT, TARGET_TEXT
+
+    before = dict(hwnd='100', foreground='100', focus=EDITOR, text=TARGET_TEXT, nextText=FOCUSED_TEXT, packets=[])
+    events = pair(0x23, 0x4F, True) + unicode_pairs('a') + pair(13, 0x1C) + pair(13, 0x1C, True) + unicode_pairs('b')
+    rows = observed(events, focus=EDITOR)
+    for index, row in enumerate(rows):
+        entry = max(index // 2 - 1, 0)
+        row.update(observedMs=1000 + entry * 62, foreground='100')
+        if precise:
+            row['receivedTicks'] = (1000 + entry * actual_ms) * 10_000
+    after = dict(before, text=TARGET_TEXT + 'a\n\nb', packets=rows)
+    if expected:
+        assert check_batch(before, after, 70) == rows
+    else:
+        with pytest.raises(ObservationError, match='batch delay|precise keyboard time'):
+            check_batch(before, after, 70)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reply_ok', [False, True])
+async def test_long_batch_preserves_the_original_sample_without_resending(reply_ok):
+    from . import native_text_keys_consumer as text
+
+    class BatchWire(FakeWire):
+        async def _result(self, method, params):
+            delay = params['arguments']['delay_ms']
+            if delay != text.LONG_BATCH_DELAY:
+                body = {'error': 'The keyboard batch delay exceeds the supported operation timer range.'}
+            elif not reply_ok:
+                body = {'error': 'delivery uncertain'}
+            else:
+                body = {'sent': True, 'count': 3, 'delay_ms': delay, 'method': 'bridge_batch'}
+            return {'structuredContent': body}
+
+    wire = BatchWire()
+    before = dict(hwnd='100', foreground='100', focus=EDITOR, text='', nextText='', packets=[])
+    events = unicode_pairs('a') + pair(13, 0x1C) + unicode_pairs('b')
+    rows = observed(events, focus=EDITOR)
+    for index, row in enumerate(rows):
+        row.update(receivedTicks=index // 2 * 80_000_000, foreground='100')
+    after = dict(before, text='a\nb', packets=rows)
+    journal = {}
+    decoy = {'pid': 42, 'processStartTicks': '123', 'handle': '101', 'keyboard': {'packets': []},
+             'events': {'key': 0, 'mouse': 0, 'invoke': 0}}
+
+    async def observe(label, *, fresh):
+        assert fresh and label not in journal
+        journal[label] = before if label == 'long-batch-refused' else after
+        return journal[label]
+
+    async def foreign(_):
+        return decoy
+
+    recorder = text.Recorder('wpf', 'candidate', 'primary')
+    capture = text.long_batch(wire, observe, foreign, before, decoy, {}, recorder, True)
+    if reply_ok:
+        await capture
+        assert journal['long-batch-complete'] == after
+    else:
+        with pytest.raises(ObservationError, match='delivery uncertain'):
+            await capture
+        assert journal == {'long-batch-refused': before, 'long-batch-unconfirmed': after}
+        assert not recorder.rows
+    assert [request['params']['arguments']['delay_ms'] for request in wire.requests] == [2147483647, 8000]
+
+
 def observed(events, *, focus='editor', hwnd='100'):
     return [dict(packet, focus=focus) for packet in packets(events, hwnd)]
 

@@ -66,7 +66,7 @@ def profiles():
 
 
 def _header(stamp):
-    require(stamp["card"] == CARD and stamp["platform"] == "windows-x64", "wrong discovery cell")
+    require(stamp["card"] in (CARD, "NCD-006") and stamp["platform"] == "windows-x64", "wrong discovery cell")
     return {key: stamp[key] for key in ("card", "platform", "sourceSha", "packageSha256")}
 
 
@@ -173,7 +173,7 @@ def _summary(stamp, rows):
     return {
         **stamp,
         "coverage": {"tools": list(TOOLS), "prompts": [], "resources": []},
-        "artifact": f"{CARD}-windows-x64-{stamp['runId']}-{stamp['attempt']}",
+        "artifact": f"{stamp['card']}-windows-x64-{stamp['runId']}-{stamp['attempt']}",
         "ownedCleanup": True,
         "cases": [rows[key] for key in CASES],
     }
@@ -797,6 +797,7 @@ def verify_evidence(output: Path, stamp: dict):
 
 
 def receipt(output: Path, stamp: dict, archive_sha256: str):
+    require(stamp["card"] == CARD, "only the standalone discovery job can print its receipt")
     require(re.fullmatch(r"[a-f0-9]{64}", archive_sha256), "missing uploaded archive digest")
     result = {**verify_evidence(output, stamp), "archiveSha256": archive_sha256}
     print("NATIVE_REPLACEMENT_EVIDENCE " + json.dumps(result, separators=(",", ":")))

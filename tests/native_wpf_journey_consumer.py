@@ -45,6 +45,47 @@ IGNORED_SCREENSHOT_DEFAULT_WIDTH = 173
 ADMISSION_QUALITY = 42
 
 
+async def drain_owned_raster_peer(host, seen, watched):
+    async def drain():
+        host.stdin.close()
+        try:
+            async with asyncio.timeout(20):
+                tail = await host.stdout.read()
+                await host.wait()
+        except TimeoutError:
+            if host.returncode is None:
+                try:
+                    host.kill()
+                except ProcessLookupError:
+                    pass
+            async with asyncio.timeout(10):
+                await host.wait()
+            raise
+        finally:
+            _, alive = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=10)
+            require(not alive and not bundle_processes(watched), "owned raster processes survived peer retirement")
+        require(host.returncode == 0 and not tail, "installed raster peer did not drain naturally")
+        return tail, alive
+
+    cleanup = asyncio.create_task(drain())
+    cancellation = None
+    while True:
+        try:
+            result = await asyncio.shield(cleanup)
+            break
+        except asyncio.CancelledError as error:
+            if cleanup.cancelled():
+                raise
+            cancellation = error
+        except Exception as error:
+            if cancellation is not None:
+                raise cancellation from error
+            raise
+    if cancellation is not None:
+        raise cancellation
+    return result
+
+
 async def tool_call(wire: Wire, tool: str, **args) -> dict:
     return await wire.request("tools/call", {"name": tool, "arguments": args})
 
@@ -1171,13 +1212,49 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
         cover = {**cover, "hwnd": int(cover["hwnd"])}
         if not (diagnostic or stock):
             target, report, _ = await calibration("compositor-protected")
-            require(effective_affinity(report["hwnd"]) == 0x11, "fixture is not protected by Windows")
-            refusal, row = await screenshot("protected-affinity", report, cover, settings)
+            hwnd = report["hwnd"]
+            require(effective_affinity(hwnd) == 0x11, "fixture is not protected by Windows")
+            request = settings
+            witness = {}
+            if getattr(args, "exact_protected", False):
+                from tests.native_provider_fields import process_session
+
+                foreign = psutil.Process(cover["pid"])
+                observer = psutil.Process()
+
+                def sample():
+                    owner = {"pid": target.pid, "hwnd": _physical_window_for_process(target.pid, calibration_title)[0],
+                             "birth": target.create_time(), "session": process_session(target), "image": target.exe()}
+                    other = {"pid": foreign.pid, "hwnd": _physical_window_for_process(foreign.pid)[0],
+                             "birth": foreign.create_time(), "session": process_session(foreign), "image": foreign.exe()}
+                    session = process_session(observer)
+                    children = owned_children()
+                    require(owner["hwnd"] == hwnd != other["hwnd"] == cover["hwnd"]
+                            and target in children and foreign not in children and target.pid != foreign.pid
+                            and Path(owner["image"]) in (args.calibration_fixture.with_suffix(".exe"), args.fixture_runtime)
+                            and Path(other["image"]) == args.fixture.with_suffix(".exe")
+                            and type(session) is int and session > 0
+                            and owner["session"] == other["session"] == process_session(parent) == session,
+                            "protected window and independent cover lack an exact shared session")
+                    return {"target": owner, "cover": other, "session": session, "affinity": effective_affinity(hwnd),
+                            "hostPid": parent.pid}
+
+                before = sample()
+                bounds = window_geometry(hwnd, cover["hwnd"])[0][0]
+                request = dict(settings, expected_hwnd=hwnd,
+                               expected_physical_width=bounds["right"] - bounds["left"],
+                               expected_physical_height=bounds["bottom"] - bounds["top"])
+                witness = {"before": before, "filesBefore": sorted(map(str, files()))}
+            refusal, row = await screenshot("protected-affinity", report, cover, request)
             error = envelope(refusal, refused=True)
-            row.update(affinity=0x11, refusal=error)
+            row.update(affinity=0x11, refusal=error, filesBefore=[], filesAfter=[])
+            if witness:
+                after = sample()
+                require(before == after and before["affinity"] == 0x11 and not witness["filesBefore"],
+                        "protected capture changed the original receiver or already had retained files")
+                row.update(witness, after=after)
             require(error.get("code") == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
                     and "policy forbids" in error["error"] and not files(), str(error))
-            row.update(filesBefore=[], filesAfter=[])
             await stop(target)
             if args.raster_compositor == "protected":
                 return None
@@ -1389,6 +1466,8 @@ async def qualify(args: argparse.Namespace, *, prompt_linked=False) -> dict:
         watched = {args.host, args.bridge, args.debugger, args.fixture.with_suffix(".exe")}
         if args.raster_compositor:
             watched.add(args.calibration_fixture.with_suffix(".exe"))
+        if runtime := getattr(args, "fixture_runtime", None):
+            watched.add(runtime)
         controlled_env = {}
         if args.raster_compositor == "diagnostic" or args.raster_bitblt_diagnostic:
             require(args.bridge.name == "TypedBitBltFallbackBridgeHost.exe", "diagnostic requires the test-only bridge")
@@ -1401,7 +1480,7 @@ async def qualify(args: argparse.Namespace, *, prompt_linked=False) -> dict:
             }
         require(not bundle_processes(watched), "bundle processes already present")
         with (root / "host.stderr").open("wb") as diagnostics:
-            launch_env = os.environ if not prompt_linked else args.launch_env
+            launch_env = args.launch_env if prompt_linked else getattr(args, "peer_environment", os.environ)
             host = await asyncio.create_subprocess_exec(
                 str(args.host),
                 "--legacy-compat",
@@ -1428,21 +1507,7 @@ async def qualify(args: argparse.Namespace, *, prompt_linked=False) -> dict:
                 sha = await fixture_journey(Wire(host, frames=frames), parent, args, root, seen, captures,
                                             prompt_linked=prompt_linked)
         finally:
-            host.stdin.close()
-            try:
-                async with asyncio.timeout(20):
-                    tail = await host.stdout.read()
-                    await host.wait()
-                require(not tail, "unclaimed data on MCP stdout after stdin EOF")
-            except TimeoutError:
-                host.kill()
-                await host.wait()
-                raise
-        _, alive = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=10)
-        require(
-            host.returncode == 0 and not alive and not bundle_processes(watched),
-            "owned process cleanup incomplete",
-        )
+            tail, alive = await drain_owned_raster_peer(host, seen, watched)
         require(
             not any(artifacts.rglob("*")) and not any(root.rglob("*.png")),
             "unexpected capture files",
@@ -1511,6 +1576,8 @@ async def qualify(args: argparse.Namespace, *, prompt_linked=False) -> dict:
         "natural_eof": True,
         **({"exitCode": host.returncode, "stdoutBytesAfterClose": len(tail), "remainingPids": [p.pid for p in alive],
             "observedPids": sorted(p.pid for p in seen), "hostPid": host.pid} if prompt_linked else {}),
+        "processExit": {"pid": host.pid, "exitCode": host.returncode, "tailBytes": len(tail),
+                        "survivors": [child.pid for child in alive]},
         "image_sha256": sha,
         **{
             key + "_sha256": digest(getattr(args, key))

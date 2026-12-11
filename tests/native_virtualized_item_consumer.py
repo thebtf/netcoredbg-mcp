@@ -35,7 +35,7 @@ def grid_sample(raw, *, row_count=160, target_index=120):
 class GridOracle(Oracle):
     commands = ("virtual-grid-sample",)
 
-    async def sample(self, bound, wire, label, *, command="virtual-grid-sample"):
+    async def sample(self, bound, wire, label, *, command="virtual-grid-sample", project=grid_sample):
         seq = self.send(command)
         async with asyncio.timeout(15):
             while True:
@@ -46,7 +46,7 @@ class GridOracle(Oracle):
                     require(own["pid"] == bound["pid"] and own["started"] == bound["started"] and
                             own["windows"]["main"]["hwnd"] == bound["windows"]["main"]["hwnd"], "grid sample changed lifetime")
                     witness_log(self.directory, label, raw, next_request=wire.next_id)
-                    return grid_sample(raw)
+                    return project(raw)
                 await asyncio.sleep(0.08)
 
 

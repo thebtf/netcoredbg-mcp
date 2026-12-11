@@ -271,6 +271,44 @@ def fallback_selection_boundary(reference, candidate, journals):
     return {"kind": "optional-nonempty-selection-refused-without-effect", "requestIds": locators}
 
 
+def avalonia_scoped_invoke_correction(reference, candidate, journals):
+    from .native_pattern_actions_consumer import FALLBACK_SCOPED_INVOKE_TIMEOUT, invoke_observation
+    from .native_pywinauto_invoke_witness import SELECTORS
+
+    plan = [{"name": "ui_invoke", "arguments": args} for args in
+            (*SELECTORS, {"xpath": "//*[@AutomationId='PatternInvoke']"})]
+    scope_index = 2
+    locators = {}
+    for side, row in (("reference", reference), ("candidate", candidate)):
+        calls, observations = row["calls"], row["facts"]["observations"]
+        params = [pair["request"]["params"] for pair in calls]
+        require(len(observations) == len(plan) and exact_json(params, plan),
+                "wrong fallback Avalonia Invoke trials")
+        ids = [pair["request"]["id"] for pair in calls]
+        require(ids == list(range(ids[0], ids[0] + len(plan))),
+                "fallback Avalonia Invoke trials were not consecutive")
+        ident = ids[scope_index]
+        answer = released_provider_call(calls[scope_index])
+        before, after = selection_controls(journals[side], ident)
+        reference_side = side == "reference"
+        actual = invoke_observation(answer, before, after, fallback=True,
+                                    pinned_fallback=reference_side)
+        expected = {
+            "selector": SELECTORS[scope_index],
+            "error": FALLBACK_SCOPED_INVOKE_TIMEOUT if reference_side else None,
+            "method": None if reference_side else "InvokePattern",
+            "receiverDelta": 0 if reference_side else 1,
+        }
+        require(exact_json(actual, expected) and exact_json(observations[scope_index], expected),
+                f"{side}: wrong fallback Avalonia scoped Invoke disposition")
+        locators[side + "RequestId"] = ident
+    left, right = (row["facts"]["observations"] for row in (reference, candidate))
+    require(all(exact_json(a, b) for i, (a, b) in enumerate(zip(left, right, strict=True))
+                if i != scope_index),
+            "another fallback Avalonia Invoke observation differs")
+    return {"kind": "released-avalonia-scoped-invoke-timed-out-before-effect", **locators}
+
+
 def avalonia_selected_row_correction(key, reference, candidate, journals):
     from .native_pattern_actions_consumer import LIST, selected_row_observation
     from .native_provider_reads_consumer import require_envelope, selected_xpath_cases
@@ -702,6 +740,15 @@ def require_read_only_range_probe(wire, originals, origin, journal, framework):
     require(has_read_only_range(answer), "read-only range capability probe did not identify the exact ProgressBar and RangeValue")
 
 
+def _pattern_sample_bounds(samples):
+    first, last = {}, {}
+    for index, mark in enumerate(samples):
+        if mark["label"] == "pattern-sample":
+            first.setdefault(mark["nextRequest"], index)
+            last[mark["nextRequest"]] = index
+    return first, last
+
+
 def replay_pinned_fallback_invokes(row, journal):
     from .native_pattern_actions_consumer import FALLBACK_INVOKE_WITNESS, pinned_fallback_receiver
     from .native_pywinauto_invoke_witness import SELECTORS
@@ -713,11 +760,7 @@ def replay_pinned_fallback_invokes(row, journal):
     reports = [(index, mark) for index, mark in enumerate(samples) if mark["label"] == FALLBACK_INVOKE_WITNESS]
     require([mark["nextRequest"] for _, mark in reports] == [request["id"] for request in requests],
             "missing, duplicated or reordered pinned fallback witness")
-    first, last = {}, {}
-    for index, mark in enumerate(samples):
-        if mark["label"] == "pattern-sample":
-            first.setdefault(mark["nextRequest"], index)
-            last[mark["nextRequest"]] = index
+    first, last = _pattern_sample_bounds(samples)
     original = None
     for request, (index, mark) in zip(requests, reports, strict=True):
         ident = request["id"]
@@ -729,40 +772,42 @@ def replay_pinned_fallback_invokes(row, journal):
 
 
 def replay_avalonia_primary_invoke(row, journal, originals, wire):
-    from .native_pattern_actions_consumer import (PRIMARY_INVOKE_SCOPE_WITNESS, can_invoke_released_button,
-                                                 require_avalonia_invoke_scope, require_invoke_window)
+    from .native_pattern_actions_consumer import INVOKE_XPATH, PRIMARY_INVOKE_WITNESS, primary_invoke_receiver
     from .native_pywinauto_invoke_witness import SELECTORS
 
     samples, bound = journal
-    selector = SELECTORS[2]
     requests = [pair["request"] for pair in row["calls"]]
-    scopes = [r["id"] for r in requests if r["params"] == {"name": "ui_invoke", "arguments": selector}]
-    require(len(scopes) == 1, "expected one original scoped primary Invoke")
-    ident = scopes[0]
-    managed = [mark for mark in samples if mark["label"] in ("owned-provider-patterns", "owned-provider-patterns/invoke-refresh")
-               and requests[0]["id"] <= mark["nextRequest"] <= ident]
-    require(bool(managed), "primary scoped Invoke lacks a live managed window observation")
-    observation = managed[-1]["observation"]
-    require_invoke_window(observation, bound)
-    proofs = [(i, mark) for i, mark in enumerate(samples) if mark["label"] == PRIMARY_INVOKE_SCOPE_WITNESS]
-    if can_invoke_released_button(observation, selector):
-        require(not proofs, "unneeded primary scope corroboration")
-        return
-    require(len(proofs) == 1 and proofs[0][1]["nextRequest"] == ident, "missing or duplicated primary scope corroboration")
-    i, proof = proofs[0]
-    require(any(mark["label"] == "pattern-sample" and mark["nextRequest"] == ident for mark in samples[:i])
-            and any(mark["label"] == "pattern-sample" and mark["nextRequest"] == ident + 1 for mark in samples[i+1:]),
-            "primary scope corroboration is outside the receiver bracket")
-    lookup = preceding_provider_find(wire, originals, ident, journal, selector, "primary scoped Invoke capability read")
-    require_avalonia_invoke_scope(observation, selector, bound, lookup, proof["observation"].get("readers"))
+    require([request["params"] for request in requests] ==
+            [{"name": "ui_invoke", "arguments": selector} for selector in (*SELECTORS, INVOKE_XPATH)],
+            "missing or reordered primary Avalonia Invoke selectors")
+    ids = [ident for request in requests for ident in (request["id"] - 1, request["id"])]
+    require(all(ident in originals for ident in ids), "missing original primary Avalonia lookup or Invoke")
+    require_serial_provider_calls(wire, originals, ids, "primary Avalonia lookup and Invoke pairs were not serial")
+    proofs = [(i, mark) for i, mark in enumerate(samples) if mark["label"] == PRIMARY_INVOKE_WITNESS]
+    require([mark["nextRequest"] for _, mark in proofs] == [request["id"] for request in requests],
+            "missing, duplicated or reordered primary Avalonia Invoke witness")
+    first, last = _pattern_sample_bounds(samples)
+    original = None
+    for request, (i, proof) in zip(requests, proofs, strict=True):
+        ident = request["id"]
+        require(last.get(ident, i) < i < first.get(ident + 1, i),
+                "primary Avalonia witness is outside the receiver bracket")
+        selector = request["params"]["arguments"]
+        lookup = preceding_provider_find(wire, originals, ident, journal, selector, "primary Avalonia Invoke lookup")
+        identity = primary_invoke_receiver(lookup, selector, proof["observation"], bound)
+        require(original is None or identity == original, "primary Avalonia Invoke changed the original receiver")
+        original = identity
+    return ids[0], ids[1]
 
 
-def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=False):
+def replay_pattern_rows(rows, journal, framework, profile, side, *,
+                        qualifying=False, inspect_avalonia=False):
     from . import native_pattern_actions_consumer as patterns
     from .native_provider_reads_consumer import require_envelope
 
     fallback = profile == "fallback"
     legacy_winforms = framework == "winforms" and not fallback
+    released_avalonia_fallback = framework == "avalonia" and fallback and side == "reference"
     replayed = set()
     for stage, row in rows.items():
         edge = stage.startswith("edges/tool:")
@@ -770,6 +815,7 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
         if not (edge or stage.startswith("tool:")) or name not in patterns.TOOLS:
             continue
         key = "cases" if edge else "observations"
+        pinned_fallback = released_avalonia_fallback and stage == "tool:ui_invoke"
         if qualifying and edge and name in ("ui_select_items", "ui_set_value"):
             plan = patterns.edge_selection_requests(fallback) if name == "ui_select_items" else patterns.edge_range_requests(fallback)
             expected = [{"name": name, "arguments": args} for args in plan]
@@ -802,16 +848,12 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
                     reconstructed.append({"patternObserved": False, "providerFound": answer.body.get("found")})
                 continue
             require(tool == name, f"{stage}: wrong action {tool}")
-            require_envelope(answer, "running", error=answer.error)
             if tool == "ui_invoke":
-                refusal = patterns.NO_INVOKE_XPATH if fallback and "xpath" in args else None
-                require(answer.error == refusal, "unexpected invoke refusal")
-                if not refusal:
-                    patterns.require_invoke_reply(answer.body, fallback)
-                patterns.require_effect(before, after, tool, refused=refusal is not None)
-                fact = {"selector": args, "error": refusal, "method": answer.body.get("method"),
-                        "receiverDelta": after["invokeCount"] - before["invokeCount"]}
-            elif tool == "ui_toggle" and edge:
+                reconstructed.append(patterns.invoke_observation(
+                    answer, before, after, fallback=fallback, pinned_fallback=pinned_fallback))
+                continue
+            require_envelope(answer, "running", error=answer.error)
+            if tool == "ui_toggle" and edge:
                 require(args == {"automation_id": "PatternTriState"} and not answer.error,
                         "three-state action reached the wrong request or refused")
                 if answer.body.get("status") == "BLOCKED":
@@ -905,7 +947,17 @@ def replay_pattern_rows(rows, journal, framework, profile, side, *, qualifying=F
                 require(not qualifying, "qualification requires three real receiver transitions")
                 require(len(reconstructed) == 1 and reconstructed[0].get("cycleObserved") is False,
                         "the unavailable three-state action lacks its exact observation")
-        require(row["facts"] == {key: reconstructed}, f"{stage}: saved action facts differ from raw replies and receiver changes")
+        if pinned_fallback and (
+            qualifying or inspect_avalonia
+            or any(fact["error"] == patterns.FALLBACK_SCOPED_INVOKE_TIMEOUT
+                   for fact in reconstructed)
+        ):
+            replay_pinned_fallback_invokes(row, journal)
+        actual = {key: reconstructed}
+        saved = row["facts"]
+        matches = exact_json(saved, actual) if name == "ui_invoke" else saved == actual
+        require(matches,
+                f"{stage}: saved action facts differ from raw replies and receiver changes")
         replayed.add(stage)
     return replayed
 
@@ -979,8 +1031,7 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side, *, qualif
             end_id = reads_in_order[-1] + 1
             first_invoke = rows["tool:ui_invoke"]["calls"][0]["request"]["id"]
             adjacent = (first_invoke == end_id if boundary_interval is None else
-                        framework == "wpf" and profile == "primary" and boundary_interval == (end_id, first_invoke) and
-                        end_id < first_invoke)
+                        boundary_interval == (end_id, first_invoke) and end_id < first_invoke)
             require(reads_in_order == list(range(first_id, end_id)) and adjacent,
                     "ordinary reads are not a complete interval before provider actions")
             require_unchanged_read_receiver(samples, bound, fixture, scene, first_id, end_id, row["facts"])
@@ -1232,7 +1283,7 @@ def replay_held_invoke(output, label, saved, origin, wire, originals, lifetime, 
     return facts
 
 
-def review_capture(output, source):
+def review_capture(output, source, *, card="NCD-030"):
     """Report independently replayable cells and mismatches, even in a red diagnostic."""
     from .native_provider_coverage import definitions, replay_selected_xpath, request_coverage
     from .native_provider_reads_consumer import FRAMEWORKS, SIDES
@@ -1245,7 +1296,7 @@ def review_capture(output, source):
             and journey in ("assembled-provider-matrix", "assembled-wpf-diagnostic", "assembled-avalonia-diagnostic", "selection-removal"),
             "not the requested assembled source")
     if journey == "selection-removal":
-        require(stamp.get("card") == "NCD-030" and stamp.get("platform") == "windows-x64"
+        require(card == "NCD-030" and stamp.get("card") == card and stamp.get("platform") == "windows-x64"
                 and stamp.get("requestedProfiles") == ["primary"] and stamp.get("requestedReferenceFrameworks") == ["winforms"],
                 "wrong paired WinForms ten scope")
         return {"sourceSha": source, "productStatus": "NOT_QUALIFIED", "winforms10": replay_winforms10_replacement(output)}
@@ -1259,7 +1310,7 @@ def review_capture(output, source):
     tools = definitions()
     expected = {"tool:" + name + ("/" + field if field else "")
                 for name, fields in tools.items() for field in ("", *fields)}
-    input_coverage = request_coverage(output, stamp, tools)["cells"]
+    input_coverage = request_coverage(output, stamp, tools, card=card)["cells"]
     result = {}
     for framework in frameworks:
         for profile in ("primary", "fallback"):
@@ -1341,24 +1392,26 @@ def review_capture(output, source):
                             require(stale_stage in safety, "missing fallback stale named refusal")
                             side_result["fallbackIdlessStale"] = replay_fallback_idless(
                                 safety[stale_stage], journal, originals, origin=origins[stale_stage], wire=wire, stale=True)
-                    replayed = (boundary_rows | named_replayed | selected.keys() | replay_pattern_rows(stages, journal, framework, profile, side,
-                                                                       qualifying=stamp.get("scope") == "qualification") |
-                                replay_read_rows(stages, journal, fixture, framework, profile, side,
-                                                 qualifying=stamp.get("scope") == "qualification", boundary_interval=boundary_interval))
+                    qualifying = stamp.get("scope") == "qualification"
+                    inspect_avalonia = framework == "avalonia" and (
+                        qualifying or journey == "assembled-avalonia-diagnostic")
+                    if inspect_avalonia and profile == "primary" and side == "reference":
+                        boundary_interval = replay_avalonia_primary_invoke(
+                            stages["tool:ui_invoke"], journal, originals, wire)
+                    replayed = (boundary_rows | named_replayed | selected.keys()
+                                | replay_pattern_rows(stages, journal, framework, profile, side,
+                                                      qualifying=qualifying,
+                                                      inspect_avalonia=inspect_avalonia)
+                                | replay_read_rows(
+                                    stages, journal, fixture, framework, profile, side,
+                                    qualifying=qualifying, boundary_interval=boundary_interval))
                     require(replayed == stages.keys(), f"unreplayed provider stages: {sorted(stages.keys() - replayed)}")
                     if stamp.get("scope") == "qualification" and profile == "primary":
                         require_read_only_range_probe(wire, originals, origins["edges/tool:ui_set_value"], journal, framework)
-                    inspect_avalonia = framework == "avalonia" and (stamp.get("scope") == "qualification" or
-                                                                            journey == "assembled-avalonia-diagnostic")
                     cycle = "edges/tool:ui_toggle"
                     if cycle in stages:
                         require_provider_cycle_order(wire, originals, stages[cycle], origins[cycle], journal,
                                                      avalonia_primary=inspect_avalonia and profile == "primary")
-                    if inspect_avalonia and side == "reference":
-                        if profile == "fallback":
-                            replay_pinned_fallback_invokes(stages["tool:ui_invoke"], journal)
-                        else:
-                            replay_avalonia_primary_invoke(stages["tool:ui_invoke"], journal, originals, wire)
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":
                         require(retired.is_file(), "missing WPF retired-provider exchanges")
@@ -1402,6 +1455,15 @@ def review_capture(output, source):
                                 pass
                             else:
                                 del differences[key]
+                        elif (key == "tool:ui_invoke"
+                              and (framework, profile) == ("avalonia", "fallback")):
+                            try:
+                                corrections[key] = avalonia_scoped_invoke_correction(
+                                    left[key], right[key], journals)
+                            except ValueError:
+                                pass
+                            else:
+                                del differences[key]
                         elif (profile == "fallback" and framework == "avalonia"
                               and key in ("selected-selectors/xpath", "tool:ui_get_selected_item")):
                             try:
@@ -1438,8 +1500,16 @@ def review_capture(output, source):
                             del differences[key]
                 for observed in (corrections, boundaries):
                     for key, explanation in observed.items():
-                        collect_profile_locators(verified, tools, key, left[key]["calls"], right[key]["calls"],
-                                                 basis=explanation["kind"])
+                        reference, candidate = left[key]["calls"], right[key]["calls"]
+                        if key == "tool:ui_invoke":
+                            for a, b in zip(reference, candidate, strict=True):
+                                corrected = a["request"]["id"] == explanation["referenceRequestId"]
+                                collect_profile_locators(
+                                    verified if corrected else matched, tools, key, (a,), (b,),
+                                    basis=explanation["kind"] if corrected else "matched")
+                        else:
+                            collect_profile_locators(verified, tools, key, reference, candidate,
+                                                     basis=explanation["kind"])
             result[name] = {"sides": sides, "differences": differences, "verifiedCorrections": corrections,
                             "verifiedBoundaries": boundaries, "missingInputAnchors": input_coverage[name]["missingAnchors"],
                             "missingMatchedAnchors": sorted(expected - matched.keys()), "matchedLocators": matched,

@@ -8,12 +8,70 @@ from unittest.mock import Mock
 import pytest
 
 from . import native_window_discovery_runner as runner
+from .native_replacement_verify import load
 from .native_window_discovery_runner import (
     _confirm_windows_wait,
     fixture_runtime,
     managed,
     private_environment,
 )
+
+
+def test_prepared_discovery_reparks_real_bridge_after_a_failed_restored_cell(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from . import native_ui_qualification_pair as pair
+    from . import native_window_fallback_consumer as fallback
+    from .test_native_ui_qualification_pair import qualification_inputs
+
+    frozen_profiles = runner.profiles()
+    scratch, package, wheel, ref_bridge, fixtures, _ = qualification_inputs(monkeypatch, tmp_path)
+    monkeypatch.setattr(runner, "profiles", lambda: frozen_profiles)
+    for framework in runner.FRAMEWORKS - fixtures.keys():
+        dll = scratch / f"{framework}.dll"
+        dll.write_bytes(b"owned fixture")
+        dll.with_suffix(".exe").write_bytes(b"owned apphost")
+        fixtures[framework] = dll
+    debugger = scratch / "netcoredbg.exe"
+    debugger.write_bytes(b"owned adapter")
+    seen = set()
+    monkeypatch.setattr(runner, "require_runner", lambda _: None)
+    monkeypatch.setattr(fallback, "compare", lambda *_args, **_kwargs: {})
+
+    with pair.prepared_pair("a" * 40, package, wheel, ref_bridge, fixtures) as prepared:
+        bridge = prepared.fallback.root / pair.BRIDGE
+        parked = prepared.fallback.parked
+        primary_bridge = prepared.primary.bridge
+        assert parked is not None and primary_bridge is not None
+        expected = primary_bridge.read_bytes()
+
+        async def observe(side, framework, paths, _work, _raw, _cleanup, cell):
+            _, host, supplied, _, _ = paths
+            assert os.environ["PARITY_CARD"] == "NCD-006"
+            seen.add((side, framework, cell))
+            if side == "reference":
+                assert str(host) == prepared.wheel["entry"]
+                assert supplied == (ref_bridge if cell == "primary" else None)
+            elif cell == "primary":
+                assert host == prepared.primary.host and supplied == prepared.primary.bridge
+            elif cell == "fallback":
+                assert host == prepared.fallback.host and supplied is None and not bridge.exists()
+            else:
+                assert host == prepared.fallback.host and supplied == bridge
+                assert bridge.read_bytes() == expected and not parked.exists()
+                raise ValueError("controlled failure while bridge was restored")
+            return SimpleNamespace(framework=framework, merge=lambda *_: {})
+
+        monkeypatch.setattr(runner, "capture_side", observe)
+        with pytest.raises(ValueError, match="controlled failure while bridge was restored"):
+            runner.capture_prepared_discovery(prepared, debugger, scratch / "discovery-evidence")
+        origin = load(scratch / "discovery-evidence/raw/identity.json")
+        assert (origin["card"], origin["sourceSha"], origin["jobId"]) == (
+            "NCD-006", prepared.boundary["sourceSha"], prepared.boundary["jobId"]
+        )
+        assert len(seen) == 2 * len(runner.FRAMEWORKS) * 2 + 1
+        assert not bridge.exists() and parked.read_bytes() == expected
+    assert bridge.read_bytes() == expected and not parked.exists()
 
 
 @pytest.mark.parametrize("major, selected", [(8, "8.0.34"), (10, "10.0.14")])
@@ -46,7 +104,11 @@ def test_fixture_runtime_copies_the_requested_release(tmp_path, monkeypatch, maj
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows hosted process manager")
 @pytest.mark.parametrize("exit_code", [0, 7])
-def test_exit_status_and_descendant_cleanup_come_from_the_process(tmp_path, exit_code):
+def test_exit_status_and_descendant_cleanup_come_from_the_process(tmp_path, exit_code, monkeypatch):
+    def denied(processes, **_kwargs):
+        raise runner.psutil.AccessDenied(processes[0].pid)
+
+    monkeypatch.setattr(runner.psutil, "wait_procs", denied)
     async def run():
         proof = {}
         with (tmp_path / "stderr").open("wb") as stream:
@@ -86,6 +148,22 @@ def test_exit_status_and_descendant_cleanup_come_from_the_process(tmp_path, exit
     asyncio.run(run())
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process rights")
+def test_inaccessible_original_process_stays_unconfirmed(monkeypatch):
+    import _winapi
+
+    process = runner.psutil.Process()
+    inventory = {process: {"pid": process.pid, "birth": process.create_time()}}
+
+    def denied(*_args):
+        raise runner.psutil.AccessDenied(process.pid)
+
+    monkeypatch.setattr(_winapi, "OpenProcess", denied)
+    remaining, evidence = asyncio.run(runner.wait_windows_processes([process], inventory, timeout=0))
+    assert remaining == [process]
+    assert evidence == [{**inventory[process], "state": "unknown", "error": "AccessDenied"}]
+
+
 @pytest.mark.parametrize("lifetime", ["original", "missing", "replacement"])
 def test_capture_keeps_results_after_stop_only_for_the_original_live_fixture(tmp_path, monkeypatch, lifetime):
     from .native_window_discovery_consumer import Recorder
@@ -99,6 +177,9 @@ def test_capture_keeps_results_after_stop_only_for_the_original_live_fixture(tmp
     peer.children.return_value = [] if lifetime == "missing" else [target]
     decoy = Mock(pid=decoy_pid)
     stops = []
+    monkeypatch.setenv("PARITY_CARD", "NCD-006")
+    monkeypatch.setenv("PARITY_MODE", "qualification")
+    monkeypatch.setenv("PARITY_STATE_CASE", "foreground-denial")
 
     def lookup(pid):
         if pid == peer.pid:
@@ -111,6 +192,8 @@ def test_capture_keeps_results_after_stop_only_for_the_original_live_fixture(tmp
     @asynccontextmanager
     async def managed_process(*args, decoy_dir=None, **kwargs):
         proof = args[4]
+        assert "NATIVE_DISCOVERY_FOREGROUND_GUARD" not in args[2]
+        assert "NETCOREDBG_MCP_WINDOW_TRACE" not in args[2]
         process = decoy if decoy_dir is not None else peer
         try:
             yield process, {process}

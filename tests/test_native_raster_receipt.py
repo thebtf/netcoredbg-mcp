@@ -202,6 +202,178 @@ def display_receipt(stamp) -> dict[str, Any]:
                 )])
 
 
+class PreparedRasterTests(unittest.TestCase):
+    def test_prepared_rows_use_paired_arguments_but_preserve_the_wheels_protected_limit(self):
+        from .native_raster_receipt import _prepared_groups
+
+        def record(tool, directory, **arguments):
+            return {"request": {"params": {"name": tool, "arguments": arguments}}, "directory": directory}
+
+        def core(side, hwnd):
+            root = f"raw/{side}/core"
+            return {
+                "omitted-width": record(SCREEN, root),
+                "narrow": record(SCREEN, root, max_width=113, format="webp"),
+                "jpeg": record(SCREEN, root, max_width=320, format="jpeg"),
+                "png": record(SCREEN, root, max_width=4096, format="png"),
+                "raw-with-null-crop": record(SCREEN, root, evidence=True, crop_x=None, crop_y=None,
+                                             crop_width=None, crop_height=None),
+                "raw-and-crop": record(SCREEN, root, evidence=True, crop_x=120, crop_y=80, crop_width=29, crop_height=19),
+                "matched-geometry": record(SCREEN, root, evidence=True, expected_hwnd=hwnd,
+                                           expected_physical_width=640, expected_physical_height=420),
+                "compact-default": record(ANNOTATION, root),
+                "full-reduced": record(ANNOTATION, root, max_width=217, format="png", interactive_only=True),
+                "root-only": record(ANNOTATION, root, compact=False, interactive_only=False, max_depth=0),
+                "click-published-mark": record(CLICK, root, element_id=1),
+                "click-explicit-generation": record(CLICK, root, element_id=1, generation=2),
+            }
+
+        actual, reference = core("candidate", 456), core("reference", 789)
+        advertised = {side: {
+            tool: (3, {key: {} for stage in stages for key in rows[stage]["request"]["params"]["arguments"]})
+            for tool, stages in PROFILE_CALLS.items()
+        } for side, rows in (("candidate", actual), ("reference", reference))}
+        actual["protected-affinity"] = record(SCREEN, "raw/candidate/protected", compositor_fallback=True, expected_hwnd=888)
+        advertised["candidate"][SCREEN][1]["compositor_fallback"] = {}
+        peers = {"candidate": actual, "reference": reference}
+        groups = _prepared_groups(peers, advertised)
+        self.assertEqual({tool: len(rows) for tool, rows in groups.items()}, {SCREEN: 11, ANNOTATION: 6, CLICK: 3})
+        screenshot, *options = groups[SCREEN]
+        self.assertEqual(screenshot["actual"]["protected-affinity"]["directory"], "raw/candidate/protected")
+        self.assertEqual(screenshot["reference"]["protected-affinity"]["catalogReplyId"], 3)
+        self.assertNotIn("request", screenshot["reference"]["protected-affinity"])
+        window = next(row for row in options if row["id"].endswith("/expected_hwnd"))
+        self.assertEqual(set(window["actual"]), {"matched-geometry"})
+        self.assertEqual(window["reference"]["matched-geometry"]["request"]["params"]["arguments"]["expected_hwnd"], 789)
+        del reference["click-explicit-generation"]["request"]["params"]["arguments"]["generation"]
+        with self.assertRaisesRegex(ValueError, "no paired original argument.*generation"):
+            _prepared_groups(peers, advertised)
+
+    def test_prepared_replay_reads_media_from_the_same_directory_as_its_summary(self):
+        from unittest.mock import patch
+
+        from .native_raster_receipt import _replay_locations
+
+        stamp = {"runId": 31, "attempt": 1, "jobId": 92, "hostSha256": "host"}
+        header = {"sourceSha": "a" * 40, "packageSha256": "package"}
+        summary = {**stamp, "sha": header["sourceSha"], "packageSha256": "package",
+                   "host_sha256": "host", "bridge_sha256": "bridge"}
+        image = io.BytesIO()
+        Image.new("RGB", (17, 23)).save(image, format="PNG")
+        members = {
+            "candidate/diagnostic/summary.json": json.dumps(summary).encode(),
+            "reference/diagnostic/summary.json": json.dumps({**summary, "wheelSha256": DIGEST}).encode(),
+            **{f"{side}/diagnostic/{name}": content
+               for side in ("candidate", "reference")
+               for name, content in (("observed.png", image.getvalue()),
+                                     ("captures.json", b"[]"), ("frames.json", b"[]"))},
+        }
+
+        def check_stage(replay, _stage):
+            with Image.open(io.BytesIO(replay.read("observed.png"))) as observed:
+                return {"size": observed.size}
+
+        with patch.object(RasterReplay, "cleanup", return_value=True), patch.multiple(
+            "tests.native_raster_receipt", _prepared_process=lambda *_: None, _check_stage=check_stage,
+        ):
+            peers = _replay_locations(
+                members.__getitem__, header, stamp, "bridge", None,
+                {"candidate": {"diagnostic": ["sample"]}, "reference": {"diagnostic": ["sample"]}},
+                catalogues={},
+            )
+        self.assertEqual(peers["candidate"]["sample"],
+                         {"directory": "raw/candidate/diagnostic", "size": (17, 23), "cleanup": True})
+
+    def test_prepared_replay_rejects_historical_core_and_substituted_display_observations(self):
+        from .native_raster_receipt import REMAINING, replay_prepared_raster
+
+        stamp = dict(card="NCD-006", platform="windows-x64", sourceSha="a" * 40, runId=31, attempt=1, jobId=92,
+                     wheelSha256=DIGEST, bridgeSha256="b" * 64)
+        displays = tuple(display_receipt(stamp)["during"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = root / "raw"
+            raw.mkdir()
+            for name, value in {"identity": stamp, "displays": displays,
+                                "journeys": {"candidate": {k: list(v) for k, v in REMAINING.items()}, "reference": {}}}.items():
+                (raw / f"{name}.json").write_text(json.dumps(value), encoding="utf-8")
+            (root / "core-original.zip").touch()
+            with self.assertRaisesRegex(ValueError, "every current journey"):
+                replay_prepared_raster(root, stamp, displays)
+            with self.assertRaisesRegex(ValueError, "wrong prepared raster identity"):
+                replay_prepared_raster(root, dict(stamp, runId=32), displays)
+            with self.assertRaisesRegex(ValueError, "displays changed"):
+                replay_prepared_raster(root, stamp, (displays[0], dict(displays[1], Hwnd=21)))
+            with self.assertRaisesRegex(ValueError, "independently observed raster displays"):
+                replay_prepared_raster(root, stamp, json.dumps(displays))
+
+    def test_protected_capture_replay_refuses_pixels_or_a_different_receiver(self):
+        from copy import deepcopy
+
+        from .native_raster_receipt import _check_stage, _prepared_process
+
+        files = {key: dict(path=f"C:/staged/{name}", sha256=hashlib.sha256(name.encode()).hexdigest())
+                 for key, name in (("host", "NetCoreDbg.Mcp.Stateless.exe"), ("bridge", "FlaUIBridge.exe"),
+                                   ("fixture", "ProviderAttachFixture.dll"), ("fixtureHost", "ProviderAttachFixture.exe"),
+                                   ("runtime", "dotnet.exe"), ("adapter", "netcoredbg.exe"),
+                                   ("calibration", "WpfSmokeApp.dll"), ("calibrationHost", "WpfSmokeApp.exe"))}
+        stamp = dict(card="NCD-006", runId=31, inputs=files)
+        summary: dict[str, Any] = dict(stamp, host_sha256=files["host"]["sha256"], bridge_sha256=files["bridge"]["sha256"],
+                       fixture_sha256=files["fixture"]["sha256"], debugger_sha256=files["adapter"]["sha256"],
+                       calibration_fixture_sha256=files["calibration"]["sha256"], controlledTransport=False,
+                       natural_eof=True, processExit=dict(pid=100, exitCode=0, tailBytes=0, survivors=[]))
+        witness = {"target": dict(pid=101, hwnd=456, session=1, birth=212.1, image=files["calibrationHost"]["path"]),
+                   "cover": dict(pid=102, hwnd=789, session=1, birth=211.5, image=files["fixtureHost"]["path"]),
+                   "session": 1, "hostPid": 100, "affinity": 0x11}
+        refusal = {"error": "Capture policy forbids this window.", "code": "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"}
+        bounds = dict(left=0, top=0, right=150, bottom=160)
+        sample = dict(stage="protected-affinity", requestId=5, window=dict(hwnd=456, pid=101), cover=dict(hwnd=789, pid=102),
+                      geometry=[bounds, {}, 96], covered=True, affinity=0x11, refusal=refusal,
+                      before=witness, after=deepcopy(witness), filesBefore=[], filesAfter=[],
+                      foregroundBefore=789, foregroundAfter=789, foregroundEvents=[])
+        arguments = dict(evidence=True, compositor_fallback=True, expected_hwnd=456,
+                         expected_physical_width=150, expected_physical_height=160)
+        start = dict(program=files["calibration"]["path"], pre_build=False, stop_at_entry=False,
+                     env={"NETCOREDBG_TEST_CAPTURE_CALIBRATION": "compositor-protected"})
+
+        def verify(*, row=sample, args=arguments, body=refusal, extra=(), identity=summary, launch=start):
+            stop = dict(stage="stop", requestId=6, pid=101, filesBefore=[], filesAfter=[], survivors=[])
+            frames = []
+            for ident, tool, fields, result, blocks in (
+                (4, "start_debug", launch, {"data": {"success": True}}, ()),
+                (5, SCREEN, args, body, extra),
+                (6, "stop_debug", {}, {"state": "idle"}, ()),
+            ):
+                frames.extend(({"direction": "sent", "text": json.dumps(
+                    {"id": ident, "method": "tools/call", "params": {"name": tool, "arguments": fields}})},
+                    {"direction": "received", "text": json.dumps({"id": ident, "result": {"content": [
+                        {"type": "text", "text": json.dumps(result)}, *blocks]}})}))
+            members = {name: json.dumps(value).encode() for name, value in (
+                ("captures.json", [row, stop]), ("frames.json", frames), ("summary.json", identity))}
+            replay = RasterReplay(members.__getitem__)
+            replay.cleanup(expect_retained=False)
+            _prepared_process(replay, identity, stamp, "candidate", "protected", ("protected-affinity",))
+            return _check_stage(replay, "protected-affinity")
+
+        self.assertEqual(verify()["reply"]["id"], 5)
+        foreign = dict(witness, target=dict(witness["target"], session=2))
+        wrong_image = dict(witness, cover=dict(witness["cover"], image=files["calibrationHost"]["path"]))
+        for mutation in (
+            dict(args=dict(arguments, expected_hwnd=789)),
+            dict(launch=dict(start, program=files["fixture"]["path"])),
+            dict(row=dict(sample, before=foreign, after=foreign)),
+            dict(row=dict(sample, before=wrong_image, after=wrong_image)),
+            dict(row=dict(sample, after=dict(witness, target=dict(witness["target"], birth=220.1)))),
+            dict(row=dict(sample, filesAfter=["protected.png"])),
+            dict(body=dict(refusal, preview_base64="forbidden pixels")),
+            dict(extra=({"type": "image", "mimeType": "image/webp", "data": "YQ=="},)),
+            dict(identity=dict(summary, processExit=dict(summary["processExit"], survivors=[101]))),
+            dict(identity=dict(summary, runId=30)),
+        ):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                verify(**mutation)
+
+
 class HostedRasterAdmissionTests(unittest.TestCase):
     def test_continuation_rejects_overlapping_and_incomplete_journeys_before_replay(self):
         from .native_raster_receipt import REMAINING, _replay_locations

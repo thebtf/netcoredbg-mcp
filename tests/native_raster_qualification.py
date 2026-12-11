@@ -1,4 +1,4 @@
-"""Observe the installed NCD-036 peers once on the isolated hosted desktop."""
+"""Observe the installed raster peers on the isolated hosted desktop."""
 
 import argparse
 import asyncio
@@ -19,12 +19,18 @@ from .native_physical_click_consumer import DesktopWitness, require_delivery, re
 from .native_raster_receipt import (
     ANNOTATION, CARD, CLICK, PLATFORM, SCREEN, RasterReplay, _check_stage,
     CANDIDATE_CORE, PRIMARY_DISPLAY, REFERENCE_CORE, REMAINING, core_display_key, live_secondary, placed_receiver,
+    prepared_display, replay_prepared_raster,
 )
 from .native_target_binding_consumer import ACTION, bundle_processes, observation, require_runner, unbound_witness
+from .native_ui_qualification_pair import (
+    BRIDGE, CARD as PREPARED_CARD, PreparedPair, admitted_run, attachment_identity, staged_file,
+)
+from .native_window_discovery_runner import private_environment
 from .native_wpf_journey_consumer import envelope, foreground_observer, next_report, tool_call, window_geometry
 from . import native_wpf_journey_consumer as stock_observer
 
 PREVIEW_WIDTH = 217
+SCREENSHOT_SOURCE = Path(__file__).resolve().parents[1] / "bridge/Commands/ScreenshotCommands.cs"
 
 
 async def sample_placed(desktop, directory, original, display, *, marked=False):
@@ -307,14 +313,18 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
             await record.stop(target)
 
 
-async def observe(entry, bridge, adapter, fixture, root, output, identity, *, reference=False, controlled=False, display=None):
+async def observe(entry, bridge, adapter, fixture, root, output, identity, *, reference=False, controlled=False,
+                  display=None, runtime=None):
     root.mkdir()
     output.mkdir(parents=True)
     artifacts = root / "artifacts"
     artifacts.mkdir()
     home = root / "home"
     home.mkdir()
-    env = pair.environment(home, entry, adapter)
+    env = (pair.environment(home, entry, adapter) if runtime is None
+           else private_environment(home, entry, adapter, None, runtime))
+    if runtime is not None and not reference:
+        pair.require_no_python(env)
     env.update(FLAUI_BRIDGE_PATH=str(bridge), NETCOREDBG_MCP_ARTIFACT_ROOT=str(artifacts))
     if reference:
         env.update(TEMP=str(artifacts), TMP=str(artifacts), TMPDIR=str(artifacts))
@@ -322,9 +332,11 @@ async def observe(entry, bridge, adapter, fixture, root, output, identity, *, re
     if controlled:
         trace = root / "controlled-affinity.log"
         env.update(NETCOREDBG_TEST_COMPOSITOR_MODE="unknown", NETCOREDBG_TYPED_BITBLT_TRACE_FILE=str(trace),
-                   NETCOREDBG_TYPED_BITBLT_SOURCE_SHA256=pair.sha256(Path(__file__).resolve().parents[1] / "bridge/Commands/ScreenshotCommands.cs"))
+                   NETCOREDBG_TYPED_BITBLT_SOURCE_SHA256=pair.sha256(SCREENSHOT_SOURCE))
     frames, rows = [], []
     watched = {entry, bridge, adapter, fixture.with_suffix(".exe")}
+    if runtime is not None:
+        watched.add(runtime)
     require(not bundle_processes(watched), "installed observer processes already exist")
     args = [str(entry), "--project", str(root)] if reference else [str(entry), "--legacy-compat"]
     with (output / "host.stderr").open("xb") as log:
@@ -332,26 +344,13 @@ async def observe(entry, bridge, adapter, fixture, root, output, identity, *, re
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, limit=8 * 1024 * 1024,
             creationflags=subprocess.CREATE_NO_WINDOW)
         process = psutil.Process(host.pid)
-        children = set()
         try:
             async with asyncio.timeout(150):
                 await scenario(Wire(host, frames=frames), process, fixture, adapter, root, output, artifacts, rows,
                                reference, trace, display)
         finally:
             try:
-                children.update(process.children(recursive=True))
-                host.stdin.close()
-                try:
-                    async with asyncio.timeout(20):
-                        tail = await host.stdout.read()
-                        await host.wait()
-                except TimeoutError:
-                    host.kill()
-                    await host.wait()
-                    raise
-                _, alive = await asyncio.to_thread(psutil.wait_procs, list(children), timeout=10)
-                require(host.returncode == 0 and not tail and not alive and not bundle_processes(watched),
-                        "installed peer did not drain naturally")
+                tail, alive = await stock_observer.drain_owned_raster_peer(host, process.children(recursive=True), watched)
             finally:
                 pair.save(output / "frames.json", frames)
                 pair.save(output / "captures.json", rows)
@@ -364,7 +363,9 @@ async def observe(entry, bridge, adapter, fixture, root, output, identity, *, re
                 "controlled affinity transport is not the observed test assembly")
         shutil.copyfile(witness, output / witness.name)
     pair.save(output / "summary.json", {**identity, "sha": identity["sourceSha"], "natural_eof": True,
-        "host_sha256": pair.sha256(entry), "bridge_sha256": pair.sha256(bridge), "controlledTransport": controlled})
+        "host_sha256": pair.sha256(entry), "bridge_sha256": pair.sha256(bridge), "controlledTransport": controlled,
+        "processExit": {"pid": host.pid, "exitCode": host.returncode, "tailBytes": len(tail),
+                        "survivors": [child.pid for child in alive]}})
 
 
 def publish(checkout, project, target, config="Debug", *properties):
@@ -372,10 +373,16 @@ def publish(checkout, project, target, config="Debug", *properties):
                  checkout, pair.BUILD_TIMEOUT)
 
 
-def capture_journeys(work, output, files, identity, display):
+def capture_journeys(work, output, files, identity, display, *, lease=None):
+    def run(operation, *args, **kwargs):
+        if lease is None:
+            return asyncio.run(operation(*args, **kwargs))
+        return asyncio.run(lease.capture(operation, *args, **kwargs))
+
     plans = {"candidate": {}, "reference": {}}
     native, bridge, adapter, fixture = (files[name] for name in ("host", "bridge", "adapter", "fixture"))
     controlled = files["controlled"]
+    runtime = files.get("runtime")
 
     def confirm(side, journey, stages):
         directory = output / side / journey
@@ -389,15 +396,16 @@ def capture_journeys(work, output, files, identity, display):
         plans[side][journey] = list(stages)
 
     if display is not None:
-        asyncio.run(observe(files["reference"], files["frozenBridge"], adapter, fixture, work / "reference-core",
-                            output / "reference/core", identity, reference=True, display=PRIMARY_DISPLAY))
+        # The wheel virtualizes coordinates at non-unit DPI; compare on the measured 96-DPI primary.
+        run(observe, files["reference"], files["frozenBridge"], adapter, fixture, work / "reference-core",
+            output / "reference/core", identity, reference=True, display=PRIMARY_DISPLAY, runtime=runtime)
         confirm("reference", "core", REFERENCE_CORE)
-        asyncio.run(observe(native, bridge, adapter, fixture, work / "candidate-core", output / "candidate/core",
-                            identity, display=display))
+        run(observe, native, bridge, adapter, fixture, work / "candidate-core", output / "candidate/core",
+            identity, display=display, runtime=runtime)
         confirm("candidate", "core", CANDIDATE_CORE)
 
-    asyncio.run(observe(native, controlled, adapter, fixture, work / "candidate-affinity",
-                        output / "candidate/affinity", identity, controlled=True))
+    run(observe, native, controlled, adapter, fixture, work / "candidate-affinity",
+        output / "candidate/affinity", identity, controlled=True, runtime=runtime)
     confirm("candidate", "affinity", REMAINING["affinity"])
 
     for journey, supplied_bridge, compositor in (
@@ -410,11 +418,99 @@ def capture_journeys(work, output, files, identity, display):
             debugger=adapter, fixture=fixture, calibration_fixture=files["calibration"], root=work / journey,
             evidence=directory, raster_compositor=compositor, raster_bitblt_diagnostic=compositor is None,
             raster_admission=False, raster_evidence=False, raster_geometry=False,
-            raster_annotations=False, raster_annotated_click=False)
-        summary = asyncio.run(stock_observer.qualify(args))
+            raster_annotations=False, raster_annotated_click=False, fixture_runtime=runtime,
+            exact_protected=runtime is not None)
+        if runtime is not None:
+            args.peer_environment = private_environment(args.root, native, adapter, None, runtime)
+            pair.require_no_python(args.peer_environment)
+        summary = run(stock_observer.qualify, args)
         pair.save(directory / "summary.json", {**identity, **summary, "controlledTransport": compositor is None})
         confirm("candidate", journey, REMAINING[journey])
     pair.save(output / "journeys.json", plans)
+
+
+def capture_prepared_raster(prepared: PreparedPair, debugger: Path, output: Path, *,
+                            controlled: Path, calibration: Path, lease) -> dict:
+    """Replay one installed pair, with original frames and pixels under output/raw.
+
+    Require prepared fixtures 'wpf' (ProviderAttachFixture) and 'calibration'
+    (WpfSmokeApp), a staged stock debugger and TypedBitBltFallbackBridgeHost.exe
+    with its companion assemblies. `lease` holds the live controller's native pair.
+    """
+    stamp = {key: prepared.boundary[key] for key in (
+        "card", "platform", "sourceSha", "runnerImage", "runId", "attempt", "jobId",
+    )}
+    require((stamp["card"], stamp["platform"]) == (PREPARED_CARD, PLATFORM), "wrong prepared raster qualification")
+    require_runner(stamp["sourceSha"])
+    require(admitted_run(stamp["sourceSha"]) == prepared.boundary, "wrong live raster qualification")
+    scratch = prepared.scratch
+    output = output.resolve()
+    require(output != scratch and output.is_relative_to(scratch), "raster evidence outside run scratch")
+    displays = lease.pair
+    display = prepared_display(displays)
+    primary, members = prepared.primary, prepared.identity["members"]
+    attached = attachment_identity(primary.root, members)
+    require(primary.bridge is not None and attached["host"] == str(primary.host)
+            and attached["bridge"] == str(primary.bridge), "raster candidate differs from the prepared primary")
+
+    verified = {}
+
+    def checked(path, digest, label):
+        file = staged_file(Path(path), scratch, label)
+        require(pair.sha256(file) == digest, f"prepared {label} changed")
+        verified[file] = digest
+        return file
+
+    def fixture(key, name):
+        record = prepared.fixtures[key]
+        dll = checked(record["dll"], record["dllSha256"], f"{key} fixture DLL")
+        exe = checked(record["exe"], record["exeSha256"], f"{key} fixture apphost")
+        require(dll.name == name and exe == dll.with_suffix(".exe"), f"wrong prepared {key} fixture")
+        return dll, exe
+
+    receiver, receiver_exe = fixture("wpf", "ProviderAttachFixture.dll")
+    calibration_dll, calibration_exe = fixture("calibration", "WpfSmokeApp.dll")
+    require(staged_file(calibration, scratch, "calibration argument") == calibration_dll,
+            "calibration argument differs from the prepared fixture")
+    controlled = staged_file(controlled, scratch, "controlled raster bridge")
+    debugger = staged_file(debugger, scratch, "stock debugger")
+    require(controlled.name == "TypedBitBltFallbackBridgeHost.exe" and debugger.name == pair.STOCK[PLATFORM][2],
+            "wrong staged raster bridge or debugger executable")
+    require(prepared.wheel["sha256"] == DIGEST and prepared.reference_bridge["sha256"] != members[BRIDGE],
+            "wrong frozen raster reference")
+    files = {
+        "package": checked(prepared.package, prepared.identity["packageSha256"], "candidate ZIP"),
+        "host": primary.host,
+        "bridge": primary.bridge,
+        "adapter": debugger,
+        "fixture": receiver,
+        "fixtureHost": receiver_exe,
+        "controlled": controlled,
+        "controlledHostAssembly": staged_file(controlled.with_suffix(".dll"), scratch, "controlled host assembly"),
+        "controlledBridgeAssembly": staged_file(controlled.with_name("FlaUIBridge.dll"), scratch, "controlled bridge assembly"),
+        "calibration": calibration_dll,
+        "calibrationHost": calibration_exe,
+        "runtime": checked(prepared.fixture_runtime, prepared.record["fixtureRuntime"]["sha256"], "fixture runtime"),
+        "wheel": checked(prepared.wheel["path"], DIGEST, "frozen wheel"),
+        "reference": checked(prepared.wheel["entry"], prepared.wheel["entrySha256"], "frozen entry"),
+        "frozenBridge": checked(prepared.reference_bridge["path"], prepared.reference_bridge["sha256"], "frozen bridge"),
+    }
+    verified.update({primary.host: attached["hostSha256"], primary.bridge: members[BRIDGE]})
+    inputs = {name: {"path": str(path), "sha256": verified[path] if path in verified else pair.sha256(path)}
+              for name, path in files.items()}
+    require(inputs["controlled"]["sha256"] not in (members[BRIDGE], inputs["frozenBridge"]["sha256"]),
+            "controlled raster bridge is not independent of the stock bridges")
+    identity = {**stamp, "inputs": inputs, "packageSha256": prepared.identity["packageSha256"],
+                "hostSha256": attached["hostSha256"], "bridgeSha256": members[BRIDGE], "wheelSha256": DIGEST,
+                "controlledSourceSha256": pair.sha256(SCREENSHOT_SOURCE)}
+    raw = output / "raw"
+    raw.mkdir(parents=True)
+    work = prepared.work / "raster"
+    work.mkdir()
+    pair.save(raw / "identity.json", identity)
+    pair.save(raw / "displays.json", list(displays))
+    capture_journeys(work, raw, files, identity, display, lease=lease)
+    return replay_prepared_raster(output, identity, displays)
 
 
 def hosted_job(root, job):

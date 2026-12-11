@@ -183,6 +183,123 @@ def test_matched_invoke_must_replay_the_raw_method_and_owned_activation(gap):
             replay_pattern_rows(rows, (samples, bound), "wpf", "primary", "candidate")
 
 
+def scoped_invoke_trial(first_id, *, timeout=False, gap=None):
+    from .native_provider_reads_consumer import released_envelope
+    from .native_window_discovery_consumer import state
+
+    fixture = {**provider_selection_fixture(), "seq": 20}
+    bound = state(fixture, required=("main",))
+    selector = {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"}
+    if gap == "selector":
+        selector = {**selector, "root_id": "AnotherRoot"}
+    plan = ({"automation_id": "PatternInvoke"}, {"name": "Pattern action"}, selector,
+            {"xpath": "//*[@AutomationId='PatternInvoke']"})
+    pre_effect = "Get element info timed out after 5 seconds"
+    xpath_error = ("XPath search requires FlaUI backend. "
+                   "Use automationId/name/controlType for invoke on pywinauto.")
+    button = {"automationId": "PatternInvoke", "name": "Pattern action", "controlType": "Button"}
+    body = {**button, "invoked": True, "method": "InvokePattern"}
+    calls, observations, samples = [], [], []
+    count = 0
+    controls = {"invokeCount": count, "buttonPointerCount": 0}
+    for index, args in enumerate(plan):
+        ident = first_id + index
+        samples.append({"label": "pattern-sample", "nextRequest": ident,
+                        "observation": {**fixture, "seq": 20 + index, "patternControls": controls}})
+        if index < 3 and not (gap == "missing-witness" and index == 2):
+            report = {
+                "pid": bound["pid"], "started": bound["started"],
+                "hwnd": bound["windows"]["main"]["hwnd"], "readerPid": 123, "pywinauto": "0.6.9",
+                "selector": args, "matchCount": 1, "rootRuntimeId": [7, 1],
+                "scopeRuntimeId": [7, 2] if "root_id" in args else None,
+                "receiver": {**button, "pid": bound["pid"], "wrapper": "ButtonWrapper",
+                             "runtimeId": [7, 3], "enabled": True, "hasPattern": True},
+            }
+            samples.append({"label": "owned-provider-patterns/fallback-invoke",
+                            "nextRequest": ident, "observation": report})
+        error = xpath_error if index == 3 else pre_effect if index == 2 and timeout else None
+        payload = released_envelope("running", error=error)
+        if not error:
+            payload["data"] = body
+        if index == 2 and gap == "data":
+            payload["data"] = None
+        if index == 2 and gap == "wrong-error":
+            payload = released_envelope("running", error="Invoke timed out after 5 seconds")
+        pair = exchange(ident)
+        pair["request"]["params"] = {"name": "ui_invoke", "arguments": args}
+        pair["response"]["result"] = released_tool_result(payload)
+        calls.append(pair)
+        delta = int(not error)
+        observations.append({"selector": args, "error": error,
+                             "method": None if error else "InvokePattern", "receiverDelta": delta})
+        if index == 2 and gap in ("unexpected-effect", "double-effect"):
+            delta += 1
+        if index == 2 and gap == "no-effect":
+            delta = 0
+        count += delta
+        controls = {"invokeCount": count,
+                    "buttonPointerCount": int(index >= 2 and gap == "pointer-effect")}
+    samples.append({"label": "pattern-sample", "nextRequest": first_id + len(plan),
+                    "observation": {**fixture, "seq": 20 + len(plan), "patternControls": controls}})
+    if gap == "wrong-fact":
+        observations[1]["receiverDelta"] = 0
+    return {"calls": calls, "facts": {"observations": observations}}, (samples, bound)
+
+
+@pytest.mark.parametrize(("gap", "framework", "profile", "side"), [
+    (None, "avalonia", "fallback", "reference"),
+    ("healthy", "avalonia", "fallback", "reference"),
+    ("candidate", "avalonia", "fallback", "candidate"),
+    ("primary", "avalonia", "primary", "reference"),
+    ("framework", "wpf", "fallback", "reference"),
+    *((gap, "avalonia", "fallback", "reference") for gap in (
+        "selector", "wrong-error", "data", "unexpected-effect", "pointer-effect", "missing-witness",
+        "wrong-stage",
+    )),
+])
+def test_scoped_invoke_replay_requires_the_released_timeout(gap, framework, profile, side):
+    from .native_provider_evidence import replay_pattern_rows
+
+    row, journal = scoped_invoke_trial(34, timeout=gap != "healthy", gap=gap)
+    if gap == "primary":
+        for pair in row["calls"][:2]:
+            payload = json.loads(pair["response"]["result"]["content"][0]["text"])
+            payload["data"].update(found=True, className="Button", rect={"width": 30, "height": 15})
+            pair["response"]["result"] = released_tool_result(payload)
+    stage = "tool:ui_invoke"
+    if gap == "wrong-stage":
+        stage = "edges/tool:ui_invoke"
+        row["facts"] = {"cases": row["facts"]["observations"]}
+    inputs = {stage: row}, journal, framework, profile, side
+    if gap in (None, "healthy"):
+        assert replay_pattern_rows(*inputs, qualifying=True) == {stage}
+    else:
+        reason = "ui_invoke was an error|ui_invoke receiver|pinned fallback|pre-effect timeout"
+        with pytest.raises(ValueError, match=reason):
+            replay_pattern_rows(*inputs, qualifying=True)
+
+
+@pytest.mark.parametrize("gap", [
+    None, "healthy", "same-timeout", "no-effect", "double-effect", "wrong-fact", "interposed",
+])
+def test_scoped_invoke_correction_retains_only_the_original_different_requests(gap):
+    from .native_provider_evidence import avalonia_scoped_invoke_correction
+
+    reference, reference_journal = scoped_invoke_trial(34, timeout=gap != "healthy")
+    candidate, candidate_journal = scoped_invoke_trial(56, timeout=gap == "same-timeout", gap=gap)
+    if gap == "interposed":
+        candidate["calls"][-1]["request"]["id"] += 1
+    args = reference, candidate, {"reference": reference_journal, "candidate": candidate_journal}
+    if gap is None:
+        assert avalonia_scoped_invoke_correction(*args) == {
+            "kind": "released-avalonia-scoped-invoke-timed-out-before-effect",
+            "referenceRequestId": 36, "candidateRequestId": 58,
+        }
+    else:
+        with pytest.raises(ValueError):
+            avalonia_scoped_invoke_correction(*args)
+
+
 @pytest.mark.parametrize("changed_reply", [False, True])
 def test_property_value_must_match_the_original_read_and_fixture(changed_reply):
     from .native_provider_evidence import replay_read_rows
@@ -700,52 +817,70 @@ def test_fallback_invoke_admission_keeps_the_live_owned_button(gap):
         replay_pinned_fallback_invokes({"calls": calls}, (journal, bound))
 
 
-@pytest.mark.parametrize("gap", [None, "no-pattern", "changed-runtime", "late-read", "duplicate", "outside-bracket"])
-def test_primary_avalonia_scope_requires_the_original_read_and_same_receiver(gap):
-    from .native_pattern_actions_consumer import PRIMARY_INVOKE_SCOPE_WITNESS
+@pytest.mark.parametrize("gap", [None, "no-pattern", "wrong-id", "changed-runtime", "foreign-birth",
+                                  "late-read", "swapped-blocks", "duplicate", "missing", "outside-bracket",
+                                  "result-before-witness", "late-before-sample"])
+def test_primary_avalonia_admits_each_selector_only_with_its_original_receiver(gap):
+    from .native_pattern_actions_consumer import INVOKE_XPATH, PRIMARY_INVOKE_WITNESS
     from .native_provider_evidence import replay_avalonia_primary_invoke
     from .native_provider_reads_consumer import released_envelope
     from .native_pywinauto_invoke_witness import SELECTORS
     from .native_window_discovery_consumer import state
 
-    fixture = {**provider_selection_fixture(), "seq": 3}
+    fixture = {**provider_selection_fixture(), "seq": 10}
     bound = state(fixture, required=("main",))
     identity = {"pid": bound["pid"], "started": bound["started"], "hwnd": bound["windows"]["main"]["hwnd"]}
     target = {"automationId": "PatternInvoke", "name": "Pattern action", "controlType": "Button"}
-    observation = {**identity, "button": {"ids": 1, "names": 1, "roots": 0, "scoped": 0, "receiver": {
-        "automationId": "PatternInvoke", "name": "Pattern action", "type": "ControlType.Button", "enabled": True, "hasPattern": True}}}
 
-    def readback(selector, runtime, scope):
-        return {**identity, "readerPid": 123, "pywinauto": "0.6.9", "selector": selector, "matchCount": 1,
-                "rootRuntimeId": [7, 1], "scopeRuntimeId": scope, "receiver": {**target, "pid": bound["pid"],
-                "wrapper": "ButtonWrapper", "runtimeId": runtime, "enabled": True, "hasPattern": True}}
+    def sample(ident, count):
+        return {"label": "pattern-sample", "nextRequest": ident,
+                "observation": {**fixture, "seq": ident, "patternControls": {"invokeCount": count}}}
 
-    selector = SELECTORS[2]
-    witness = {"label": PRIMARY_INVOKE_SCOPE_WITNESS, "nextRequest": 12, "observation": {"readers": [
-        readback(SELECTORS[0], [7, 3], None), readback(selector, [7, 4 if gap == "changed-runtime" else 3], [7, 2])]}}
-    samples = [
-        {"label": "owned-provider-patterns", "nextRequest": 10, "observation": observation},
-        *({"label": "pattern-sample", "nextRequest": ident, "observation": {**fixture, "seq": ident,
-           "patternControls": {"invokeCount": int(ident == 13)}}} for ident in (11, 12, 13)),
-    ]
-    samples.insert(2 if gap == "outside-bracket" else 3, witness)
-    if gap == "duplicate":
-        samples.insert(3, witness)
-    direct, find, scoped = (exchange(ident) for ident in (10, 11, 12))
-    for item, tool, args in ((direct, "ui_invoke", SELECTORS[0]), (find, "ui_find_element", selector),
-                             (scoped, "ui_invoke", selector)):
-        item["request"]["params"] = {"name": tool, "arguments": args}
-    found = {**target, "found": True, "patterns": [] if gap == "no-pattern" else ["Invoke"]}
-    find["response"]["result"] = released_tool_result({**released_envelope("running"), "data": found})
-    wire = [{"direction": direction, "text": json.dumps(pair[field])} for pair in (direct, find, scoped)
+    samples, calls, pairs = [sample(10, 0)], [], []
+    for i, selector in enumerate((*SELECTORS, INVOKE_XPATH)):
+        ident = 10 + i * 2
+        find, invoke = exchange(ident), exchange(ident + 1)
+        find["request"]["params"] = {"name": "ui_find_element", "arguments": selector}
+        invoke["request"]["params"] = {"name": "ui_invoke", "arguments": selector}
+        found = {**target, "found": True, "patterns": [] if i == 0 and gap == "no-pattern" else ["Invoke"]}
+        if i == 0 and gap == "wrong-id":
+            found["automationId"] = "OtherButton"
+        find["response"]["result"] = released_tool_result({**released_envelope("running"), "data": found})
+        calls.append(invoke)
+        pairs.extend((find, invoke))
+        report = {**identity, "readerPid": 123, "pywinauto": "0.6.9", "matchCount": 1,
+                  "selector": SELECTORS[0] if selector == INVOKE_XPATH else selector,
+                  "rootRuntimeId": [7, 1], "scopeRuntimeId": [7, 2] if "root_id" in selector else None,
+                  "receiver": {**target, "pid": bound["pid"], "wrapper": "ButtonWrapper",
+                               "runtimeId": [7, 4 if i == 1 and gap == "changed-runtime" else 3],
+                               "enabled": True, "hasPattern": True}}
+        if i == 0 and gap == "foreign-birth":
+            report["started"] = "other"
+        witness = {"label": PRIMARY_INVOKE_WITNESS, "nextRequest": ident + 1, "observation": report}
+        samples.append(sample(ident + 1, i))
+        if not (i == 0 and gap == "missing"):
+            samples.insert(len(samples) - int(i == 0 and gap == "outside-bracket"), witness)
+        if i == 0 and gap == "duplicate":
+            samples.append(witness)
+        if i == 0 and gap == "result-before-witness":
+            samples.insert(-1, sample(ident + 2, i + 1))
+        if i == 0 and gap == "late-before-sample":
+            samples.append(sample(ident + 1, i))
+        samples.append(sample(ident + 2, i + 1))
+    for seq, mark in enumerate(samples, 10):
+        if mark["label"] == "pattern-sample":
+            mark["observation"]["seq"] = seq
+    wire = [{"direction": direction, "text": json.dumps(pair[field])} for pair in pairs
             for direction, field in (("sent", "request"), ("received", "response"))]
     if gap == "late-read":
-        wire[3], wire[4] = wire[4], wire[3]
-    inputs = ({"calls": [direct, scoped]}, (samples, bound), original_tool_pairs(wire), wire)
+        wire[1], wire[2] = wire[2], wire[1]
+    elif gap == "swapped-blocks":
+        wire[:8] = wire[4:8] + wire[:4]
+    inputs = ({"calls": calls}, (samples, bound), original_tool_pairs(wire), wire)
     if gap is None:
-        replay_avalonia_primary_invoke(*inputs)
+        assert replay_avalonia_primary_invoke(*inputs) == (10, 11)
     else:
-        with pytest.raises(ValueError, match="primary scope|primary scoped"):
+        with pytest.raises(ValueError, match="primary Avalonia|owned window"):
             replay_avalonia_primary_invoke(*inputs)
 
 
@@ -936,15 +1071,17 @@ def test_winforms_selection_cannot_borrow_a_runtime_or_native_row_mask(gap, runt
             selection_controls((samples, bound), 10, winforms_major=runtime)
 
 
-def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(tmp_path):
+@pytest.mark.parametrize("card", ["NCD-030", "NCD-006"])
+def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(tmp_path, card):
     from .native_provider_evidence import review_capture
     from .native_replacement_verify import save
 
     sha = "a" * 40
-    identity = {"card": "NCD-030", "platform": "windows-x64", "sourceSha": sha,
+    identity = {"card": card, "platform": "windows-x64", "sourceSha": sha,
                 "packageSha256": "b" * 64, "journey": "assembled-provider-matrix"}
     save(tmp_path / "identity.json", identity)
-    report = review_capture(tmp_path, sha)
+    scope = {} if card == "NCD-030" else {"card": card}
+    report = review_capture(tmp_path, sha, **scope)
     assert report["productStatus"] == "NOT_QUALIFIED"
     assert set(report["cells"]) == {f"{framework}/{profile}" for framework in ("wpf", "winforms", "avalonia")
                                     for profile in ("primary", "fallback")}
@@ -1056,6 +1193,57 @@ def test_matching_blocked_property_replies_cannot_omit_recovery_fields(omitted):
             replay_read_rows(*args)
     else:
         assert replay_read_rows(*args) == rows.keys()
+
+
+@pytest.mark.parametrize(
+    "outcome", ["startup-timeout", "timed-out-bytes", "timed-out-text", "child-exit", "success"],
+)
+def test_read_matches_observer_preserves_the_last_phase(monkeypatch, outcome):
+    import asyncio
+    import subprocess
+
+    from . import native_pattern_actions_consumer as patterns
+
+    command = ["observer", "-ReadMatches"]
+    monkeypatch.setattr(patterns, "owned_pattern_command", lambda _bound, _proof: command)
+    stderr = (
+        "ReadMatches phase entered window-bind 5ms\r\n"
+        "ReadMatches phase completed window-bind 6ms\r\n"
+        + "provider error\r\n" * 50
+        + "ReadMatches phase entered scope-lookup 7ms\r\n"
+        "ReadMatches phase completed scope-lookup 10ms\r\n"
+        "ReadMatches phase entered scoped-lookup 11ms\r\n"
+        "ReadMatches phase completed scoped-lookup 11"
+    )
+    evidence = {"rootId": "AmbiguousReadScope", "readMatches": ["First", "Second"],
+                "windowMatches": ["Outside", "First", "Second"]}
+
+    def run(argv, *, timeout, **_):
+        assert timeout == 12
+        if outcome == "startup-timeout":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if outcome.startswith("timed-out"):
+            captured = stderr.encode() if outcome.endswith("bytes") else stderr
+            raise subprocess.TimeoutExpired(argv, timeout, stderr=captured)
+        if outcome == "child-exit":
+            return subprocess.CompletedProcess(argv, 1, "", stderr)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(evidence), stderr)
+
+    monkeypatch.setattr(patterns.subprocess, "run", run)
+    if outcome == "success":
+        assert asyncio.run(patterns.inspect_owned_patterns({}, proof="ReadMatches")) == evidence
+        return
+    error_type = ValueError if outcome == "child-exit" else subprocess.TimeoutExpired
+    with pytest.raises(error_type) as failure:
+        asyncio.run(patterns.inspect_owned_patterns({}, proof="ReadMatches"))
+    message = str(failure.value)
+    if outcome == "startup-timeout":
+        assert "last entered=none; last completed=none" in message
+    else:
+        assert "last entered=scoped-lookup 11ms; last completed=scope-lookup 10ms" in message
+    assert len(message) < 800
+    cause = "provider error" if outcome == "child-exit" else "timed out after 12 seconds"
+    assert cause in message
 
 
 @pytest.mark.parametrize(("case", "gap"), [
@@ -1395,6 +1583,88 @@ def test_provider_anchor_cannot_be_borrowed_from_another_cell():
         cell_locators(cells, {anchor})
     cells["avalonia/fallback"]["verifiedDifferenceLocators"][anchor] = {"candidateRequestId": 7}
     assert cell_locators(cells, {anchor})["avalonia/fallback"][anchor]["candidateRequestId"] == 7
+
+
+@pytest.mark.parametrize("foreign_receiver", [False, True])
+def test_prepared_anchor_exports_the_original_reply_and_its_own_receiver(tmp_path, monkeypatch, foreign_receiver):
+    from . import native_provider_qualification_matrix as matrix
+    from .native_replacement_verify import save
+
+    monkeypatch.setattr(matrix, "definitions", lambda: {"ui_set_value": ("value",)})
+    cells = {}
+    for framework in matrix.FRAMEWORKS:
+        for profile in matrix.PROFILES:
+            cell = f"{framework}/{profile}"
+            first_id = 20 + 10 * len(cells)
+            location = {"stage": "edges/tool:ui_set_value", "basis": "matched",
+                        "referenceRequestId": first_id, "candidateRequestId": first_id + 1}
+            cells[cell] = {"matchedLocators": {anchor: location for anchor in ("tool:ui_set_value", "tool:ui_set_value/value")},
+                           "verifiedDifferenceLocators": {}}
+            for side, ident in (("reference", first_id), ("candidate", first_id + 1)):
+                filename = matrix.label(cell, side)
+                pair = exchange(ident)
+                save(tmp_path / f"{filename}-wire.json", [
+                    {"direction": direction, "text": json.dumps(pair[key])}
+                    for direction, key in (("sent", "request"), ("received", "response"))
+                ])
+                bound = 21 if foreign_receiver and cell == "avalonia/fallback" and side == "candidate" else ident
+                save(tmp_path / f"{filename}-provider-origins.json", {"stages": {location["stage"]: {"requestIds": [bound]}}})
+    if foreign_receiver:
+        with pytest.raises(ValueError, match="avalonia/fallback/candidate: reply has no receiver witness"):
+            matrix._prepared_anchor_groups(tmp_path, {"cells": cells}, {})
+        return
+    groups = matrix._prepared_anchor_groups(tmp_path, {"cells": cells}, {})
+    row, option = groups["ui_set_value"]
+    assert (row["id"], option["id"], row["status"]) == ("tool:ui_set_value", "tool:ui_set_value/value", "PRODUCT_WORKS")
+    assert set(row["request"]) == set(cells)
+    assert row["request"]["avalonia/fallback"]["request"] == exchange(71)["request"]
+    assert row["actual"]["avalonia/fallback"]["response"] == exchange(71)["response"]
+    assert row["actual"]["avalonia/fallback"]["receiver"]["fixture"] == "fallback-avalonia-candidate-fixture-witnesses.jsonl"
+
+
+def test_prepared_provider_matrix_stops_before_another_launch_when_cleanup_is_unconfirmed(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    from . import native_provider_argument_probe as idle_probe
+    from . import native_provider_qualification_matrix as matrix
+    from . import native_ui_qualification_pair as pair
+    from . import native_window_read_pair as read_pair
+    from .native_replacement_verify import load, save
+    from .test_native_ui_qualification_pair import qualification_inputs
+
+    omitted = idle_probe.cases()
+    monkeypatch.setattr(idle_probe, "cases", lambda: omitted)
+    scratch, package, wheel, reference_bridge, fixtures, _ = qualification_inputs(monkeypatch, tmp_path)
+    for framework in ("winforms", "avalonia", "winforms10"):
+        dll = scratch / f"{framework}.dll"
+        dll.write_bytes(b"fixture")
+        dll.with_suffix(".exe").write_bytes(b"fixture host")
+        fixtures[framework] = dll
+    debugger, runtime10 = scratch / "debugger.exe", scratch / "dotnet10.exe"
+    debugger.write_bytes(b"stock debugger")
+    runtime10.write_bytes(b"WinForms .NET 10 runtime")
+    launched = []
+
+    with pair.prepared_pair("a" * 40, package, wheel, reference_bridge, fixtures) as prepared:
+        async def unclean_peer(side, framework, paths, _workspace, output, _cleanup, profile, **observers):
+            launched.append((side, framework, profile, paths))
+            assert os.environ["PARITY_CARD"] == "NCD-006"
+            assert observers["at_idle"] is not None and observers["after_stop"] is not None
+            save(output / f"{framework}-{side}-processes.json", {"peer": {"forced": True}, "decoy": {}})
+            raise ValueError("receiver did not drain")
+
+        monkeypatch.setattr(read_pair, "capture_side", unclean_peer)
+        output = scratch / "provider-capture"
+        with pytest.raises(ValueError, match="wpf-reference: cleanup unconfirmed"):
+            matrix.capture_prepared_provider_matrix(prepared, debugger, output, winforms10_runtime=runtime10)
+        assert launched == [("reference", "wpf", "primary", (fixtures["wpf"], Path(prepared.wheel["entry"]),
+                            reference_bridge, debugger, prepared.fixture_runtime))]
+        assert (output / "wpf-reference-error.json").is_file()
+        identity = load(output / "identity.json")
+        for field in ("card", "sourceSha", "runId", "attempt", "jobId", "platform"):
+            assert identity[field] == prepared.boundary[field]
+        assert not (output / "winforms10").exists()
 
 
 def test_qualification_refuses_winforms_ten_removal_from_a_different_run(tmp_path):

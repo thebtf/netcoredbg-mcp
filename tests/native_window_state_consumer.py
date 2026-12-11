@@ -1,6 +1,7 @@
 """Observe the three public WindowPattern operations in a single owned session per installed backend."""
 
 import asyncio
+import math
 import os
 from functools import partial
 
@@ -73,7 +74,8 @@ def show_first_window(directory):
     (directory / 'show-window').touch(exist_ok=False)
 
 
-async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False, geometry_only=False, control_focus=False, foreground=False, combined=False):
+async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False,
+                  geometry_only=False, control_focus=False, foreground=False, combined=False, window_stage=None):
     require(not initial_only or profile == 'primary', 'initial binding requires the primary bridge')
     require(framework == 'wpf' and profile in ('primary', 'fallback') and oracle_dir != decoy_dir, 'wrong window-state scene')
     recorder, oracle, decoy = Recorder(framework, side), FocusOracle(oracle_dir), DecoyOracle(decoy_dir)
@@ -96,7 +98,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     fixture_env = {'NATIVE_DISCOVERY_ORACLE_DIR': str(oracle_dir), FOCUS_FLAG: '1'}
     delayed = combined and side == 'candidate'
     if delayed: fixture_env['NATIVE_DISCOVERY_DEFER_WINDOW'] = '1'
-    denial = foreground and os.environ.get('PARITY_STATE_CASE') == 'foreground-denial'
+    denial = foreground and window_stage == 'foreground-denial'
     if denial:
         fixture_env.update({k: os.environ[k] for k in ('GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'GITHUB_REPOSITORY')})
         fixture_env['NATIVE_DISCOVERY_FOREGROUND_GUARD'] = 'background-target'
@@ -248,6 +250,96 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     return recorder
 
 
+# This scene uses the existing WinForms/Avalonia discovery main and its own modal.
+FRAMEWORK_GEOMETRY = ('ui_move_window', 'ui_resize_window')
+FRAMEWORK_STATES = (
+    ('ui_maximize_window', 'Maximized'), ('ui_restore_window', 'Normal'),
+    ('ui_minimize_window', 'Minimized'), ('ui_restore_window', 'Normal'),
+)
+
+
+def framework_effect(answer, before, after, profile, *, wanted=None):
+    name, args = answer.name, answer.arguments
+    if profile == 'fallback':
+        reason = ('FlaUI bridge required for TransformPattern' if name in FRAMEWORK_GEOMETRY else UNSUPPORTED)
+        require(answer.error == reason and before == after, f'{name}: wrong fallback refusal or owned window changed')
+        return {'error': reason}
+    require(answer.error is None, f'{name}: {answer.envelope}')
+    require(before['dpi'] == after['dpi'], f'{name}: original window DPI changed')
+    body = answer.body
+    title = args['window_title']
+    if wanted is not None:
+        require(body == {FLAGS[name]: True, 'window_title': title} and before['state'] != wanted
+                and after['state'] == wanted, f'{name}: no witnessed {wanted} state or wrong window reply')
+        return {**body, 'before': before['state'], 'after': wanted}
+    require(before['state'] == after['state'] == 'Normal', f'{name}: changed the window state')
+    left, top, right, bottom = before['bounds']
+    x, y, edge_x, edge_y = after['bounds']
+    if name == 'ui_move_window':
+        require(body == {'moved': True, **args} and (x, y) == (args['x'], args['y']) != (left, top)
+                and (edge_x - x, edge_y - y) == (right - left, bottom - top),
+                f'{name}: no exact physical move of the original window')
+        return body
+
+    width, height = args['width'], args['height']
+    size = (edge_x - x, edge_y - y)
+    require((left, top) == (x, y) and size != (right - left, bottom - top),
+            f'{name}: no physical resize of the original window at the same origin')
+    require(body['resized'] is True and body['window_title'] == title and (body['width'], body['height']) == (width, height),
+            f'{name}: wrong resize reply')
+    requested = {'width': width, 'height': height, 'unit': 'uia_pattern_units', 'coordinate_space': 'UIA.TransformPattern.Resize'}
+    geometry, comparison = body['geometry'], body['target_comparability']
+    require(body['request'] == comparison['requested'] == requested, 'lost requested resize dimensions or units')
+    dpi = after['dpi']
+    require(geometry['status'] == 'available' and str(geometry['hwnd']) == after['hwnd'] and geometry['dpi']['value'] == dpi
+            and geometry['dpi_scale']['value'] == dpi / 96 and geometry['dpi_scale']['reference_dpi'] == 96,
+            'resize geometry does not identify the original window at its own DPI')
+    require(geometry['window_bounds']['physical_px'] == dict(left=x, top=y, right=edge_x, bottom=edge_y),
+            'reported physical bounds differ from the original window')
+    mismatches = []
+    for key, label, api in (('uia_bounds', 'uia', 'UIA.BoundingRectangle'), ('window_bounds', 'window', 'GetWindowRect')):
+        bounds = geometry[key]
+        px = bounds['physical_px']
+        require(bounds['source_api'] == api and bounds['coordinate_space'] == 'screen'
+                and all(math.isclose(bounds['dip'][axis], px[axis] * 96 / dpi) for axis in ('left', 'top', 'right', 'bottom')),
+                'resize bounds lost their source, screen coordinates or physical-to-DIP conversion')
+        measured = {'width': px['right'] - px['left'], 'height': px['bottom'] - px['top']}
+        actual = comparison['actual'].get(key, {})
+        require(actual.get('unit') == 'physical_px' and actual.get('source_api') == api
+                and all(actual.get(axis) == value for axis, value in measured.items()),
+                'reported size contradicts the resize bounds')
+        mismatches.extend(label + '_' + axis for axis in measured if measured[axis] != requested[axis])
+    status = 'MISMATCH' if mismatches else 'MATCHED'
+    require(comparison['mismatch_fields'] == mismatches and comparison['status'] == status,
+            'resize match classification is incorrect')
+    return {'resized': True, **args, 'physicalSize': list(size), 'comparability': status}
+
+
+def require_retained_modal(before, after):
+    require(after['windows'] == before['windows'] and not after['closed']
+            and after['retired'] == before['windows']['modal']['pid'],
+            'refusal or selection changed an original owned window')
+
+
+def framework_close(answer, before, after, profile):
+    from .native_window_discovery_consumer import TITLES as DISCOVERY_TITLES
+
+    title = DISCOVERY_TITLES['modal']
+    if answer.arguments == {'window_title': title}:
+        reason = (UNSUPPORTED if profile == 'fallback' else
+                  f"FlaUI bridge error: Internal error: No window with title containing '{title}' found for the connected process.")
+        require(answer.error == reason, f'wrong modal title refusal: {answer.envelope}')
+        require_retained_modal(before, after)
+        return {'error': reason, 'receiverRetired': False}
+    require(profile == 'primary' and answer.arguments == {}, 'selected modal close must omit the title on primary')
+    modal = before['windows']['modal']
+    require(after['windows'].get('main') == before['windows']['main'], 'close changed or replaced the original main window')
+    require(answer.error is None and answer.body == {'closed': True, 'window_title': title}
+            and set(after['windows']) == {'main'} and after['closed'] == {'modal': modal['hwnd']}
+            and type(after['retired']) is int and after['retired'] == 0, 'close did not retire the original modal HWND')
+    return {'closed': True, 'window_title': title, 'receiverRetired': True}
+
+
 def run_case(case):
     from .native_window_read_pair import run
     initial_only = case == 'initial-default'
@@ -257,8 +349,10 @@ def run_case(case):
     foreground = case in ('foreground', 'foreground-denial')
     tools = (('ui_bring_to_front',) if foreground else ('ui_set_focus',) if control_focus else ('ui_move_window', 'ui_resize_window', 'ui_close_window') if geometry_only
              else ('ui_maximize_window', 'ui_restore_window') if initial_only else TOOLS)
-    run('NCD-029', tools, partial(journey, profile='primary', initial_only=initial_only, geometry_only=geometry_only, control_focus=control_focus, foreground=foreground),
-        fallback=partial(journey, profile='fallback', geometry_only=geometry_only, control_focus=control_focus, foreground=foreground),
+    run('NCD-029', tools, partial(journey, profile='primary', initial_only=initial_only, geometry_only=geometry_only, control_focus=control_focus,
+                           foreground=foreground, window_stage=case),
+        fallback=partial(journey, profile='fallback', geometry_only=geometry_only, control_focus=control_focus,
+                         foreground=foreground, window_stage=case),
         scope='owned-window-states', maintained_foreground=foreground)
 
 

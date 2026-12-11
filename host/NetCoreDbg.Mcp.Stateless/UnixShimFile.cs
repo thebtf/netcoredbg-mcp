@@ -35,12 +35,19 @@ internal static class UnixShimFile
         }
     }
 
+    internal static bool TryInspect(string path, out FileStatus status)
+    {
+        if (LStat(path, out status) == 0) return true;
+        if (Marshal.GetLastPInvokeError() == 2) return false;
+        throw IoError(path);
+    }
+
     private static IOException IoError(string path) => new($"Could not inspect or open '{path}'.", new Win32Exception(Marshal.GetLastPInvokeError()));
 
     // System.Native's FileStatus (dotnet/runtime, pal_io.h) has the same layout on all
     // four supported Unix RIDs in both the ordinary .NET 8 and bundled .NET 10 hosts.
     [StructLayout(LayoutKind.Sequential)]
-    private struct FileStatus
+    internal struct FileStatus
     {
         internal int Flags, Mode;
         internal uint Uid, Gid;

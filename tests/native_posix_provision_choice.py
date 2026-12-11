@@ -42,12 +42,16 @@ def recorded_release(tag):
     return json.loads((DIRECTORY / f"{tag}.json").read_bytes())
 
 
-def live_latest(output):
-    request = urllib.request.Request(LATEST_URL, headers={"User-Agent": "netcoredbg-mcp"})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        raw = response.read(1024 * 1024 + 1)
-    (output / "samsung-latest.json").write_bytes(raw)
+def live_latest(output, *, source: Path | None = None):
+    if source is None:
+        request = urllib.request.Request(LATEST_URL, headers={"User-Agent": "netcoredbg-mcp"})
+        stream = urllib.request.urlopen(request, timeout=20)
+    else:
+        stream = source.open("rb")
+    with stream:
+        raw = stream.read(1024 * 1024 + 1)
     require(len(raw) <= 1024 * 1024, "latest metadata exceeds the observation bound")
+    (output / "samsung-latest.json").write_bytes(raw)
     release = json.loads(raw)
     require(isinstance(release["tag_name"], str) and isinstance(release["id"], int)
             and release["draft"] is False and release["prerelease"] is False,

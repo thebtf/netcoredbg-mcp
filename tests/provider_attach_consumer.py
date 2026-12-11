@@ -17,8 +17,6 @@ import psutil
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-import netcoredbg_mcp
-
 
 async def call(session: ClientSession, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     async with asyncio.timeout(60):
@@ -266,6 +264,8 @@ async def launch_proof(args: argparse.Namespace, env: dict[str, str]) -> dict[st
 async def main(args: argparse.Namespace) -> dict[str, Any]:
     assert os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true"
     assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    import netcoredbg_mcp
+
     site = Path(sysconfig.get_path("purelib")).resolve()
     installed = Path(netcoredbg_mcp.__file__).resolve()
     assert installed.is_relative_to(site), installed

@@ -185,7 +185,8 @@ async def ready_flash_decoy(decoy, desktop):
 
 
 async def journey(wire, fixture, directory, decoy_dir, framework, side, *, topology=None):
-    require(framework == 'wpf' and side == 'candidate' and directory != decoy_dir, 'wrong physical click fixture cell')
+    require(framework == 'wpf' and directory != decoy_dir and
+            (side == 'candidate' or side == 'reference' and topology is not None), 'wrong physical click fixture cell')
     recorder = Recorder(framework, side, 'primary')
     decoy = DecoyOracle(decoy_dir)
     calls = []

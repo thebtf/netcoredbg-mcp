@@ -70,7 +70,7 @@ def compare_cell(key, pair):
         require(left == right, f"{key}/{case} responses differ: {left!r} vs {right!r}")
 
 
-def observation(fallback, *, published):
+def observation(fallback, *, published, qualification=None):
     async def read_fields(call, sample, oracle, pid, first, record, facts):
         previous = first
         cases = {
@@ -81,7 +81,8 @@ def observation(fallback, *, published):
             "different": {"action": "assert_selection", "automation_id": "providerAttachTarget", "selection_start": 1, "selection_end": 6},
             "absent": {"action": "read", "automation_id": "providerAbsentTarget"},
         }
-        if os.environ["PARITY_MODE"] == "qualification":
+        extended = os.environ["PARITY_MODE"] == "qualification" if qualification is None else qualification
+        if extended:
             cases["selector"] = {"action": "read", "name": "Provider proof target", "control_type": "Edit", "root_id": "providerTextRoot"}
             if not fallback:
                 cases["xpath"] = {"action": "read", "xpath": "//*[@AutomationId='providerAttachTarget']"}

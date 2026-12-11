@@ -33,6 +33,7 @@ class DialogOracle:
         self.basename = "file-dialog-decoy" if role == "decoy" else "file-dialog"
         self.sequence = 0
         self.birth = None
+        self.phase = None
 
     async def command(self, wire, action, phase, label, *, retain_receiver_error=False):
         self.sequence += 1
@@ -59,15 +60,19 @@ class DialogOracle:
                     birth = raw.get("processStartTicks")
                     require(isinstance(birth, str) and birth.isdigit() and self.birth in (None, birth), "receiver lifetime changed")
                     self.birth = birth
-                    if raw.get("phase") in phases or raw.get("commandError") or raw.get("error"):
+                    observed_phase = raw.get("phase")
+                    if observed_phase in phases or raw.get("commandError") or raw.get("error"):
                         witness_log(self.directory, label, raw, next_request=wire.next_id)
+                        if observed_phase == "closed" and raw.get("dialogDestroyed") is True and raw.get("dialogVisible") is False:
+                            self.phase = observed_phase
                         require(not raw.get("commandError") and (retain_receiver_error or not raw.get("error")),
                                 f"fixture {label}: {raw}")
-                        if raw.get("phase") == "open":
+                        if observed_phase == "open":
                             require(raw.get("dialogVisible") is True and isinstance(raw.get("dialogHandle"), str)
                                     and raw["dialogHandle"].isdigit() and raw["dialogHandle"] != owner,
                                     "fixture did not prove an owned live dialog")
                         self.owner = owner
+                        self.phase = observed_phase
                         return raw
                 await asyncio.sleep(0.08)
 
@@ -100,6 +105,69 @@ def require_acknowledged(kind, path, reply):
             "the MCP reply did not acknowledge only filename readback and Invoke")
     require_candidate_methods(kind, reply)
     require(reply.get("buttonMethod") == "invoke(id=1)", "the candidate did not use the standard submit control")
+
+
+def require_released_refusal(answer):
+    error = (answer.error or "").lower()
+    require(error and "automatically retry" not in error and "unknown" not in error
+            and "timeout" not in error and "timed out" not in error
+            and answer.body.get("input_status") in (None, "not_dispatched")
+            and "completed" not in answer.body and "path" not in answer.body,
+            "the released reply did not explicitly refuse the request")
+
+
+def released_submission(kind, answer, before, after, foreign_before, foreign_after):
+    path = answer.arguments["path"]
+    require(answer.name == TOOL and PureWindowsPath(path).name == FILES[kind][0]
+            and answer.arguments == {"path": path, **({"accept_button": "Save"} if kind == "save" else {})},
+            "wrong released dialog request")
+    require(before["kind"] == kind and before["expectedPath"] == path
+            and before["phase"] == "open" and before["dialogVisible"] is True
+            and before["fileOkCount"] == 0 and before["role"] == "main"
+            and foreign_before["role"] == "decoy" and before["title"] == foreign_before["title"] == TITLE
+            and all(before[key] != foreign_before[key] for key in ("pid", "ownerHandle", "dialogHandle"))
+            and foreign_before["phase"] == foreign_after["phase"] == "open"
+            and foreign_before["dialogVisible"] is True and foreign_before["fileOkCount"] == 0,
+            "missing distinct live owned and foreign released pickers")
+    unchanged_dialog(foreign_before, foreign_after)
+    if answer.error:
+        require_released_refusal(answer)
+        unchanged_refusal_receivers(before, after, foreign_before, foreign_after)
+        return "refused-without-effect"
+    require(answer.body.get("completed") is True and answer.body.get("path") == path,
+            "the released result did not acknowledge its original request")
+    if after.get("outcome") == "accepted":
+        require_accepted(kind, path, before, after)
+        return "preserved"
+    require(all(before[key] == after[key] for key in DIALOG_IDENTITY)
+            and after["expectedPath"] == path and after["kind"] == kind and after["seq"] > before["seq"]
+            and after["phase"] == "closed" and after["dialogDestroyed"] is True and after["dialogVisible"] is False
+            and after["outcome"] == "rejected" and after["dialogResult"] is True and after["fileOkCount"] == 1
+            and after["returnedPath"] == str(PureWindowsPath(path).with_name(PREFILLED))
+            and all(key in after and after[key] is None for key in ("acceptedPath", "markerRead", "markerWritten")),
+            "the released receiver did not prove the known wrong-prefilled-path difference")
+    return "wrong-prefilled-path"
+
+
+def released_closed(answer, opened, closed, terminal, foreign_before, foreign_after):
+    path = answer.arguments["path"]
+    require(answer.name == TOOL and answer.arguments == {"path": path} and opened["expectedPath"] == path
+            and PureWindowsPath(path).name == FILES["open"][0] and opened["role"] == "main"
+            and foreign_before["role"] == "decoy" and opened["title"] == foreign_before["title"] == TITLE
+            and all(opened[key] != foreign_before[key] for key in ("pid", "ownerHandle", "dialogHandle"))
+            and foreign_before["phase"] == foreign_after["phase"] == "open"
+            and foreign_before["dialogVisible"] is True and foreign_before["fileOkCount"] == 0,
+            "wrong or unobserved released closed-dialog recipient")
+    require_unaccepted_close(opened, closed)
+    require({**closed, "seq": terminal["seq"]} == terminal and closed["seq"] < terminal["seq"],
+            "the original closed picker changed during the released request")
+    unchanged_dialog(foreign_before, foreign_after)
+    if answer.error:
+        require_released_refusal(answer)
+        return "refused-without-effect"
+    require(answer.body.get("completed") is True and answer.body.get("path") == path,
+            "invalid released closed-dialog acknowledgment")
+    return "completion-without-effect"
 
 
 def require_unknown(answer):
@@ -280,6 +348,18 @@ async def refuse_after_original_owner_closes(wire, fixture, directory, decoy, re
                     [debug, tree, selected, answer, stopped])
 
 
+async def release_decoy(wire, decoy, primary_error):
+    """Close the decoy only while its own last observation is open, keeping any earlier failure primary."""
+    if decoy.phase != "open":
+        return
+    try:
+        await decoy.command(wire, "close-file-dialog", "closed", "decoy:cleanup")
+    except Exception as cleanup_error:
+        if primary_error is None:
+            raise
+        primary_error.add_note(f"Decoy cleanup failed: {cleanup_error}")
+
+
 async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output):
     require(side == "candidate" and framework == "wpf", "this diagnostic runs only the installed native WPF receiver")
     recorder = Recorder(framework, side)
@@ -288,6 +368,7 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
     decoy.birth = foreign["processStartTicks"]
     await decoy.command(wire, "open-file-dialog", "open", "decoy:live")
     decoy_owner = DecoyOracle(decoy_dir)
+    primary_error = None
     try:
         owner_change = oracle_dir / "owner-change"
         try:
@@ -360,9 +441,74 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
                             "marker": closed[FILES[kind][1]]}, [answer])
         await refusal_controls(wire, own, decoy, recorder)
         await stale_prepared_dialog(wire, own, decoy, paths, output)
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
-        await decoy.command(wire, "close-file-dialog", "closed", "decoy:cleanup")
+        await release_decoy(wire, decoy, primary_error)
     return recorder
+
+
+async def released_journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, closed=False):
+    require((framework, side) == ("wpf", "reference"), "wrong released dialog receiver")
+    foreign = await decoy_observation(decoy_dir)
+    decoy = DialogOracle(decoy_dir, "decoy", foreign["pid"], foreign["handle"])
+    decoy.birth = foreign["processStartTicks"]
+    await decoy.command(wire, "open-file-dialog", "open", "decoy:live")
+    primary_error = None
+    try:
+        started = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
+            "env": {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)},
+            "pre_build": False, "stop_at_entry": False})
+        require(not started.error and started.body.get("success") is True, "the released fixture did not start")
+        bound = await wait_for_phase(Oracle(oracle_dir), "main", required=("main",))
+        debug = await call(wire, "get_debug_state")
+        require(not debug.error and debug.body.get("debuggeePid") == bound["pid"], "wrong released debuggee")
+        tree = await call(wire, "ui_get_window_tree", {"max_depth": 0})
+        require(not tree.error, "the released peer did not observe its initial owner")
+        own = DialogOracle(oracle_dir, "main", bound["pid"], bound["windows"]["main"]["hwnd"])
+        own.birth = bound["started"]
+        if closed:
+            opened = await own.command(wire, "open-file-dialog", "open", "closed:opened")
+            path = str(oracle_dir / "file-dialog-data" / FILES["open"][0])
+            require(opened["expectedPath"] == path, "closed released picker must use its disposable path")
+            retired = await own.command(wire, "close-file-dialog", "closed", "closed:retired")
+            require_unaccepted_close(opened, retired)
+            decoy_before = await decoy.command(wire, "sample-file-dialog", "open", "closed:decoy-before")
+            answer = await call(wire, TOOL, {"path": opened["expectedPath"]})
+            decoy_state = await decoy.command(wire, "sample-file-dialog", ("open", "closed"), "closed:decoy-after",
+                                              retain_receiver_error=True)
+            require(not decoy_state.get("error"), f"released call affected the decoy picker: {decoy_state}")
+            terminal = await own.command(wire, "sample-file-dialog", "closed", "closed:after")
+            released_closed(answer, opened, retired, terminal, decoy_before, decoy_state)
+        else:
+            for kind in ("open", "save"):
+                await own.command(wire, f"{kind}-file-dialog", "open", kind + ":opened")
+                before = await own.command(wire, "sample-file-dialog", "open", kind + ":before")
+                path = str(oracle_dir / "file-dialog-data" / FILES[kind][0])
+                require(before["expectedPath"] == path, "released picker must use its disposable path")
+                decoy_before = await decoy.command(wire, "sample-file-dialog", "open", kind + ":decoy-before")
+                answer = await call(wire, TOOL, {"path": path, **({"accept_button": "Save"} if kind == "save" else {})})
+                decoy_state = await decoy.command(wire, "sample-file-dialog", ("open", "closed"), kind + ":decoy-after",
+                                                  retain_receiver_error=True)
+                require(not decoy_state.get("error"), f"released call affected the decoy picker: {decoy_state}")
+                after = await own.command(wire, "sample-file-dialog", ("open", "closed"), kind + ":after",
+                                          retain_receiver_error=True)
+                outcome = released_submission(kind, answer, before, after, decoy_before, decoy_state)
+                if outcome == "refused-without-effect":
+                    terminal = await own.command(wire, "close-file-dialog", "closed", kind + ":cleanup")
+                    require(terminal["dialogDestroyed"] is True and terminal["fileOkCount"] == 0,
+                            "the refused released picker did not close unsubmitted")
+                if kind == "save":
+                    require(Path(path).is_file() == (outcome == "preserved"), "unexpected released Save file effect")
+                    if outcome == "preserved":
+                        require(Path(path).read_bytes() == FILES[kind][2].encode(), "wrong released Save marker")
+    except BaseException as error:
+        primary_error = error
+        raise
+    finally:
+        await release_decoy(wire, decoy, primary_error)
+    return Recorder(framework, side)
 
 
 async def refuse_auxiliary(wire, own, decoy):
