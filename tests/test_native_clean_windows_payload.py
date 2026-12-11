@@ -40,22 +40,35 @@ class LooseFixtureTests(unittest.TestCase):
             upload.writestr(f"fixture/{self.apphost}", image)
             upload.writestr("fixture/original.pdb", b"original symbols")
         (self.published / "publish-sdk.txt").write_text(payload.SDK, encoding="utf-8")
-        profile = {self.apphost: b"Windows x64 loose apphost", self.deps: b"loose dependencies",
+        self.source_sha = "a" * 40
+        prefix = b"Windows x64 loose apphost ProductVersion"
+        self.generated_apphost = prefix + self.source_sha.encode("utf-16-le")
+        self.canonical_apphost = prefix + payload.ORIGINAL_FIXTURE_SOURCE_SHA.encode("utf-16-le")
+        profile = {self.apphost: self.canonical_apphost, self.deps: b"loose dependencies",
                    "hostfxr.dll": b"local pinned runtime"}
         for name, data in {**self.original, "original.pdb": b"different symbols",
-                           self.assembly: b"different build path", **profile}.items():
+                           self.assembly: b"different build path", **profile,
+                           self.apphost: self.generated_apphost}.items():
             (self.fixture / name).write_bytes(data)
         self.enterContext(patch.multiple(
             payload, ORIGINAL_FIXTURE_UPLOAD_SHA256=hashlib.sha256(self.archive.read_bytes()).hexdigest(),
             ORIGINAL_SINGLE_FILE_SHA256=hashlib.sha256(image).hexdigest(),
             LOOSE_PROFILE={name: hashlib.sha256(data).hexdigest() for name, data in profile.items()},
+            APPHOST_REVISION_OFFSET=len(prefix),
         ))
 
+    def stage(self):
+        return payload.stage_loose_fixture(
+            self.archive, self.published, self.destination, source_sha=self.source_sha
+        )
+
     def test_loose_fixture_keeps_the_original_receiver_and_symbols(self):
-        receipt = payload.stage_loose_fixture(self.archive, self.published, self.destination)
-        self.assertEqual(receipt["profile"], "self-contained-multi-file-apphost")
+        receipt = self.stage()
+        self.assertEqual(
+            receipt["publishedApphostSha256"], hashlib.sha256(self.generated_apphost).hexdigest()
+        )
         self.assertEqual({f.name: f.read_bytes() for f in self.destination.iterdir()}, {
-            **self.original, self.apphost: b"Windows x64 loose apphost", self.deps: b"loose dependencies",
+            **self.original, self.apphost: self.canonical_apphost, self.deps: b"loose dependencies",
             "hostfxr.dll": b"local pinned runtime", "original.pdb": b"original symbols",
         })
 
@@ -63,29 +76,37 @@ class LooseFixtureTests(unittest.TestCase):
         with self.archive.open("ab") as stream:
             stream.write(b"changed outer archive")
         with self.assertRaisesRegex(ValueError, "observer upload SHA-256 mismatch"):
-            payload.stage_loose_fixture(self.archive, self.published, self.destination)
+            self.stage()
 
     def test_loose_fixture_refuses_wrong_inner_apphost(self):
         with patch.object(payload, "ORIGINAL_SINGLE_FILE_SHA256", "0" * 64):
             with self.assertRaisesRegex(ValueError, "single-file apphost SHA-256 mismatch"):
-                payload.stage_loose_fixture(self.archive, self.published, self.destination)
+                self.stage()
+
+    def test_loose_fixture_refuses_apphost_from_different_source_revision(self):
+        with self.assertRaisesRegex(ValueError, "ProductVersion"):
+            payload.stage_loose_fixture(
+                self.archive, self.published, self.destination, source_sha="b" * 40
+            )
+        self.assertFalse(self.destination.exists())
 
     def test_loose_fixture_refuses_changed_sdk_runtime_or_apphost(self):
-        for path, claim in (
-            (self.published / "publish-sdk.txt", "pinned SDK"),
-            (self.fixture / self.runtimeconfig, "runtime configuration differs"),
-            (self.fixture / self.apphost, "packing SHA-256 mismatch"),
+        changed_apphost = b"!" + self.generated_apphost[1:]
+        for path, replacement, claim in (
+            (self.published / "publish-sdk.txt", b"different", "pinned SDK"),
+            (self.fixture / self.runtimeconfig, b"different", "runtime configuration differs"),
+            (self.fixture / self.apphost, changed_apphost, "packing SHA-256 mismatch"),
         ):
             with self.subTest(path=path.name):
                 original = path.read_bytes()
-                path.write_bytes(b"different")
+                path.write_bytes(replacement)
                 with self.assertRaisesRegex(ValueError, claim):
-                    payload.stage_loose_fixture(self.archive, self.published, self.destination)
+                    self.stage()
                 self.assertFalse(self.destination.exists())
                 path.write_bytes(original)
         (self.fixture / "foreign.dll").touch()
         with self.assertRaisesRegex(ValueError, "publish file set differs"):
-            payload.stage_loose_fixture(self.archive, self.published, self.destination)
+            self.stage()
 
 
 class CleanWindowsPackageTests(unittest.TestCase):

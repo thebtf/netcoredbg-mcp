@@ -563,7 +563,7 @@ jobs:
             mv "$published/client" "$payload/client"
             (cd "$payload/client" && sha256sum CleanWindowsMcpProbe.exe CleanWindowsMcpProbe.dll) > "$proof/direct-observer.sha256"
             python3 -m tests.native_clean_windows_payload "$RUNNER_TEMP/ncd051-prior-fixture.zip" "$payload" \
-              --loose-publish "$published" > "$proof/loose-fixture.json"
+              --loose-publish "$published" --loose-source-sha "$GITHUB_SHA" > "$proof/loose-fixture.json"
           else
             unzip -q "$RUNNER_TEMP/ncd051-observer.zip" -d "$payload"
             if [[ "$OBSERVATION_SCOPE" == stock-first ]]; then

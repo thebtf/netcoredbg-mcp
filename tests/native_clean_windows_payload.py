@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import struct
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
@@ -11,12 +12,15 @@ UPLOAD_SHA256 = "dc0489bf20077d3c21355f480af611c261518f258ede5daaac572496ad5d058
 CANDIDATE_SHA256 = "108ee8507944f29cd066e76fb3bb498faa196f34a2549bbb70e3fc9ac82c7ea7"
 ORIGINAL_FIXTURE_UPLOAD_SHA256 = "b1b34c1229cb8c06112cc670e81fbbb238127270fb640958419ac6b050945460"
 ORIGINAL_SINGLE_FILE_SHA256 = "550d240c91115cdf5b990897d0daa0e3b74a2b2cf51c3039c4b7402083c46e66"
+ORIGINAL_FIXTURE_SOURCE_SHA = "e48e2b7fb63b16c1f3d9f0b2e1d62b8c0094b1d4"
 FIXTURE = "ProviderAttachFixture"
 SDK = "10.0.405"
 FRAMEWORK = "8.0.34"
 BUNDLE_MARKER = bytes.fromhex("8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae")
+# The source revision suffix in the pinned SDK's UTF-16LE Win32 ProductVersion.
+APPHOST_REVISION_OFFSET = 0x24D80
 LOOSE_PROFILE = {
-    f"{FIXTURE}.exe": "3343eb000c7b136d3ace76161f2a0840f54825d8e3048bf790769c6fd2b7e810",
+    f"{FIXTURE}.exe": "ad1e673f2a84863ea4100ee55502698035ad963c2e909d1f9efae3627422fc9d",
     f"{FIXTURE}.deps.json": "285a87ae8970bf2a2c28b273d91a5ecf23c26a3195ca44aeb4491691c2cc1a95",
     "Microsoft.DiaSymReader.Native.amd64.dll": "ad3e85687b8d2d2eb09d1f097fdf7095372dbb044db5b64179f2d4b8024fed2b",
     "System.IO.Compression.Native.dll": "49c9bd82f0712336134fd1583e99fa4e3f7a0ae72ed2feb09f006868b27bdff6",
@@ -96,13 +100,16 @@ def original_bundle_members(apphost: bytes) -> dict[str, memoryview]:
     return members
 
 
-def stage_loose_fixture(archive: Path, published: Path, destination: Path) -> dict:
+def stage_loose_fixture(
+    archive: Path, published: Path, destination: Path, *, source_sha: str
+) -> dict:
+    apphost_name = f"{FIXTURE}.exe"
     with archive.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != ORIGINAL_FIXTURE_UPLOAD_SHA256:
             raise ValueError("Original fixture observer upload SHA-256 mismatch")
         stream.seek(0)
         with ZipFile(stream) as upload:
-            executable = f"fixture/{FIXTURE}.exe"
+            executable = f"fixture/{apphost_name}"
             apphost = upload.read(executable)
             if hashlib.sha256(apphost).hexdigest() != ORIGINAL_SINGLE_FILE_SHA256:
                 raise ValueError("Original single-file apphost SHA-256 mismatch")
@@ -125,9 +132,20 @@ def stage_loose_fixture(archive: Path, published: Path, destination: Path) -> di
         raise ValueError("Loose fixture publish file set differs from the pinned packing profile")
     if (fixture / runtimeconfig).read_bytes() != original_config:
         raise ValueError("Loose fixture runtime configuration differs from the original")
+    if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
+        raise ValueError("Loose fixture source SHA must be a full commit ID")
+    published_apphost = (fixture / apphost_name).read_bytes()
+    revision = source_sha.encode("utf-16-le")
+    start = APPHOST_REVISION_OFFSET
+    end = start + len(revision)
+    if published_apphost[start:end] != revision:
+        raise ValueError("Loose fixture apphost ProductVersion does not match the source commit")
+    original_revision = ORIGINAL_FIXTURE_SOURCE_SHA.encode("utf-16-le")
+    canonical_apphost = published_apphost[:start] + original_revision + published_apphost[end:]
+
     replacements = {}
     for name, digest in LOOSE_PROFILE.items():
-        data = (fixture / name).read_bytes()
+        data = canonical_apphost if name == apphost_name else (fixture / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Loose fixture packing SHA-256 mismatch: {name}")
         replacements[name] = data
@@ -141,6 +159,8 @@ def stage_loose_fixture(archive: Path, published: Path, destination: Path) -> di
         "profile": "self-contained-multi-file-apphost", "rid": "win-x64", "sdk": SDK,
         "runtime": FRAMEWORK, "originalUploadSha256": ORIGINAL_FIXTURE_UPLOAD_SHA256,
         "originalApphostSha256": ORIGINAL_SINGLE_FILE_SHA256,
+        "publishedSourceSha": source_sha,
+        "publishedApphostSha256": hashlib.sha256(published_apphost).hexdigest(),
         "originalFilesPreserved": len(expected - LOOSE_PROFILE.keys()),
         "packingFileDigests": LOOSE_PROFILE,
     }
@@ -151,11 +171,20 @@ def main() -> None:
     parser.add_argument("archive", type=Path)
     parser.add_argument("payload", type=Path)
     parser.add_argument("--loose-publish", type=Path)
+    parser.add_argument("--loose-source-sha")
     args = parser.parse_args()
     if args.loose_publish is None:
         stage_candidate(args.archive, args.payload)
+    elif args.loose_source_sha is None:
+        parser.error("--loose-source-sha is required with --loose-publish")
     else:
-        print(json.dumps(stage_loose_fixture(args.archive, args.loose_publish, args.payload / "fixture"), indent=2))
+        receipt = stage_loose_fixture(
+            args.archive,
+            args.loose_publish,
+            args.payload / "fixture",
+            source_sha=args.loose_source_sha,
+        )
+        print(json.dumps(receipt, indent=2))
 
 
 if __name__ == "__main__":
