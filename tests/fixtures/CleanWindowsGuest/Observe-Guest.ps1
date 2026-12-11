@@ -3,10 +3,10 @@ param([Parameter(Mandatory)][ValidatePattern('^ncd051[a-f0-9]{10}$')][string]$Ac
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\GuestEvidence.ps1"
 
-function Get-ProcessStartAudit($FirstRecord, $LastRecord)
+function Get-ProcessAudit($FirstRecord, $LastRecord, [ValidateSet(4688, 4689)][int]$EventId = 4688)
 {
-    $filter = "*[System[Provider[@Name='Microsoft-Windows-Security-Auditing'] and (EventID=4688) and (EventRecordID > $FirstRecord) and (EventRecordID <= $LastRecord)]]"
-    $records = @(Get-WinEvent -LogName Security -FilterXPath $filter -MaxEvents 10000)
+    $filter = "*[System[Provider[@Name='Microsoft-Windows-Security-Auditing'] and (EventID=$EventId) and (EventRecordID > $FirstRecord) and (EventRecordID <= $LastRecord)]]"
+    $records = @(Get-BoundedWindowsEvent -LogName Security -FilterXPath $filter -MaxEvents 10000)
     if ($records.Count -eq 10000)
     { throw 'Process creation audit exceeded the evidence bound'
     }
@@ -15,6 +15,17 @@ function Get-ProcessStartAudit($FirstRecord, $LastRecord)
         $fields = @{}
         foreach ($data in ([xml]$record.ToXml()).Event.EventData.Data)
         { $fields[$data.Name] = $data.InnerText
+        }
+        if ($EventId -eq 4689)
+        {
+            [ordered]@{
+                recordId = $record.RecordId
+                createdUtc = $record.TimeCreated.ToUniversalTime().ToString('o')
+                pid = [Convert]::ToInt64($fields.ProcessId, 16)
+                image = $fields.ProcessName
+                status = $fields.Status
+            }
+            continue
         }
         [ordered]@{
             recordId = $record.RecordId
@@ -118,6 +129,9 @@ try
     if ($LASTEXITCODE -ne 0)
     { throw 'Windows failed to report its process audit policy'
     }
+    $termination = '{0cce922c-69ae-11d9-bed3-505054503030}'
+    & $auditpol /set "/subcategory:$termination" /success:enable | Out-Null
+    $exitAuditAvailable = $LASTEXITCODE -eq 0
     $firstRecord = (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
     $result.auditStartRecordId = $firstRecord
 
@@ -135,6 +149,9 @@ try
         throw 'Task Scheduler did not register the expected interactive limited principal'
     }
     $userResult = Join-Path $evidence 'user-completion.json'
+    $clientEvidence = Join-Path $evidence 'client'
+    $ordinary = $null
+    $retirement = $null
     Start-ScheduledTask -InputObject $task
     try
     {
@@ -142,13 +159,39 @@ try
         do
         {
             Start-Sleep -Seconds 1
+            if (-not $retirement)
+            {
+                $ordinary = Read-LaunchReceipt (Join-Path $clientEvidence 'ordinary-launch-refusal.json')
+                if ($ordinary -and $ordinary.tool -ceq 'start_debug')
+                {
+                    if ($exitAuditAvailable)
+                    {
+                        try
+                        {
+                            $mark = (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
+                            $launchStarts = @(Get-ProcessAudit $firstRecord $mark)
+                            $launchExits = @(Get-ProcessAudit $firstRecord $mark 4689)
+                            $retirement = Get-OrdinaryRetirement $ordinary $launchStarts $launchExits $user.Sid.Value
+                        } catch { $exitAuditAvailable = $false }
+                    }
+                    if (-not $exitAuditAvailable)
+                    { $retirement = [ordered]@{ status = 'unobserved'; reason = 'exit-audit-unavailable'; clientPid = $ordinary.client.pid }
+                    }
+                    if ($retirement.status -eq 'pending')
+                    { $retirement = $null
+                    }
+                    if ($retirement)
+                    { Write-Evidence (Join-Path $clientEvidence 'ordinary-retirement.json') $retirement
+                    }
+                }
+            }
             $finished = (Test-Path -LiteralPath $userResult) -and
             (Get-ScheduledTask -TaskName $task.TaskName).State -ne 'Running'
         } until ($finished -or (Get-Date) -ge $deadline)
     } finally
     {
         $lastRecord = (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
-        $starts = @(Get-ProcessStartAudit $firstRecord $lastRecord)
+        $starts = @(Get-ProcessAudit $firstRecord $lastRecord)
         Write-Evidence (Join-Path $evidence 'process-starts.json') $starts
         $installedClient = Join-Path (Split-Path -Parent $PSScriptRoot) 'payload\client\CleanWindowsMcpProbe.exe'
         Write-Evidence (Join-Path $evidence 'process-audit.json') ([ordered]@{
@@ -160,6 +203,24 @@ try
                 clientImageSha256 = (Get-FileHash -LiteralPath $installedClient -Algorithm SHA256).Hash.ToLowerInvariant()
                 powershellImagePath = $powershell
             })
+        if ($ordinary -and $ordinary.tool -ceq 'start_debug')
+        {
+            if (-not $retirement)
+            {
+                $retirement = [ordered]@{ status = 'unobserved'; reason = 'terminal-ownership-unconfirmed'; clientPid = $ordinary.client.pid }
+                Write-Evidence (Join-Path $clientEvidence 'ordinary-retirement.json') $retirement
+            }
+            $direct = Read-LaunchReceipt (Join-Path $clientEvidence 'direct-comparison.json')
+            $observations = [ordered]@{
+                ordinary = Get-OwnedApplicationObservation $ordinary $ordinary.peer $ordinary.client.pid $starts $user.Sid.Value
+                direct = @{ status = 'unobserved'; reason = 'no-direct-adapter-lifetime' }
+            }
+            if ($direct.adapter)
+            {
+                $observations.direct = Get-OwnedApplicationObservation $direct $direct.adapter $ordinary.client.pid $starts $user.Sid.Value
+            }
+            Write-Evidence (Join-Path $clientEvidence 'launch-application-events.json') $observations
+        }
     }
     if (-not $finished)
     { throw 'The standard-user task did not leave a terminal receipt'

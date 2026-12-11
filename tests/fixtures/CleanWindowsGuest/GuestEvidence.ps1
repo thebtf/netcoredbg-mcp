@@ -377,3 +377,163 @@ function Assert-CleanInterpreterInventory($Inventory, [switch]$IncludeSystemDriv
         throw 'An interpreter candidate or registration was found'
     }
 }
+
+function Read-LaunchReceipt($Path)
+{
+    if (Test-Path -LiteralPath $Path)
+    {
+        try { Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -ErrorAction Stop }
+        catch { return }
+    }
+}
+
+function Get-BoundedWindowsEvent
+{
+    param($LogName, $FilterXPath, $FilterHashtable, [int]$MaxEvents)
+    try
+    {
+        if ($FilterXPath)
+        { Get-WinEvent -LogName $LogName -FilterXPath $FilterXPath -MaxEvents $MaxEvents -ErrorAction Stop }
+        else
+        { Get-WinEvent -FilterHashtable $FilterHashtable -MaxEvents $MaxEvents -ErrorAction Stop }
+    }
+    catch
+    {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') { throw }
+    }
+}
+
+function Get-LaunchOwnership($Launch, $Root, $ClientPid, $Starts, $OwnerSid, [datetime]$End)
+{
+    $birth = [datetime]::new([long]$Root.startTicks, [DateTimeKind]::Utc)
+    $roots = @($Starts | Where-Object {
+        $_.pid -eq $Root.pid -and $_.parentPid -eq $ClientPid -and $_.image -ieq $Root.imagePath -and
+        ($_.creatorSid -eq $OwnerSid -or $_.targetSid -eq $OwnerSid) -and
+        [Math]::Abs((([datetime]$_.createdUtc).ToUniversalTime() - $birth).TotalSeconds) -le 2
+    })
+    if ($roots.Count -ne 1) { return }
+    $owned = @{}
+    $owned[[long]$Root.pid] = $roots[0]
+    foreach ($event in ($Starts | Sort-Object { $_.recordId }))
+    {
+        $created = ([datetime]$event.createdUtc).ToUniversalTime()
+        if ($event.recordId -le $roots[0].recordId -or $created -gt $End) { continue }
+        $eventPid = [long]$event.pid
+        if ($owned.ContainsKey($eventPid)) { return }
+        $parent = $owned[[long]$event.parentPid]
+        if ($parent -and $event.parentImage -ieq $parent.image)
+        {
+            if ($event.creatorSid -ne $OwnerSid -and $event.targetSid -ne $OwnerSid) { return }
+            $owned[$eventPid] = $event
+        }
+        elseif ($event.image -ieq $Launch.stock -or $event.image -ieq $Launch.fixture) { return }
+    }
+    return $owned
+}
+
+function Get-OrdinaryRetirement($Launch, $Starts, $Exits, $OwnerSid)
+{
+    $result = [ordered]@{ status = 'unobserved'; reason = 'ordinary-peer-not-terminal'; clientPid = $Launch.client.pid }
+    if ($Launch.tool -cne 'start_debug' -or $Launch.state -cne 'idle' -or -not $Launch.code -or
+        $Launch.invokeAttempted -ne $false -or $Launch.peerExited -ne $true -or $null -eq $Launch.peerExitCode -or
+        $Launch.stdinClosed -ne $true -or $Launch.stdoutEof -ne $true -or @($Launch.cleanupErrors).Count -ne 0)
+    { return $result }
+
+    $result.status = 'pending'
+    $result.reason = 'terminal-ownership-unconfirmed'
+    $owned = Get-LaunchOwnership $Launch $Launch.peer $Launch.client.pid $Starts $OwnerSid ([datetime]::UtcNow)
+    if (-not $owned) { return $result }
+    $stock = @($owned.Values | Where-Object { $_.image -ieq $Launch.stock -and $_.parentPid -eq $Launch.peer.pid })
+    if ($stock.Count -ne 1) { return $result }
+    $processes = @(
+        foreach ($start in ($owned.Values | Sort-Object { $_.recordId }))
+        {
+            $terminal = @($Exits | Where-Object {
+                $_.pid -eq $start.pid -and $_.image -ieq $start.image -and $_.recordId -gt $start.recordId -and
+                ([datetime]$_.createdUtc).ToUniversalTime() -ge ([datetime]$start.createdUtc).ToUniversalTime()
+            })
+            if ($terminal.Count -ne 1 -or $terminal[0].status -notmatch '^0x[0-9a-f]{1,8}$') { break }
+            [ordered]@{
+                pid = $start.pid; parentPid = $start.parentPid; image = $start.image
+                startRecordId = $start.recordId; exitRecordId = $terminal[0].recordId
+                startUtc = $start.createdUtc; exitUtc = $terminal[0].createdUtc; exitStatus = $terminal[0].status
+            }
+        }
+    )
+    if ($processes.Count -ne $owned.Count) { return $result }
+    if ([Convert]::ToUInt32($processes[0].exitStatus, 16) -ne ([long]$Launch.peerExitCode -band 4294967295L))
+    { return $result }
+    $result.status = 'retired'
+    $result.reason = 'original-process-exits-audited'
+    $result.processes = $processes
+    return $result
+}
+
+function Convert-OwnedApplicationEvent($Record, $Owned, $FaultReports, [datetime]$Begin, [datetime]$End)
+{
+    $utc = $Record.TimeCreated.ToUniversalTime()
+    if ($utc -lt $Begin -or $utc -gt $End) { return }
+    $fields = @{}
+    foreach ($field in ([xml]$Record.ToXml()).Event.EventData.Data)
+    {
+        if ($field.Name) { $fields[[string]$field.Name] = $field.InnerText }
+    }
+    $reportId = [guid]::Empty
+    if ($Record.ProviderName -eq 'Windows Error Reporting')
+    {
+        if (-not [guid]::TryParse($fields.ReportId, [ref]$reportId) -or -not $FaultReports.ContainsKey($reportId)) { return }
+        $fault = $FaultReports[$reportId]
+        if ($utc -lt ([datetime]$fault.utc).ToUniversalTime()) { return }
+        $processId = $fault.pid
+        $appPath = $fault.image
+    }
+    else
+    {
+        if ($fields.ProcessId -notmatch '^0x[0-9a-f]{1,16}$' -or $fields.ProcessCreationTime -notmatch '^0x[0-9a-f]{1,16}$') { return }
+        $processId = [Convert]::ToInt64($fields.ProcessId, 16)
+        $start = $Owned[$processId]
+        if (-not $start -or $fields.AppPath -ine $start.image) { return }
+        $appPath = $start.image
+        $birth = [datetime]::FromFileTimeUtc([Convert]::ToInt64($fields.ProcessCreationTime, 16))
+        if ($utc -lt $birth -or [Math]::Abs((([datetime]$start.createdUtc).ToUniversalTime() - $birth).TotalSeconds) -gt 2) { return }
+        if ($Record.ProviderName -eq 'Application Error')
+        { [void][guid]::TryParse($fields.IntegratorReportId, [ref]$reportId) }
+    }
+    $result = [ordered]@{
+        provider = $Record.ProviderName; id = $Record.Id; recordId = $Record.RecordId; utc = $utc.ToString('o')
+        pid = $processId; image = $appPath
+    }
+    if ($Record.ProviderName -eq 'Application Error')
+    {
+        if ($fields.ModuleName -match '^[a-z0-9_.-]{1,128}$') { $result.moduleName = $fields.ModuleName }
+        if ($fields.ExceptionCode -match '^(?:0x)?[a-f0-9]{8}$') { $result.exceptionCode = $fields.ExceptionCode }
+        if ($reportId -ne [guid]::Empty) { $FaultReports[$reportId] = $result }
+    }
+    return $result
+}
+
+function Get-OwnedApplicationObservation($Launch, $Root, $ClientPid, $Starts, $OwnerSid)
+{
+    $result = [ordered]@{ status = 'unobserved'; providers = [ordered]@{} }
+    $begin = ([datetime]$Launch.startedUtc).ToUniversalTime()
+    $end = ([datetime]$Launch.endedUtc).ToUniversalTime()
+    $owned = Get-LaunchOwnership $Launch $Root $ClientPid $Starts $OwnerSid $end
+    if (-not $owned) { $result.reason = 'launch-ownership-unconfirmed'; return $result }
+    $reports = @{}
+    foreach ($provider in @(@('Application Error', 1000), @('.NET Runtime', 1026), @('Windows Error Reporting', 1001)))
+    {
+        $name, $eventId = $provider
+        try
+        {
+            $filter = @{ LogName = 'Application'; ProviderName = $name; Id = $eventId; StartTime = $begin; EndTime = $end }
+            $records = @(Get-BoundedWindowsEvent -FilterHashtable $filter -MaxEvents 128)
+            if ($records.Count -ge 128) { throw 'Application event evidence bound exceeded' }
+            $events = @(foreach ($record in $records) { Convert-OwnedApplicationEvent $record $owned $reports $begin $end })
+            $result.providers[$name] = if ($events.Count) { @{ status = 'observed'; events = $events }
+            } else { @{ status = 'unobserved'; reason = 'no-attributable-record' } }
+            if ($events.Count) { $result.status = 'observed' }
+        }
+        catch { $result.providers[$name] = @{ status = 'unobserved'; reason = 'query-or-schema-unavailable' } }
+    }
+    return $result
+}

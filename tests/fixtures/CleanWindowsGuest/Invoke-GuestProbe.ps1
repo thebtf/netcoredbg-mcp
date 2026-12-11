@@ -100,7 +100,7 @@ try
     $workspace = (New-Item -Path (Join-Path $scratch 'client') -ItemType Directory).FullName
     $clientEvidence = (New-Item -Path (Join-Path $evidence 'client') -ItemType Directory).FullName
     $arguments = "`"$payload`" `"$workspace`" `"$clientEvidence`""
-    $process = Invoke-GuestProcess $client $arguments $workspace (Join-Path $evidence 'client') 270000
+    $process = Invoke-GuestProcess $client $arguments $workspace (Join-Path $evidence 'client') 300000
     $receipt.clientPid = $process.pid
     $receipt.clientStatus = $process.status
     $receipt.clientExitCode = $process.exitCode

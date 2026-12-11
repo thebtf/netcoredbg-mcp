@@ -12,7 +12,7 @@ internal sealed record ProcessIdentity(int Pid, int SessionId, string ImagePath,
         process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture));
 }
 
-internal sealed class Receiver(string oracle, Evidence evidence)
+internal sealed class Receiver(string oracle, Evidence evidence, string prefix = "")
 {
     private readonly string _snapshot = Path.Combine(oracle, "observation.json");
     private int _seq;
@@ -42,7 +42,7 @@ internal sealed class Receiver(string oracle, Evidence evidence)
     {
         var staging = Path.Combine(oracle, "command.tmp");
         var command = JsonSerializer.SerializeToUtf8Bytes(new { seq = ++_seq, action });
-        evidence.Bytes($"receiver-command-{_seq}.json", command);
+        evidence.Bytes($"{prefix}receiver-command-{_seq}.json", command);
         File.WriteAllBytes(staging, command);
         File.Move(staging, Path.Combine(oracle, "command.json"), overwrite: true);
     }

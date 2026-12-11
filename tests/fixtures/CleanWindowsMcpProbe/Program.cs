@@ -7,6 +7,8 @@ internal static class Probe
 {
     private static async Task<int> Main(string[] args)
     {
+        if (args is ["--self-test"]) return await ProbeChecks.RunAsync();
+        if (args is ["--self-test-child", var role]) return await ProbeChecks.ChildAsync(role);
         if (args is not ([_, _, _] or [_, _, _, "--digest-control", _]) ||
             !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[2]) ||
             (args.Length == 5 && !Path.IsPathFullyQualified(args[4])))
@@ -39,7 +41,13 @@ internal static class Probe
             Require(OperatingSystem.IsWindows() && Environment.UserInteractive && client.SessionId > 0,
                 "The probe requires an interactive Windows session.");
             var settings = await InstalledSession.SetupAsync(staged, workspace, evidence);
-            await new InstalledSession(settings, staged, workspace, evidence, client).RunAsync();
+            try { await new InstalledSession(settings, staged, workspace, evidence, client).RunAsync(); }
+            catch (LegacyRefusal refusal) when (refusal.Tool == "start_debug")
+            {
+                try { await DirectStock.CompareAsync(staged, workspace, evidence, client); }
+                catch (Exception error) { evidence.Json("direct-diagnostic-error.json", new { error = error.ToString() }); }
+                throw;
+            }
             return 0;
         }
         catch (Exception error)

@@ -3,7 +3,9 @@ using System.Security.Cryptography;
 
 namespace CleanWindowsMcpProbe;
 
-internal sealed record StagedPayload(string Host, string Bridge, string Stock, string Fixture, string Oracle);
+internal sealed record StagedFile(string RelativePath, string Sha256);
+internal sealed record StagedPayload(string Host, string Bridge, string Stock, string Fixture, string Oracle,
+    StagedFile[] StockFiles, StagedFile[] FixtureFiles);
 
 internal static class Payload
 {
@@ -40,7 +42,8 @@ internal static class Payload
         var stock = CopyDirectory(media, workspace, "stock", StockName);
         var fixture = CopyDirectory(media, workspace, "fixture", FixtureName);
         var oracle = Directory.CreateDirectory(Path.Combine(workspace, "oracle")).FullName;
-        var staged = new StagedPayload(Path.Combine(installed, HostName), Path.Combine(installed, "bridge", "FlaUIBridge.exe"), stock, fixture, oracle);
+        var staged = new StagedPayload(Path.Combine(installed, HostName), Path.Combine(installed, "bridge", "FlaUIBridge.exe"), stock, fixture, oracle,
+            DescribeTree(Path.GetDirectoryName(stock)!), DescribeTree(Path.GetDirectoryName(fixture)!));
         evidence.Json("inputs.json", new
         {
             packageSha256 = actual,
@@ -48,8 +51,7 @@ internal static class Payload
             bridge = Identity(staged.Bridge),
             stock = Identity(stock),
             fixture = Identity(fixture),
-            fixtureFiles = DescribeTree(Path.GetDirectoryName(fixture)!),
-            stockFiles = DescribeTree(Path.GetDirectoryName(stock)!),
+            staged.FixtureFiles, staged.StockFiles,
         });
         Probe.Require(!File.Exists(Path.ChangeExtension(fixture, ".dll")) ||
             !File.Exists(Path.ChangeExtension(fixture, ".runtimeconfig.json")),
@@ -71,9 +73,14 @@ internal static class Payload
         return Path.Combine(destination, executable);
     }
 
-    private static IEnumerable<object> DescribeTree(string root) =>
+    internal static void RequireUnchanged(StagedPayload staged) => Probe.Require(
+        DescribeTree(Path.GetDirectoryName(staged.Stock)!).SequenceEqual(staged.StockFiles) &&
+        DescribeTree(Path.GetDirectoryName(staged.Fixture)!).SequenceEqual(staged.FixtureFiles),
+        "The ordinary attempt changed the staged stock or fixture bytes. The direct launch is not comparable.");
+
+    private static StagedFile[] DescribeTree(string root) =>
         Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)
-            .Select(file => new { relativePath = Path.GetRelativePath(root, file), sha256 = Hash(file) });
+            .Select(file => new StagedFile(Path.GetRelativePath(root, file), Hash(file))).ToArray();
 
     private static object Identity(string path) => new { path, sha256 = Hash(path) };
 

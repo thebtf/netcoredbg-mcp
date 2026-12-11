@@ -1,0 +1,173 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using ModelContextProtocol.Protocol;
+
+namespace CleanWindowsMcpProbe;
+
+internal static class ProbeChecks
+{
+    internal static async Task<int> RunAsync()
+    {
+        var response = new CallToolResult
+        {
+            IsError = false,
+            Content = [new TextContentBlock
+            {
+                Text = """{"error":"DEBUG_SESSION_NOT_FOUND","state":"idle","next_actions":["start_debug","attach_debug","get_progress"],"message":"Error: DEBUG_SESSION_NOT_FOUND"}""",
+            }],
+        };
+        try
+        {
+            _ = InstalledSession.RequireEnvelope(response, "start_debug");
+            throw new InvalidDataException("Legacy refusal was accepted as success.");
+        }
+        catch (LegacyRefusal error)
+        {
+            Probe.Require(error is { Tool: "start_debug", Code: "DEBUG_SESSION_NOT_FOUND", State: "idle" },
+                "Legacy refusal lost the original code or state.");
+        }
+        Console.WriteLine("Legacy refusal preserved with outer IsError=false.");
+        response.Content = [new TextContentBlock { Text = """{"state":"running","data":{"success":true}}""" }];
+        Probe.Require(InstalledSession.RequireEnvelope(response, "start_debug").GetProperty("data").GetProperty("success").GetBoolean(),
+            "Ordinary successful start was refused.");
+
+        var scratch = Directory.CreateTempSubdirectory("ncd051-headless-");
+        try
+        {
+            var evidence = new Evidence(scratch.FullName);
+            using var current = Process.GetCurrentProcess();
+            var client = ProcessIdentity.Read(current);
+            evidence.Json("ordinary-retirement.json", new { status = "retired", clientPid = client.Pid + 1 });
+            await DirectStock.CompareAsync(new StagedPayload("", "", "", "", "", [], []), scratch.FullName, evidence, client);
+            using var receipt = JsonDocument.Parse(File.ReadAllBytes(evidence.PathFor("direct-comparison.json")));
+            Probe.Require(receipt.RootElement.GetProperty("outcome").GetString() == "not-run" &&
+                !File.Exists(evidence.PathFor("direct-dap-to-stock.bin")), "A different client's retirement authorized direct stock.");
+        }
+        finally { scratch.Delete(recursive: true); }
+        Console.WriteLine("Wrong-client witness does not open the direct arm.");
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        foreach (var role in new[] { "dap-ok", "dap-eof" })
+        {
+            using var adapter = StartChild(role);
+            using var capture = new MemoryStream();
+            var stdout = new RecordedPipe(adapter.StandardOutput.BaseStream, capture);
+            using var dap = new StockFrames(adapter.StandardInput.BaseStream, stdout, deadline.Token);
+            await dap.InitializeAsync(deadline.Token);
+            try
+            {
+                await dap.LaunchAsync("fixture.exe", "direct-oracle", deadline.Token);
+                Probe.Require(role == "dap-ok", "An EOF before configuration reply passed the launch check.");
+            }
+            catch (EndOfStreamException) when (role == "dap-eof")
+            {
+                Probe.Require(stdout.Eof.IsCompletedSuccessfully && dap.ConfigurationWritten, "EOF was not observed after configuration was sent.");
+            }
+            await adapter.WaitForExitAsync(deadline.Token);
+            Probe.Require(adapter.ExitCode == 0, "The headless adapter did not observe the required request sequence.");
+        }
+        Console.WriteLine("DAP initialize/initialized, launch before configurationDone, reversed replies, and startup EOF observed on real pipes.");
+        if (OperatingSystem.IsWindows()) await CheckWindowsJobAsync(deadline.Token);
+        return 0;
+    }
+
+    private static async Task CheckWindowsJobAsync(CancellationToken token)
+    {
+        using var job = OwnedStockJob.Create();
+        using (var natural = StartChild("natural"))
+        {
+            job.Assign(natural);
+            natural.StandardInput.Close();
+            await DirectStock.WaitForRetirementAsync(natural, job, token);
+            Probe.Require(natural.ExitCode == 0 && job.ActiveProcesses == 0, "Natural EOF did not retire the job.");
+        }
+        using var root = StartChild("tree");
+        job.Assign(root);
+        await root.StandardInput.WriteLineAsync("spawn".AsMemory(), token);
+        var childPid = int.Parse((await root.StandardOutput.ReadLineAsync(token))!, CultureInfo.InvariantCulture);
+        using var descendant = Process.GetProcessById(childPid);
+        _ = descendant.SafeHandle;
+        Probe.Require(job.Contains(descendant), "The later descendant was not contained by the original job.");
+        root.StandardInput.Close();
+        await root.WaitForExitAsync(token);
+        using var premature = CancellationTokenSource.CreateLinkedTokenSource(token);
+        premature.CancelAfter(100);
+        try
+        {
+            await DirectStock.WaitForRetirementAsync(root, job, premature.Token);
+            throw new InvalidDataException("Root exit alone was treated as descendant retirement.");
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+        job.Terminate();
+        await DirectStock.WaitForRetirementAsync(root, job, token);
+        await descendant.WaitForExitAsync(token);
+        Probe.Require(root.ExitCode == 0 && descendant.ExitCode == 0xDEAD && job.ActiveProcesses == 0,
+            "Forced cleanup did not retire exactly the still-owned descendant.");
+        Console.WriteLine("Windows job proved natural EOF, surviving descendant after root exit, and confirmed forced descendant retirement.");
+    }
+
+    private static Process StartChild(string role)
+    {
+        var executable = Environment.ProcessPath!;
+        string[] arguments = Path.GetFileNameWithoutExtension(executable) == "dotnet"
+            ? [typeof(Probe).Assembly.Location, "--self-test-child", role] : ["--self-test-child", role];
+        return Process.Start(new ClientSettings(executable, arguments, new()).StartInfo(Environment.CurrentDirectory))!;
+    }
+
+    internal static async Task<int> ChildAsync(string role)
+    {
+        if (role == "natural") return await Console.In.ReadLineAsync() is null ? 0 : 1;
+        if (role == "hold") { await Task.Delay(TimeSpan.FromSeconds(20)); return 19; }
+        if (role == "tree")
+        {
+            if (await Console.In.ReadLineAsync() != "spawn") return 1;
+            using var descendant = StartChild("hold");
+            Console.WriteLine(descendant.Id);
+            return await Console.In.ReadLineAsync() is null ? 0 : 1;
+        }
+        if (role is not ("dap-ok" or "dap-eof")) return 1;
+        using var input = Console.OpenStandardInput();
+        using var output = Console.OpenStandardOutput();
+        using var initialize = ReadRequest(input, "initialize", 1);
+        WriteReply(output, """{"type":"response","request_seq":1,"command":"initialize","success":true,"body":{"supportsConfigurationDoneRequest":true}}""");
+        WriteReply(output, """{"type":"event","event":"initialized"}""");
+        using var launch = ReadRequest(input, "launch", 2);
+        var args = launch.RootElement.GetProperty("arguments");
+        Probe.Require(args.GetProperty("program").GetString() == "fixture.exe" &&
+            args.GetProperty("env").GetProperty("NATIVE_DISCOVERY_ORACLE_DIR").GetString() == "direct-oracle" &&
+            !args.GetProperty("stopAtEntry").GetBoolean(), "Direct launch options did not reach the adapter.");
+        using var configuration = ReadRequest(input, "configurationDone", 3);
+        if (role == "dap-eof") return 0;
+        WriteReply(output, """{"type":"response","request_seq":2,"command":"launch","success":true}""");
+        WriteReply(output, """{"type":"response","request_seq":3,"command":"configurationDone","success":true}""");
+        return 0;
+    }
+
+    private static JsonDocument ReadRequest(Stream input, string command, int id)
+    {
+        var header = new StringBuilder();
+        while (!header.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
+        {
+            var value = input.ReadByte();
+            if (value < 0) throw new EndOfStreamException();
+            header.Append((char)value);
+        }
+        var count = int.Parse(header.ToString().Split(':')[1], CultureInfo.InvariantCulture);
+        var payload = new byte[count];
+        input.ReadExactly(payload);
+        var request = JsonDocument.Parse(payload);
+        Probe.Require(request.RootElement.GetProperty("command").GetString() == command &&
+            request.RootElement.GetProperty("seq").GetInt32() == id, $"Expected {command} request {id}.");
+        return request;
+    }
+
+    private static void WriteReply(Stream output, string reply)
+    {
+        var payload = Encoding.UTF8.GetBytes(reply);
+        output.Write(Encoding.ASCII.GetBytes(FormattableString.Invariant($"Content-Length: {payload.Length}\r\n\r\n")));
+        output.Write(payload);
+        output.Flush();
+    }
+}

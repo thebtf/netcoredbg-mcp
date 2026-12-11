@@ -24,6 +24,14 @@ internal sealed record ClientSettings(string Command, string[] Args, Dictionary<
     }
 }
 
+internal sealed class LegacyRefusal(string tool, string? code, string? state)
+    : Exception($"The MCP peer refused {tool}: {code} (state: {state}).")
+{
+    internal string Tool { get; } = tool;
+    internal string? Code { get; } = code;
+    internal string? State { get; } = state;
+}
+
 internal sealed class InstalledSession(ClientSettings settings, StagedPayload staged, string workspace, Evidence evidence, ProcessIdentity consumer)
 {
     private const string Protocol = "2025-11-25";
@@ -82,9 +90,11 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
         bool eofSent = false;
         bool invokeAttempted = false;
         bool invokeReplyObserved = false;
+        DateTime? launchStartedUtc = null;
+        ProcessIdentity? peer = null;
         try
         {
-            var peer = ProcessIdentity.Read(peerProcess);
+            peer = ProcessIdentity.Read(peerProcess);
             evidence.Json("peer-process.json", peer);
             Probe.Require(peer.SessionId == consumer.SessionId && Probe.SamePath(peer.ImagePath, staged.Host),
                 "The SDK pipes did not bind the installed apphost in the client's session.");
@@ -98,6 +108,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             Probe.Require(catalog.NextCursor is null && new[] { "start_debug", "ui_invoke", "stop_debug" }.All(
                 name => catalog.Tools.Count(tool => tool.Name == name) == 1), "The installed MCP catalog lacks the required tools.");
 
+            launchStartedUtc = DateTime.UtcNow;
             var start = await client.CallToolAsync("start_debug", new Dictionary<string, object?>
             {
                 ["program"] = staged.Fixture,
@@ -174,7 +185,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 stdinClosed = eofSent, stdoutEof = responses.Eof.IsCompletedSuccessfully, forcedCleanup = false,
             });
         }
-        catch
+        catch (Exception failure)
         {
             var cleanupErrors = new List<string>();
             try
@@ -204,6 +215,15 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 stdinClosed = eofSent, stdoutEof = responses.Eof.IsCompletedSuccessfully, forcedCleanup = false,
                 invokeAttempted, invokeReplyObserved, cleanupErrors,
             });
+            if (failure is LegacyRefusal refusal && launchStartedUtc is { } started && peer is not null)
+                evidence.Json("ordinary-launch-refusal.json", new
+                {
+                    refusal.Tool, refusal.Code, refusal.State, startedUtc = started, endedUtc = DateTime.UtcNow,
+                    peer, client = consumer, staged.Stock, staged.Fixture,
+                    peerExited = peerProcess.HasExited, peerExitCode = peerProcess.HasExited ? peerProcess.ExitCode : (int?)null,
+                    stdinClosed = eofSent, stdoutEof = responses.Eof.IsCompletedSuccessfully,
+                    invokeAttempted, cleanupErrors,
+                });
             throw;
         }
         finally { fixtureProcess?.Dispose(); }
@@ -221,10 +241,17 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
         return process.ExitCode;
     }
 
-    private static JsonElement RequireEnvelope(CallToolResult response, string tool)
+    internal static JsonElement RequireEnvelope(CallToolResult response, string tool)
     {
-        Probe.Require(response.IsError != true && response.Content is [TextContentBlock], $"The MCP peer did not return a successful {tool} result.");
+        Probe.Require(response.Content is [TextContentBlock], $"The MCP peer did not return one {tool} result.");
         using var document = JsonDocument.Parse(((TextContentBlock)response.Content[0]).Text);
-        return document.RootElement.Clone();
+        var envelope = document.RootElement;
+        if (envelope.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null)
+        {
+            var state = envelope.TryGetProperty("state", out var value) ? value.GetString() : null;
+            throw new LegacyRefusal(tool, error.GetString(), state);
+        }
+        Probe.Require(response.IsError != true, $"The MCP peer did not return a successful {tool} result.");
+        return envelope.Clone();
     }
 }

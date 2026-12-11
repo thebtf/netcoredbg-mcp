@@ -993,6 +993,33 @@ class GuestRouteTests(unittest.TestCase):
                            cwd=boot.GUEST_FILES, check=True, timeout=15)
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell headless check")
+    def test_launch_discriminator_binds_retirement_and_faults(self):
+        system32 = Path(os.environ["SystemRoot"]) / "System32"
+        powershell = system32 / "WindowsPowerShell/v1.0/powershell.exe"
+        script = boot.GUEST_FILES / "Test-LaunchCorrelation.ps1"
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-File", str(script)],
+            cwd=boot.GUEST_FILES,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        observed = json.loads(result.stdout)
+        self.assertEqual(observed["retired"]["status"], "retired")
+        self.assertEqual([p["pid"] for p in observed["retired"]["processes"]], [90, 92, 94, 96, 97])
+        self.assertEqual(observed["afterInvoke"], "unobserved")
+        for name in ("missingWerExit", "wrongImage", "reused"):
+            self.assertEqual(observed[name], "pending", name)
+        self.assertEqual(observed["fault"]["pid"], 92)
+        self.assertEqual(observed["fault"]["moduleName"], "dbgshim.dll")
+        self.assertEqual(observed["fault"]["exceptionCode"], "c0000005")
+        self.assertEqual(observed["boundWer"]["pid"], 92)
+        for name in ("late", "reusedFault", "unboundWer", "runtime"):
+            self.assertIs(observed[name], True, name)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell headless check")
     def test_windows_powershell_parses_the_guest_files_and_observes_a_native_launch_failure(self):
         powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         command = [str(powershell), "-NoProfile", "-NonInteractive"]

@@ -1,0 +1,130 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+
+namespace CleanWindowsMcpProbe;
+
+internal sealed class StockFrames : IDisposable
+{
+    private readonly Stream _requests;
+    private readonly BufferedStream _responses;
+    private readonly TaskCompletionSource _initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<JsonElement>[] _replies = Enumerable.Range(0, 4)
+        .Select(_ => new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+    private static readonly string[] Commands = ["initialize", "launch", "configurationDone", "disconnect"];
+    private int _written;
+    internal bool ConfigurationWritten => _written >= 3;
+    internal Task Completion { get; }
+
+    internal StockFrames(Stream requests, Stream responses, CancellationToken token)
+    {
+        _requests = requests;
+        _responses = new BufferedStream(responses);
+        Completion = PumpAsync(token);
+    }
+
+    internal async Task InitializeAsync(CancellationToken token)
+    {
+        await SendAsync(1, new
+        {
+            clientID = "netcoredbg-mcp-stateless", clientName = "netcoredbg-mcp-stateless", adapterID = "coreclr",
+            pathFormat = "path", linesStartAt1 = true, columnsStartAt1 = true, supportsRunInTerminalRequest = false,
+            supportsVariableType = true, supportsVariablePaging = true, supportsInvalidatedEvent = true, supportsProgressReporting = true,
+        }, token);
+        var reply = await ReplyAsync(1, token);
+        await BeforeEofAsync(_initialized.Task, token);
+        Probe.Require(reply.GetProperty("body").GetProperty("supportsConfigurationDoneRequest").GetBoolean(),
+            "Direct stock did not advertise configurationDone.");
+    }
+
+    internal async Task LaunchAsync(string fixture, string oracle, CancellationToken token)
+    {
+        await SendAsync(2, new
+        {
+            program = fixture, cwd = Path.GetDirectoryName(fixture), stopAtEntry = false,
+            env = new Dictionary<string, string> { ["NATIVE_DISCOVERY_ORACLE_DIR"] = oracle, ["NATIVE_DISCOVERY_PATTERNS"] = "1" },
+        }, token);
+        await SendAsync(3, null, token);
+        _ = await ReplyAsync(3, token);
+        _ = await ReplyAsync(2, token);
+    }
+
+    internal async Task DisconnectAsync(CancellationToken token)
+    {
+        await SendAsync(4, new { terminateDebuggee = false }, token);
+        _ = await ReplyAsync(4, token);
+    }
+
+    private async Task<JsonElement> ReplyAsync(int request, CancellationToken token)
+    {
+        var pending = _replies[request - 1].Task;
+        await BeforeEofAsync(pending, token);
+        var reply = await pending;
+        Probe.Require(reply.GetProperty("success").ValueKind == JsonValueKind.True,
+            $"Direct stock refused {Commands[request - 1]}.");
+        return reply;
+    }
+
+    private async Task BeforeEofAsync(Task expected, CancellationToken token)
+    {
+        await Task.WhenAny(expected, Completion).WaitAsync(token);
+        if (expected.IsCompletedSuccessfully) return;
+        await Completion;
+        throw new EndOfStreamException("Direct stock stdout ended before the expected DAP message.");
+    }
+
+    private async Task SendAsync(int seq, object? arguments, CancellationToken token)
+    {
+        var command = Commands[seq - 1];
+        var payload = arguments is null
+            ? JsonSerializer.SerializeToUtf8Bytes(new { seq, type = "request", command })
+            : JsonSerializer.SerializeToUtf8Bytes(new { seq, type = "request", command, arguments });
+        var header = Encoding.ASCII.GetBytes(FormattableString.Invariant($"Content-Length: {payload.Length}\r\n\r\n"));
+        await _requests.WriteAsync(header, token);
+        await _requests.WriteAsync(payload, token);
+        await _requests.FlushAsync(token);
+        _written = seq;
+    }
+
+    private async Task PumpAsync(CancellationToken token)
+    {
+        var header = new byte[1024];
+        for (int index = 0; index < 128; index++)
+        {
+            var count = 0;
+            for (;;)
+            {
+                if (await _responses.ReadAsync(header.AsMemory(count, 1), token) == 0)
+                {
+                    Probe.Require(count == 0, "Truncated direct DAP header.");
+                    return;
+                }
+                count++;
+                if (count >= 4 && header.AsSpan(count - 4, 4).SequenceEqual("\r\n\r\n"u8)) break;
+                Probe.Require(count < header.Length, "Direct DAP header exceeds the evidence bound.");
+            }
+            var lines = Encoding.ASCII.GetString(header, 0, count).Split("\r\n");
+            const string name = "Content-Length:";
+            var lengths = lines.Where(line => line.StartsWith(name, StringComparison.OrdinalIgnoreCase)).ToArray();
+            var length = 0;
+            Probe.Require(lengths.Length == 1 && int.TryParse(lengths[0].AsSpan(name.Length).Trim(), NumberStyles.None,
+                CultureInfo.InvariantCulture, out length) && length is > 0 and <= 65536, "Invalid bounded direct DAP frame length.");
+            var payload = new byte[length];
+            try { await _responses.ReadExactlyAsync(payload, token); }
+            catch (EndOfStreamException error) { throw new InvalidDataException("Truncated direct DAP payload.", error); }
+            using var frame = JsonDocument.Parse(payload);
+            var message = frame.RootElement;
+            if (message.GetProperty("type").GetString() == "response")
+            {
+                var seq = message.GetProperty("request_seq").GetInt32();
+                Probe.Require(seq is >= 1 and <= 4 && message.GetProperty("command").GetString() == Commands[seq - 1]
+                    && _replies[seq - 1].TrySetResult(message.Clone()), "Unmatched or duplicate direct DAP reply.");
+            }
+            else if (message.TryGetProperty("event", out var kind) && kind.GetString() == "initialized")
+                _initialized.TrySetResult();
+        }
+        throw new InvalidDataException("Direct DAP frame count exceeds the evidence bound.");
+    }
+
+    public void Dispose() => _responses.Dispose();
+}
