@@ -124,90 +124,130 @@ public sealed class DarwinClrAttachTargetTests
     {
         if (!OperatingSystem.IsMacOS()) return;
 
-        await using var fixture = FixtureProcess.Create(new FixtureConfiguration(
-            SupportsConfigurationDone: true, SuppressLifecycleEvents: true));
-        using var package = new ModernMcp.PassiveStockAdapterStageTests.Package();
-        using var stage = Assert.IsAssignableFrom<IDisposable>(package.TryCreate());
-        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
-        var stageRoot = (string)stage.GetType().GetProperty("RootPath", instance)!.GetValue(stage)!;
-        var temp = Directory.CreateTempSubdirectory("darwin-pending-attach-");
-        var targetStart = new ProcessStartInfo("/bin/sleep", "60") { UseShellExecute = false };
-        targetStart.Environment["TMPDIR"] = temp.FullName;
-        using var target = Process.Start(targetStart)!;
-        try
+        Exception? scenarioFailure = null;
+        try { await ExerciseAsync(); }
+        catch (Exception cleanupFailure) when (scenarioFailure is not null && !ReferenceEquals(scenarioFailure, cleanupFailure))
         {
-            var original = OpenTarget(target.Id);
-            var start = (ulong)original.GetType().GetProperty("StartSeconds", instance)!.GetValue(original)!;
-            var fifo = FormattableString.Invariant($"clr-debug-pipe-{target.Id}-{start}");
-            Assert.Equal(0, MakeFifo(Path.Combine(temp.FullName, fifo + "-in"), 0x180));
-            Assert.Equal(0, MakeFifo(Path.Combine(temp.FullName, fifo + "-out"), 0x180));
-            var host = original.GetType().Assembly;
-            var leaseType = host.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.DarwinClrAttachPipeLease", throwOnError: true)!;
-            using var lease = (IDisposable)leaseType.GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, [original])!;
-            var leaseRoot = (string)leaseType.GetProperty("TemporaryDirectory", instance)!.GetValue(lease)!;
-            var adapterStart = new ProcessStartInfo(fixture.ExecutablePath)
-            {
-                UseShellExecute = false,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                ArgumentList = { "--interpreter=vscode" },
-            };
-            adapterStart.Environment["TMPDIR"] = leaseRoot;
-            using var adapter = Process.Start(adapterStart)!;
-            fixture.MarkAdapterStartAttempted();
-            var input = adapter.StandardInput.BaseStream;
-            using var adapterExit = Process.GetProcessById(adapter.Id);
-            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            var sessionType = host.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.NetCoreDbgSession", throwOnError: true)!;
-            object? session = null;
-            Task? retirement = null;
-            var retire = sessionType.GetMethod("RetirePassiveAttachAsync", instance)!;
+            throw new AggregateException("Darwin attach fixture cleanup failed after the scenario failed.",
+                scenarioFailure, cleanupFailure);
+        }
+
+        async Task ExerciseAsync()
+        {
+            await using var fixture = FixtureProcess.Create(new FixtureConfiguration(
+                SupportsConfigurationDone: true, SuppressLifecycleEvents: true));
+            using var package = new ModernMcp.PassiveStockAdapterStageTests.Package();
+            using var stage = Assert.IsAssignableFrom<IDisposable>(package.TryCreate());
+            const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+            var stageRoot = (string)stage.GetType().GetProperty("RootPath", instance)!.GetValue(stage)!;
+            var temp = Directory.CreateTempSubdirectory("darwin-pending-attach-");
+            var targetStart = new ProcessStartInfo("/bin/sleep", "60") { UseShellExecute = false };
+            targetStart.Environment["TMPDIR"] = temp.FullName;
+            using var target = Process.Start(targetStart)!;
             try
             {
-                session = sessionType.GetConstructors(instance).Single().Invoke(
-                    [adapter, input, adapter.StandardOutput.BaseStream, adapter.StandardError.BaseStream,
-                     TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(3), null, null, null, null, null, null]);
-                sessionType.GetField("_attachProcessId", instance)!.SetValue(session, target.Id);
-                sessionType.GetField("_darwinAttachTarget", instance)!.SetValue(session, original);
-                sessionType.GetField("_darwinAttachPipes", instance)!.SetValue(session, lease);
-                sessionType.GetField("_passiveAdapterStage", instance)!.SetValue(session, stage);
-                await (Task)sessionType.GetMethod("InitializeProtocolAsync", instance)!
-                    .Invoke(session, [TimeSpan.FromSeconds(5), observation.Token])!;
-                var attachPrepared = sessionType.GetMethod("AttachPreparedAsync", instance)!;
-                var breakpointType = attachPrepared.GetParameters()[0].ParameterType.GetGenericArguments()[0];
-                var attach = (Task)attachPrepared.Invoke(session, [Array.CreateInstance(breakpointType, 0), null, CancellationToken.None])!;
-                await fixture.WaitForTranscriptKindAsync("attach-gated", observation.Token);
+                var original = OpenTarget(target.Id);
+                var start = (ulong)original.GetType().GetProperty("StartSeconds", instance)!.GetValue(original)!;
+                var fifo = FormattableString.Invariant($"clr-debug-pipe-{target.Id}-{start}");
+                Assert.Equal(0, MakeFifo(Path.Combine(temp.FullName, fifo + "-in"), 0x180));
+                Assert.Equal(0, MakeFifo(Path.Combine(temp.FullName, fifo + "-out"), 0x180));
+                var host = original.GetType().Assembly;
+                var leaseType = host.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.DarwinClrAttachPipeLease", throwOnError: true)!;
+                using var lease = (IDisposable)leaseType.GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!
+                    .Invoke(null, [original])!;
+                try { await ExerciseAdapterAsync(); }
+                catch (Exception failure)
+                {
+                    scenarioFailure ??= failure;
+                    throw;
+                }
 
-                retirement = (Task)retire.Invoke(session, null)!;
-                await retirement.WaitAsync(observation.Token);
+                async Task ExerciseAdapterAsync()
+                {
+                    var leaseRoot = (string)leaseType.GetProperty("TemporaryDirectory", instance)!.GetValue(lease)!;
+                    // The fake does not open the target FIFOs. Keep its CLR diagnostic endpoints outside the lease.
+                    var adapterStart = new ProcessStartInfo(fixture.ExecutablePath)
+                    {
+                        UseShellExecute = false,
+                        RedirectStandardInput = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        ArgumentList = { "--interpreter=vscode" },
+                    };
+                    using var adapter = Process.Start(adapterStart)!;
+                    fixture.MarkAdapterStartAttempted();
+                    var input = adapter.StandardInput.BaseStream;
+                    using var adapterExit = Process.GetProcessById(adapter.Id);
+                    using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    var retirementTimeout = TimeSpan.FromSeconds(10);
+                    var sessionType = host.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.NetCoreDbgSession", throwOnError: true)!;
+                    object? session = null;
+                    Task? retirement = null;
+                    var retire = sessionType.GetMethod("RetirePassiveAttachAsync", instance)!;
+                    try
+                    {
+                        session = sessionType.GetConstructors(instance).Single().Invoke(
+                            [adapter, input, adapter.StandardOutput.BaseStream, adapter.StandardError.BaseStream,
+                             TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(3), null, null, null, null, null, null]);
+                        sessionType.GetField("_attachProcessId", instance)!.SetValue(session, target.Id);
+                        sessionType.GetField("_darwinAttachTarget", instance)!.SetValue(session, original);
+                        sessionType.GetField("_darwinAttachPipes", instance)!.SetValue(session, lease);
+                        sessionType.GetField("_passiveAdapterStage", instance)!.SetValue(session, stage);
+                        await (Task)sessionType.GetMethod("InitializeProtocolAsync", instance)!
+                            .Invoke(session, [TimeSpan.FromSeconds(5), observation.Token])!;
+                        var attachPrepared = sessionType.GetMethod("AttachPreparedAsync", instance)!;
+                        var breakpointType = attachPrepared.GetParameters()[0].ParameterType.GetGenericArguments()[0];
+                        var attach = (Task)attachPrepared.Invoke(session, [Array.CreateInstance(breakpointType, 0), null, CancellationToken.None])!;
+                        var gated = fixture.WaitForTranscriptKindAsync("attach-gated", observation.Token);
+                        await Task.WhenAny(gated, attach);
+                        if (attach.IsCompleted)
+                        {
+                            observation.Cancel();
+                            await attach;
+                            Assert.Fail("Attach completed before the fake adapter's acknowledgement was released.");
+                        }
+                        await gated;
 
-                await adapterExit.WaitForExitAsync(observation.Token);
-                Assert.IsAssignableFrom<OperationCanceledException>(await Record.ExceptionAsync(() => attach));
-                Assert.False(target.HasExited);
-                Assert.False(Directory.Exists(leaseRoot));
-                Assert.False(Directory.Exists(stageRoot));
-                Assert.Equal(new[] { fifo + "-in", fifo + "-out" }, Directory.GetFileSystemEntries(temp.FullName)
-                    .Select(Path.GetFileName).Order(StringComparer.Ordinal));
-                var transcript = await fixture.ReadTranscriptAsync();
-                Assert.Single(transcript, static entry => entry is { Kind: "request", Command: "attach" });
-                Assert.DoesNotContain(transcript, static entry => entry is { Kind: "response", Command: "attach" }
-                    or { Kind: "request", Command: "configurationDone" or "disconnect" or "terminate" });
+                        retirement = (Task)retire.Invoke(session, null)!;
+                        await retirement.WaitAsync(retirementTimeout);
+
+                        await adapterExit.WaitForExitAsync().WaitAsync(retirementTimeout);
+                        Assert.True(attach.IsCanceled, "Retirement did not cancel the pending attach acknowledgement.");
+                        Assert.False(target.HasExited);
+                        Assert.False(Directory.Exists(leaseRoot));
+                        Assert.False(Directory.Exists(stageRoot));
+                        Assert.Equal(new[] { fifo + "-in", fifo + "-out" }, Directory.GetFileSystemEntries(temp.FullName)
+                            .Select(Path.GetFileName).Order(StringComparer.Ordinal));
+                        var transcript = await fixture.ReadTranscriptAsync();
+                        Assert.Single(transcript, static entry => entry is { Kind: "request", Command: "attach" });
+                        Assert.DoesNotContain(transcript, static entry => entry is { Kind: "response", Command: "attach" }
+                            or { Kind: "request", Command: "configurationDone" or "disconnect" or "terminate" });
+                    }
+                    catch (Exception failure)
+                    {
+                        scenarioFailure = failure;
+                        throw;
+                    }
+                    finally
+                    {
+                        if (retirement is not { IsCompletedSuccessfully: true }) input.Dispose();
+                        await adapterExit.WaitForExitAsync().WaitAsync(retirementTimeout);
+                        fixture.MarkCleanupConfirmed();
+                        if (session is not null && retirement is not { IsCompleted: true })
+                            await (retirement ?? (Task)retire.Invoke(session, null)!).WaitAsync(retirementTimeout);
+                    }
+                }
+            }
+            catch (Exception failure)
+            {
+                scenarioFailure ??= failure;
+                throw;
             }
             finally
             {
-                if (retirement is not { IsCompletedSuccessfully: true }) input.Dispose();
-                await adapterExit.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
-                fixture.MarkCleanupConfirmed();
-                if (session is not null)
-                    await (retirement ?? (Task)retire.Invoke(session, null)!).WaitAsync(TimeSpan.FromSeconds(5));
+                await FixtureProcess.StopOwnedTargetAsync(target);
+                temp.Delete(recursive: true);
             }
-        }
-        finally
-        {
-            await FixtureProcess.StopOwnedTargetAsync(target);
-            temp.Delete(recursive: true);
         }
     }
 
