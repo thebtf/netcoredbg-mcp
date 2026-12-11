@@ -361,6 +361,7 @@ internal static partial class Program
                 {
                     recipient = new JsonObject { ["window"] = window.DeepClone(), ["grid"] = gridId };
                 }
+                observed.Remove("data");
                 return LegacySmokeUiReply.Completed(data, recipient);
             }
         }
@@ -370,7 +371,10 @@ internal static partial class Program
             var status = (string?)reply["status"];
             var reason = (string?)reply["message"];
             if (status == "complete" && current() && reply["data"] is JsonObject data && confirm(data))
+            {
+                reply.Remove("data");
                 return LegacySmokeUiReply.Completed(data, reply["elementRuntimeId"]);
+            }
             return status is "unknown" or "complete"
                 ? LegacySmokeUiReply.Unknown(reason ?? "UI delivery could not be verified. Do not automatically retry.")
                 : LegacySmokeUiReply.Refused(reason ?? "UI delivery was refused before dispatch.");
@@ -379,7 +383,8 @@ internal static partial class Program
         private static LegacySmokeUiReply SmokeActionReply(JsonObject reply, Func<bool> current, Func<JsonObject, bool> confirm)
         {
             var status = NativeUiActionContract.ReadStatus(reply);
-            var data = reply["result"] as JsonObject;
+            reply.Remove("result", out var payload);
+            var data = payload as JsonObject;
             var reason = NativeUiActionContract.ReadMessage(reply) ?? (string?)data?["reason"];
             if (status == "succeeded" && current() && (bool?)reply["cleanupUnconfirmed"] != true && data is not null && confirm(data))
             {

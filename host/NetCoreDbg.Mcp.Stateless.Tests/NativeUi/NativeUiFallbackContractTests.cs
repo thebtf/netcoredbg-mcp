@@ -89,6 +89,24 @@ public sealed class NativeUiFallbackContractTests
             (JsonArray?)values[4], (int)values[5]!);
     }
 
+    [Theory]
+    [InlineData("SmokeActionReply", "succeeded", "result")]
+    [InlineData("SmokeControlReply", "complete", "data")]
+    public void SmokeReceiptKeepsTheOriginalProviderResult(string route, string status, string payloadKey)
+    {
+        var registry = Contract.Assembly.GetType(AssemblyName + ".Program+DebugSessionRegistry", throwOnError: true)!;
+        var payload = new JsonObject { ["automationId"] = "PatternInvoke", ["invoked"] = true };
+        var envelope = new JsonObject { ["status"] = status, [payloadKey] = payload };
+        var reply = registry.GetMethod(route, BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [envelope, (Func<bool>)(() => true), (Func<JsonObject, bool>)(data => (bool?)data["invoked"] == true)])!;
+        var observed = (JsonObject)reply.GetType().GetProperty("Data")!.GetValue(reply)!;
+        var receipt = new JsonObject { ["result"] = observed };
+
+        Assert.Equal("PatternInvoke", (string?)receipt["result"]?["automationId"]);
+        Assert.Equal(true, (bool?)receipt["result"]?["invoked"]);
+
+    }
+
     [Fact]
     public void AStrictEnvelopeIsAcceptedAndExtraPropertiesAreRefused()
     {
