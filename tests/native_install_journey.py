@@ -606,7 +606,16 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                 wall_requested = time.time()
                                 if receipt is not None:
                                     receipt['asked'] = wall_requested
-                                pending = asyncio.create_task(call('start_debug', **args))
+                                replied_at = None
+
+                                async def start_debug():
+                                    nonlocal replied_at
+                                    try:
+                                        return await call('start_debug', **args)
+                                    finally:
+                                        replied_at = (time.monotonic(), time.time())
+
+                                pending = asyncio.create_task(start_debug())
                                 failure = None
                                 phase = None
                                 try:
@@ -628,7 +637,7 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                         pending.cancel()
                                         await asyncio.gather(pending, return_exceptions=True)
                                 event(**start_window(family, receipt, marker, failure, start,
-                                                     wall_requested, time.monotonic(), time.time()))
+                                                     wall_requested, *(replied_at or (time.monotonic(), time.time()))))
                                 if startup_probe is not None:
                                     event(kind='intel-startup-phase', launch=marker,
                                           **(phase or {'status': 'start-ended-before-admission'}))
