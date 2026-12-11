@@ -26,7 +26,7 @@ TEMPLATES = (
     "novascript-action-oracle",
 )
 JOURNAL = "generated-receiver.json"
-WAIT_MS = 40_000
+WAIT_MS = 30_000
 SIDES = ("candidate", "reference")
 require = actions.require
 

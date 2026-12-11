@@ -85,7 +85,7 @@ _STOCK = {
 _FIXTURES = {
     _PREFLIGHT: ("outputFixture", "NativeOutputApp", "031da6a6f6d810b9f23ffe7818f3acefb7b0ff54b0eb8c6752735ad58d254904",
                  "184cfe730d21f5715f79ec5480b4a5833987fe888967fb013146675fab1810c5",
-                 "eb22d80f707c8373ab2a20e8f5b4b9a8048a91642e551ca43da708a0f7957663"),
+                 "b8255e0ae3222424141261583fab0cadf98385039bdd41a335f93b69359d57b5"),
     _RUNNING: ("valueFixture", "NativeValueApp", "0aed8be5160e596c483ee53f51d9a82d2944ff5782b0668f47b34c18708a133d",
                "fa32395697d6c5c65fc3b35fd8c7b15f7e7121abbf2fb8edd37d1e86a1247afd",
                "501d5cb78e56f954bc9ed3d9cf8e18d9e721a20d6539add1e39e0347a6180e46"),

@@ -158,7 +158,7 @@ def test_replay_advertised_evidence_binds_both_raw_requests_to_one_admitted_run(
             replay()
 
 
-@pytest.mark.parametrize("change", [None, "candidate", "invalid-source", "extra-source", "extra-field",
+@pytest.mark.parametrize("change", [None, "terminal-source", "invalid-source", "extra-source", "extra-field",
                                      "extra-bundle-cursor", "substituted-advice", "substituted-request", "typed-request",
                                      "source-in-delta-window", "lost-delta-source", "extra-delta-source",
                                      "stale-delta-source", "typed-delta-cursor", "foreign-event", "duplicate-completion",
@@ -192,7 +192,13 @@ def test_replay_frozen_guard_forwards_live_source_without_replacing_lifecycle(ch
              "source_deltas": {"app_diagnostics": {"entries": [], "available": 0, "limit": 20,
                                                   "limited": False, "stale_cursor": False, "dropped_count": 0}},
              "agent_mode": {**guidance(probe.EVENT_DELTA, delta_args(2)), "cursor": continuation(2)}}
-    if change == "invalid-source":
+    if change == "terminal-source":
+        bundle.update(status="PASS", lifecycle_status="PASS", final=True,
+                      result={"status": "PASS", "action_count": 1, "cleanup": {"status": "PASS"}})
+        bundle["events"].append(event(2, "completed", "PASS"))
+        bundle["event_cursor"]["next_cursor"] = 2
+        bundle["agent_mode"] = {**guidance(probe.EVENT_DELTA, delta_args(2)), "cursor": continuation(2)}
+    elif change == "invalid-source":
         sources["app_diagnostics"]["entry_count"] = False
     elif change == "extra-source":
         sources["trace_source"] = {}
@@ -238,8 +244,7 @@ def test_replay_frozen_guard_forwards_live_source_without_replacing_lifecycle(ch
     def replay():
         _, admitted, _, start = wire.take(12, probe.RUN_PROBE)
         _, _, _, terminal = wire.take(16, receipt.capture.plans.RESULT)
-        return receipt.replay_evidence_followup(wire, calls, "guard-run", run_id, admitted, start, terminal,
-                                                allow_live_app_diagnostics=change != "candidate")
+        return receipt.replay_evidence_followup(wire, calls, "guard-run", run_id, admitted, start, terminal)
 
     if change is None:
         assert {label: locator["id"] for label, locator in replay().items()} == {"evidence": 13, "delta": 15}

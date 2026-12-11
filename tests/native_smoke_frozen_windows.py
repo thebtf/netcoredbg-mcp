@@ -193,7 +193,7 @@ async def capture_baseline(receiver, decoy, desktop, project, evidence, report):
         await task
         await receiver.confirm_retired()
         retired = await actions.foreign_sample(decoy, evidence, BASELINE + "-cleanup", receiver.peer)
-        actions.unchanged_decoy(foreign, retired, receiver.bound)
+        actions.unchanged_decoy(foreign, retired, receiver.bound, after_retirement=True)
         row["observed"] = True
     finally:
         if not task.done():
@@ -427,7 +427,7 @@ class Wire:
         return data, (start, stop)
 
 
-def replay(wire, row, plan, project, route):
+def replay(wire, row, plan, project, route, *, wait_ms=30_000):
     validation, execution = row["validationRequest"], row["runRequest"]
     name = plan["name"]
     require(row.get("plan", f"{name}.json") == f"{name}.json" and row.get("route", ROUTES[route]) == ROUTES[route],
@@ -458,7 +458,7 @@ def replay(wire, row, plan, project, route):
         if route == "file":
             actions.check_admission(result["validation"], source, plan, name)
         wait_id, result_id = row["waitRequest"], row["resultRequest"]
-        waited, waited_at = wire.take(wait_id, actions.WAIT, {"run_id": run_id, "timeout_ms": 30_000})
+        waited, waited_at = wire.take(wait_id, actions.WAIT, {"run_id": run_id, "timeout_ms": wait_ms})
         result, read_at = wire.take(result_id, smoke.RESULT, {"run_id": run_id})
         require(started[1] < waited_at[0] < waited_at[1] < read_at[0] and
                 waited.get("run_id") == result.get("run_id") == run_id and
@@ -555,6 +555,11 @@ def ui_bracket(root, name, locators, report, *, group):
     if group == "baseline":
         require(locators["runRequest"] < old_foreign["nextRequest"] <= new_foreign["nextRequest"] <= locators["resultRequestIds"][-1],
                 f"{name}: witnesses do not bracket the running baseline")
+        retired = load(root / f"{name}-cleanup-decoy.json")
+        require(retired["monotonicNs"] > desktop["monotonicNs"] and retired["nextRequest"] > locators["resultRequestIds"][-1],
+                f"{name}: the teardown witness did not follow the original result")
+        final_foreign = retired["observation"]
+        actions.unchanged_decoy((later["seq"], later), (final_foreign["seq"], final_foreign), bound, after_retirement=True)
     else:
         last = max(locators["resultRequestIds"] or [locators["runRequest"]])
         require(old_foreign["nextRequest"] == locators["validationRequest"] and new_foreign["nextRequest"] > last and

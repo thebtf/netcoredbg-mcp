@@ -34,6 +34,10 @@ SCENE = {"NATIVE_DISCOVERY_PATTERNS": "1", "NATIVE_DISCOVERY_PATTERN_EDGES": "1"
 require = actions.require
 
 
+def wait_limit(reference):
+    return 40_000 if reference else 30_000
+
+
 def framework_plan(name):
     probe = actions.ProbeCheck(
         actions.property_probe(PROBE, SELECTOR, "automationId", expected=BUTTON_ID)
@@ -71,7 +75,7 @@ async def execute(peer, project, evidence, name, index, *, reference):
     index["runId"] = run_id = smoke.run_id_of(run)
     if run_id:
         index["waitRequest"], _ = await actions.tool(
-            peer, actions.WAIT, run_id=run_id, timeout_ms=40_000 if reference else 30_000
+            peer, actions.WAIT, run_id=run_id, timeout_ms=wait_limit(reference)
         )
         index["resultRequest"], run = await actions.tool(peer, smoke.RESULT, run_id=run_id)
     index["status"] = run["status"]
@@ -450,7 +454,7 @@ def replay_side(root, framework, side, identity):
         f"{name}: retained plan differs from the original client input",
     )
     index = report["run"]
-    _, result, locators = frozen.replay(wire, index, plan, project, "file", reference=reference)
+    _, result, locators = frozen.replay(wire, index, plan, project, "file", wait_ms=wait_limit(reference))
     first, last = report["initial"]["requestId"], report["final"]["requestId"]
     launch, stop = report["launchRequest"], report["stopRequest"]
     expected = [

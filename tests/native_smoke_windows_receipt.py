@@ -200,12 +200,14 @@ async def capture_profiles(stamp, members, reservation, package, candidate, stoc
             and pair.sha256(reference_entry) == reference["entrySha256"], "the shared frozen install changed")
     sdk = pair.dotnet_host()
     require(sdk is not None, "the paired profile observer requires the installed .NET SDK")
-    identity = {**stamp, "captureMode": "qualification", "host": str(candidate), "package": str(package),
+    identity = {**stamp, "runnerOs": reservation["runnerOs"], "runnerArch": reservation["runnerArch"],
+                "captureMode": "qualification", "host": str(candidate), "package": str(package),
                 "scenarioWorkRoot": str(scratch / "work"),
                 "buildSdk": str(sdk), "server": str(candidate.parent / "NetCoreDbg.Mcp.Stateless.dll"),
                 "serverSha256": members["NetCoreDbg.Mcp.Stateless.dll"], "runtimeSha256": members["coreclr.dll"],
                 "runtimeLibrary": "coreclr.dll", "packageMembers": members, "reference": str(reference_entry),
-                "referenceEntrySha256": reference["entrySha256"], "referenceReleaseCommit": frozen.RELEASE,
+                "referenceVersion": "0.23.17", "referenceEntrySha256": reference["entrySha256"],
+                "referenceReleaseCommit": frozen.RELEASE,
                 "wheel": str(wheel), "wheelSha256": frozen.DIGEST, "stockAdapter": str(stock),
                 "stockRelease": pair.STOCK_RELEASE, "stockArchiveMemberSha256": reservation["stockSha256"],
                 "stockAdapterSha256": reservation["stockSha256"]}

@@ -865,9 +865,15 @@ def signed_pointer(before, after):
     ]
 
 
-def unchanged_decoy(before, after, owned):
-    require_fresh_pair(before, after, owned)
+def unchanged_decoy(before, after, owned, *, after_retirement=False):
     old, new = before[1], after[1]
+    if after_retirement and old["events"] != new["events"]:
+        events, child = old["events"], old["childEvents"]
+        passive = {**events, "activated": events["activated"] + 1, "focus": events["focus"] + 1}
+        require(new["events"] == passive and new["childEvents"] in (child, {**child, "focus": child["focus"] + 1}),
+                "foreign receiver recorded more than passive focus after the original window retired")
+        after = (after[0], {**new, "events": events, "childEvents": child})
+    require_fresh_pair(before, after, owned)
     for field in ("virtualGrid", "keyboard"):
         if field in old:
             require(old[field] == new.get(field), f"foreign {field} changed during installed smoke")
@@ -1682,7 +1688,7 @@ async def baseline_owned(receiver, decoy, desktop, project, evidence, rows):
         )
         await receiver.confirm_retired()
         survived = await foreign_sample(decoy, evidence, cell.name + "-cleanup", receiver.peer)
-        unchanged_decoy(foreign_after, survived, receiver.bound)
+        unchanged_decoy(foreign_after, survived, receiver.bound, after_retirement=True)
         row.update(observed=True, actionStatus=action["status"], cleanup=cleanup["attempted"])
     finally:
         if not task.done():

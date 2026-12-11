@@ -225,10 +225,10 @@ def peer_cell(evidence, identity, scenarios, scenario, side, *, image_check=live
     return folder, original, provenance
 
 
-def replay_evidence_followup(wire, calls, label, run_id, admission, start, terminal, *, allow_live_app_diagnostics=False):
+def replay_evidence_followup(wire, calls, label, run_id, admission, start, terminal):
     request = admission["agent_mode"]["next_request"]
     _, bundle, _, evidence = wire.take(calls.get(f"{label}-evidence"), request["tool"], request["arguments"])
-    delta_request = probe.bundle_followup(bundle, run_id, allow_live_app_diagnostics=allow_live_app_diagnostics)
+    delta_request = probe.bundle_followup(bundle, run_id)
     _, waited, _, wait = wire.take(calls.get(f"{label}-wait"), probe.WAIT, {"run_id": run_id, "timeout_ms": 8000})
     arguments, delta, _, followup = wire.take(calls.get(f"{label}-delta"), delta_request["tool"], delta_request["arguments"])
     require(json.dumps(arguments, sort_keys=True) == json.dumps(delta_request["arguments"], sort_keys=True),
@@ -1588,8 +1588,7 @@ def _replay_wrapper(folder, observation, scenario, platform, *, side, historical
                     "guard-run: wrong durable admission or guidance")
             _, _, _, terminal = wire.take(original["guard-run-result"], capture.plans.RESULT, {"run_id": run_id})
             result["guard-run"].update(replay_evidence_followup(
-                wire, original, "guard-run", run_id, body, admission, terminal,
-                allow_live_app_diagnostics=side == "reference"))
+                wire, original, "guard-run", run_id, body, admission, terminal))
         _, waited, _, _ = wire.take(original["guard-run-wait"], probe.WAIT, {"run_id": run_id, "timeout_ms": 8000})
         require(waited["run_id"] == run_id and waited["final"] is True, "guard wait did not settle the original run")
         from .native_instrumentation_oracle import witness
