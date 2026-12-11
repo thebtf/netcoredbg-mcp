@@ -69,7 +69,11 @@ public sealed class DarwinClrAttachTargetTests
         Assert.False((bool)isExited.GetValue(target)!);
         var stored = type.GetField("_original", instance)!;
         var original = stored.GetValue(target)!;
-        // Sample a live foreign-owned PID without signalling it or forcing PID reuse.
+        // An ordinary birth comparison must not be able to prove the exit in this scenario.
+        object?[] sample = [1, null, false];
+        var tryRead = type.GetMethod("TryRead", BindingFlags.Static | BindingFlags.NonPublic)!;
+        Assert.False((bool)tryRead.Invoke(null, sample)!);
+        Assert.False((bool)sample[2]!);
         original.GetType().GetField("Pid", instance)!.SetValue(original, 1u);
         stored.SetValue(target, original);
 
