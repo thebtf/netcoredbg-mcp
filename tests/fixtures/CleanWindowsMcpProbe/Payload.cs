@@ -20,7 +20,8 @@ internal static class Payload
     internal const string FixtureName = "ProviderAttachFixture.exe";
     internal const string StockName = "netcoredbg.exe";
 
-    internal static StagedPayload Stage(string media, string workspace, Evidence evidence, string? digestControlSidecar)
+    internal static StagedPayload Stage(string media, string workspace, Evidence evidence,
+        string? digestControlSidecar, bool stockFirst)
     {
         var archivePath = Path.Combine(media, "candidate.zip");
         var sidecarPath = digestControlSidecar ?? Path.Combine(media, "candidate.sha256");
@@ -60,7 +61,7 @@ internal static class Payload
             fixture = Identity(fixture),
             staged.FixtureFiles, staged.StockFiles,
         });
-        Probe.Require(!File.Exists(Path.ChangeExtension(fixture, ".dll")) ||
+        Probe.Require(stockFirst || !File.Exists(Path.ChangeExtension(fixture, ".dll")) ||
             !File.Exists(Path.ChangeExtension(fixture, ".runtimeconfig.json")),
             "Publish the fixture as a self-contained single file. The public debugger would redirect a loose apphost to its DLL.");
         return staged;

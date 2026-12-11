@@ -1,4 +1,6 @@
 import hashlib
+import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,6 +8,84 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from . import native_clean_windows_payload as payload
+
+
+class LooseFixtureTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.archive = root / "observer.zip"
+        self.published = root / "published"
+        self.fixture = self.published / "fixture"
+        self.fixture.mkdir(parents=True)
+        self.destination = root / "staged"
+        self.config = json.dumps({"runtimeOptions": {"includedFrameworks": [
+            {"name": name, "version": payload.FRAMEWORK}
+            for name in ("Microsoft.NETCore.App", "Microsoft.WindowsDesktop.App")
+        ]}}).encode()
+        self.assembly = f"{payload.FIXTURE}.dll"
+        self.runtimeconfig = f"{payload.FIXTURE}.runtimeconfig.json"
+        self.apphost = f"{payload.FIXTURE}.exe"
+        self.deps = f"{payload.FIXTURE}.deps.json"
+        self.original = {self.assembly: b"original WPF assembly", self.runtimeconfig: self.config,
+                         self.deps: b"bundled dependencies"}
+        entries = bytearray()
+        image = bytearray(8) + payload.BUNDLE_MARKER
+        for name, data in self.original.items():
+            entries.extend(struct.pack("<QQQB", len(image), len(data), 0, 1))
+            entries.extend(bytes((len(name),)) + name.encode())
+            image.extend(data)
+        struct.pack_into("<Q", image, 0, len(image))
+        image.extend(struct.pack("<III", 6, 0, len(self.original)) + b"\x01x" + bytes(40) + entries)
+        with ZipFile(self.archive, "w") as upload:
+            upload.writestr(f"fixture/{self.apphost}", image)
+            upload.writestr("fixture/original.pdb", b"original symbols")
+        (self.published / "publish-sdk.txt").write_text(payload.SDK, encoding="utf-8")
+        profile = {self.apphost: b"Windows x64 loose apphost", self.deps: b"loose dependencies",
+                   "hostfxr.dll": b"local pinned runtime"}
+        for name, data in {**self.original, "original.pdb": b"different symbols",
+                           self.assembly: b"different build path", **profile}.items():
+            (self.fixture / name).write_bytes(data)
+        self.enterContext(patch.multiple(
+            payload, ORIGINAL_FIXTURE_UPLOAD_SHA256=hashlib.sha256(self.archive.read_bytes()).hexdigest(),
+            ORIGINAL_SINGLE_FILE_SHA256=hashlib.sha256(image).hexdigest(),
+            LOOSE_PROFILE={name: hashlib.sha256(data).hexdigest() for name, data in profile.items()},
+        ))
+
+    def test_loose_fixture_keeps_the_original_receiver_and_symbols(self):
+        receipt = payload.stage_loose_fixture(self.archive, self.published, self.destination)
+        self.assertEqual(receipt["profile"], "self-contained-multi-file-apphost")
+        self.assertEqual({f.name: f.read_bytes() for f in self.destination.iterdir()}, {
+            **self.original, self.apphost: b"Windows x64 loose apphost", self.deps: b"loose dependencies",
+            "hostfxr.dll": b"local pinned runtime", "original.pdb": b"original symbols",
+        })
+
+    def test_loose_fixture_refuses_repacked_original(self):
+        with self.archive.open("ab") as stream:
+            stream.write(b"changed outer archive")
+        with self.assertRaisesRegex(ValueError, "observer upload SHA-256 mismatch"):
+            payload.stage_loose_fixture(self.archive, self.published, self.destination)
+
+    def test_loose_fixture_refuses_wrong_inner_apphost(self):
+        with patch.object(payload, "ORIGINAL_SINGLE_FILE_SHA256", "0" * 64):
+            with self.assertRaisesRegex(ValueError, "single-file apphost SHA-256 mismatch"):
+                payload.stage_loose_fixture(self.archive, self.published, self.destination)
+
+    def test_loose_fixture_refuses_changed_sdk_runtime_or_apphost(self):
+        for path, claim in (
+            (self.published / "publish-sdk.txt", "pinned SDK"),
+            (self.fixture / self.runtimeconfig, "runtime configuration differs"),
+            (self.fixture / self.apphost, "packing SHA-256 mismatch"),
+        ):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(b"different")
+                with self.assertRaisesRegex(ValueError, claim):
+                    payload.stage_loose_fixture(self.archive, self.published, self.destination)
+                self.assertFalse(self.destination.exists())
+                path.write_bytes(original)
+        (self.fixture / "foreign.dll").touch()
+        with self.assertRaisesRegex(ValueError, "publish file set differs"):
+            payload.stage_loose_fixture(self.archive, self.published, self.destination)
 
 
 class CleanWindowsPackageTests(unittest.TestCase):

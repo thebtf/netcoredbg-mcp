@@ -851,6 +851,52 @@ class GuestRouteTests(unittest.TestCase):
             wire.extend(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
         (receipts / f"client/direct-dap-{direction}-stock.bin").write_bytes(wire + tail)
 
+    def test_stock_first_binds_cdrom_audit_aliases_only_to_the_admitted_client(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            output = Path(root)
+            media, evidence, receipts, _, starts, _, _, _ = self.stock_first_receipts(output)
+            evidence["media"]["input_volume"] = "NCD051IN"
+            wrapper, launcher, refusal, client, adapter = starts
+            alias = r"\Device\CdRom0\payload\client\CleanWindowsMcpProbe.exe"
+            refusal = {**refusal, "recordId": 565, "pid": 2192, "image": alias}
+            client = {**client, "recordId": 571, "image": alias}
+            adapter = {**adapter, "recordId": 580, "parentImage": alias}
+            self.write_stock_audit(receipts, [wrapper, launcher, refusal, client, adapter])
+            digest = boot.read_observation(receipts / "digest-control.json")
+            write_receipt(receipts, "digest-control.json", {**digest, "pid": 2192})
+            with self.assertRaisesRegex(RuntimeError, "Missing unique successful start for PID 2192"):
+                boot.require_guest_completion(media, output, evidence, stock_first=True)
+
+            audit = boot.read_observation(receipts / "process-audit.json")
+            consumer = boot.read_observation(receipts / "user-completion.json")
+            binding = dict(drive="D:", volume="NCD051IN", driveType=5, device=r"\Device\CdRom0")
+            write_receipt(receipts, "process-audit.json", {**audit, "inputDevice": binding})
+            write_receipt(receipts, "user-completion.json", {**consumer, "inputDevice": binding})
+            observed = boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.assertEqual(observed["outcome"], "launch-configuration-eof")
+            self.assertEqual(boot.read_observation(receipts / "process-audit.json")["inputDevice"], binding)
+            raw = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8"))
+            self.assertEqual(next(event["image"] for event in raw if event["recordId"] == 565), alias)
+
+            for foreign in (r"\Device\CdRom01\payload\client\CleanWindowsMcpProbe.exe",
+                            r"\Device\CdRom0\foreign\payload\client\CleanWindowsMcpProbe.exe",
+                            r"\Device\CdRom0\payload\client\.\CleanWindowsMcpProbe.exe"):
+                with self.subTest(foreign=foreign):
+                    self.write_stock_audit(receipts, [wrapper, launcher, {**refusal, "image": foreign}, client, adapter])
+                    with self.assertRaisesRegex(RuntimeError, "Missing unique successful start for PID 2192"):
+                        boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.write_stock_audit(receipts, [wrapper, launcher, {**refusal, "creatorSid": "S-1-5-18"}, client, adapter])
+            with self.assertRaisesRegex(RuntimeError, "Missing unique successful start for PID 2192"):
+                boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.write_stock_audit(receipts, [wrapper, launcher, refusal, client, adapter])
+            for field, value in (("drive", "E:"), ("driveType", 2), ("volume", "NCD051OUT"), ("device", r"\Device\CdRom1")):
+                with self.subTest(binding=field):
+                    wrong = {**binding, field: value}
+                    for (name, original) in (("process-audit.json", audit), ("user-completion.json", consumer)):
+                        write_receipt(receipts, name, {**original, "inputDevice": wrong})
+                    with self.assertRaises(RuntimeError):
+                        boot.require_guest_completion(media, output, evidence, stock_first=True)
+
     def test_stock_first_observes_failure_with_a_same_image_descendant(self):
         with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
             output = Path(root)
@@ -1030,8 +1076,13 @@ class GuestRouteTests(unittest.TestCase):
         boot.host_admission(env, "Linux", "x86_64", True)
         stock_first = {**env, "BOOT_SCOPE": "stock-first", "BOOT_MODE": "diagnostic"}
         boot.host_admission(stock_first, "Linux", "x86_64", True)
+        loose = {**stock_first, "BOOT_SCOPE": "stock-first-loose"}
+        self.assertEqual(boot.host_admission(loose, "Linux", "x86_64", True)["BOOT_SCOPE"], "stock-first-loose")
         for wrong in ({**stock_first, "BOOT_MODE": "preflight"},
-                      {**stock_first, "GITHUB_RUN_ATTEMPT": "2"}):
+                      {**stock_first, "GITHUB_RUN_ATTEMPT": "2"},
+                      {**loose, "BOOT_MODE": "qualification"},
+                      {**loose, "BOOT_MODE": "preflight"},
+                      {**loose, "BOOT_PLATFORM": "linux-x64"}):
             with self.assertRaises(SystemExit):
                 boot.host_admission(wrong, "Linux", "x86_64", True)
         with self.assertRaises(SystemExit):
@@ -1163,7 +1214,7 @@ class GuestRouteTests(unittest.TestCase):
                 patch.object(boot, "CANDIDATE_SHA256", candidate),
                 patch.object(boot, "ORIGINAL_APPHOST_SHA256", apphost),
             ):
-                boot.prepare_guest_media(source, scratch, scratch, {}, stock_first=True)
+                boot.prepare_guest_media(source, scratch, scratch, {}, scope="stock-first")
 
     def test_mismatched_trusted_sidecar_stops_before_media_creation(self):
         with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:

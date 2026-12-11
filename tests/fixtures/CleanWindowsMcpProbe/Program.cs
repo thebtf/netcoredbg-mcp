@@ -33,14 +33,15 @@ internal static class Probe
                 "The client requires a new or empty evidence directory.");
             evidence = new Evidence(Directory.CreateDirectory(output).FullName);
             Directory.CreateDirectory(workspace);
-            var staged = Payload.Stage(media, workspace, evidence, digestControlSidecar);
+            var stockFirst = args.Length == 4;
+            var staged = Payload.Stage(media, workspace, evidence, digestControlSidecar, stockFirst);
 
             using var current = Process.GetCurrentProcess();
             var client = ProcessIdentity.Read(current);
             evidence.Json("client-process.json", client);
             Require(OperatingSystem.IsWindows() && Environment.UserInteractive && client.SessionId > 0,
                 "The probe requires an interactive Windows session.");
-            if (args.Length == 4)
+            if (stockFirst)
                 return await DirectStock.ObserveAsync(staged, workspace, evidence, client) ? 0 : 1;
 
             var settings = await InstalledSession.SetupAsync(staged, workspace, evidence);

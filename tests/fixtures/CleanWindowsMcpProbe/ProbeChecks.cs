@@ -94,17 +94,25 @@ internal static class ProbeChecks
             File.WriteAllText(Path.Combine(media.FullName, "candidate.sha256"),
                 Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(archive))).ToLowerInvariant() + "\n");
 
-            foreach (var stockFirst in new[] { true, false })
+            foreach (var loose in new[] { false, true })
             {
-                var arm = scratch.CreateSubdirectory(stockFirst ? "direct" : "ordinary");
-                var evidence = Path.Combine(arm.FullName, "evidence");
-                string[] args = [media.FullName, Path.Combine(arm.FullName, "workspace"), evidence];
-                var exit = await Probe.Main(stockFirst ? [.. args, "--stock-first"] : args);
-                var error = File.ReadAllText(Path.Combine(evidence, "failure.json"));
-                Probe.Require(exit == 1 && error.Contains(stockFirst ? Payload.StockName : Payload.HostName, StringComparison.Ordinal),
-                    "The selected route did not try its own executable first.");
-                Probe.Require(File.Exists(Path.Combine(evidence, "direct-dap-to-stock.bin")) == stockFirst &&
-                    !File.Exists(Path.Combine(evidence, "peer-process.json")), "The stock-first choice did not enter direct stdio first.");
+                if (loose)
+                    foreach (var extension in new[] { ".dll", ".runtimeconfig.json" })
+                        File.WriteAllText(Path.Combine(media.FullName, "fixture", Path.ChangeExtension(Payload.FixtureName, extension)),
+                            "loose fixture sidecar");
+                foreach (var stockFirst in new[] { true, false })
+                {
+                    var arm = scratch.CreateSubdirectory($"loose-{loose}-direct-{stockFirst}");
+                    var evidence = Path.Combine(arm.FullName, "evidence");
+                    string[] args = [media.FullName, Path.Combine(arm.FullName, "workspace"), evidence];
+                    var exit = await Probe.Main(stockFirst ? [.. args, "--stock-first"] : args);
+                    var error = File.ReadAllText(Path.Combine(evidence, "failure.json"));
+                    var expected = stockFirst ? Payload.StockName : loose ? "Publish the fixture as a self-contained single file" : Payload.HostName;
+                    Probe.Require(exit == 1 && error.Contains(expected, StringComparison.Ordinal),
+                        "The selected route did not enforce its fixture packing admission.");
+                    Probe.Require(File.Exists(Path.Combine(evidence, "direct-dap-to-stock.bin")) == stockFirst &&
+                        !File.Exists(Path.Combine(evidence, "peer-process.json")), "The stock-first choice did not enter direct stdio first.");
+                }
             }
         }
         finally { scratch.Delete(recursive: true); }

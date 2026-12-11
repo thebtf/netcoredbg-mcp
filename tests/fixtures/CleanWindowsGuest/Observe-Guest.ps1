@@ -135,6 +135,8 @@ try
     $firstRecord = (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
     $result.auditStartRecordId = $firstRecord
 
+    $result.phase = 'input-device'
+    $inputDevice = Get-InputDeviceBinding
     $result.phase = 'interactive-task'
     $powershell = Join-Path $PSHOME 'powershell.exe'
     $arguments = "-NoProfile -NonInteractive -File `"$PSScriptRoot\Invoke-GuestProbe.ps1`" $Account"
@@ -203,12 +205,16 @@ try
         $lastRecord = (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
         $starts = @(Get-ProcessAudit $firstRecord $lastRecord)
         Write-Evidence (Join-Path $evidence 'process-starts.json') $starts
+        $endDevice = Get-InputDeviceBinding
+        if ($endDevice.device -ne $inputDevice.device)
+        { throw 'The NCD051IN DOS-device mapping changed during the audited task' }
         $installedClient = Join-Path (Split-Path -Parent $PSScriptRoot) 'payload\client\CleanWindowsMcpProbe.exe'
         Write-Evidence (Join-Path $evidence 'process-audit.json') ([ordered]@{
                 successEventId = 4688
                 firstRecordId = $firstRecord
                 endRecordId = $lastRecord
                 eventCount = $starts.Count
+                inputDevice = $inputDevice
                 clientImagePath = $installedClient
                 clientImageSha256 = (Get-FileHash -LiteralPath $installedClient -Algorithm SHA256).Hash.ToLowerInvariant()
                 powershellImagePath = $powershell

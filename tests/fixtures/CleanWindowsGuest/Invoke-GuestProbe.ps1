@@ -60,6 +60,8 @@ try
         throw 'The separate interpreter launcher did not report the expected Win32 file-not-found failure'
     }
 
+    $receipt.phase = 'input-device'
+    $receipt.inputDevice = Get-InputDeviceBinding
     $receipt.phase = 'package-digest-control'
     $payload = Join-Path (Split-Path -Parent $PSScriptRoot) 'payload'
     $client = Join-Path $payload 'client\CleanWindowsMcpProbe.exe'

@@ -19,6 +19,21 @@ function Get-EvidenceRoot
     throw 'Cannot find the prepared evidence directory on NCD051OUT'
 }
 
+function Get-InputDeviceBinding
+{
+    $drive = Split-Path -Qualifier $PSScriptRoot
+    $volumes = @(Get-CimInstance Win32_LogicalDisk -Filter "VolumeName='NCD051IN' AND DriveType=5")
+    if ($volumes.Count -ne 1 -or $volumes[0].DeviceID -ne $drive)
+    { throw 'The guest observer is not on the unique NCD051IN optical volume'
+    }
+    [ordered]@{
+        drive = $volumes[0].DeviceID
+        volume = $volumes[0].VolumeName
+        driveType = $volumes[0].DriveType
+        device = [GuestDesktop]::CurrentDosDevice($drive)
+    }
+}
+
 function Write-Evidence($Path, $Value)
 {
     $json = ConvertTo-Json -InputObject $Value -Depth 8
@@ -133,6 +148,16 @@ public static class GuestAppExecLink {
 }
 
 public static class GuestDesktop {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern uint QueryDosDeviceW(string name, [Out] char[] paths, uint capacity);
+
+    public static string CurrentDosDevice(string drive) {
+        var paths = new char[4096];
+        uint length = QueryDosDeviceW(drive, paths, (uint)paths.Length);
+        if (length == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return new string(paths, 0, Array.IndexOf(paths, '\0', 0, (int)length));
+    }
+
     [DllImport("kernel32.dll")]
     public static extern uint WTSGetActiveConsoleSessionId();
 

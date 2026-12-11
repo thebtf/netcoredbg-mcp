@@ -24,7 +24,7 @@ from pathlib import Path, PureWindowsPath
 from zipfile import BadZipFile, ZipFile
 
 from tests import native_clean_windows_overlay as overlay_answer
-from tests.native_clean_windows_payload import CANDIDATE_SHA256
+from tests.native_clean_windows_payload import CANDIDATE_SHA256, LOOSE_PROFILE
 
 PUBLISHER = "https://www.microsoft.com/en-us/evalcenter/download-windows-server-2025"
 DOWNLOAD = "https://go.microsoft.com/fwlink/?linkid=2345826&clcid=0x409&culture=en-us&country=us"
@@ -56,6 +56,8 @@ INTERACTIVE_SECONDS = 20 * 60
 RESULT_BYTES = 128 * 1024**2
 PAYLOAD_LIMIT = GIB
 STOCK_FIRST_SCOPE = "stock-first"
+LOOSE_STOCK_SCOPE = "stock-first-loose"
+STOCK_FIRST_SCOPES = (STOCK_FIRST_SCOPE, LOOSE_STOCK_SCOPE)
 GUEST_FILES = Path(__file__).resolve().parent / "fixtures" / "CleanWindowsGuest"
 GUEST_SCRIPTS = (
     "GuestEvidence.ps1",
@@ -434,16 +436,20 @@ def retain_failed_boot_markers(scratch, output, evidence):
         evidence["setup_markers_failure"] = {"type": type(error).__name__, "status": "not-retained"}
 
 
-def prepare_guest_media(payload, scratch, output, evidence, *, stock_first=False):
+def prepare_guest_media(payload, scratch, output, evidence, *, scope="preflight"):
     input_tree = scratch / "input"
     account = "ncd051" + secrets.token_hex(5)
     files = stage_payload(payload, input_tree / "payload")
     if files["candidate.zip"]["sha256"] != CANDIDATE_SHA256:
         raise ValueError("Staged archive does not match the authenticated historical package")
+    if scope == LOOSE_STOCK_SCOPE:
+        require(all(files.get(f"fixture/{name}", {}).get("sha256") == digest for name, digest in LOOSE_PROFILE.items())
+                and files[PAYLOAD_FILES[2]]["sha256"] == "23fc802866a03c5aa02484937d61ecbccf0ca731718d1840b0871f153340a823",
+                "The staged loose profile or original Samsung stock adapter differs from the authenticated files")
     executables = installed_executable_hashes(input_tree / "payload" / "candidate.zip")
     scripts = input_tree / "guest"
     scripts.mkdir()
-    if stock_first:
+    if scope in STOCK_FIRST_SCOPES:
         (scripts / STOCK_FIRST_SCOPE).touch()
     for name in GUEST_SCRIPTS:
         shutil.copyfile(GUEST_FILES / name, scripts / name)
@@ -481,6 +487,8 @@ def prepare_guest_media(payload, scratch, output, evidence, *, stock_first=False
         "installed_executables": executables,
         "guest_script_sha256": {name: file_sha256(GUEST_FILES / name) for name in GUEST_SCRIPTS},
     }
+    if scope == LOOSE_STOCK_SCOPE:
+        evidence["media"]["fixture_profile"] = "self-contained-multi-file-apphost"
     return GuestMedia(input_iso, results_disk, account, answer)
 
 
@@ -736,6 +744,23 @@ def require_process_audit(
             and observed_path(audit["clientImagePath"]) == paths["client"] and audit["eventCount"] == len(starts)
             and isinstance(starts, list) and 0 < len(starts) < 10000 and positive_int(start_id) and positive_int(end_id),
             "Missing bounded successful-process audit for the staged SDK client")
+    binding = audit.get("inputDevice")
+    user_binding = consumer.get("inputDevice")
+    alias = None
+    if "inputDevice" in audit or "inputDevice" in consumer:
+        require(isinstance(binding, dict) and isinstance(user_binding, dict)
+                and binding == user_binding and type(binding.get("driveType")) is int and binding["driveType"] == 5
+                and type(user_binding.get("driveType")) is int and binding.get("drive") == paths["client"].drive
+                and binding.get("volume") == staged.get("input_volume") == "NCD051IN"
+                and isinstance(binding.get("device"), str) and re.fullmatch(r"\\Device\\CdRom[0-9]+", binding["device"], re.IGNORECASE),
+                "Process audit did not bind the mounted input device to the admitted client drive")
+        alias = (binding["device"] + str(paths["client"])[2:]).casefold()
+
+    def audit_path(raw):
+        if alias is not None and raw.casefold() == alias:
+            return paths["client"]
+        return PureWindowsPath(raw)
+
     by_pid = {}
     event_ids = set()
     for event in starts:
@@ -752,7 +777,7 @@ def require_process_audit(
 
     def matches(event, image):
         actor = event["targetSid"]
-        return (PureWindowsPath(event["image"]) == image and event["integritySid"] == "S-1-16-8192"
+        return (audit_path(event["image"]) == image and event["integritySid"] == "S-1-16-8192"
                 and (actor if actor not in (None, "", "S-1-0-0") else event["creatorSid"]) == sid)
 
     def known(pid, image, ticks=None):
@@ -764,7 +789,7 @@ def require_process_audit(
         return candidates[0]
 
     def child_of(event, parent):
-        return (event["parentPid"] == parent["pid"] and PureWindowsPath(event["parentImage"]) == PureWindowsPath(parent["image"])
+        return (event["parentPid"] == parent["pid"] and audit_path(event["parentImage"]) == audit_path(parent["image"])
                 and parent["recordId"] < event["recordId"]
                 and not any(parent["recordId"] < other["recordId"] < event["recordId"] for other in by_pid[parent["pid"]]))
 
@@ -1047,7 +1072,7 @@ def require_direct_observation(receipts, session, paths, client):
     require(events.keys() == {"direct"} and events["direct"]["providers"].keys() == {
         "Application Error", ".NET Runtime", "Windows Error Reporting"},
         "Missing bounded direct Application event observation for the owned launch")
-    return {**direct, "dapCapture": capture}
+    return {**direct, "dapCapture": capture, "applicationEventObservation": events["direct"]}
 
 
 def require_guest_completion(media, output, evidence, *, stock_first=False):
@@ -1310,7 +1335,8 @@ def boot(stack, scratch, output, evidence, cleanup, media=None):
 
 
 def host_admission(env, system, machine, interactive):
-    stock_first = interactive and env.get("BOOT_SCOPE") == STOCK_FIRST_SCOPE
+    scope = env.get("BOOT_SCOPE", "")
+    stock_first = interactive and scope in STOCK_FIRST_SCOPES
     required = {
         "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp",
@@ -1318,7 +1344,7 @@ def host_admission(env, system, machine, interactive):
         "GITHUB_JOB": "clean-windows-interactive" if interactive else "clean-windows-boot",
         "GITHUB_RUN_ATTEMPT": "1",
         "BOOT_CARD": "NCD-051",
-        "BOOT_SCOPE": STOCK_FIRST_SCOPE if stock_first else "preflight",
+        "BOOT_SCOPE": scope if stock_first else "preflight",
         "BOOT_MODE": "preflight" if interactive and not stock_first else "diagnostic",
         "BOOT_PLATFORM": "windows-x64",
     }
@@ -1349,7 +1375,8 @@ def main():
     payload = parser.parse_args().interactive
     interactive = payload is not None
     required = host_admission(os.environ, platform.system(), platform.machine(), interactive)
-    stock_first = required["BOOT_SCOPE"] == STOCK_FIRST_SCOPE
+    scope = required["BOOT_SCOPE"]
+    stock_first = scope in STOCK_FIRST_SCOPES
 
     def interrupted(signum, _frame):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -1461,7 +1488,7 @@ def main():
                 stage = "guest-media"
                 if payload != runner_temp / "ncd-051-payload" or payload.resolve() != payload:
                     raise ValueError("Interactive inputs must be at the owned runner temp payload path")
-                media = prepare_guest_media(payload, scratch, output, evidence, stock_first=stock_first)
+                media = prepare_guest_media(payload, scratch, output, evidence, scope=scope)
             stage = "publisher-image"
             stage_image(scratch / "evaluation.vhdx", image)
             if media is not None and image.get("local_sha256") != PUBLISHED_VHDX_SHA256:
