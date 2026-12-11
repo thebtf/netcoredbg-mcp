@@ -113,6 +113,7 @@ async def watch_publications(executable, pid, birth, hwnd, phase, paths, stderr_
                 require(await observer.wait() == 0 and raw and not trailing, "trace ended without an original receipt")
                 return json.loads(raw)
 
+        failure: BaseException | None = None
         try:
             async with asyncio.timeout(10):
                 raw = await reader.readline()
@@ -121,8 +122,16 @@ async def watch_publications(executable, pid, birth, hwnd, phase, paths, stderr_
                 require((ready["kind"], ready["pid"], ready["birth"], ready["hwnd"], ready["phase"])
                         == ("publication-ready", pid, birth, hwnd, phase), "observer armed another lifetime or phase")
             yield finish
+        except BaseException as error:
+            failure = error
+            raise
         finally:
             writer.close()
             if observer.returncode is None:
-                async with asyncio.timeout(12):
-                    await observer.wait()
+                try:
+                    async with asyncio.timeout(12):
+                        await observer.wait()
+                except TimeoutError:
+                    if failure is None:
+                        raise
+                    failure.add_note("The publication observer did not exit after EOF.")

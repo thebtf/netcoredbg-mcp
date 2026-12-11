@@ -1288,7 +1288,7 @@ async def observe_media(
     except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         problem = str(exc) if isinstance(exc, EvidenceError) else type(exc).__name__
         record["issues"].append(f"{capture.case if capture else 'setup'}: {problem}")
-        pair.save(private / "failure.json", {"error": str(exc)})
+        pair.save(private / "failure.json", {"error": str(exc), "notes": getattr(exc, "__notes__", [])})
     finally:
         if capture is not None:
             pair.save(private / "frames.json", capture.peer.frames)

@@ -1,10 +1,14 @@
 """Check admission using private kernel-event-shaped records without starting ETW or WPF."""
 
+import asyncio
+import json
 from pathlib import PureWindowsPath
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from .native_media_publication import validate_publication
+from .native_media_publication import validate_publication, watch_publications
 
 
 ROOT = PureWindowsPath(r"D:\runner\media\project")
@@ -48,6 +52,23 @@ def packet():
                                         before=at + 9, after=at + 14)
         snapshots[label] = dict(inode=10 + i, sha256=DIGEST)
     return witness, snapshots
+
+
+def test_observer_exit_timeout_does_not_replace_the_original_mcp_failure(tmp_path, monkeypatch):
+    ready = {"kind": "publication-ready", "pid": PID, "birth": BIRTH, "hwnd": HWND, "phase": "plain"}
+    child = SimpleNamespace(stdin=SimpleNamespace(close=Mock()),
+                            stdout=SimpleNamespace(readline=AsyncMock(return_value=json.dumps(ready).encode())),
+                            returncode=None, wait=AsyncMock(side_effect=TimeoutError))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
+
+    async def observe():
+        async with watch_publications("unused", PID, BIRTH, HWND, "plain", PATHS, tmp_path / "stderr"):
+            raise ValueError("original run returned FAIL")
+
+    with pytest.raises(ValueError, match="original run returned FAIL") as failure:
+        asyncio.run(observe())
+    assert failure.value.__notes__ == ["The publication observer did not exit after EOF."]
+    child.stdin.close.assert_called_once()
 
 
 def test_original_writer_and_same_archived_file_are_admitted():
