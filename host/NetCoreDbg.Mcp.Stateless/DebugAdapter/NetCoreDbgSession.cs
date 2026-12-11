@@ -65,6 +65,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private volatile bool _attachStreamUncertain;
     private volatile bool _attachFrameWritten;
     private CancellationTokenSource? _attachReplyLifetime;
+    private Task? _attachAdmissionCancellation;
     private Task? _attachHandshake;
     private Task<bool>? _attachDisconnect;
     private readonly TimeSpan _requestTimeout;
@@ -880,7 +881,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     internal void CloseAttachAdmission()
     {
-        lock (_cleanupGate) _attachClosing = true;
+        lock (_cleanupGate) CloseAttachAdmissionUnderLock();
+    }
+
+    private void CloseAttachAdmissionUnderLock()
+    {
+        if (_attachClosing) return;
+        _attachClosing = true;
+        if (_darwinAttachTarget is not null && !_attachMayHaveDispatched)
+            _attachAdmissionCancellation = _attachReplyLifetime?.CancelAsync();
     }
 
     private async Task WaitForAttachTargetExitAsync(CancellationToken cancellationToken = default)
@@ -922,7 +931,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             var session = (NetCoreDbgSession)state!;
             lock (session._cleanupGate)
-                if (!session._attachMayHaveDispatched) session._attachClosing = true;
+                if (!session._attachMayHaveDispatched) session.CloseAttachAdmissionUnderLock();
         }, this);
         await ConfigureBreakpointsAsync(breakpoints, CancellationToken.None).ConfigureAwait(false);
         if (functionBreakpoints is { Length: > 0 })
@@ -942,7 +951,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         var replyLifetime = _attachReplyLifetime?.Token ?? CancellationToken.None;
         try
         {
-            if (stagedDarwin && !(await attach.Completion.Task.WaitAsync(replyLifetime).ConfigureAwait(false)).Success)
+            if (stagedDarwin && !(await WaitForResponseAsync(attach, _requestTimeout, replyLifetime).ConfigureAwait(false)).Success)
                 throw new DapLaunchRefusedException();
             if (_supportsConfigurationDone)
             {
@@ -993,7 +1002,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (_cleanupTask is not null) return null;
             if (!HasAttachTarget) throw new InvalidOperationException("The provisional attach owner is unavailable.");
             CloseProviderGrants();
-            _attachClosing = true;
+            CloseAttachAdmissionUnderLock();
             return _attachDisconnect ??= DisconnectAttachCoreAsync();
         }
     }
@@ -5336,7 +5345,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (_cleanupTask is not null) return _cleanupTask;
             if (HasAttachTarget)
             {
-                _attachClosing = true;
+                CloseAttachAdmissionUnderLock();
                 if (_attachHandshake is { IsCompleted: false } || _attachDisconnect is { IsCompleted: false })
                     return Task.FromException(new InvalidOperationException("Attach protocol work is still pending; cleanup ownership must be retained."));
                 if (_attachMayHaveDispatched && !_passiveAdapterStopped && !AttachTargetExited)
@@ -5548,6 +5557,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                             try { _processTreeOwnership?.Dispose(); }
                             finally
                             {
+                                if (_attachAdmissionCancellation is { } admissionCancellation)
+                                    await admissionCancellation.ConfigureAwait(false);
                                 _attachReplyLifetime?.Dispose();
                                 _attachTarget?.Dispose();
                                 _linuxAttachTarget?.Dispose();
