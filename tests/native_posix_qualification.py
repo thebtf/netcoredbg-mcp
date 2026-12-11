@@ -289,10 +289,9 @@ def receipt(label: str, job: int, archive_digest: str, package_digest: str) -> d
     run_id, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
     require(all(qualification.get(key) == value for key, value in
                 {**identity, "runId": run_id, "attempt": attempt}.items()), "qualification provenance differs")
-    members = qualification.get("packageMembers")
-    require(isinstance(members, dict) and set(members) == set(package_members(label)) and
-            all(isinstance(value, str) and normalized_digest(value, "member") == value
-                for value in members.values()), "candidate package member proof is incomplete")
+    members = member_digests(package, label)
+    require(qualification.get("packageMembers") == members,
+            "staged member digests differ from the installed candidate package")
     cases = []
     for case in CASES:
         source = f"traces/{case}.json"

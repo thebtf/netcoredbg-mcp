@@ -52,8 +52,8 @@ try
         .Invoke(registry, [context, CancellationToken.None])!;
     Publish("reply.json", reply);
 
-    // Keep the registry alive while Python independently checks automatic retirement.
-    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+    // The observer can spend 20 s on adapter retirement, then 12 s on the decoy sample.
+    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(40));
     await WaitForControlAsync("observed", limit.Token);
 }
 finally

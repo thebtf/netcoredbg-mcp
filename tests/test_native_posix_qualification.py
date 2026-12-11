@@ -194,6 +194,16 @@ def test_receipt_refuses_a_package_that_changed_after_the_capture(capture_root):
         qualification.receipt("linux-arm64", 913, ARCHIVE_SHA, digest)
 
 
+def test_receipt_refuses_a_substituted_member_digest(capture_root):
+    root, digest = capture_root
+    path = root / "evidence/qualification.json"
+    record = json.loads(path.read_bytes())
+    record["packageMembers"]["NetCoreDbg.Mcp.Stateless.dll"] = "0" * 64
+    path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="member digests differ"):
+        qualification.receipt("linux-arm64", 913, ARCHIVE_SHA, digest)
+
+
 def test_receipt_refuses_an_unconfirmed_cleanup(capture_root):
     root, digest = capture_root
     (root / "evidence/qualification.json").write_text(json.dumps({"ownedCleanup": False}), encoding="utf-8")
