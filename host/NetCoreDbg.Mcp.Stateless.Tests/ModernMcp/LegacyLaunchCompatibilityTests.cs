@@ -5,9 +5,8 @@ using Xunit;
 namespace NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
 
 /// <summary>
-/// The launch-compatibility verdict tree, judged against the same evidence the two released
-/// peers saw in lifecycle run 47115760563-1. Nothing here opens a debugger, a debuggee or a
-/// window: only the pure decision function is called.
+/// Launch target resolution and the compatibility verdict tree. Nothing here opens a
+/// debugger, a debuggee or a window.
 /// </summary>
 public sealed class LegacyLaunchCompatibilityTests
 {
@@ -16,6 +15,41 @@ public sealed class LegacyLaunchCompatibilityTests
         .GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyLaunchCompatibility", throwOnError: true)!;
 
     private const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic;
+    private const string SelfContained = """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"8.0.34"},{"name":"Microsoft.WindowsDesktop.App","version":"8.0.34"}]}}""";
+
+    [Theory]
+    [InlineData(".exe", true, SelfContained, ".exe")]
+    [InlineData(".dll", true, SelfContained, ".dll")]
+    [InlineData(".exe", true, """{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"}}}""", ".dll")]
+    [InlineData(".exe", true, null, ".exe")]
+    [InlineData(".exe", true, "{}", ".dll")]
+    [InlineData(".exe", true, "{", ".dll")]
+    [InlineData(".exe", true, """{"runtimeOptions":{"includedFrameworks":{"name":"Microsoft.NETCore.App","version":"8.0.34"}}}""", ".dll")]
+    [InlineData(".exe", true, """{"runtimeOptions":{"IncludedFrameworks":[{"name":"Microsoft.NETCore.App","version":"8.0.34"}]}}""", ".dll")]
+    [InlineData(".exe", true, """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.WindowsDesktop.App","version":"8.0.34"}]}}""", ".dll")]
+    [InlineData(".exe", true, """{"runtimeOptions":{"frameworks":[{"name":"Microsoft.NETCore.App","version":"8.0.34"}],"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"8.0.34"}]}}""", ".dll")]
+    [InlineData(".exe", false, SelfContained, ".dll")]
+    public void WindowsLaunchTarget_ResolvesToDeploymentEntryPoint(string requestedExtension, bool useAppHost,
+        string? config, string expectedExtension)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var scratch = Directory.CreateTempSubdirectory("ncd-launch-target-");
+        try
+        {
+            var builtDll = CompatibilityType.Assembly.Location;
+            var dll = Path.Combine(scratch.FullName, Path.GetFileName(builtDll));
+            File.Copy(builtDll, dll);
+            File.Copy(useAppHost ? Path.ChangeExtension(builtDll, ".exe") : builtDll, Path.ChangeExtension(dll, ".exe"));
+            if (config is not null)
+                File.WriteAllText(Path.ChangeExtension(dll, ".runtimeconfig.json"), config);
+
+            var program = Path.ChangeExtension(dll, requestedExtension);
+            var resolved = CompatibilityType.GetMethod("ResolveProgram", Static)!.Invoke(null, [scratch.FullName, program, false]);
+
+            Assert.Equal(Path.ChangeExtension(dll, expectedExtension), resolved);
+        }
+        finally { scratch.Delete(recursive: true); }
+    }
 
     private static readonly MethodInfo DecideMethod = CompatibilityType
         .GetMethod("Decide", Static)
