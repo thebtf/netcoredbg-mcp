@@ -22,6 +22,8 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
 
 from . import native_install_journey as journey
@@ -87,27 +89,41 @@ def stock_adapter(label: str, work: Path, evidence: Path, record: dict) -> tuple
 
 def attach_evidence(label: str, inputs: dict, debugger: Path, work: Path, evidence: Path,
                     fixture: Path) -> dict:
-    """Drive the accepted observer's attach journey against the installed host."""
-    root, output = work / "root", work / "output"
+    """Drive the accepted observer's attach journey against the installed host.
+
+    The observer's own root is a short private directory: a CLR diagnostic endpoint or
+    adapter lease name must not be truncated by a deep retained-evidence path. Its raw
+    output is copied into the archive afterwards, so the retained evidence stays
+    self-contained without lengthening the names the run uses.
+    """
+    work.mkdir(parents=True, exist_ok=True)
+    base = Path(tempfile.mkdtemp(prefix="n10-", dir="/tmp" if label.startswith("macos-") else None))
+    require(len(str(base)) < 40, f"the attach scratch path is too long: {base}")
+    root, output = base / "r", base / "o"
     for directory in (root, output):
         directory.mkdir()
         require(not any(directory.iterdir()), f"the attach {directory.name} is not fresh")
     inputs_object = Inputs(peer="native", platform=label, entry=Path(inputs["host"]),
                            arguments=["--legacy-compat"], debugger=debugger, program=fixture,
                            root=root, output=output, sha=inputs["sourceSha"], journey="attach")
-    outcome = asyncio.run(observe(inputs_object))
+    try:
+        outcome = asyncio.run(observe(inputs_object))
+    finally:
+        evidence.mkdir(parents=True)
+        shutil.copytree(output, evidence / "observer", dirs_exist_ok=True)
+        shutil.rmtree(base, ignore_errors=True)
     attach = outcome["attach"]
     require(attach["route"] == ATTACH_ROUTE, f"the installed host did not attach: {attach.get('attachReply')}")
     require(attach["managedTransition"] == "observed-detached",
             "the original CLR did not report attaching and passively detaching on one lifetime")
     require(attach["adapterExitedBeforeTarget"] is True, "the stock adapter outlived the target")
     require(outcome["eof"] == {"exit_code": 0, "remaining": 0}, "the installed host did not drain cleanly")
-    evidence.mkdir(parents=True)
     return {"route": attach["route"], "target": attach["target"], "adapter": attach["adapter"],
             "before": attach["before"], "duringAttach": attach["duringAttach"],
             "afterPassiveStop": attach["afterPassiveStop"], "stopReply": attach["stopReply"],
-            "managedTransition": attach["managedTransition"], "eof": outcome["eof"],
-            "raw": str(evidence)}
+            "managedTransition": attach["managedTransition"],
+            "adapterExitedBeforeTarget": attach["adapterExitedBeforeTarget"],
+            "eof": outcome["eof"], "raw": str(evidence / "observer")}
 
 
 def launch_evidence(label: str, inputs: dict, work: Path, evidence: Path) -> dict:
