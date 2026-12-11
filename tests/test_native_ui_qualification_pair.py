@@ -176,6 +176,17 @@ def test_failed_fallback_reports_blocked_bridge_restoration_without_overwrite(tm
     assert (tmp_path / pair.PARKED_NAME).read_bytes() == member_bytes()[pair.BRIDGE]
 
 
+def test_fallback_never_returns_changed_bridge_bytes_to_the_profile(tmp_path):
+    package = candidate_zip(tmp_path / "native.zip")
+    identity = pair.package_identity(package)
+    root = tmp_path / "fallback"
+    with pytest.raises(ValueError):
+        with pair.fallback_profile(package, root, identity["members"]) as profile:
+            profile.parked.write_bytes(b"changed during capture")
+    assert not (root / pair.BRIDGE).exists()
+    assert profile.parked.read_bytes() == b"changed during capture"
+
+
 def test_fallback_attachment_refuses_a_profile_that_still_carries_its_bridge(tmp_path):
     package = candidate_zip(tmp_path / "native.zip")
     identity = pair.package_identity(package)
@@ -303,19 +314,15 @@ HOSTED = {
 def hosted_run(monkeypatch, tmp_path, **overrides):
     for key in (*HOSTED, "PARITY_SCRATCH", "RUNNER_TEMP"):
         monkeypatch.delenv(key, raising=False)
-    scratch = overrides.pop(
-        "PARITY_SCRATCH",
-        str(
-            tmp_path
-            / f"native-replacement-{HOSTED['GITHUB_RUN_ID']}-{HOSTED['GITHUB_RUN_ATTEMPT']}"
-        ),
-    )
-    for key, value in {**HOSTED, **overrides}.items():
+    configured_scratch = overrides.pop("PARITY_SCRATCH", None)
+    environment = HOSTED | overrides
+    owned = tmp_path / f"native-replacement-{environment['GITHUB_RUN_ID']}-{environment['GITHUB_RUN_ATTEMPT']}"
+    for key, value in environment.items():
         if value is not None:
             monkeypatch.setenv(key, value)
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
-    monkeypatch.setenv("PARITY_SCRATCH", scratch)
-    (tmp_path / f"native-replacement-77-{overrides.get('GITHUB_RUN_ATTEMPT', '1')}").mkdir()
+    monkeypatch.setenv("PARITY_SCRATCH", configured_scratch if configured_scratch is not None else str(owned))
+    owned.mkdir()
     (tmp_path / "elsewhere").mkdir(exist_ok=True)
     monkeypatch.setattr(hosted.subprocess, "check_output", lambda *args, **kwargs: "a" * 40 + "\n")
     monkeypatch.setattr(hosted.sys, "platform", "win32")
@@ -381,7 +388,6 @@ def test_admitted_run_records_the_observed_hosted_image(monkeypatch, tmp_path, m
     {"PARITY_MODE": "qualification", "PARITY_DISPATCH_MODE": "qualification"},
     {"PARITY_INSTALL_PLATFORM": "all"},
     {"PARITY_READ_PROFILE": "primary"},
-    {"GITHUB_RUN_ATTEMPT": "2"},
     {"ImageOS": "win22"},
     {"ImageOS": "Win25"},
     {"ImageOS": "win25-vs2026-preview"},
@@ -426,6 +432,12 @@ def test_each_diagnostic_refuses_the_other_registered_title(monkeypatch, tmp_pat
 def test_admitted_run_refuses_another_dispatch(monkeypatch, tmp_path, overrides, message):
     with pytest.raises(ValueError, match=message):
         hosted_run(monkeypatch, tmp_path, **overrides)
+
+
+@pytest.mark.parametrize("mode", [{}, DOWNSTREAM, COMPOSED, CONTRACT_GAPS, KEYBOARD_SELECTORS])
+def test_admitted_run_refuses_a_retry_with_scratch_owned_by_that_attempt(monkeypatch, tmp_path, mode):
+    with pytest.raises(ValueError, match="the installed pair requires the first hosted attempt"):
+        hosted_run(monkeypatch, tmp_path, GITHUB_RUN_ID="78", GITHUB_RUN_ATTEMPT="2", **mode)
 
 
 def test_admitted_run_refuses_a_scratch_another_run_created(monkeypatch, tmp_path):

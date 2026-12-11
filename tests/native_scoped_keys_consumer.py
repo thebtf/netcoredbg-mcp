@@ -59,7 +59,7 @@ def arguments(selector, strokes, modifiers=()):
 
 def check_scoped_reply(reply, status, sent):
     require(not reply.error and reply.body.get('status') == status and
-            (reply.body.get('sent_keys') == sent if sent else reply.body.get('sent_count') == 0) and
+            reply.body.get('sent_keys', []) == sent and
             reply.body.get('sent_count') == len(sent), f'wrong scoped key reply: {reply.envelope}')
 
 

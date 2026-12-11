@@ -740,6 +740,15 @@ def require_read_only_range_probe(wire, originals, origin, journal, framework):
     require(has_read_only_range(answer), "read-only range capability probe did not identify the exact ProgressBar and RangeValue")
 
 
+def _pattern_sample_bounds(samples):
+    first, last = {}, {}
+    for index, mark in enumerate(samples):
+        if mark["label"] == "pattern-sample":
+            first.setdefault(mark["nextRequest"], index)
+            last[mark["nextRequest"]] = index
+    return first, last
+
+
 def replay_pinned_fallback_invokes(row, journal):
     from .native_pattern_actions_consumer import FALLBACK_INVOKE_WITNESS, pinned_fallback_receiver
     from .native_pywinauto_invoke_witness import SELECTORS
@@ -751,11 +760,7 @@ def replay_pinned_fallback_invokes(row, journal):
     reports = [(index, mark) for index, mark in enumerate(samples) if mark["label"] == FALLBACK_INVOKE_WITNESS]
     require([mark["nextRequest"] for _, mark in reports] == [request["id"] for request in requests],
             "missing, duplicated or reordered pinned fallback witness")
-    first, last = {}, {}
-    for index, mark in enumerate(samples):
-        if mark["label"] == "pattern-sample":
-            first.setdefault(mark["nextRequest"], index)
-            last[mark["nextRequest"]] = index
+    first, last = _pattern_sample_bounds(samples)
     original = None
     for request, (index, mark) in zip(requests, reports, strict=True):
         ident = request["id"]
@@ -781,11 +786,11 @@ def replay_avalonia_primary_invoke(row, journal, originals, wire):
     proofs = [(i, mark) for i, mark in enumerate(samples) if mark["label"] == PRIMARY_INVOKE_WITNESS]
     require([mark["nextRequest"] for _, mark in proofs] == [request["id"] for request in requests],
             "missing, duplicated or reordered primary Avalonia Invoke witness")
+    first, last = _pattern_sample_bounds(samples)
     original = None
     for request, (i, proof) in zip(requests, proofs, strict=True):
         ident = request["id"]
-        require(any(mark["label"] == "pattern-sample" and mark["nextRequest"] == ident for mark in samples[:i])
-                and any(mark["label"] == "pattern-sample" and mark["nextRequest"] == ident + 1 for mark in samples[i+1:]),
+        require(last.get(ident, i) < i < first.get(ident + 1, i),
                 "primary Avalonia witness is outside the receiver bracket")
         selector = request["params"]["arguments"]
         lookup = preceding_provider_find(wire, originals, ident, journal, selector, "primary Avalonia Invoke lookup")

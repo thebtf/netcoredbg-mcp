@@ -109,21 +109,16 @@ def check_batch_reply(reply, primary):
     require(not reply.error and reply.body == expected, f'batch reply changed: {reply.envelope}')
 
 
-def batch_gaps_ms(packets, starts, *, fresh_timing=False):
-    selected = [packets[index] for index in starts]
-    precise = fresh_timing or any('receivedTicks' in row for row in selected)
-    field = 'receivedTicks' if precise else 'observedMs'
-    times = [row.get(field) for row in selected]
-    require(all(type(value) is int and value >= 0 for value in times), 'missing precise keyboard time' if precise else
-            'missing archived keyboard time')
-    gaps = [right - left for left, right in zip(times, times[1:])]
-    return [gap / 10_000 for gap in gaps] if precise else gaps
+def batch_gaps_ms(packets, starts):
+    times = [packets[index].get('receivedTicks') for index in starts]
+    require(all(type(value) is int and value >= 0 for value in times), 'missing precise keyboard time')
+    return [(right - left) / 10_000 for left, right in zip(times, times[1:])]
 
 
-def check_batch(before, after, delay, *, fresh_timing=False):
+def check_batch(before, after, delay):
     packets = received(before, after, EDITOR, pair(0x23, 0x4F, True) + unicode_pairs('a') + pair(13, 0x1C) +
                        pair(13, 0x1C, True) + unicode_pairs('b'))
-    gaps = batch_gaps_ms(packets, (2, 4, 6, 8), fresh_timing=fresh_timing)
+    gaps = batch_gaps_ms(packets, (2, 4, 6, 8))
     require(all(gap >= delay - 5 for gap in gaps), f'batch delay was not observed: {gaps}')
     require(after['text'].replace('\r\n', '\n') == TARGET_TEXT + 'a\n\nb' and after['nextText'] == FOCUSED_TEXT,
             'the batch changed text order or leaked to the previous focus')
@@ -187,17 +182,19 @@ def check_long_refusal(reply, before, after):
     check_refusal(reply, before, after, error='The keyboard batch delay exceeds the supported operation timer range.')
 
 
-def check_long_batch(reply, before, after, primary, *, fresh_timing=False):
-    delay = LONG_BATCH_DELAY
-    expected = {'sent': True, 'count': 3, 'delay_ms': delay, 'method': 'bridge_batch'} if primary else {
+def check_long_batch_reply(reply, primary):
+    expected = {'sent': True, 'count': 3, 'delay_ms': LONG_BATCH_DELAY, 'method': 'bridge_batch'} if primary else {
         'sent': True, 'count': 3, 'method': 'pywinauto_sequential'
     }
     require(not reply.error and reply.body == expected, f'long batch reply changed: {reply.envelope}')
+
+
+def check_long_batch(before, after):
     packets = received(before, after, EDITOR, unicode_pairs('a') + pair(13, 0x1C) + unicode_pairs('b'))
     require(after['text'].replace('\r\n', '\n') == 'a\nb' and after['nextText'] == before['nextText'],
             'the long batch did not deliver all three entries to one editor')
-    gaps = batch_gaps_ms(packets, (0, 2, 4), fresh_timing=fresh_timing)
-    require(all(gap >= delay - 50 for gap in gaps) and sum(gaps) > 15000,
+    gaps = batch_gaps_ms(packets, (0, 2, 4))
+    require(all(gap >= LONG_BATCH_DELAY - 50 for gap in gaps) and sum(gaps) > 15000,
             f'long batch did not cross both former deadlines at the requested cadence: {gaps}')
     return packets, gaps
 
@@ -205,9 +202,17 @@ def check_long_batch(reply, before, after, primary, *, fresh_timing=False):
 async def long_batch(wire, observe, foreign, before, other, identity, recorder, primary):
     refused = await call(wire, BATCH, {**LONG_BATCH_ARGS, 'delay_ms': 2147483647})
     check_long_refusal(refused, before, await observe('long-batch-refused', fresh=True))
-    batch = await call(wire, BATCH, {**LONG_BATCH_ARGS, 'delay_ms': LONG_BATCH_DELAY})
+    try:
+        batch = await call(wire, BATCH, {**LONG_BATCH_ARGS, 'delay_ms': LONG_BATCH_DELAY})
+        check_long_batch_reply(batch, primary)
+    except Exception as error:
+        try:
+            await observe('long-batch-unconfirmed', fresh=True)
+        except Exception as witness_error:
+            raise error from witness_error
+        raise
     after = await observe('long-batch-complete', fresh=True)
-    packets, gaps = check_long_batch(batch, before, after, primary, fresh_timing=True)
+    packets, gaps = check_long_batch(before, after)
     unchanged_decoy(other, await foreign('long-batch-after'))
     require(await observe('long-batch-settled', fresh=True) == after, 'the completed batch was replayed')
     recorder.record('tool:' + BATCH, 'one long batch delivered three signed pairs past both former deadlines',
@@ -355,7 +360,7 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
         await observe('batch-unconfirmed', fresh=True)
         raise
     batch_state = await observe('ordered-batch', lambda k: k['text'].replace('\r\n', '\n') == TARGET_TEXT + 'a\n\nb')
-    batch_packets = check_batch(focused_state, batch_state, batch_args.get('delay_ms', 50), fresh_timing=True)
+    batch_packets = check_batch(focused_state, batch_state, batch_args.get('delay_ms', 50))
 
     missing = await call(wire, TARGETED, {'automation_id': 'MissingKeyboardEditor', 'keys': 'wrong'})
     check_refusal(missing, batch_state, await observe('missing-selector-refused', fresh=True))
