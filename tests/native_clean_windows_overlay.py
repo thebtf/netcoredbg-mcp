@@ -94,11 +94,9 @@ def answer_secrets(answer):
     found = set()
     for match in ANSWER_VALUE.finditer(answer):
         value = match.group(1)
-        for encoding in ("utf-8", "utf-16-le"):
-            try:
-                found.add(value.decode(encoding))
-            except UnicodeDecodeError:
-                continue
+        found.add(value.decode("utf-8", "replace"))
+        if b"\x00" in value and len(value) % 2 == 0:
+            found.add(value.decode("utf-16-le", "replace"))
     return tuple(sorted(item for item in found if item))
 
 
@@ -168,8 +166,15 @@ def filesystem_pairs(handle):
     """Read list_filesystems as (device, fstype) pairs whatever the binding shape."""
     listing = handle.list_filesystems()
     if isinstance(listing, dict):
-        return [(text(device), text(kind)) for device, kind in listing.items()]
-    raise OverlayError("Unexpected libguestfs filesystem listing shape")
+        pairs = list(listing.items())
+    elif isinstance(listing, (list, tuple)):
+        pairs = list(listing)
+    else:
+        raise OverlayError("Unexpected libguestfs filesystem listing shape")
+    pairs = [(text(item[0]), text(item[1])) for item in pairs]
+    if not pairs:
+        raise OverlayError("Unexpected libguestfs filesystem listing shape")
+    return pairs
 
 
 def mount_windows(handle, writable):

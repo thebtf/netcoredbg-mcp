@@ -189,7 +189,7 @@ class FakeHandle:
     def close(self):
         return None
 
-    def list_filesystems(self):
+    def list_filesystems(self) -> dict[str, str] | list[tuple[str, str]]:
         return {"/dev/sda1": "fat32", "/dev/sda2": "ntfs"}
 
     def mount_ro(self, device, mountpoint):
@@ -302,6 +302,13 @@ class OverlayStagingTests(unittest.TestCase):
             ):
                 self.stage(FakeHandle(), answer)  # type: ignore[arg-type]
 
+    def test_accepts_either_binding_shape_for_the_filesystem_listing(self):
+        handle = FakeHandle()
+        handle.list_filesystems = lambda: [("/dev/sda1", "fat32"), ("/dev/sda2", "ntfs")]
+        record = self.stage(handle)
+        self.assertEqual(record["location"], r"%WINDIR%\Panther\Unattend\Unattend.xml")
+        self.assertEqual(handle.writes, ["/Windows/Panther/Unattend/Unattend.xml"])
+
     def test_refuses_anything_but_the_private_overlay(self):
         with tempfile.TemporaryDirectory(prefix="ncd051-overlay-", dir=Path.cwd()) as scratch:
             for name in ("writes.vhdx", "writes.img", "evaluation.vhdx"):
@@ -360,6 +367,23 @@ class OverlayStagingTests(unittest.TestCase):
                 ["observer"],
             ])
             self.assertTrue(all(len(item["text"]) <= boot.overlay_answer.MAX_MARKER_CHARS for item in markers))
+
+    def test_utf16_credentials_cannot_escape_into_markers(self):
+        secret = "S3cretPassw0rd!"
+        utf16 = f"<Value>{secret}</Value>".encode("utf-16-le")
+        answer = f"<Password><Value>{secret}</Value></Password>".encode()
+        secrets = boot.overlay_answer.answer_secrets(answer + utf16)
+        self.assertIn(secret, secrets)
+        self.assertEqual(
+            boot.overlay_answer.sanitize_marker(f"Info answer file kept {secret}", secrets), ""
+        )
+        self.assertEqual(
+            boot.overlay_answer.sanitize_marker(f"Info value {utf16.decode('utf-16-le', 'replace')}", secrets),
+            "",
+        )
+        self.assertNotEqual(
+            boot.overlay_answer.sanitize_marker("Info architecture amd64 differs", secrets), ""
+        )
 
     def test_setup_markers_are_bounded_by_count_and_line_length(self):
         log = "".join(

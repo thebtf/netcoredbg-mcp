@@ -861,8 +861,10 @@ def boot(stack, scratch, output, evidence, cleanup, media=None):
         20,
     )
     if media is not None:
+        staging = scratch / "overlay-staging"
+        staging.mkdir()
         evidence["answer_overlay"] = overlay_answer.stage_overlay_answer(
-            overlay, media.answer, scratch / "overlay-staging"
+            overlay, media.answer, staging
         )
     evidence["overlay_sha256_before_boot"] = file_sha256(overlay)
     variables = scratch / "ovmf-vars.fd"
