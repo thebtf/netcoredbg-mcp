@@ -119,7 +119,11 @@ public sealed class LegacySmokeMediaDiagnosticsTests
             Publish(path);
             var before = Diagnostics.GetNestedType("MediaBoundary", BindingFlags.NonPublic)!
                 .GetProperty("BeforeAction", Methods)!.GetValue(null);
-            var result = await Observe(Probe(path, "wait_json"), root, before, null, Refused);
+            var result = await Observe(Probe(path, "wait_json"), root, before, null, (raw, admitted) =>
+            {
+                Assert.False(admitted);
+                Assert.Equal(Instance, (string?)raw?["media_instance_id"]);
+            });
             Assert.Equal("PASS", (string?)result["status"]);
             Assert.True((bool?)result["value"]?["wait_json"]?["observed"]);
             Assert.False((bool?)result["value"]?["wait_json"]?["observed_after_action"]);
