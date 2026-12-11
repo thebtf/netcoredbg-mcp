@@ -86,6 +86,7 @@ run-name: >-
       inputs.card == 'NCD-010' && inputs.scope == 'posix-provision-choice' && 'POSIX debugger provisioning / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'posix-native-path' && 'Native POSIX setup PATH / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'posix-qualification' && 'Native replacement / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'intel-startup-phase' && 'Intel startup phase / NCD-010' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
@@ -277,6 +278,7 @@ on:
             posix-provision-choice,
             posix-native-path,
             posix-qualification,
+            intel-startup-phase,
           ]
         default: qualification
         required: true
@@ -1969,6 +1971,48 @@ jobs:
         with:
           name: incomplete-NCD-010-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
+  intel-startup-phase:
+    name: NCD-010 / Intel startup phase
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'intel-startup-phase' && inputs.mode == 'diagnostic' && inputs.install_platform == 'macos-x64' && github.run_attempt == '1'
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    env:
+      NCD_INTEL_RUNTIME_OBSERVE: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.428
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/ncd010-intel-dotnet
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install only the external consumer
+        run: python -m pip install psutil==7.2.2 mcp==1.25.0
+      - name: Fetch the exact failed Intel candidate TAR artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/thebtf/netcoredbg-mcp/actions/artifacts/16524747218/zip > "$RUNNER_TEMP/ncd010-intel-original.zip"
+      - name: Observe one ordinary installed no-build launch
+        run: python -m tests.native_install_intel_startup "$RUNNER_TEMP/ncd010-intel-original.zip"
+      - name: Retain only the reduced phase receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-intel-startup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/observation.json
           if-no-files-found: warn
 
   verify-stock-metadata:
