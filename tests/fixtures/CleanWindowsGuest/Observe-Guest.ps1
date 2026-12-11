@@ -141,7 +141,17 @@ try
     $powershell = Join-Path $PSHOME 'powershell.exe'
     $arguments = "-NoProfile -NonInteractive -File `"$PSScriptRoot\Invoke-GuestProbe.ps1`" $Account"
     $stockFirst = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'stock-first') -PathType Leaf
+    $guestPaired = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'guest-paired') -PathType Leaf
+    if ($guestPaired -and $stockFirst)
+    {
+        throw 'Conflicting Windows guest scope markers'
+    }
     $completed = 'completed'
+    if ($guestPaired)
+    {
+        $completed = 'guest-pair-observed'
+        $arguments += ' -GuestPaired'
+    }
     if ($stockFirst)
     {
         $completed = 'stock-first-observed'
@@ -168,7 +178,7 @@ try
         do
         {
             Start-Sleep -Seconds 1
-            if (-not $stockFirst -and -not $retirement)
+            if (-not $stockFirst -and -not $guestPaired -and -not $retirement)
             {
                 $ordinary = Read-LaunchReceipt (Join-Path $clientEvidence 'ordinary-launch-refusal.json')
                 if ($ordinary -and $ordinary.tool -ceq 'start_debug')
@@ -207,7 +217,9 @@ try
         Write-Evidence (Join-Path $evidence 'process-starts.json') $starts
         $endDevice = Get-InputDeviceBinding
         if ($endDevice.device -ne $inputDevice.device)
-        { throw 'The NCD051IN DOS-device mapping changed during the audited task' }
+        {
+            throw 'The NCD051IN DOS-device mapping changed during the audited task'
+        }
         $installedClient = Join-Path (Split-Path -Parent $PSScriptRoot) 'payload\client\CleanWindowsMcpProbe.exe'
         Write-Evidence (Join-Path $evidence 'process-audit.json') ([ordered]@{
                 successEventId = 4688
@@ -219,16 +231,16 @@ try
                 clientImageSha256 = (Get-FileHash -LiteralPath $installedClient -Algorithm SHA256).Hash.ToLowerInvariant()
                 powershellImagePath = $powershell
             })
-        if ($stockFirst)
+        if ($stockFirst -or $guestPaired)
         {
-            $direct = Read-LaunchReceipt (Join-Path $clientEvidence 'direct-comparison.json')
+            $directEvidence = if ($guestPaired) { Join-Path $evidence 'direct-control' } else { $clientEvidence }
+            $direct = Read-LaunchReceipt (Join-Path $directEvidence 'direct-comparison.json')
             if ($direct.adapter)
             {
                 $events = Get-OwnedApplicationObservation $direct $direct.adapter $direct.client.pid $starts $user.Sid.Value
-                Write-Evidence (Join-Path $clientEvidence 'launch-application-events.json') @{ direct = $events }
+                Write-Evidence (Join-Path $directEvidence 'launch-application-events.json') @{ direct = $events }
             }
-        }
-        elseif ($ordinary -and $ordinary.tool -ceq 'start_debug')
+        } elseif ($ordinary -and $ordinary.tool -ceq 'start_debug')
         {
             if (-not $retirement)
             {

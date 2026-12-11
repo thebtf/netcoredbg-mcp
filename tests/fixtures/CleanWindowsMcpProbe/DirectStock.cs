@@ -31,7 +31,8 @@ internal static class DirectStock
         await ObserveAsync(staged, workspace, evidence, client);
     }
 
-    internal static async Task<bool> ObserveAsync(StagedPayload staged, string workspace, Evidence evidence, ProcessIdentity client)
+    internal static async Task<bool> ObserveAsync(StagedPayload staged, string workspace, Evidence evidence,
+        ProcessIdentity client, bool requireReceiver = false)
     {
         Payload.RequireUnchanged(staged);
         var oracle = Path.Combine(workspace, "direct-oracle");
@@ -68,7 +69,7 @@ internal static class DirectStock
             phase = "initialize";
             await dap.InitializeAsync(startup.Token);
             phase = "launch-configuration";
-            await dap.LaunchAsync(staged.Fixture, oracle, startup.Token);
+            await dap.LaunchAsync(staged.Fixture, staged.ReceiverEnvironment(oracle), startup.Token);
             phase = "receiver-ready";
             var startupResult = await WaitForReadyAsync(receiver, dap, startup.Token);
             targetExit = startupResult.TargetExit;
@@ -150,7 +151,9 @@ internal static class DirectStock
             }
         }
         return retired && cleanupFailure is null && responses.Eof.IsCompletedSuccessfully &&
-            phase is not ("adapter-identity" or "receiver-identity");
+            (requireReceiver
+                ? phase == "done" && receiverReady && receiverExited && !forced && adapter.ExitCode == 0
+                : phase is not ("adapter-identity" or "receiver-identity"));
     }
 
     internal static async Task<(Observation? Observation, StockTargetExit? TargetExit)> WaitForReadyAsync(

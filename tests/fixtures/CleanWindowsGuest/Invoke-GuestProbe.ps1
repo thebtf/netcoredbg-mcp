@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][ValidatePattern('^ncd051[a-f0-9]{10}$')][string]$Account, [switch]$StockFirst)
+param([Parameter(Mandatory)][ValidatePattern('^ncd051[a-f0-9]{10}$')][string]$Account, [switch]$StockFirst, [switch]$GuestPaired)
 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\GuestEvidence.ps1"
@@ -98,11 +98,28 @@ try
     { throw 'The separate digest control did not record rejection of the altered sidecar for the stock candidate.zip'
     }
 
+    if ($GuestPaired)
+    {
+        if ($StockFirst) { throw 'Conflicting Windows guest observation modes' }
+        $receipt.phase = 'guest-stock-control'
+        $directWorkspace = (New-Item -Path (Join-Path $scratch 'direct-control') -ItemType Directory).FullName
+        $directEvidence = (New-Item -Path (Join-Path $evidence 'direct-control') -ItemType Directory).FullName
+        $directArguments = '"{0}" "{1}" "{2}" --guest-stock-control' -f $payload, $directWorkspace, $directEvidence
+        $direct = Invoke-GuestProcess $client $directArguments $directWorkspace $directEvidence 40000
+        $receipt.directClient = $direct
+        if ($direct.status -ne 'exited' -or $direct.exitCode -ne 0)
+        { throw 'The direct control did not reach receiver readiness and natural retirement. Ordinary MCP was not started.' }
+    }
+
     $receipt.phase = if ($StockFirst) { 'stock-first' } else { 'ordinary-mcp-client' }
     $workspace = (New-Item -Path (Join-Path $scratch 'client') -ItemType Directory).FullName
     $clientEvidence = (New-Item -Path (Join-Path $evidence 'client') -ItemType Directory).FullName
     $arguments = "`"$payload`" `"$workspace`" `"$clientEvidence`""
-    if ($StockFirst) { $arguments += ' --stock-first' }
+    if ($StockFirst)
+    {
+        $arguments += ' --stock-first'
+    }
+    if ($GuestPaired) { $arguments += ' --guest-ordinary' }
     $process = Invoke-GuestProcess $client $arguments $workspace (Join-Path $evidence 'client') 300000
     $receipt.clientPid = $process.pid
     $receipt.clientStatus = $process.status
@@ -113,7 +130,7 @@ try
     if ($process.exitCode -ne 0)
     { throw 'The consumer returned a failure'
     }
-    $receipt.status = if ($StockFirst) { 'stock-first-observed' } else { 'completed' }
+    $receipt.status = if ($GuestPaired) { 'guest-pair-observed' } elseif ($StockFirst) { 'stock-first-observed' } else { 'completed' }
 } catch
 {
     $receipt.error = $_.Exception.Message

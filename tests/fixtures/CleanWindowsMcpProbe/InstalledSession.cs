@@ -111,11 +111,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 ["cwd"] = Path.GetDirectoryName(staged.Fixture),
                 ["pre_build"] = false,
                 ["stop_at_entry"] = false,
-                ["env"] = new Dictionary<string, string>
-                {
-                    ["NATIVE_DISCOVERY_ORACLE_DIR"] = staged.Oracle,
-                    ["NATIVE_DISCOVERY_PATTERNS"] = "1",
-                },
+                ["env"] = staged.ReceiverEnvironment(staged.Oracle),
             }, cancellationToken: token);
             var launchData = RequireEnvelope(start, "start_debug").GetProperty("data");
             Probe.Require(launchData.GetProperty("success").GetBoolean() &&

@@ -58,6 +58,8 @@ PAYLOAD_LIMIT = GIB
 STOCK_FIRST_SCOPE = "stock-first"
 LOOSE_STOCK_SCOPE = "stock-first-loose"
 STOCK_FIRST_SCOPES = (STOCK_FIRST_SCOPE, LOOSE_STOCK_SCOPE)
+GUEST_PAIRED_SCOPE = "guest-paired"
+GUEST_FIXTURE = "fixture/CleanWindowsReceiver.exe"
 GUEST_FILES = Path(__file__).resolve().parent / "fixtures" / "CleanWindowsGuest"
 GUEST_SCRIPTS = (
     "GuestEvidence.ps1",
@@ -364,7 +366,7 @@ def file_sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def stage_payload(source, destination):
+def stage_payload(source, destination, *, guest_paired=False):
     if not source.is_dir() or source.is_symlink():
         raise ValueError("Expected the prepared regular payload directory")
     files = {}
@@ -391,7 +393,12 @@ def stage_payload(source, destination):
         staged.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(child, staged)
         files[relative] = {"bytes": size, "sha256": file_sha256(staged)}
-    if any(not files.get(name, {}).get("bytes") for name in PAYLOAD_FILES):
+    required = list(PAYLOAD_FILES)
+    if guest_paired:
+        required[3] = GUEST_FIXTURE
+        required += ["fixture/CleanWindowsReceiver.dll", "fixture/CleanWindowsReceiver.runtimeconfig.json", "fixture/coreclr.dll"]
+        require(PAYLOAD_FILES[3] not in files, "Paired guest inputs include the historical hosted-only fixture")
+    if any(not files.get(name, {}).get("bytes") for name in required):
         raise ValueError("Missing a required candidate, stock adapter, fixture, or client input")
     checksum = destination / "candidate.sha256"
     if checksum.stat().st_size > 128:
@@ -402,8 +409,10 @@ def stage_payload(source, destination):
     return files
 
 
-def installed_executable_hashes(archive):
+def installed_executable_hashes(archive, *, guest_paired=False):
     members = {"host": "NetCoreDbg.Mcp.Stateless.exe", "bridge": "bridge/FlaUIBridge.exe"}
+    if guest_paired:
+        members["server"] = "NetCoreDbg.Mcp.Stateless.dll"
     hashes = {}
     try:
         with ZipFile(archive) as package:
@@ -417,7 +426,7 @@ def installed_executable_hashes(archive):
                     hashes[role] = digest.hexdigest()
     except BadZipFile as error:
         raise ValueError("Invalid installed package archive") from error
-    if hashes["host"] != ORIGINAL_APPHOST_SHA256:
+    if not guest_paired and hashes["host"] != ORIGINAL_APPHOST_SHA256:
         raise ValueError("Staged apphost does not match the original installed apphost SHA-256")
     return hashes
 
@@ -439,18 +448,29 @@ def retain_failed_boot_markers(scratch, output, evidence):
 def prepare_guest_media(payload, scratch, output, evidence, *, scope="preflight"):
     input_tree = scratch / "input"
     account = "ncd051" + secrets.token_hex(5)
-    files = stage_payload(payload, input_tree / "payload")
-    if files["candidate.zip"]["sha256"] != CANDIDATE_SHA256:
+    guest_paired = scope == GUEST_PAIRED_SCOPE
+    files = stage_payload(payload, input_tree / "payload", guest_paired=guest_paired)
+    if not guest_paired and files["candidate.zip"]["sha256"] != CANDIDATE_SHA256:
         raise ValueError("Staged archive does not match the authenticated historical package")
     if scope == LOOSE_STOCK_SCOPE:
         require(all(files.get(f"fixture/{name}", {}).get("sha256") == digest for name, digest in LOOSE_PROFILE.items())
                 and files[PAYLOAD_FILES[2]]["sha256"] == "23fc802866a03c5aa02484937d61ecbccf0ca731718d1840b0871f153340a823",
                 "The staged loose profile or original Samsung stock adapter differs from the authenticated files")
-    executables = installed_executable_hashes(input_tree / "payload" / "candidate.zip")
+    if guest_paired:
+        require(files[PAYLOAD_FILES[2]]["sha256"] == "23fc802866a03c5aa02484937d61ecbccf0ca731718d1840b0871f153340a823",
+                "Paired guest input is not the authenticated Samsung stock adapter")
+        runtime = read_observation(input_tree / "payload/fixture/CleanWindowsReceiver.runtimeconfig.json").get("runtimeOptions")
+        require(isinstance(runtime, dict) and runtime.get("includedFrameworks") == [
+                    {"name": name, "version": "8.0.34"} for name in ("Microsoft.NETCore.App", "Microsoft.WindowsDesktop.App")]
+                and "framework" not in runtime and "frameworks" not in runtime,
+                "Paired guest fixture is not the intended self-contained Windows Desktop runtime")
+    executables = installed_executable_hashes(input_tree / "payload" / "candidate.zip", guest_paired=guest_paired)
     scripts = input_tree / "guest"
     scripts.mkdir()
     if scope in STOCK_FIRST_SCOPES:
         (scripts / STOCK_FIRST_SCOPE).touch()
+    if guest_paired:
+        (scripts / GUEST_PAIRED_SCOPE).touch()
     for name in GUEST_SCRIPTS:
         shutil.copyfile(GUEST_FILES / name, scripts / name)
     answer = render_answer(
@@ -487,6 +507,8 @@ def prepare_guest_media(payload, scratch, output, evidence, *, scope="preflight"
         "installed_executables": executables,
         "guest_script_sha256": {name: file_sha256(GUEST_FILES / name) for name in GUEST_SCRIPTS},
     }
+    if guest_paired:
+        evidence["media"]["fixture_profile"] = GUEST_PAIRED_SCOPE
     if scope == LOOSE_STOCK_SCOPE:
         evidence["media"]["fixture_profile"] = "self-contained-multi-file-apphost"
     return GuestMedia(input_iso, results_disk, account, answer)
@@ -572,9 +594,10 @@ def observe_guest_desktop(receipts, evidence, account):
     return session
 
 
-def require_payload_receipts(receipts, staged, control, client):
-    inputs = read_observation(receipts / "client/inputs.json")
-    positive = read_observation(receipts / "client/package-digest.json")
+def require_payload_receipts(receipts, staged, control, client, *, arm="client"):
+    directory = receipts / arm
+    inputs = read_observation(directory / "inputs.json")
+    positive = read_observation(directory / "package-digest.json")
     negative = read_observation(receipts / "digest-control/package-digest.json")
     reject = read_observation(receipts / "digest-control/failure.json")
     wrapper = read_observation(receipts / "digest-control.json")
@@ -601,13 +624,20 @@ def require_payload_receipts(receipts, staged, control, client):
     refusal = observed_path(wrapper.get("workspace"))
     require(refusal.parent == scratch and refusal.name == "digest-control",
             "The wrong-digest control did not refuse in its own probe scratch workspace")
-    workspace = scratch / "client"
+    workspace = scratch / arm
+    guest_paired = staged.get("fixture_profile") == GUEST_PAIRED_SCOPE
+    fixture = GUEST_FIXTURE if guest_paired else PAYLOAD_FILES[3]
     identities = {
         "host": (workspace / "installed/NetCoreDbg.Mcp.Stateless.exe", staged["installed_executables"]["host"]),
         "bridge": (workspace / "installed/bridge/FlaUIBridge.exe", staged["installed_executables"]["bridge"]),
         "stock": (workspace / PAYLOAD_FILES[2], files[PAYLOAD_FILES[2]]["sha256"]),
-        "fixture": (workspace / PAYLOAD_FILES[3], files[PAYLOAD_FILES[3]]["sha256"]),
+        "fixture": (workspace / fixture, files[fixture]["sha256"]),
     }
+    if guest_paired:
+        server = read_observation(directory / "installed-server.json")
+        require(observed_path(server["path"]) == workspace / "installed/NetCoreDbg.Mcp.Stateless.dll"
+                and server["sha256"] == staged["installed_executables"]["server"],
+                "Guest server identity does not match the admitted consumer bundle")
     for role, (path, sha) in identities.items():
         identity = inputs[role]
         require(observed_path(identity["path"]) == path and identity["sha256"] == sha,
@@ -650,6 +680,15 @@ def content_envelope(result):
     return json.loads(content[0]["text"])
 
 
+def receiver_environment_matches(environment, paths, oracle):
+    guest_paired = paths["fixture"].name == PureWindowsPath(GUEST_FIXTURE).name
+    if guest_paired:
+        require(environment.keys() == {"NCD051_RECEIVER_ORACLE_DIR"}, "Unexpected guest receiver launch environment")
+        return observed_path(environment["NCD051_RECEIVER_ORACLE_DIR"]) == oracle
+    return (environment["NATIVE_DISCOVERY_PATTERNS"] == "1"
+            and observed_path(environment["NATIVE_DISCOVERY_ORACLE_DIR"]) == oracle)
+
+
 def require_sdk_journey(receipts, paths):
     outgoing = read_sdk_wire(receipts / "client/stdio.client-to-server.jsonl")
     incoming = read_sdk_wire(receipts / "client/stdio.server-to-client.jsonl")
@@ -668,8 +707,7 @@ def require_sdk_journey(receipts, paths):
     arguments = launch_params["arguments"]
     require(observed_path(arguments["program"]) == paths["fixture"] and observed_path(arguments["cwd"]) == paths["fixture"].parent
             and arguments.get("pre_build") is False and arguments.get("stop_at_entry") is False
-            and arguments["env"]["NATIVE_DISCOVERY_PATTERNS"] == "1"
-            and observed_path(arguments["env"]["NATIVE_DISCOVERY_ORACLE_DIR"]) == paths["workspace"] / "oracle",
+            and receiver_environment_matches(arguments["env"], paths, paths["workspace"] / "oracle"),
             "Original SDK launch does not target the admitted receiver and private oracle")
     request_ids = [frame["id"] for frame in (initialize, catalog, launch, invoke, stop)]
     require(all(type(cid) in (int, str) for cid in request_ids) and len(set(request_ids)) == len(request_ids),
@@ -701,16 +739,18 @@ def require_sdk_journey(receipts, paths):
             "Original SDK stop_debug reply did not confirm a clean stop")
 
 
-def require_receiver(receipts, fixture, hwnd):
+def require_receiver(directory, fixture, hwnd, *, direct=False):
     require(positive_int(hwnd), "Terminal receipt did not identify a live receiver HWND")
     counters = None
-    for seq, name in enumerate(("ready", "before", "after", "exit")):
-        original = read_observation(receipts / f"client/receiver-{name}.json")
+    prefix = "direct-" if direct else ""
+    names = ("ready", "exit") if direct else ("ready", "before", "after", "exit")
+    for seq, name in enumerate(names):
+        original = read_observation(directory / f"{prefix}receiver-{name}.json")
         require(original["pid"] == fixture["pid"] and original["processStartTicks"] == fixture["startTicks"]
                 and original["schemaVersion"] == 1 and original["seq"] == seq and original["rejections"] == [],
                 f"Raw receiver {name} does not match the owned fixture PID, lifetime and sequence")
         if seq:
-            command = read_observation(receipts / f"client/receiver-command-{seq}.json")
+            command = read_observation(directory / f"{prefix}receiver-command-{seq}.json")
             require(command == {"seq": seq, "action": "exit" if name == "exit" else "pattern-sample"},
                     f"Raw receiver {name} is not paired to the original command")
         if name == "exit":
@@ -725,16 +765,17 @@ def require_receiver(receipts, fixture, hwnd):
                     and window["visible"] is True and window["identityKind"] == "hwnd"
                     and window["root"]["automationId"] == "ScopedRoot", f"Raw receiver {name} HWND or root changed")
         controls = original["patternControls"]
+        invoke_count = int(not direct and seq >= 2)
         require(all(type(controls[key]) is int and controls[key] == expected for key, expected in (
-            ("invokeCount", int(seq >= 2)), ("buttonPointerCount", 0), ("replacementInvokeCount", 0))),
+            ("invokeCount", invoke_count), ("buttonPointerCount", 0), ("replacementInvokeCount", 0))),
             f"Raw receiver {name} does not show one original Invoke and zero pointer presses")
         if counters is None:
             counters = controls
-        require(controls == {**counters, "invokeCount": int(seq >= 2)}, f"Raw receiver {name} changed another control")
+        require(controls == {**counters, "invokeCount": invoke_count}, f"Raw receiver {name} changed another control")
 
 
 def require_process_audit(
-    receipts, guest, session, consumer, processes, rejected_pid, paths, staged, *, direct=None
+    receipts, guest, session, consumer, processes, rejected_pid, paths, staged, *, direct=None, later_client=None
 ):
     audit = read_observation(receipts / "process-audit.json")
     starts = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8-sig"))
@@ -813,9 +854,20 @@ def require_process_audit(
         roles = {paths[role].name.casefold(): role
                  for role in ("host", "stock", "fixture", "bridge")}
         images = {role: [] for role in roles.values()}
+        cutoff = end_id + 1
+        if later_client is not None:
+            later = known(later_client["pid"], paths["client"], later_client["startTicks"])
+            require(child_of(later, wrapper) and client["recordId"] < later["recordId"]
+                    and windows_ticks(direct["endedUtc"]) <= windows_ticks(later["createdUtc"]),
+                    "Ordinary client started before early control retirement")
+            cutoff = later["recordId"]
         for event in starts:
             if role := roles.get(PureWindowsPath(event["image"]).name.casefold()):
-                images[role].append(event)
+                if event["recordId"] < cutoff:
+                    images[role].append(event)
+                else:
+                    require(not within_windows(event["image"], paths["workspace"]),
+                            "Direct control workspace was reused after ordinary MCP began")
         require(not images["host"] and not images["bridge"],
                 "Stock-first audit recorded an ordinary MCP or bridge launch")
         adapter = direct["adapter"]
@@ -984,8 +1036,7 @@ def require_direct_wire(directory, direct, paths):
         launch = outgoing[1]["arguments"]
         require(observed_path(launch["program"]) == paths["fixture"]
                 and observed_path(launch["cwd"]) == paths["fixture"].parent and launch["stopAtEntry"] is False
-                and launch["env"]["NATIVE_DISCOVERY_PATTERNS"] == "1"
-                and observed_path(launch["env"]["NATIVE_DISCOVERY_ORACLE_DIR"]) == paths["workspace"] / "direct-oracle",
+                and receiver_environment_matches(launch["env"], paths, paths["workspace"] / "direct-oracle"),
                 "Direct DAP launch does not target the original staged fixture and oracle")
     if writes == 4:
         require(outgoing[3]["arguments"]["terminateDebuggee"] is False, "Direct DAP disconnect is not passive")
@@ -1070,8 +1121,8 @@ def require_direct_wire(directory, direct, paths):
     return capture
 
 
-def require_direct_observation(receipts, session, paths, client):
-    directory = receipts / "client"
+def require_direct_observation(receipts, session, paths, client, *, arm="client"):
+    directory = receipts / arm
     ordinary = ("setup", "stdio.", "peer-", "ordinary-", "receiver-", "terminal")
     require(not any(path.name.startswith(ordinary) for path in directory.iterdir()),
             "Stock-first evidence includes an ordinary MCP attempt")
@@ -1105,12 +1156,15 @@ def require_direct_observation(receipts, session, paths, client):
     return {**direct, "dapCapture": capture, "applicationEventObservation": events["direct"]}
 
 
-def require_guest_completion(media, output, evidence, *, stock_first=False):
+def require_guest_completion(media, output, evidence, *, stock_first=False, guest_paired=False):
     receipts = output / "guest" / "evidence"
     try:
         session = observe_guest_desktop(receipts, evidence, media.account)
         guest = evidence["guest_completion"]
-        expected = "stock-first-observed" if stock_first else "completed"
+        expected = "guest-pair-observed" if guest_paired else "stock-first-observed" if stock_first else "completed"
+        require(not (guest_paired and stock_first)
+                and guest_paired == (evidence["media"].get("fixture_profile") == GUEST_PAIRED_SCOPE),
+                "Guest completion cannot substitute another fixture profile")
         require(guest.get("status") == expected and guest.get("taskLogonType") == "Interactive"
                 and guest.get("taskRunLevel") == "Limited" and zero_exit(guest.get("lastTaskResult")),
                 f"Guest did not complete the admitted journey: {guest.get('phase', 'no receipt')}")
@@ -1142,6 +1196,26 @@ def require_guest_completion(media, output, evidence, *, stock_first=False):
             auxiliary = require_process_audit(receipts, guest, session, consumer, {"client": client}, rejected_pid,
                                               paths, evidence["media"], direct=direct)
             return {**direct, "retirementScope": "root-and-owned-job", "auxiliaryStockStarts": auxiliary}
+        direct = None
+        if guest_paired:
+            direct_arm = "direct-control"
+            direct_client = read_observation(receipts / direct_arm / "client-process.json")
+            direct_paths, _ = require_payload_receipts(receipts, evidence["media"], control, direct_client, arm=direct_arm)
+            status = consumer["directClient"]
+            require(status["status"] == "exited" and zero_exit(status["exitCode"])
+                    and positive_int(direct_client["pid"]) and status["pid"] == direct_client["pid"]
+                    and direct_client["sessionId"] == session["sessionId"]
+                    and re.fullmatch(r"[1-9][0-9]{17}", direct_client["startTicks"]),
+                    "Paired evidence did not establish the completed original direct client")
+            direct = require_direct_observation(receipts, session, direct_paths, direct_client, arm=direct_arm)
+            require(direct["phase"] == "done" and direct["receiverReady"] is True and direct["receiverExited"] is True
+                    and direct["forced"] is False and zero_exit(direct["adapterExitCode"]),
+                    "Direct control did not reach readiness and retire naturally before the ordinary arm")
+            ready = read_observation(receipts / direct_arm / "direct-receiver-ready.json")
+            require_receiver(receipts / direct_arm, direct["target"], int(ready["windows"][0]["handle"]), direct=True)
+            auxiliary = require_process_audit(receipts, guest, session, consumer, {"client": direct_client}, rejected_pid,
+                                              direct_paths, evidence["media"], direct=direct, later_client=client)
+            direct = {**direct, "retirementScope": "root-and-owned-job", "auxiliaryStockStarts": auxiliary}
         terminal = read_observation(receipts / "client/terminal.json")
         processes = {"client": client, **{role: read_observation(receipts / f"client/{role}-process.json")
                                          for role in ("peer", "fixture")}}
@@ -1152,11 +1226,13 @@ def require_guest_completion(media, output, evidence, *, stock_first=False):
                     and observed_path(process["imagePath"]) == paths["host" if role == "peer" else role],
                     f"Original {role} lifetime is not bound to the terminal receipt and admitted image")
         require_sdk_journey(receipts, paths)
-        require_receiver(receipts, processes["fixture"], terminal["receiverHwnd"])
+        require_receiver(receipts / "client", processes["fixture"], terminal["receiverHwnd"])
         require_process_audit(receipts, guest, session, consumer, processes, rejected_pid, paths, evidence["media"])
         require(terminal["stdinClosed"] is True and terminal["stdoutEof"] is True and terminal["forcedCleanup"] is False
                 and zero_exit(terminal["peerExitCode"]) and zero_exit(terminal["fixtureExitCode"]),
                 "Original consumer evidence does not establish natural EOF and fixture retirement")
+        if direct is not None:
+            return {"directControl": direct, "ordinaryReceiver": processes["fixture"], "receiverHwnd": terminal["receiverHwnd"]}
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
         raise RuntimeError(f"Missing or malformed original guest evidence: {error}") from error
 
@@ -1367,6 +1443,7 @@ def boot(stack, scratch, output, evidence, cleanup, media=None):
 def host_admission(env, system, machine, interactive):
     scope = env.get("BOOT_SCOPE", "")
     stock_first = interactive and scope in STOCK_FIRST_SCOPES
+    paired = interactive and scope == GUEST_PAIRED_SCOPE
     required = {
         "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp",
@@ -1374,8 +1451,8 @@ def host_admission(env, system, machine, interactive):
         "GITHUB_JOB": "clean-windows-interactive" if interactive else "clean-windows-boot",
         "GITHUB_RUN_ATTEMPT": "1",
         "BOOT_CARD": "NCD-051",
-        "BOOT_SCOPE": scope if stock_first else "preflight",
-        "BOOT_MODE": "preflight" if interactive and not stock_first else "diagnostic",
+        "BOOT_SCOPE": scope if stock_first or paired else "preflight",
+        "BOOT_MODE": "preflight" if interactive and not (stock_first or paired) else "diagnostic",
         "BOOT_PLATFORM": "windows-x64",
     }
     if interactive:
@@ -1407,6 +1484,7 @@ def main():
     required = host_admission(os.environ, platform.system(), platform.machine(), interactive)
     scope = required["BOOT_SCOPE"]
     stock_first = scope in STOCK_FIRST_SCOPES
+    guest_paired = scope == GUEST_PAIRED_SCOPE
 
     def interrupted(signum, _frame):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -1538,18 +1616,20 @@ def main():
                             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                                 evidence["results_export_failure"] = str(error)
                     stage = "guest-evidence"
-                    direct = require_guest_completion(media, output, evidence, stock_first=stock_first)
+                    result = require_guest_completion(media, output, evidence, stock_first=stock_first, guest_paired=guest_paired)
                     if stock_first:
-                        evidence["stock_first_observation"] = direct
+                        evidence["stock_first_observation"] = result
+                    if guest_paired:
+                        evidence["guest_pair_observation"] = result
                 except (OSError, EOFError, ValueError, RuntimeError, subprocess.SubprocessError):
                     retain_failed_boot_markers(scratch, output, evidence)
                     raise
             stage = "cleanup"
-        evidence["outcome"] = ("stock-first-observed" if stock_first else
+        evidence["outcome"] = ("guest-pair-observed" if guest_paired else "stock-first-observed" if stock_first else
                                "interactive-transport-observed" if interactive else "observation-window-ended")
         return 0
     except (OSError, EOFError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        evidence["outcome"] = ("stock-first-incomplete" if stock_first else
+        evidence["outcome"] = ("guest-pair-incomplete" if guest_paired else "stock-first-incomplete" if stock_first else
                                "interactive-incomplete" if interactive else "diagnostic-stopped")
         evidence["failure"] = {"stage": stage, "type": type(error).__name__, "message": str(error)}
         trace = traceback.format_exc()

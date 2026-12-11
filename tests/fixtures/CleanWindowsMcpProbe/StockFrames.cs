@@ -48,13 +48,13 @@ internal sealed class StockFrames : IDisposable
             "Direct stock did not advertise configurationDone.");
     }
 
-    internal async Task LaunchAsync(string fixture, string oracle, CancellationToken token)
+    internal async Task LaunchAsync(string fixture, Dictionary<string, string> environment, CancellationToken token)
     {
         _fixture = fixture;
         await SendAsync(2, new
         {
             program = fixture, cwd = Path.GetDirectoryName(fixture), stopAtEntry = false,
-            env = new Dictionary<string, string> { ["NATIVE_DISCOVERY_ORACLE_DIR"] = oracle, ["NATIVE_DISCOVERY_PATTERNS"] = "1" },
+            env = environment,
         }, token);
         await SendAsync(3, null, token);
         _ = await ReplyAsync(3, token);

@@ -8,6 +8,11 @@ namespace CleanWindowsMcpProbe;
 
 internal static class ProbeChecks
 {
+    private static readonly Dictionary<string, string> TestReceiverEnvironment = new()
+    {
+        ["NATIVE_DISCOVERY_ORACLE_DIR"] = "direct-oracle",
+        ["NATIVE_DISCOVERY_PATTERNS"] = "1",
+    };
     internal static async Task<int> RunAsync()
     {
         var response = new CallToolResult
@@ -58,7 +63,7 @@ internal static class ProbeChecks
             await dap.InitializeAsync(deadline.Token);
             try
             {
-                await dap.LaunchAsync("fixture.exe", "direct-oracle", deadline.Token);
+                await dap.LaunchAsync("fixture.exe", TestReceiverEnvironment, deadline.Token);
                 Probe.Require(role == "dap-ok", "An EOF before configuration reply passed the launch check.");
             }
             catch (EndOfStreamException) when (role != "dap-ok")
@@ -91,7 +96,7 @@ internal static class ProbeChecks
                 using var adapter = StartChild(role);
                 using var dap = new StockFrames(adapter.StandardInput.BaseStream, adapter.StandardOutput.BaseStream, token);
                 await dap.InitializeAsync(token);
-                await dap.LaunchAsync("fixture.exe", "direct-oracle", token);
+                await dap.LaunchAsync("fixture.exe", TestReceiverEnvironment, token);
                 using var readyDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                 if (role == "dap-target-pending") readyDeadline.CancelAfter(200);
                 try

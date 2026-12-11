@@ -45,14 +45,15 @@ def write_wire(root, name, records):
     )
 
 
-def completed_receipts(output):
+def completed_receipts(output, *, guest_paired=False):
     receipts = output / "guest" / "evidence"
     scratch = r"C:\Users\ncd0510123456789\AppData\Local\NCD051Probe"
     workspace = scratch + r"\client"
     apphost = workspace + r"\installed\NetCoreDbg.Mcp.Stateless.exe"
     bridge = workspace + r"\installed\bridge\FlaUIBridge.exe"
     stock = workspace + r"\stock\netcoredbg.exe"
-    fixture_image = workspace + r"\fixture\ProviderAttachFixture.exe"
+    fixture_name = PureWindowsPath(boot.GUEST_FIXTURE).name if guest_paired else "ProviderAttachFixture.exe"
+    fixture_image = str(PureWindowsPath(workspace) / "fixture" / fixture_name)
     client_image = r"D:\payload\client\CleanWindowsMcpProbe.exe"
     package = r"D:\payload\candidate.zip"
     sid = "S-1-5-21-1-2-3-1001"
@@ -83,7 +84,11 @@ def completed_receipts(output):
                       bridge=dict(path=bridge, sha256=bridge_sha), stock=dict(path=stock, sha256=stock_sha),
                       fixture=dict(path=fixture_image, sha256=fixture_sha),
                       stockFiles=[dict(relativePath="netcoredbg.exe", sha256=stock_sha)],
-                      fixtureFiles=[dict(relativePath="ProviderAttachFixture.exe", sha256=fixture_sha)])
+                      fixtureFiles=[dict(relativePath=fixture_name, sha256=fixture_sha)])
+    server_sha = "1" * 64
+    if guest_paired:
+        guest["status"] = "guest-pair-observed"
+        write_receipt(receipts, "client/installed-server.json", dict(path=str(PureWindowsPath(apphost).with_suffix(".dll")), sha256=server_sha))
     inventory = dict(account=ACCOUNT, accountSid=sid, systemDrive="C:", path=r"C:\Windows\System32",
                      patterns=["python*.exe", "py.exe", "pyw.exe", "pypy*.exe", "ipy.exe", "micropython.exe",
                                "graalpy.exe", "python*.dll", "python*.cmd", "python*.bat"],
@@ -121,6 +126,8 @@ def completed_receipts(output):
         "client/terminal.json": dict(client=client.copy(), peer=peer.copy(), fixture=fixture.copy(), receiverHwnd=500,
                                      stdinClosed=True, stdoutEof=True, forcedCleanup=False, peerExitCode=0, fixtureExitCode=0),
     }
+    if guest_paired:
+        records["user-completion.json"]["status"] = "guest-pair-observed"
     for seq, name in enumerate(("ready", "before", "after", "exit")):
         records[f"client/receiver-{name}.json"] = dict(
             schemaVersion=1, seq=seq, pid=18, processStartTicks=fixture["startTicks"], rejections=[],
@@ -146,14 +153,19 @@ def completed_receipts(output):
     replies.extend(dict(content=[dict(type="text", text=json.dumps(envelope))]) for envelope in (
         dict(data=dict(success=True, program=fixture_image)), dict(data=invoke), dict(state="idle", data=dict(success=True)),
     ))
+    if guest_paired:
+        params[0]["arguments"]["env"] = {"NCD051_RECEIVER_ORACLE_DIR": str(PureWindowsPath(workspace) / "oracle")}
     write_wire(receipts, "client-to-server", requests)
     write_wire(receipts, "server-to-client", [dict(jsonrpc="2.0", id=i, result=reply) for i, reply in enumerate(replies, 1)])
-    sha_map = dict(zip(("candidate.zip", "stock/netcoredbg.exe", "fixture/ProviderAttachFixture.exe", "client/CleanWindowsMcpProbe.exe"),
+    sha_map = dict(zip(("candidate.zip", "stock/netcoredbg.exe", f"fixture/{fixture_name}", "client/CleanWindowsMcpProbe.exe"),
                        (digest, stock_sha, fixture_sha, client_sha), strict=True))
     evidence: dict[str, Any] = dict(guest_completion=guest, desktop_experience="not-assessed", media={
         "payload_files": {name: {"sha256": sha} for name, sha in sha_map.items()},
         "installed_executables": {"host": host_sha, "bridge": bridge_sha},
     })
+    if guest_paired:
+        evidence["media"]["fixture_profile"] = boot.GUEST_PAIRED_SCOPE
+        evidence["media"]["installed_executables"]["server"] = server_sha
     return boot.GuestMedia(Path("input.iso"), Path("result.img"), ACCOUNT), evidence, receipts, requests, replies
 
 
@@ -844,12 +856,108 @@ class GuestRouteTests(unittest.TestCase):
         write_receipt(receipts, "process-starts.json", starts)
 
     @staticmethod
-    def write_stock_wire(receipts, direction, frames, tail=b""):
+    def write_stock_wire(receipts, direction, frames, tail=b"", *, arm="client"):
         wire = bytearray()
         for frame in frames:
             payload = json.dumps(frame).encode()
             wire.extend(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
-        (receipts / f"client/direct-dap-{direction}-stock.bin").write_bytes(wire + tail)
+        (receipts / arm / f"direct-dap-{direction}-stock.bin").write_bytes(wire + tail)
+
+    def test_guest_pair_media_accepts_only_the_named_loose_receiver_and_fresh_server(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-paired-media-", dir=Path.cwd()) as temp:
+            root = Path(temp)
+            media = prepared_payload(root / "input")
+            with ZipFile(media / "candidate.zip", "a") as archive:
+                archive.writestr("NetCoreDbg.Mcp.Stateless.dll", b"exact-head server")
+            digest = hashlib.sha256((media / "candidate.zip").read_bytes()).hexdigest()
+            (media / "candidate.sha256").write_text(digest + "\n", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "historical hosted-only fixture"):
+                boot.stage_payload(media, root / "bad-receiver", guest_paired=True)
+            (media / boot.PAYLOAD_FILES[3]).rename(media / boot.GUEST_FIXTURE)
+            for name in ("CleanWindowsReceiver.dll", "CleanWindowsReceiver.runtimeconfig.json", "coreclr.dll"):
+                (media / "fixture" / name).write_bytes(name.encode())
+            paths = boot.stage_payload(media, root / "paired", guest_paired=True)
+            self.assertEqual(paths["candidate.zip"]["sha256"], digest)
+            candidate = root / "paired/candidate.zip"
+            self.assertEqual(boot.installed_executable_hashes(candidate, guest_paired=True)["server"],
+                             hashlib.sha256(b"exact-head server").hexdigest())
+            with self.assertRaisesRegex(ValueError, "original installed apphost"):
+                boot.installed_executable_hashes(candidate)
+
+    def test_guest_pair_requires_a_retired_direct_control_before_a_fresh_ordinary_invoke(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-paired-", dir=Path.cwd()) as temp:
+            output = Path(temp)
+            media, evidence, receipts, _, _ = completed_receipts(output, guest_paired=True)
+            consumer = boot.read_observation(receipts / "user-completion.json")
+            ordinary = boot.read_observation(receipts / "client/client-process.json")
+            direct_dir = receipts / "direct-control"
+            ordinary_inputs = boot.read_observation(receipts / "client/inputs.json")
+            workspace = PureWindowsPath(ordinary_inputs["fixture"]["path"]).parents[1]
+            control_workspace = workspace.parent / "direct-control"
+            direct_inputs = {**ordinary_inputs, **{
+                role: {**ordinary_inputs[role], "path": str(control_workspace / PureWindowsPath(ordinary_inputs[role]["path"]).relative_to(workspace))}
+                for role in ("host", "bridge", "stock", "fixture")}}
+            write_receipt(direct_dir, "inputs.json", direct_inputs)
+            server = boot.read_observation(receipts / "client/installed-server.json")
+            server["path"] = str(control_workspace / PureWindowsPath(server["path"]).relative_to(workspace))
+            write_receipt(direct_dir, "installed-server.json", server)
+            write_receipt(direct_dir, "package-digest.json", boot.read_observation(receipts / "client/package-digest.json"))
+            client = {**ordinary, "pid": 30, "startTicks": "639324576031000000"}
+            adapter = {**client, "pid": 31, "startTicks": "639324576032000000", "imagePath": direct_inputs["stock"]["path"]}
+            target = {**client, "pid": 32, "startTicks": "639324576033000000", "imagePath": direct_inputs["fixture"]["path"]}
+            consumer["directClient"] = dict(status="exited", exitCode=0, pid=client["pid"])
+            write_receipt(receipts, "user-completion.json", consumer)
+            write_receipt(direct_dir, "client-process.json", client)
+            starts = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8"))
+            current_starts = starts[:3] + [
+                {**starts[3], "recordId": 104 + i, "createdUtc": f"2026-12-10T00:00:03.{i+1}000000Z",
+                 "pid": child["pid"], "image": child["imagePath"], "parentPid": parent["pid"], "parentImage": parent["imagePath"]}
+                for i, (child, parent) in enumerate(((client, {"pid": 11, "imagePath": starts[0]["image"]}),
+                                                     (adapter, client), (target, adapter)))
+            ] + [{**event, "recordId": event["recordId"] + 3} for event in starts[3:]]
+            self.write_stock_audit(receipts, current_starts)
+            fixture = PureWindowsPath(target["imagePath"])
+            oracle = fixture.parents[1] / "direct-oracle"
+            direct = dict(client=client, adapter=adapter, target=target, stock=adapter["imagePath"], fixture=str(fixture),
+                          oracle=str(oracle), outcome="receiver-ready", phase="done", failure=None, cleanupFailure=None,
+                          startedUtc="2026-12-10T00:00:03.2000000Z", endedUtc="2026-12-10T00:00:03.8000000Z",
+                          configurationWritten=True, timedOut=False, stdoutEof=True, stdoutEofBeforeCleanup=False,
+                          adapterExitedBeforeCleanup=False, adapterExitCode=0, targetExitCode=0, retired=True, forced=False,
+                          receiverReady=True, receiverExited=True,
+                          replies=dict(initialize=True, launch=True, configurationDone=True, disconnect=True))
+            write_receipt(direct_dir, "direct-comparison.json", direct)
+            providers = {name: {"status": "unobserved", "reason": "no-attributable-record"}
+                         for name in ("Application Error", ".NET Runtime", "Windows Error Reporting")}
+            write_receipt(direct_dir, "launch-application-events.json", {"direct": {"status": "unobserved", "providers": providers}})
+            requests = [dict(type="request", seq=seq, command=name) for seq, name in enumerate(direct["replies"], 1)]
+            requests[1]["arguments"] = dict(program=str(fixture), cwd=str(fixture.parent), stopAtEntry=False,
+                                           env={"NCD051_RECEIVER_ORACLE_DIR": str(oracle)})
+            requests[3]["arguments"] = {"terminateDebuggee": False}
+            replies = [dict(type="response", request_seq=seq, command=name, success=True)
+                       for seq, name in enumerate(direct["replies"], 1)]
+            replies[0]["body"] = {"supportsConfigurationDoneRequest": True}
+            replies.insert(1, dict(type="event", event="initialized"))
+            self.write_stock_wire(receipts, "to", requests, arm="direct-control")
+            self.write_stock_wire(receipts, "from", replies, arm="direct-control")
+            (direct_dir / "direct-stock.stderr.log").touch()
+            ready = boot.read_observation(receipts / "client/receiver-ready.json")
+            ready.update(pid=target["pid"], processStartTicks=target["startTicks"])
+            write_receipt(direct_dir, "direct-receiver-ready.json", ready)
+            write_receipt(direct_dir, "direct-receiver-exit.json", {**ready, "seq": 1, "phase": "exited",
+                          "exitRequested": True, "cleanup": "closed-all", "windows": []})
+            write_receipt(direct_dir, "direct-receiver-command-1.json", {"seq": 1, "action": "exit"})
+
+            observed = boot.require_guest_completion(media, output, evidence, guest_paired=True)
+            self.assertEqual(observed["directControl"]["target"]["pid"], 32)
+            self.assertEqual(observed["ordinaryReceiver"]["pid"], 18)
+            for tampered in ({"forced": True}, {"endedUtc": "2026-12-10T00:00:04.1000000Z"}):
+                write_receipt(direct_dir, "direct-comparison.json", {**direct, **tampered})
+                with self.assertRaises(RuntimeError):
+                    boot.require_guest_completion(media, output, evidence, guest_paired=True)
+            write_receipt(direct_dir, "direct-comparison.json", direct)
+            (direct_dir / "direct-receiver-ready.json").unlink()
+            with self.assertRaises(RuntimeError):
+                boot.require_guest_completion(media, output, evidence, guest_paired=True)
 
     def test_stock_first_binds_cdrom_audit_aliases_only_to_the_admitted_client(self):
         with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
@@ -1113,7 +1221,11 @@ class GuestRouteTests(unittest.TestCase):
         boot.host_admission(stock_first, "Linux", "x86_64", True)
         loose = {**stock_first, "BOOT_SCOPE": "stock-first-loose"}
         self.assertEqual(boot.host_admission(loose, "Linux", "x86_64", True)["BOOT_SCOPE"], "stock-first-loose")
-        for wrong in ({**stock_first, "BOOT_MODE": "preflight"},
+        paired = {**stock_first, "BOOT_SCOPE": boot.GUEST_PAIRED_SCOPE}
+        self.assertEqual(boot.host_admission(paired, "Linux", "x86_64", True)["BOOT_SCOPE"], boot.GUEST_PAIRED_SCOPE)
+        for wrong in ({**paired, "BOOT_MODE": "qualification"},
+                      {**paired, "GITHUB_RUN_ATTEMPT": "2"},
+                      {**stock_first, "BOOT_MODE": "preflight"},
                       {**stock_first, "GITHUB_RUN_ATTEMPT": "2"},
                       {**loose, "BOOT_MODE": "qualification"},
                       {**loose, "BOOT_MODE": "preflight"},

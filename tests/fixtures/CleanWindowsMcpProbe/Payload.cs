@@ -7,6 +7,12 @@ internal sealed record StagedFile(string RelativePath, string Sha256);
 internal sealed record StagedPayload(string Host, string Bridge, string Stock, string Fixture, string Oracle,
     StagedFile[] StockFiles, StagedFile[] FixtureFiles)
 {
+    internal bool IsGuestReceiver => Path.GetFileName(Fixture) == Payload.GuestFixtureName;
+
+    internal Dictionary<string, string> ReceiverEnvironment(string oracle) => IsGuestReceiver
+        ? new() { ["NCD051_RECEIVER_ORACLE_DIR"] = oracle }
+        : new() { ["NATIVE_DISCOVERY_ORACLE_DIR"] = oracle, ["NATIVE_DISCOVERY_PATTERNS"] = "1" };
+
     internal Dictionary<string, string> AdapterEnvironment() => new()
     {
         ["NETCOREDBG_PATH"] = Stock,
@@ -18,10 +24,11 @@ internal static class Payload
 {
     internal const string HostName = "NetCoreDbg.Mcp.Stateless.exe";
     internal const string FixtureName = "ProviderAttachFixture.exe";
+    internal const string GuestFixtureName = "CleanWindowsReceiver.exe";
     internal const string StockName = "netcoredbg.exe";
 
     internal static StagedPayload Stage(string media, string workspace, Evidence evidence,
-        string? digestControlSidecar, bool stockFirst)
+        string? digestControlSidecar, bool stockFirst, bool guestReceiver)
     {
         var archivePath = Path.Combine(media, "candidate.zip");
         var sidecarPath = digestControlSidecar ?? Path.Combine(media, "candidate.sha256");
@@ -42,13 +49,15 @@ internal static class Payload
         var installed = Path.Combine(workspace, "installed");
         using (var zip = new ZipArchive(archive, ZipArchiveMode.Read, leaveOpen: true))
         {
-            foreach (var path in new[] { HostName, "coreclr.dll", "bridge/FlaUIBridge.exe" })
+            foreach (var path in guestReceiver
+                ? new[] { HostName, "coreclr.dll", "bridge/FlaUIBridge.exe", "NetCoreDbg.Mcp.Stateless.dll" }
+                : new[] { HostName, "coreclr.dll", "bridge/FlaUIBridge.exe" })
                 Probe.Require(zip.GetEntry(path) is { Length: > 0 }, $"The authenticated package lacks {path}.");
             zip.ExtractToDirectory(installed);
         }
 
         var stock = CopyDirectory(media, workspace, "stock", StockName);
-        var fixture = CopyDirectory(media, workspace, "fixture", FixtureName);
+        var fixture = CopyDirectory(media, workspace, "fixture", guestReceiver ? GuestFixtureName : FixtureName);
         var oracle = Directory.CreateDirectory(Path.Combine(workspace, "oracle")).FullName;
         var staged = new StagedPayload(Path.Combine(installed, HostName), Path.Combine(installed, "bridge", "FlaUIBridge.exe"), stock, fixture, oracle,
             DescribeTree(Path.GetDirectoryName(stock)!), DescribeTree(Path.GetDirectoryName(fixture)!));
@@ -61,9 +70,14 @@ internal static class Payload
             fixture = Identity(fixture),
             staged.FixtureFiles, staged.StockFiles,
         });
-        Probe.Require(stockFirst || !File.Exists(Path.ChangeExtension(fixture, ".dll")) ||
-            !File.Exists(Path.ChangeExtension(fixture, ".runtimeconfig.json")),
-            "Publish the fixture as a self-contained single file. The public debugger would redirect a loose apphost to its DLL.");
+        if (guestReceiver)
+            evidence.Json("installed-server.json", Identity(Path.Combine(installed, "NetCoreDbg.Mcp.Stateless.dll")));
+        var loose = File.Exists(Path.ChangeExtension(fixture, ".dll")) && File.Exists(Path.ChangeExtension(fixture, ".runtimeconfig.json"));
+        if (guestReceiver)
+            Probe.Require(loose && File.Exists(Path.Combine(Path.GetDirectoryName(fixture)!, "coreclr.dll")),
+                "The explicit guest receiver requires its own self-contained loose apphost tree.");
+        else
+            Probe.Require(stockFirst || !loose, "Publish the fixture as a self-contained single file. The historical ordinary cell uses a debugger that redirects a loose apphost to its DLL.");
         return staged;
     }
 
