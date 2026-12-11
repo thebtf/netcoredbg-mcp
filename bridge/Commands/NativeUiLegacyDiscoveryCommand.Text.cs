@@ -9,6 +9,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 {
     private static ToolOutcome ObserveTextField(string tool, int pid, List<AutomationElement> windows, WindowScope scope, JsonObject arguments)
     {
+        bool receiptPin = arguments.Remove("_smokeReceiptPin", out var capture) && (bool?)capture == true;
         int[]? expectedRuntime = null;
         if (arguments.Remove("_smokeRuntimeId", out var pin))
         {
@@ -42,6 +43,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 ElementCommands.ExtractResolvedText(field, DiscoveryResponseJson.MaximumObservationFrameBytes + 1,
                     () => DescendantText(field, pid, boundary, walk));
             _ = NativeTextObservation.Complete((string?)data["text"]);
+            if (receiptPin) data["receiptRuntimeId"] = new JsonArray(runtime.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray());
             return Current() && field.Properties.IsPassword.TryGetValue(out var password) && !password ? ToolOutcome.Success(data, null, scope) : ToolOutcome.Refused(RefusedTargetChanged);
         }
         catch (NativeTextLimitException) { return ToolOutcome.Refused("UI_DISCOVERY_LIMIT_EXCEEDED"); }

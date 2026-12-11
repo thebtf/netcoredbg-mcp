@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case. Actions support noop, ui.noop, wait and owned native UI operations except drag and Grid selection sets. Settle supports idle_ms or an owned await_tracepoint_id with a bounded tracepoint_timeout_ms. Case metrics support action latency and observed memory thresholds, including wait and settle. Baseline supports control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, ui.disconnect, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. Plan cleanup can remove a caller-owned tracepoint by exact ID. file.json requires local regular files on Windows or Linux; evaluation uses an owned debugger and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case. Actions support noop, ui.noop, wait and owned native UI operations. Settle supports idle_ms or an owned await_tracepoint_id with a bounded tracepoint_timeout_ms. Case metrics support action latency and observed memory thresholds, including wait and settle. Baseline supports control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, ui.disconnect, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. Plan cleanup can remove a caller-owned tracepoint by exact ID. file.json requires local regular files on Windows or Linux; evaluation uses an owned debugger and can execute code.";
 
     private const string ActionLatency = "action_latency_ms";
 
@@ -71,7 +71,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints,
         PreparedCleanup? Cleanup);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
-        LegacySmokeAction? Action, SettleMode Settle);
+        LegacySmokeAction? Action, SettleMode Settle, LegacySmokeMediaPolicy? Media);
     private abstract record SettleMode;
     private sealed record IdleSettle(int Milliseconds) : SettleMode;
     private sealed record TracepointSettle(string Id, int TimeoutMs) : SettleMode;
@@ -101,8 +101,10 @@ internal static class LegacyRuntimeSmokeFileRunner
     private sealed record FixtureCleanupStep(LegacyFixtureRestoreRequest Request) : CleanupStep;
     private sealed record TraceLogClearStep : CleanupStep;
     private sealed record UiDisconnectStep : CleanupStep;
+    private sealed record ProfileTeardownStep(string Profile) : CleanupStep;
     private static readonly UiDisconnectStep DisconnectUiStep = new();
     private const string UiDisconnectKind = "ui.disconnect";
+    private const string ProfileTeardownKind = "isolated_profile.teardown";
     private abstract record TracepointCleanupStep(string Id) : CleanupStep;
     private sealed record TracepointRemoveStep(string Id, List<JsonObject> Probes) : TracepointCleanupStep(Id);
     private sealed record ExactTracepointRemoveStep(string Id) : TracepointCleanupStep(Id);
@@ -156,9 +158,6 @@ internal static class LegacyRuntimeSmokeFileRunner
         baseline = null;
         declaredDiagnostics = null;
         var result = LegacyRuntimeSmokeValidation.ValidateNative(plan, out var generated);
-        result["accepted_action_kinds"] = new JsonArray("noop", "ui.noop", "wait");
-        result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate", "debug.tracepoint", "process.metric", "oracle_pack", "app_diagnostics");
-        result["accepted_probe_phases"] = new JsonArray("after", "before", "both");
         result["native_execution_subset"] = ExecutionSubset;
         if (Text(result["status"]) == "INVALID_SETUP") return result;
         string? reason = Unsupported(plan, generated, executable, out planCleanup, out baseline, out declaredDiagnostics);
@@ -225,7 +224,16 @@ internal static class LegacyRuntimeSmokeFileRunner
             foreach (var node in (IEnumerable<JsonNode?>?)transitions ?? [])
             {
                 if (node is not JsonObject transition) return "each transition must be an object";
-                if (!Only(transition, "id", "action", "settle", "probes")) return "unsupported transition field";
+                if (!Only(transition, "id", "action", "settle", "probes", "correlation")) return "unsupported transition field";
+                LegacySmokeMediaPolicy? media = null;
+                if (transition["correlation"] is { } correlation)
+                {
+                    var errors = new List<string>();
+                    media = LegacySmokeMediaPolicy.Parse(correlation, "transition", errors);
+                    if (errors.Count > 0) return errors[0];
+                    if (transition["action"] is JsonObject mediaAction && LegacySmokeMediaReceipt.Validate(mediaAction) is { } receiptError)
+                        return receiptError;
+                }
                 if (transition["id"] is not null && Text(transition["id"]) is null) return "transition id must be a string";
                 LegacySmokeAction? action = null;
                 if (transition["action"] is { } rawAction)
@@ -271,7 +279,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                     if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "before")) before.Add(candidate);
                     if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "after")) after.Add(candidate);
                 }
-                prepared.Add(new SmokeTransition(transition, before, after, action, settleMode));
+                prepared.Add(new SmokeTransition(transition, before, after, action, settleMode, media));
             }
             HashSet<JsonObject>? guardedTracepoints = null;
             List<CleanupStep>? cleanupSteps = null;
@@ -469,6 +477,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                 return ClearTraceLogStep;
             case UiDisconnectKind when Only(step, "kind"):
                 return DisconnectUiStep;
+            case ProfileTeardownKind when Only(step, "kind", "profile"):
+                if (step["profile"] is { } profile && Text(profile) is null) return null;
+                return new ProfileTeardownStep(Text(step["profile"]) is { Length: > 0 } selected ? selected : "auto");
             default:
                 return null;
         }
@@ -502,11 +513,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                 if (!TryDuration(action, 0, out int duration)) return "wait idle_ms must be a non-negative integer of at most 2147483647 milliseconds";
                 prepared = new LegacySmokeHeadlessAction(duration, noGlobalInput);
                 return null;
-            case "ui.drag" or "ui.grid.select":
-                return $"{Text(action["kind"])} is not available through the owned native smoke provider";
-            case "ui.invoke" or "ui.click" or "ui.hover" or "ui.input.ensure_target" or "ui.click_verified" or
+            case "ui.invoke" or "ui.click" or "ui.hover" or "ui.drag" or "ui.input.ensure_target" or "ui.click_verified" or
                 "ui.right_click_verified" or "ui.double_click_verified" or "ui.key_sequence" or "ui.text.type_replace_selection" or
-                "ui.grid.get_state" or "ui.grid.assert_range" or "ui.grid.ensure_visible" or "ui.grid.select_row" or
+                "ui.grid.get_state" or "ui.grid.assert_range" or "ui.grid.ensure_visible" or "ui.grid.select" or "ui.grid.select_row" or
                 "ui.grid.click_row" or "ui.grid.right_click_row" or "ui.grid.double_click_row":
                 prepared = LegacySmokeUiAction.Prepare(Text(action["kind"])!, action, noGlobalInput);
                 return null;
@@ -543,7 +552,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (Text(probe["kind"]) == "app_diagnostics") return LegacySmokeAppDiagnostics.Unsupported(probe, allowLaunchDiagnostics);
         if (Text(probe["kind"]) == "debug.tracepoint")
         {
-            if (!Only(probe, "kind", "phase", "phases", "name", "file", "line", "expression", "expected_hit_count", "expected_route", "expected", "expect"))
+            if (!Only(probe, "kind", "phase", "phases", "name", "file", "line", "expression", "expected_hit_count", "expected_route", "expected", "expect", "correlation_source", "identity"))
                 return "unsupported debug.tracepoint field";
             if (!TryTracepointLocation(probe, out _, out _) || Text(probe["expression"]) is not { Length: > 0 and <= 4096 })
                 return "debug.tracepoint requires a local source, a positive line and a bounded expression";
@@ -593,7 +602,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
         if (Text(probe["kind"]) == "debug.evaluate")
         {
-            if (!Only(probe, "kind", "phase", "phases", "name", "expression", "expected")) return "unsupported debug.evaluate field";
+            if (!Only(probe, "kind", "phase", "phases", "name", "expression", "expected", "correlation_source", "identity", "thread_id", "frame_name")) return "unsupported debug.evaluate field";
             if (Text(probe["expression"]) is not string evaluationExpression || evaluationExpression.Length > 4096) return "expression must be a bounded string";
             return null;
         }
@@ -690,6 +699,9 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     internal static bool UsesOutput(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) is "output.since" or "output.field");
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
+    internal static bool UsesMedia(JsonNode? plan) => (plan as JsonObject)?["cases"] is JsonArray cases && cases.OfType<JsonObject>().Any(item =>
+        item["transitions"] is JsonArray transitions && transitions.OfType<JsonObject>().Any(transition => transition["correlation"] is JsonObject));
+
     internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint")
         || Transitions(plan).Any(transition => transition["settle"] is JsonObject settle && settle.ContainsKey("await_tracepoint_id"))
         || (plan is JsonObject root && root["cleanup"] is JsonObject cleanup && cleanup["steps"] is JsonArray steps
@@ -752,6 +764,9 @@ internal static class LegacyRuntimeSmokeFileRunner
         var metricBounds = ReadMetricBounds(metricsThresholds);
         long evidenceBudget = CaseEvidenceBudget(planCleanup, metricBounds);
         var captureMemory = effect?.ProcessMetric;
+        var mediaRedactor = executable.Any(item => item.Transitions.Any(transition => transition.Media is not null))
+            ? effect?.MediaRedactor ?? new LegacySmokeMediaRedactor() : null;
+        string? mediaRunId = mediaRedactor is null ? null : effect?.MediaRunId ?? Guid.NewGuid().ToString("N");
         var budgets = plan!["budgets"] as JsonObject;
         BigInteger? maxActions = budgets?["max_actions"] is { } actionsLimit
             ? BigInteger.Parse(actionsLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
@@ -974,11 +989,27 @@ internal static class LegacyRuntimeSmokeFileRunner
                             ["status"] = status,
                         };
 
+                        var mediaAction = transition.Data["action"] as JsonObject;
+                        var media = transition.Media is { } policy ? new LegacySmokeMediaTransition(policy, mediaRedactor!) : null;
+                        if (effect is not null) effect.Media = media;
+                        async ValueTask<LegacySmokeMediaOrigin?> ObserveOriginAsync()
+                        {
+                            if (mediaAction is null || effect?.CursorOrigin is not { } debugger || captureMemory is null ||
+                                await captureMemory(null, executionToken).ConfigureAwait(false) is not { } target || debugger != effect.CursorOrigin)
+                                return null;
+                            return new(debugger.Generation, debugger.SessionId, target.Pid, target.Birth, mediaRunId!,
+                                Text(item.Data["id"]) ?? "case", Text(transition.Data["id"]) ?? $"transition-{returned.Count}",
+                                returned.Count, Text(mediaAction["id"]) ?? "action", Text(mediaAction["kind"])!);
+                        }
+
                         var viewports = new Dictionary<(string Path, string? Source), LegacySmokeUiProbe.Viewport>();
                         async Task<JsonObject> ObserveLeafAsync(JsonObject probe, bool afterPhase, string? pack = null, string? source = null)
                         {
                             CheckDeadline();
                             string kind = Text(probe["kind"])!;
+                            bool mediaSource = media is not null && LegacySmokeMediaTransition.Label(probe) is not null;
+                            if (media is not null) media.AfterPhase = afterPhase;
+                            var sourceOrigin = mediaSource && afterPhase ? await ObserveOriginAsync().ConfigureAwait(false) : null;
                             JsonObject observation;
                             if (kind == "file.json")
                             {
@@ -987,7 +1018,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                             }
                             else if (kind == "debug.tracepoint" && tracepoints is not null)
                                 observation = await tracepoints.Observe(probe, item.GuardedTracepoints?.Contains(probe) == true,
-                                    afterPhase, executionToken).ConfigureAwait(false);
+                                    afterPhase, executionToken, mediaSource ? media : null).ConfigureAwait(false);
                             else if (kind == "process.metric")
                                 observation = await ObserveMetricAsync(probe, afterPhase, pack, source).ConfigureAwait(false);
                             else if (LegacySmokeUiProbe.Supports(kind))
@@ -1019,7 +1050,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                             if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
                             {
                                 effect?.MarkEvaluationResolved();
-                                if (Text(observation["status"]) == "PASS" && probe.TryGetPropertyValue("expected", out var expected))
+                                if (!mediaSource && Text(observation["status"]) == "PASS" && probe.TryGetPropertyValue("expected", out var expected))
                                 {
                                     observation["expected"] = expected?.DeepClone();
                                     if (afterPhase && !JsonNode.DeepEquals(observation["value"], expected))
@@ -1035,6 +1066,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 foreach (var key in new[] { "reason", "value", "evidence_ref" })
                                     if (observation.ContainsKey(key)) row[key] = Compact(observation[key]);
                                 complete(row);
+                            }
+                            if (mediaSource)
+                            {
+                                var current = sourceOrigin is null ? null : await ObserveOriginAsync().ConfigureAwait(false);
+                                media!.AddProbe(probe, observation, current == sourceOrigin ? current : null, afterPhase);
                             }
                             return observation;
                         }
@@ -1063,6 +1099,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                             return true;
                         }
                         JsonObject? transitionConfidence = null;
+                        bool mediaComplete = false;
                         try
                         {
                             CheckDeadline();
@@ -1078,7 +1115,10 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 }
                             }
                             if (confidenceBlocked is null)
+                            {
+                                if (media is not null) media.Origin = await ObserveOriginAsync().ConfigureAwait(false);
                                 beforeComplete = await ObservePhaseAsync(transition.Before, before, afterPhase: false).ConfigureAwait(false);
+                            }
                             if (beforeComplete && confidenceBlocked is null)
                             {
                                 var originalMemory = captureMemory is null ? null : await captureMemory(null, executionToken).ConfigureAwait(false);
@@ -1086,7 +1126,28 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 metricClock.Start();
                                 if (transition.Action is { } action)
                                 {
-                                    var completed = await ExecuteActionAsync(action, effect?.Ui, executionToken).ConfigureAwait(false);
+                                    if (media is not null && effect is not null)
+                                    {
+                                        foreach (var probe in LeafProbes(transition.After))
+                                        {
+                                            if (Text(probe["kind"]) == "app_diagnostics" && LegacySmokeMediaTransition.Label(probe) is not null)
+                                                media.RememberDiagnostic(probe, LegacySmokeAppDiagnostics.PrepareMediaBoundary(probe,
+                                                    effect.DiagnosticProjectRoot, effect.DiagnosticLaunch, executionToken));
+                                        }
+                                    }
+                                    var sourceOrigin = media is null ? null : await ObserveOriginAsync().ConfigureAwait(false);
+                                    var completed = await ExecuteActionAsync(action, effect?.Ui, executionToken,
+                                        mediaAction is null || media is null ? null : LegacySmokeMediaReceipt.Read(mediaAction), media).ConfigureAwait(false);
+                                    if (media is not null && mediaAction is not null)
+                                    {
+                                        var current = sourceOrigin is null ? null : await ObserveOriginAsync().ConfigureAwait(false);
+                                        media.AddAction(mediaAction, completed, current == sourceOrigin ? current : null);
+                                    }
+                                    if (mediaAction is not null)
+                                    {
+                                        completed["kind"] = mediaAction["kind"]?.DeepClone();
+                                        if (mediaAction["id"] is { } id) completed["id"] = id.DeepClone();
+                                    }
                                     actions.Add(completed);
                                     unknownEffect = completed["outcome_unknown"]?.GetValue<bool>() == true;
                                     if (unknownEffect) unknownReason = Text(completed["reason"]);
@@ -1120,6 +1181,8 @@ internal static class LegacyRuntimeSmokeFileRunner
                                     if (transitionConfidence["product_verdict_allowed"]?.GetValue<bool>() != true)
                                         confidenceBlocked = LegacyRuntimeSmokeConfidence.BlockedDetails(transitionConfidence);
                                 }
+                                if (media?.Origin is { } origin && !unknownEffect && settleOutcome is { Completed: true } && confidenceBlocked is null)
+                                    mediaComplete = origin == await ObserveOriginAsync().ConfigureAwait(false);
                             }
                         }
                         catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
@@ -1139,7 +1202,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                             if (!beforeComplete) before.Clear();
                             after.Clear();
                         }
-                        finally { metricClock.Stop(); }
+                        finally
+                        {
+                            metricClock.Stop();
+                            if (effect is not null) effect.Media = null;
+                        }
 
                         cancellationToken.ThrowIfCancellationRequested();
                         workerReason = fileObservation?.CleanupFailure ?? LinuxFileObservationOwnership.Shared.UnresolvedReason;
@@ -1165,10 +1232,20 @@ internal static class LegacyRuntimeSmokeFileRunner
                             TryAppendTransition(caseResult, refused, latency, FitsEvidence);
                             break;
                         }
+                        var correlation = media?.Compare(mediaComplete);
                         while (true)
                         {
                             var projected = ProjectTransition(item, transition, actions, before, after, refs,
                                 latency, settleOutcome, timedOut ? TimeoutReason(effect) : null, unknownEffect, workerReason, memory);
+                            if (correlation is not null)
+                            {
+                                projected["correlation"] = correlation.DeepClone();
+                                if (Text(projected["status"]) == "PASS" && Text(correlation["status"]) != "PASS")
+                                {
+                                    projected["status"] = "BLOCKED";
+                                    projected["reason"] = correlation["reason"]?.DeepClone();
+                                }
+                            }
                             if (transitionConfidence is not null) projected["run_confidence"] = transitionConfidence.DeepClone();
                             (status, reason) = (Text(projected["status"])!, Text(projected["reason"])!);
                             SetCaseStatus(caseResult, status, reason);
@@ -1178,7 +1255,18 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 caseResult["blocked"] = blocked.DeepClone();
                                 result["blocked"] = blocked.DeepClone();
                             }
+                            var correlations = result["correlations"] as JsonArray;
+                            if (correlation is not null)
+                            {
+                                if (correlations is null) result["correlations"] = correlations = new JsonArray();
+                                var summary = correlation.DeepClone().AsObject();
+                                summary["case_id"] = caseResult["id"]?.DeepClone();
+                                summary["transition_id"] = projected["id"]?.DeepClone();
+                                summary["transition_index"] = returned.Count;
+                                correlations.Add(summary);
+                            }
                             if (TryAppendTransition(caseResult, projected, latency, FitsEvidence)) break;
+                            if (correlation is not null) correlations!.RemoveAt(correlations.Count - 1);
                             if (blocked is not null)
                             {
                                 caseResult.Remove("blocked");
@@ -1356,7 +1444,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             result["cleanup_evidence_omitted"] = true;
             UpdateSummary();
         }
-        return result;
+        return mediaRedactor is null ? result : mediaRedactor.RedactRun(result);
 
         async Task ApplyCaseCleanupAsync(SmokeCase item, JsonObject? caseCleanup)
         {
@@ -1377,7 +1465,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         bool FitsEvidence()
         {
             UpdateSummary();
-            return BoundedBytes(result, evidenceBudget) is not null;
+            return BoundedBytes(mediaRedactor is null ? result : mediaRedactor.RedactRun(result), evidenceBudget) is not null;
         }
 
         void UpdateSummary() => UpdateRunSummary(result, status, reason, actionCount, started.ElapsedMilliseconds);
@@ -1430,6 +1518,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["evidence_refs"] = Compact(result["evidence_refs"]!),
         };
         if (result["exception"] is { } error) compact["exception"] = Compact(error);
+        if (result["correlations"] is { } correlations) compact["correlations"] = Compact(correlations);
         if (result["case_evidence_omitted"] is { } omitted) compact["case_evidence_omitted"] = omitted.DeepClone();
         if (result["baseline_evidence_omitted"] is { } baselineOmitted) compact["baseline_evidence_omitted"] = baselineOmitted.DeepClone();
         if (result["input_policy"] is not null) RecordNoGlobalInput(compact);
@@ -1444,9 +1533,10 @@ internal static class LegacyRuntimeSmokeFileRunner
         result["operator_isolated"] = true;
     }
 
-    private static async ValueTask<JsonObject> ExecuteActionAsync(LegacySmokeAction action, LegacySmokeUiBinding? ui, CancellationToken token)
+    private static async ValueTask<JsonObject> ExecuteActionAsync(LegacySmokeAction action, LegacySmokeUiBinding? ui, CancellationToken token,
+        LegacySmokeMediaReceipt? receipt = null, LegacySmokeMediaTransition? media = null)
     {
-        if (action is LegacySmokeUiAction native) return await native.ExecuteAsync(ui, token).ConfigureAwait(false);
+        if (action is LegacySmokeUiAction native) return await native.ExecuteAsync(ui, token, receipt, media).ConfigureAwait(false);
         if (action is LegacySmokeUnavailableAction unavailable) return new JsonObject
         {
             ["status"] = "BLOCKED", ["route"] = unavailable.Kind, ["reason"] = unavailable.Reason, ["delivery"] = "Refused", ["duration_ms"] = 0,
@@ -1655,6 +1745,16 @@ internal static class LegacyRuntimeSmokeFileRunner
                 attempted.Add(UiDisconnectKind);
                 var error = effect?.DisconnectUi is { } disconnect ? await disconnect().ConfigureAwait(false) : "UI cleanup service unavailable";
                 if (error is not null) AddFailure(UiDisconnectKind, new JsonObject { ["status"] = "FAIL", ["reason"] = error });
+                continue;
+            }
+            if (step is ProfileTeardownStep profile)
+            {
+                attempted.Add($"{ProfileTeardownKind}:{profile.Profile}");
+                AddFailure(ProfileTeardownKind, new JsonObject
+                {
+                    ["status"] = "BLOCKED", ["reason"] = "adapter unavailable: " + ProfileTeardownKind,
+                    ["requested"] = new JsonObject { ["adapter"] = ProfileTeardownKind },
+                });
                 continue;
             }
             var mode = ((StopCleanupStep)step).Mode;

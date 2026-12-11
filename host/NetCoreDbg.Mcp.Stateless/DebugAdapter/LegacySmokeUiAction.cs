@@ -6,7 +6,7 @@ using FlaUIBridge.Commands;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
-internal enum LegacySmokeUiCommand { Find, Focus, Invoke, Click, RightClick, DoubleClick, Hover, Keys, Property, TextRead, TextState, Grid }
+internal enum LegacySmokeUiCommand { Find, Focus, Invoke, Click, RightClick, DoubleClick, Hover, Drag, Keys, Property, TextRead, TextState, Grid }
 internal enum LegacySmokeUiDelivery { Refused, Completed, Unknown }
 
 internal readonly record struct LegacySmokeUiReply(LegacySmokeUiDelivery Delivery, JsonObject? Data = null, string? Reason = null,
@@ -18,7 +18,7 @@ internal readonly record struct LegacySmokeUiReply(LegacySmokeUiDelivery Deliver
 }
 
 internal delegate Task<LegacySmokeUiReply> LegacySmokeUiDispatch(LegacySmokeUiCommand command, JsonObject arguments,
-    CancellationToken token);
+    CancellationToken token, LegacySmokeDragPlan? drag = null);
 internal delegate Task<LegacySmokeUiReply> LegacySmokeUiWork(LegacySmokeUiDispatch dispatch, CancellationToken token);
 internal delegate Task<LegacySmokeUiReply> LegacySmokeUiBinding(LegacySmokeUiWork work, CancellationToken token);
 
@@ -33,6 +33,7 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
     internal abstract record Operation;
     private sealed record Single(LegacySmokeUiCommand Command, JsonObject Arguments, JsonObject? Rows = null) : Operation;
     private sealed record Target(bool Visible, bool Enabled, bool Focus) : Operation;
+    private sealed record Drag(LegacySmokeDragPlan Plan) : Operation;
     private sealed record VerifiedClick(LegacySmokeUiCommand Command, JsonObject Property, JsonNode? Expected) : Operation;
     private sealed record Keyboard(string Keys, string? Replacement) : Operation;
 
@@ -46,6 +47,9 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
 
     internal static LegacySmokeAction Prepare(string kind, JsonObject input, bool noGlobalInput)
     {
+        if (kind == "ui.drag") return LegacySmokeDragPlan.TryParse(input, out var drag, out var error)
+            ? new LegacySmokeUiAction("drag", new JsonObject(), new Drag(drag), noGlobalInput)
+            : new LegacySmokeUnavailableAction(kind, noGlobalInput) { Reason = error ?? "invalid drag action" };
         var selector = SelectorFrom(input["selector"]);
         if (selector is null || kind == "ui.text.type_replace_selection" && input["selector"] is not JsonObject)
             return new LegacySmokeUnavailableAction(kind, noGlobalInput) { Reason = "invalid selector payload" };
@@ -61,6 +65,7 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
             "ui.double_click_verified" => Postcondition(input, selector, LegacySmokeUiCommand.DoubleClick),
             "ui.key_sequence" => new Keyboard(Keys(input["keys"]), null),
             "ui.text.type_replace_selection" when Text(input["text"]) is { } text => new Keyboard(ReplacementKeys(text), text),
+            "ui.grid.select" => GridSelection(input, selector),
             "ui.grid.get_state" or "ui.grid.assert_range" or "ui.grid.ensure_visible" or "ui.grid.select_row" or
                 "ui.grid.click_row" or "ui.grid.right_click_row" or "ui.grid.double_click_row" => GridOperation(kind[8..], input, selector),
             _ => null,
@@ -72,15 +77,17 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
         }, selector, operation, noGlobalInput);
     }
 
-    internal async Task<JsonObject> ExecuteAsync(LegacySmokeUiBinding? bind, CancellationToken token)
+    internal async Task<JsonObject> ExecuteAsync(LegacySmokeUiBinding? bind, CancellationToken token,
+        LegacySmokeMediaReceipt? receipt = null, LegacySmokeMediaTransition? media = null)
     {
         var started = Stopwatch.GetTimestamp();
         var classification = Classification;
         var reply = NoGlobalInput && classification == "REQUIRES_GLOBAL_INPUT"
             ? LegacySmokeUiReply.Refused("action requires global input")
-            : Selector.Count == 0 ? LegacySmokeUiReply.Refused("invalid selector")
+            : Selector.Count == 0 && Action is not Drag ? LegacySmokeUiReply.Refused("invalid selector")
             : bind is null ? LegacySmokeUiReply.Refused("owned native UI service is unavailable")
-            : await bind(ExecuteBoundAsync, token).ConfigureAwait(false);
+            : await bind(receipt is null || media is null ? ExecuteBoundAsync :
+                (dispatch, ct) => receipt.ObserveAsync(dispatch, ExecuteBoundAsync, media, ct), token).ConfigureAwait(false);
         var result = new JsonObject
         {
             ["status"] = Status(reply), ["route"] = Route, ["delivery"] = reply.Delivery.ToString(),
@@ -89,7 +96,9 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
         if (reply.Reason is not null) result["reason"] = reply.Reason;
         if (reply.Data is { } data)
         {
-            foreach (var key in new[] { "target", "postcondition", "verified", "keys", "selection_keys", "input_keys", "precondition", "text", "expected", "actual" })
+            foreach (var key in Action is Drag ? new[] { "source", "path", "drop", "modifiers", "cancel", "identity", "route_evidence", "ensure_visible",
+                "ensure_visible_result", "drop_ensure_visible_result", "selected_payload", "dispatch_outcome", "cleanup", "replayable", "no_op" }
+                : new[] { "target", "postcondition", "verified", "keys", "selection_keys", "input_keys", "precondition", "text", "expected", "actual", "indices", "row_identities", "columns", "rows", "identity" })
                 if (data.ContainsKey(key)) result[key] = data[key]?.DeepClone();
             result["result"] = data;
         }
@@ -111,7 +120,12 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
             case Single single:
                 var result = await dispatch(single.Command, single.Arguments, token).ConfigureAwait(false);
                 if (single.Rows is not null && result.Data is { } grid) FilterRows(grid, single.Rows);
+                if (Text(single.Arguments["action"]) == NativeUiGridContract.SelectSet && result.Data is { } selected)
+                    foreach (string field in new[] { "indices", "row_identities", "columns", "rows", "identity" })
+                        if (single.Arguments[field] is { } value) selected[field] = value.DeepClone();
                 return result;
+            case Drag drag:
+                return await dispatch(LegacySmokeUiCommand.Drag, Selector, token, drag.Plan).ConfigureAwait(false);
             case Target required:
                 return await EnsureTargetAsync(required, dispatch, token).ConfigureAwait(false);
             case VerifiedClick click:
@@ -247,6 +261,40 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
             !post.TryGetPropertyValue("equals", out var expected) || PropertyName(post) is not { } property ||
             (post["selector"] is null ? selector : SelectorFrom(post["selector"])) is not { Count: > 0 } target) return null;
         return new(command, Property(target, property), expected);
+    }
+
+    private static Single? GridSelection(JsonObject input, JsonObject selector)
+    {
+        JsonObject request;
+        if (input.TryGetPropertyValue("row_identities", out var raw))
+        {
+            if (raw is not JsonArray { Count: > 0 } ids) return null;
+            request = Grid(NativeUiGridContract.SelectSet, selector, input);
+            var rows = new JsonArray();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in ids)
+            {
+                string id = LegacyRuntimeSmokeV2.Truth(entry) ? LegacyRuntimeSmokeV2.PyString(entry).Trim() : "";
+                if (id.Length == 0) return null;
+                if (seen.Add(id)) rows.Add(id);
+            }
+            request["row_identities"] = rows;
+            if (input["rows"] is JsonObject window) request["rows"] = window.DeepClone();
+        }
+        else
+        {
+            if (input["indices"] is not JsonArray { Count: > 0 } indices) return null;
+            request = Grid(NativeUiGridContract.SelectSet, selector, new JsonObject());
+            var rows = new JsonArray();
+            var seen = new HashSet<int>();
+            foreach (var value in indices)
+            {
+                if (Integer(value, true) is not { } index || index is < 0 or > int.MaxValue) return null;
+                if (seen.Add((int)index)) rows.Add((int)index);
+            }
+            request["indices"] = rows;
+        }
+        return new(LegacySmokeUiCommand.Grid, request);
     }
 
     private static Single? GridOperation(string action, JsonObject input, JsonObject selector)

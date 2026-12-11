@@ -6,7 +6,7 @@ using System.Text.Json.Nodes;
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal sealed record LegacyRuntimeSmokeTracepointScope(
-    Func<JsonObject, bool, bool, CancellationToken, Task<JsonObject>> Observe,
+    Func<JsonObject, bool, bool, CancellationToken, LegacySmokeMediaTransition?, Task<JsonObject>> Observe,
     Func<string, LegacyRuntimeSmokeTraceHit> ReadHit,
     Func<IReadOnlyList<JsonObject>, Task<LegacyRuntimeSmokeTracepointCleanup>> Remove,
     Func<string, Task<LegacyRuntimeSmokeTracepointCleanup>> RemoveExact,
@@ -66,6 +66,9 @@ internal readonly record struct LegacySmokeDiagnosticCursor(int AfterIndex, int 
 
 internal sealed class LegacyRuntimeSmokeEffect
 {
+    internal LegacySmokeMediaTransition? Media { get; set; }
+    internal LegacySmokeMediaRedactor? MediaRedactor { get; init; }
+    internal string? MediaRunId { get; set; }
     internal Action<JsonObject>? DiagnosticProgress { get; set; }
     internal Action<string, JsonObject>? DiagnosticAcquisitionProgress { get; set; }
     internal LegacySmokeDebuggerOrigin? CursorOrigin { get; set; }
@@ -232,10 +235,15 @@ internal sealed class LegacyRuntimeSmokeRuns
 
             var copy = (JsonObject)plan.DeepClone();
             string planName = Text(copy["name"]) ?? Text(copy["id"]) ?? "runtime-smoke";
+            if (effect?.MediaRedactor is not null) planName = "runtime-smoke";
             if (planName.Length > 512) planName = planName[..512] + "…";
             bool diagnostics = Text(copy["schema"]) == "netcoredbg.runtime_smoke.v2";
             var run = new Run(owner, planName, effect, diagnostics);
-            if (diagnostics && effect is not null) effect.DiagnosticProgress = row => PublishDiagnostic(run, row);
+            if (effect is not null)
+            {
+                effect.MediaRunId = run.Id;
+                if (diagnostics) effect.DiagnosticProgress = row => PublishDiagnostic(run, row);
+            }
             AppendEvent(run, "started", "runtime smoke run started");
             _runs.Add(run.Id, run);
             _active = run;
@@ -313,6 +321,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         lock (_gate)
         {
             if (!ReferenceEquals(_active, run) || run.Diagnostics is not { } entries) return;
+            if (run.Effect?.MediaRedactor is { } redactor) row = redactor.StreamDiagnostic(row);
             int size = JsonSerializer.SerializeToUtf8Bytes(row).Length;
             run.DiagnosticsCount++;
             entries.Enqueue((row, size));
@@ -455,7 +464,8 @@ internal sealed class LegacyRuntimeSmokeRuns
                     {
                         ["sequence"] = entry.Sequence, ["category"] = entry.Category, ["variables_reference"] = entry.VariablesReference,
                     };
-                    LegacyRuntimeSmokeFileRunner.PutCompactText(item, "text", entry.Text);
+                    LegacyRuntimeSmokeFileRunner.PutCompactText(item, "text", run.Effect?.MediaRedactor is null
+                        ? entry.Text : LegacySmokeMediaRedactor.Replacement);
                     entries.Add(item);
                 }
                 delta["source_deltas"] = new JsonObject
@@ -476,7 +486,8 @@ internal sealed class LegacyRuntimeSmokeRuns
                     var (next, page) = reader.Read(trace, limit);
                     next["session"] = reader.Origin.Token();
                     tokens["trace_source"] = next;
-                    deltas["trace_source"] = page;
+                    deltas["trace_source"] = run.Effect?.MediaRedactor is { } redactor && page is not null
+                        ? redactor.StreamTrace(page) : page;
                 }
                 else
                 {

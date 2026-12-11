@@ -7,6 +7,8 @@ internal static class NativeUiReadContract
         "ui_find_element" or "ui_query" or NativeUiFocusObservation.ToolFocus or NativeUiFocusObservation.ToolFocusedElement or NativeUiPropertyContract.ToolProperty or NativeUiPropertyContract.ToolText or
         NativeUiSelectionContract.ToolSelectedItem;
 
+    internal const string SmokeDrag = "smoke_drag_observation";
+
     internal static bool SupportsObservation(string name) => Supports(name) ||
-        name is NativeTextObservation.Extract or NativeTextObservation.State or NativeUiGridContract.ToolGrid;
+        name is NativeTextObservation.Extract or NativeTextObservation.State or NativeUiGridContract.ToolGrid or SmokeDrag;
 }

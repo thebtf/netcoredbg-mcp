@@ -177,7 +177,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
 
     internal Task<JsonObject> ChangeControlAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, string tool, JsonObject selector,
         bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token, TimeSpan scheduledWait = default,
-        bool smokeControl = false, JsonNode? expectedRecipient = null)
+        bool smokeControl = false, JsonNode? expectedRecipient = null, string? heldGridBridge = null)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
         request["tool"] = tool;
@@ -191,7 +191,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             ["message"] = scroll ? "The control request exceeds the private frame limit." : "The control focus request exceeds the private frame limit."
         });
         return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff, scheduledWait: scheduledWait,
-            smokeControl: smokeControl, expectedRecipient: expectedRecipient);
+            smokeControl: smokeControl, expectedRecipient: expectedRecipient, heldGridBridge: heldGridBridge);
     }
 
     private async Task<JsonObject> RunAsync(
@@ -199,7 +199,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
         NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false,
         bool packagedObserver = false, StealthRestoreHandoff? handoff = null, bool callerOwnsDeadline = false, TimeSpan scheduledWait = default,
-        bool smokeControl = false, JsonNode? expectedRecipient = null)
+        bool smokeControl = false, JsonNode? expectedRecipient = null, string? heldGridBridge = null)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
@@ -210,7 +210,8 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         var textKeys = NativeTextKeys.IsTool(tool);
         var operationTimeout = tool == NativePhysicalClick.DragTool && request["dragRequest"] is JsonObject dragRequest
             ? OperationTimeout + (dragRequest["arguments"] is JsonObject drag
-                ? TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag)) : NativePhysicalClick.ShapedDragWait(dragRequest))
+                ? TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag))
+                : heldGridBridge is not null ? NativePhysicalClick.HeldGridTimeout(dragRequest) : NativePhysicalClick.ShapedDragWait(dragRequest))
             : tool == NativePhysicalClick.HoverTool && request["hoverSelector"] is JsonObject hoverInput && NativePhysicalClick.ReadHover(hoverInput) is { } hover
                 ? OperationTimeout + TimeSpan.FromMilliseconds(hover.TimeoutMs) : OperationTimeout + scheduledWait;
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
@@ -302,6 +303,18 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                 if (_drainCompletion is { } drainCompletion)
                     drains = CompleteDrainsAsync(drains, drainCompletion);
                 launch.Input.Dispose();
+                await using var gridReader = heldGridBridge is null ? null : new NativeUiInvokeSession();
+                Func<CancellationToken, Task<JsonObject?>>? observeGrid = null;
+                if (gridReader is not null && request["selectedWindow"] is JsonObject gridWindow &&
+                    request["dragRequest"] is JsonObject gridDrag && NativePhysicalClick.HeldGridObservationRequest(gridDrag) is { } gridQuery)
+                    observeGrid = async readToken =>
+                    {
+                        bool CurrentGridWindow() => !readToken.IsCancellationRequested && ApproveWindow(gridWindow);
+                        if (!CurrentGridWindow()) return null;
+                        var read = await gridReader.ObserveReadOnlyAsync(heldGridBridge!, target, hwnd, NativeUiReadContract.SmokeDrag,
+                            gridQuery, gridWindow, CurrentGridWindow, readToken, fallback: null).ConfigureAwait(false);
+                        return CurrentGridWindow() && JsonNode.DeepEquals(gridWindow, read["window"]) ? read["data"] as JsonObject : null;
+                    };
                 await using var client = new NativeUiInvokeBridgeClient(pipeName, operationTimeout);
                 result = action && NativeUiActionContract.IsGridGestureRequest(request)
                     ? await client.SendGridGestureAsync(nonce, request, authorizeDispatch, launch.Process, operation.Token).ConfigureAwait(false)
@@ -309,7 +322,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                     : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                         : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
                     : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApprovePreparedWindowAsync, launch.Process, operation.Token,
-                        smokeControl, expectedRecipient).ConfigureAwait(false)
+                        smokeControl, expectedRecipient, observeGrid).ConfigureAwait(false)
                     : action ? await client.SendActionAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false)
                     : await client.SendAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false);
                 if (observation)

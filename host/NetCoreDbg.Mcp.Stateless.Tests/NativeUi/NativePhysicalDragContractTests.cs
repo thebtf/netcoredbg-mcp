@@ -293,6 +293,64 @@ public sealed class NativePhysicalDragContractTests
         Assert.Equal(expected, sequence);
     }
 
+    [Theory]
+    [InlineData("drop", "complete", "left:down,left:up")]
+    [InlineData("cancelled-while-owned", "unknown", "left:down,escape:down,escape:up,left:up")]
+    [InlineData("lost-grid", "unknown", "left:down")]
+    [InlineData("takeover-on-escape", "unknown", "left:down,escape:down")]
+    public void HeldGridReleasesOnlyAnAdmittedDropOrAnOwnedEscape(string scenario, string status, string expectedInput)
+    {
+        var edgeType = Drag.GetNestedType("DragEdges", BindingFlags.NonPublic)!;
+        var packets = new List<string>();
+        bool ownsGrid = scenario != "lost-grid", escape = false;
+        Func<ushort, bool, bool> emitKey = (_, up) =>
+        {
+            escape = !up;
+            packets.Add(up ? "escape:up" : "escape:down");
+            ownsGrid &= scenario != "takeover-on-escape";
+            return true;
+        };
+        Func<bool, bool> emitButton = up => { packets.Add(up ? "left:up" : "left:down"); return true; };
+        var edges = Activator.CreateInstance(edgeType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            null, [emitKey, emitButton], null)!;
+        Func<bool> canDrop = () => scenario == "drop";
+        Func<bool> owns = () => ownsGrid;
+        Func<bool> escapeDown = () => escape;
+        Func<bool> release = () => (bool)Invoke("PermitHeldButtonRelease", edges, canDrop, owns, escapeDown, null)!;
+        Func<bool> dispatch = () =>
+        {
+            edgeType.GetMethod("PressButton", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(edges, null);
+            return canDrop();
+        };
+        Assert.Equal(status, Invoke("FinishDrag", edges, dispatch, release, owns, owns, null));
+        Assert.Equal(expectedInput.Split(','), packets);
+    }
+
+    [Theory]
+    [InlineData("original", true)]
+    [InlineData("different-grid", false)]
+    [InlineData("source-outside-grid", false)]
+    [InlineData("unbounded-deadline", false)]
+    [InlineData("ambiguous-target-kind", false)]
+    public void HeldGridRequestAdmitsOnlyOneBoundSourceGridAndTarget(string scenario, bool admitted)
+    {
+        var input = JsonNode.Parse("""
+            {"shape":{"from":{"x":30,"y":30,"element":{"left":10,"top":20,"right":90,"bottom":40,"runtimeId":[7,1]}},
+            "grid":{"left":5,"top":5,"right":95,"bottom":100,"runtimeId":[7,2]},"selector":{"automation_id":"Grid"},
+            "target":{"action":"ensure_visible","row_key":"ROW-060","max_scrolls":40,"columns":["Phrase"]},
+            "source_logical_index":0,"modifiers":[],"duration_ms":200,"remaining_ms":5000}}
+            """)!.AsObject();
+        var shape = input["shape"]!;
+        switch (scenario)
+        {
+            case "different-grid": shape["grid"]!["runtimeId"]![1] = 1; break;
+            case "source-outside-grid": shape["grid"]!["left"] = 31; break;
+            case "unbounded-deadline": shape["remaining_ms"] = 60_001; break;
+            case "ambiguous-target-kind": shape["target"]!["row_index"] = 60; break;
+        }
+        Assert.Equal(admitted, Invoke("ReadIntent", "ui_drag", input) is not null);
+    }
+
     private static JsonObject ShapedRequest() => new() { ["tool"] = "ui_drag", ["dragRequest"] = JsonNode.Parse(Shaped) };
 
     private static object? Invoke(string name, params object?[] arguments) =>

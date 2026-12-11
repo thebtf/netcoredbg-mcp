@@ -139,6 +139,7 @@ internal static partial class NativeUiFallbackReader
                 {
                     NativeUiFallbackDiscovery.ToolTree => ObserveTree(automation, top, launch, envelope, window),
                     NativeUiFallbackDiscovery.ToolFind => FindWithinDeadline(automation, process, launch, top, envelope, window),
+                    NativeUiReadContract.SmokeDrag => ObserveSmokeDragCache(automation, top, rootHwnd, envelope, window),
                     NativeUiFallbackDiscovery.ToolQuery => ObserveQuery(envelope, window),
                     FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State =>
                         ObserveTextField(automation, top, rootHwnd, envelope, window),
@@ -274,6 +275,48 @@ internal static partial class NativeUiFallbackReader
             SearchOutcome.Unobservable => NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable),
             _ => NativeUiFallbackDiscovery.Missing(window, criteria),
         };
+    }
+
+    private static JsonObject ObserveSmokeDragCache(CUIAutomation8Class automation, IUIAutomationElement root, IntPtr hwnd,
+        NativeUiFallbackEnvelope envelope, JsonObject window)
+    {
+        var args = envelope.Arguments;
+        if (envelope.SelectedWindow is null || args.Count != 3 || NativeUiDiscoveryContract.Text(args, "kind") != "cached" ||
+            !args.TryGetPropertyValue("automation_id", out var identifier) ||
+            !NativeUiFallbackDiscovery.TryReadElementArguments(new JsonObject { ["automation_id"] = identifier?.DeepClone() },
+                out var selector, out _, out _, out _, out _) || args["bounds"] is not JsonObject { Count: 4 } bounds ||
+            !ReadEdge(bounds, "left", out var left) || !ReadEdge(bounds, "top", out var top) || !ReadEdge(bounds, "right", out var right) ||
+            !ReadEdge(bounds, "bottom", out var bottom) || right <= left || bottom <= top)
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+
+        var id = NativeUiDiscoveryContract.Text(selector, "automationId");
+        var match = SearchWithin(new ReadContext(automation, envelope.ProcessId, hwnd), root, id, null, null, refine: BoundsMatch);
+        if (match.Outcome is SearchOutcome.Ambiguous or SearchOutcome.Missing)
+            return NativeUiFallbackDiscovery.Respond(window, null, "Cached element bounds do not establish one usable target in the original window.");
+        if (match.Outcome != SearchOutcome.Unique || match.Element is not { } element || ReadRuntimeId(element) is not { } runtime ||
+            !ReadFlag(element, UiaIsEnabled) || !ReadVisible(element) || BoundsMatch(element) != FallbackMatch.Confirmed ||
+            ReadRuntimeId(element) is not { } confirmed || !runtime.AsSpan().SequenceEqual(confirmed))
+            return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+        var pin = bounds.DeepClone().AsObject();
+        pin["runtimeId"] = new JsonArray(runtime.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray());
+        return NativeUiFallbackDiscovery.Respond(window, new JsonObject { ["element"] = pin }, null);
+
+        static bool ReadEdge(JsonObject bounds, string key, out int value)
+        {
+            value = 0;
+            return bounds[key] is JsonValue node && node.TryGetValue(out value);
+        }
+
+        FallbackMatch BoundsMatch(IUIAutomationElement candidate)
+        {
+            try
+            {
+                var box = candidate.CurrentBoundingRectangle;
+                return (box.left, box.top, box.right, box.bottom) == (left, top, right, bottom)
+                    ? FallbackMatch.Confirmed : FallbackMatch.Rejected;
+            }
+            catch (COMException) { return FallbackMatch.Unconfirmed; }
+        }
     }
 
     private static JsonObject ObservedFind(JsonObject window, IUIAutomationElement element)
@@ -649,7 +692,7 @@ internal static partial class NativeUiFallbackReader
 
     private static SearchResult SearchWithin(ReadContext context, IUIAutomationElement scope, string? automationId, string? name,
         string? controlType, bool includeSelf = false, SearchMode mode = SearchMode.Visible,
-        Func<IUIAutomationElement, FallbackMatch>? observeRoot = null)
+        Func<IUIAutomationElement, FallbackMatch>? observeRoot = null, Func<IUIAutomationElement, FallbackMatch>? refine = null)
     {
         var pending = new Queue<IUIAutomationElement>();
         if (includeSelf)
@@ -680,6 +723,7 @@ internal static partial class NativeUiFallbackReader
                 candidate = readSelector(current);
             }
 
+            if (candidate == FallbackMatch.Confirmed && refine is not null) candidate = refine(current);
             switch (candidate)
             {
                 case FallbackMatch.Confirmed:

@@ -242,9 +242,15 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             GetWindowThreadProcessId(new IntPtr(hwnd), out var owner) != 0 && owner == (uint)target.ProcessId);
         if (NativeControlFocus.ResolveLaunch() is not { } launch)
             return Deny(focus ? "The packaged control focus helper is unavailable." : "The packaged control helper is unavailable.");
+        string? heldGridBridge = null;
+        if (tool == NativePhysicalClick.DragTool && NativePhysicalClick.HeldGridObservationRequest(selector) is not null)
+        {
+            if (!primary || !TryGetBridgePath(out var bridge)) return Deny("The owned Grid provider is unavailable.");
+            heldGridBridge = bridge;
+        }
         return _uiInvoke.ChangeControlAsync(launch, target, hwnd, tool, selector, primary, selected,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var actual) && target.Equals(actual) &&
-                AnchorCurrent(), handoff, token, smokeControl: smokeControl);
+                AnchorCurrent(), handoff, token, smokeControl: smokeControl, heldGridBridge: heldGridBridge);
     }
 
     internal readonly record struct HeldModifierRecipient(long Hwnd, Func<bool> IsCurrent, Func<bool> CanReceive, Func<bool> Gone);

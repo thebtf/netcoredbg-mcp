@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
@@ -13,6 +14,8 @@ internal static class LegacySmokeAppDiagnostics
     private const string Kind = "app_diagnostics";
     private const string Schema = "netcoredbg.runtime_smoke.diagnostics.v1";
     private const int MaximumBytes = 16 * 1024 * 1024;
+    private const string MissingMediaBoundary = "diagnostic file boundary is unavailable";
+    private const string StaleMediaArtifact = "diagnostic JSON not observed after action boundary";
 
     private enum AcquisitionKind { Wait, Poll }
 
@@ -33,8 +36,10 @@ internal static class LegacySmokeAppDiagnostics
             !OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported)
             return "native diagnostic files require Windows or 64-bit Linux";
         if (probe.Any(item => item.Key is not ("kind" or "phase" or "phases" or "name" or "schema" or "app" or "process" or "workspace"
-                or "loaded_sources" or "sources" or "modules" or "artifacts" or "status" or "observations" or "limits" or "redaction" or "wait_json" or "poll")))
+                or "loaded_sources" or "sources" or "modules" or "artifacts" or "status" or "observations" or "limits" or "redaction" or "wait_json" or "poll" or "correlation_source")))
             return "unsupported app_diagnostics field";
+        if (probe.ContainsKey("correlation_source") && string.IsNullOrWhiteSpace(Text(probe["correlation_source"])))
+            return "app_diagnostics.correlation_source must be a non-empty string";
         if (acquisition is null) return null;
         var source = acquisition.Options;
         if (source.Any(item => item.Key is not ("path" or "pattern" or "timeout_ms" or "poll_interval_ms") &&
@@ -103,6 +108,17 @@ internal static class LegacySmokeAppDiagnostics
             return (bound, directoryFallback ? null : advertisedBoundary);
         }
 
+        internal JsonObject BindMediaFile(JsonObject probe)
+        {
+            var bound = probe.DeepClone().AsObject();
+            bound.Remove(DeclaredLaunchField);
+            bound["wait_json"] = new JsonObject
+            {
+                ["path"] = contract["evidence"]!["path"]?.DeepClone(), ["timeout_ms"] = 0, ["poll_interval_ms"] = 50,
+            };
+            return bound;
+        }
+
         internal string? WorkingDirectory => workingDirectory;
 
         internal static JsonObject Cursor((decimal Modified, string Name) cursor) => new()
@@ -154,11 +170,94 @@ internal static class LegacySmokeAppDiagnostics
         return time != 0 ? time : PinnedFrameSourceRoot.CompareDiagnosticNames(left.Name, right.Name);
     }
 
+    internal abstract record MediaBoundary
+    {
+        internal static MediaBoundary BeforeAction { get; } = new BeforeActionBoundary();
+
+        private sealed record BeforeActionBoundary : MediaBoundary;
+    }
+
+    private sealed record MediaFileBoundary(string Path, string Directory, (ulong Device, ulong Low, ulong High) DirectoryIdentity,
+        string Field, string? Pattern, IReadOnlySet<PinnedFrameSourceRoot.DiagnosticFileVersion> Versions) : MediaBoundary
+    {
+        internal bool ScansDirectory => Path == Directory;
+
+        internal bool MatchesDirectory(PinnedFrameSourceRoot root) => root.ReadDiagnosticDirectoryIdentity(Directory) == DirectoryIdentity;
+
+        internal bool IsNew(SafeFileHandle file) => !Versions.Contains(PinnedFrameSourceRoot.ReadDiagnosticFileVersion(file));
+    }
+
+    internal static MediaBoundary? PrepareMediaBoundary(JsonObject probe, string? project, LaunchSource? launch, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (project is null || !OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported) return null;
+        var acquisition = FileSource(probe);
+        string? launchDirectory = null;
+        if (acquisition is null && launch is not null)
+        {
+            acquisition = FileSource(launch.BindMediaFile(probe));
+            launchDirectory = launch.WorkingDirectory;
+        }
+        if (acquisition is null) return null;
+        using var root = PinnedFrameSourceRoot.TryOpen(project);
+        if (root is null) return null;
+        try
+        {
+            string path = Path.TrimEndingDirectorySeparator(ResolveFilePath(Text(acquisition.Options["path"])!, launchDirectory));
+            root.RequireDiagnosticPathWithinProject(path);
+            var matcher = FilePattern(acquisition);
+            string directory = Path.GetDirectoryName(path)!;
+            (ulong Device, ulong Low, ulong High) identity;
+            if (matcher is null)
+                identity = root.ReadDiagnosticDirectoryIdentity(directory);
+            else
+            {
+                try
+                {
+                    identity = root.ReadDiagnosticDirectoryIdentity(path);
+                    directory = path;
+                }
+                catch (Exception failure) when (MissingFile(failure) ||
+                    failure is IOException { InnerException: Win32Exception { NativeErrorCode: 267 } })
+                {
+                    identity = root.ReadDiagnosticDirectoryIdentity(directory);
+                }
+            }
+            var versions = new HashSet<PinnedFrameSourceRoot.DiagnosticFileVersion>();
+            if (directory == path)
+                _ = root.FindNewestDiagnostic(path, matcher!.IsMatch, null, MaximumBytes, open: false, token, CaptureVersion, identity);
+            else
+            {
+                try
+                {
+                    using var file = root.OpenFile(path, MaximumBytes);
+                    versions.Add(PinnedFrameSourceRoot.ReadDiagnosticFileVersion(file.SafeFileHandle));
+                }
+                catch (Exception failure) when (MissingFile(failure)) { }
+            }
+            var boundary = new MediaFileBoundary(path, directory, identity, acquisition.Field, matcher?.ToString(), versions);
+            return boundary.MatchesDirectory(root) ? boundary : null;
+
+            bool CaptureVersion(SafeFileHandle file)
+            {
+                versions.Add(PinnedFrameSourceRoot.ReadDiagnosticFileVersion(file));
+                return false;
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
     internal static async Task<JsonObject> ObserveAsync(JsonObject probe, string? project,
         Func<LegacyDebugFreshness.Arguments, CancellationToken, Task<JsonObject>> freshnessObserver, CancellationToken token,
-        LaunchSource? launch = null, Action<string, JsonObject>? progress = null)
+        LaunchSource? launch = null, Action<string, JsonObject>? progress = null,
+        MediaBoundary? media = null, Action<JsonObject?, bool>? observeMedia = null)
     {
-        if (launch is null && probe[DeclaredLaunchField] is JsonObject declared)
+        bool selectedMedia = media is not null || observeMedia is not null;
+        bool requireMediaBoundary = selectedMedia && media != MediaBoundary.BeforeAction;
+        if (!requireMediaBoundary && launch is null && probe[DeclaredLaunchField] is JsonObject declared)
             launch = new(declared, Environment.CurrentDirectory, boundary: null, advertisedBoundary: null);
         var acquisition = FileSource(probe);
         using var root = project is not null && (acquisition is not null || launch is not null || probe["artifacts"] is not null)
@@ -167,15 +266,18 @@ internal static class LegacySmokeAppDiagnostics
         (decimal Modified, string Name)? directBoundary = null;
         if (launch is not null && acquisition is null)
         {
-            (probe, directBoundary) = launch.Apply(probe, root, token);
+            if (requireMediaBoundary) probe = launch.BindMediaFile(probe);
+            else (probe, directBoundary) = launch.Apply(probe, root, token);
             acquisition = FileSource(probe);
             launchDirectory = launch.WorkingDirectory;
         }
         string sourceId = $"{Kind}.{acquisition?.Field ?? "observations"}";
         JsonObject? payload = null, acquisitionEvidence = null;
         if (acquisition is not null)
-            (payload, acquisitionEvidence) = await ReadAsync(acquisition, root, launchDirectory, directBoundary, token, progress).ConfigureAwait(false);
-        var declaration = payload is null ? probe : Merge(probe, payload);
+            (payload, acquisitionEvidence) = await ReadAsync(acquisition, root, launchDirectory, directBoundary, token, progress,
+                selectedMedia, requireMediaBoundary, media as MediaFileBoundary).ConfigureAwait(false);
+        if (selectedMedia && acquisitionEvidence is not null) acquisitionEvidence = ProjectMediaAcquisition(acquisitionEvidence);
+        var declaration = payload is null ? probe : Merge(probe, payload, selectedMedia);
         bool reported = acquisition is null || payload is not null;
         JsonObject? freshness = null;
         bool invalid = false;
@@ -188,6 +290,17 @@ internal static class LegacySmokeAppDiagnostics
             invalid = errors.Count > 0;
             if (!invalid)
                 freshness = await ObserveFreshnessAsync(expected, freshnessObserver, root, launchDirectory, token).ConfigureAwait(false);
+        }
+
+        var rawCorrelation = payload?["correlation"] as JsonObject;
+        bool admitted = media is MediaFileBoundary && payload is not null && !invalid && Text(freshness?["status"]) != "FAIL";
+        observeMedia?.Invoke(admitted ? rawCorrelation : null, admitted);
+        LegacySmokeMediaRedactor? mediaRedactor = null;
+        if (selectedMedia)
+        {
+            mediaRedactor = new LegacySmokeMediaRedactor();
+            LearnIdentity(mediaRedactor, probe["correlation"] as JsonObject);
+            LearnIdentity(mediaRedactor, rawCorrelation);
         }
 
         var app = (invalid ? probe : declaration)["app"]!.AsObject();
@@ -217,7 +330,7 @@ internal static class LegacySmokeAppDiagnostics
             result["requested"] = new JsonObject { ["kind"] = Kind, ["validation_errors"] = result["validation_errors"]?.DeepClone() };
             result["accepted"] = new JsonObject { ["schema"] = Schema, ["probe_kinds"] = new JsonArray(Kind) };
             result["next_step"] = "Fix the app_diagnostics payload before running it.";
-            return result;
+            return PublicResult();
         }
 
         var observations = reported ? declaration["observations"]!.AsArray() : new JsonArray();
@@ -228,7 +341,7 @@ internal static class LegacySmokeAppDiagnostics
             ["classification"] = acquisition is null ? "APP_DIAGNOSTICS_REPORTED" : reported ? "APP_DIAGNOSTICS_OBSERVED" : reason switch
             {
                 "diagnostic JSON not observed" => "APP_DIAGNOSTICS_MISSING",
-                "diagnostic JSON not observed after since cursor" => "APP_DIAGNOSTICS_STALE",
+                "diagnostic JSON not observed after since cursor" or StaleMediaArtifact => "APP_DIAGNOSTICS_STALE",
                 "diagnostic JSON is not readable" => "APP_DIAGNOSTICS_UNREADABLE",
                 _ => "APP_DIAGNOSTICS_BLOCKED"
             },
@@ -270,7 +383,12 @@ internal static class LegacySmokeAppDiagnostics
                 if (blocked.TryGetPropertyValue(field, out var detail))
                     result[field] = LegacyRuntimeSmokeFileRunner.Compact(detail, omitTrees: true);
         }
-        return result;
+        return PublicResult();
+
+        JsonObject PublicResult() => mediaRedactor?.RedactResultRecord(result, redactConditionValues: true) ?? result;
+
+        static void LearnIdentity(LegacySmokeMediaRedactor redactor, JsonObject? candidate) =>
+            redactor.ObserveIdentity(Text(candidate?["media_engine_id"])?.Trim(), Text(candidate?["media_instance_id"])?.Trim());
     }
 
     private static async Task<JsonObject?> ObserveFreshnessAsync(LegacyDebugFreshness.Arguments expected,
@@ -322,7 +440,8 @@ internal static class LegacySmokeAppDiagnostics
     }
 
     private static async Task<(JsonObject? Payload, JsonObject Evidence)> ReadAsync(FileAcquisition acquisition, PinnedFrameSourceRoot? root,
-        string? launchDirectory, (decimal Modified, string Name)? directBoundary, CancellationToken token, Action<string, JsonObject>? progress)
+        string? launchDirectory, (decimal Modified, string Name)? directBoundary, CancellationToken token, Action<string, JsonObject>? progress,
+        bool selectedMedia, bool requireMediaBoundary, MediaFileBoundary? media)
     {
         var wait = acquisition.Options;
         bool poll = acquisition.Kind == AcquisitionKind.Poll;
@@ -330,6 +449,7 @@ internal static class LegacySmokeAppDiagnostics
         int timeout = (int?)wait["timeout_ms"] ?? 0;
         int interval = Math.Max(1, (int?)wait["poll_interval_ms"] ?? 50);
         var evidence = new JsonObject { ["path"] = raw, ["observed"] = false, ["polls"] = 0, ["timeout_ms"] = timeout };
+        if (selectedMedia) evidence["observed_after_action"] = false;
         (decimal Modified, string Name)? since = null;
         var pattern = Text(wait["pattern"]);
         if (pattern is not null) evidence["pattern"] = pattern;
@@ -341,11 +461,11 @@ internal static class LegacySmokeAppDiagnostics
             since = (modified, Text(cursor["name"])!);
             evidence["since"] = new JsonObject { ["mtime_ns"] = supplied.DeepClone(), ["name"] = since.Value.Name };
         }
-        var matcher = pattern is not null || poll ? DiagnosticPattern(pattern ?? "*.json") : null;
-        var missing = since is null && directBoundary is null
+        var matcher = FilePattern(acquisition);
+        var missing = media?.Versions.Count > 0 ? StaleMediaArtifact : since is null && directBoundary is null
             ? "diagnostic JSON not observed" : "diagnostic JSON not observed after since cursor";
         string path;
-        try { path = launchDirectory is null ? Path.GetFullPath(raw) : Path.GetFullPath(raw, launchDirectory); }
+        try { path = ResolveFilePath(raw, launchDirectory); }
         catch (Exception exception) when (exception is ArgumentException or IOException or NotSupportedException)
         { evidence["reason"] = "diagnostic JSON path is invalid"; return (null, evidence); }
         if (root is null)
@@ -354,6 +474,17 @@ internal static class LegacySmokeAppDiagnostics
             evidence["validation_error"] = "The current project root is not available for a scoped read.";
             return (null, evidence);
         }
+        if (requireMediaBoundary)
+        {
+            path = Path.TrimEndingDirectorySeparator(path);
+            if (media is null || media.Path != path || media.Field != acquisition.Field || media.Pattern != matcher?.ToString())
+            {
+                evidence["reason"] = MissingMediaBoundary;
+                return (null, evidence);
+            }
+            if (!media.ScansDirectory) matcher = null;
+        }
+        Func<SafeFileHandle, bool>? eligible = media is null ? null : media.IsNew;
         var started = Stopwatch.GetTimestamp();
         int polls = 0;
         JsonObject? previous = null;
@@ -363,7 +494,13 @@ internal static class LegacySmokeAppDiagnostics
             evidence["polls"] = ++polls;
             try
             {
-                var selected = matcher is null ? null : root.FindNewestDiagnostic(path, matcher.IsMatch, since, MaximumBytes, open: true, token);
+                if (media is not null && !media.MatchesDirectory(root))
+                {
+                    evidence["reason"] = MissingMediaBoundary;
+                    return (null, evidence);
+                }
+                var selected = matcher is null ? null : root.FindNewestDiagnostic(path, matcher.IsMatch, since, MaximumBytes, open: true,
+                    token, eligible, media?.DirectoryIdentity);
                 using var file = matcher is null ? root.OpenFile(path, MaximumBytes) : selected?.File;
                 if (file is null) throw new FileNotFoundException(missing);
                 string matchedPath = selected?.Path ?? path;
@@ -371,6 +508,14 @@ internal static class LegacySmokeAppDiagnostics
                 string name = Path.GetFileName(matchedPath);
                 if (directBoundary is { } boundary && Compare((modified, name), boundary) <= 0)
                     throw new FileNotFoundException(missing);
+                PinnedFrameSourceRoot.DiagnosticFileVersion? mediaVersion = null;
+                if (media is not null)
+                {
+                    mediaVersion = PinnedFrameSourceRoot.ReadDiagnosticFileVersion(file.SafeFileHandle);
+                    if (media.Versions.Contains(mediaVersion.Value) ||
+                        matcher is null && since is { } cursorBoundary && Compare((mediaVersion.Value.Modified, name), cursorBoundary) <= 0)
+                        throw new FileNotFoundException(missing);
+                }
                 evidence["matched_path"] = matchedPath;
                 evidence["cursor"] = new JsonObject { ["name"] = name, ["mtime_ns"] = modified };
                 long length = file.Length;
@@ -381,6 +526,13 @@ internal static class LegacySmokeAppDiagnostics
                 if (file.ReadByte() != -1 || (selected is not null || directBoundary is not null) &&
                     PinnedFrameSourceRoot.DiagnosticWriteNanoseconds(file.SafeFileHandle) != modified)
                     throw new IOException("Diagnostic JSON changed during the read.");
+                if (mediaVersion is { } version)
+                {
+                    using var current = root.OpenFile(matchedPath, MaximumBytes);
+                    if (PinnedFrameSourceRoot.ReadDiagnosticFileVersion(file.SafeFileHandle) != version ||
+                        PinnedFrameSourceRoot.ReadDiagnosticFileVersion(current.SafeFileHandle) != version || !media!.MatchesDirectory(root))
+                        throw new IOException("Diagnostic JSON changed during the read.");
+                }
                 if (LegacySmokeJson.Read(content) is not JsonObject payload)
                     evidence["reason"] = "diagnostic JSON must be an object";
                 else if (!LegacySmokeJson.FitsWire(payload))
@@ -424,6 +576,7 @@ internal static class LegacySmokeAppDiagnostics
                     if (matched)
                     {
                         evidence["observed"] = true;
+                        if (requireMediaBoundary) evidence["observed_after_action"] = true;
                         evidence.Remove("reason");
                         evidence.Remove("error");
                         return (payload, evidence);
@@ -436,8 +589,7 @@ internal static class LegacySmokeAppDiagnostics
                 evidence["reason"] = "diagnostic JSON path is invalid";
                 return (null, evidence);
             }
-            catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException ||
-                exception is IOException { InnerException: Win32Exception { NativeErrorCode: 2 or 3 } })
+            catch (Exception exception) when (MissingFile(exception))
             {
                 if (evidence["reason"] is null) evidence["reason"] = missing;
             }
@@ -457,7 +609,7 @@ internal static class LegacySmokeAppDiagnostics
             if (progress is null || (previous is not null && previous.Count == evidence.Count &&
                 evidence.All(item => item.Key == "polls" || previous.ContainsKey(item.Key) && JsonNode.DeepEquals(item.Value, previous[item.Key])))) return;
             previous = (JsonObject)evidence.DeepClone();
-            var metadata = (JsonObject)LegacyRuntimeSmokeFileRunner.Compact(evidence)!;
+            var metadata = selectedMedia ? ProjectMediaAcquisition(evidence) : (JsonObject)LegacyRuntimeSmokeFileRunner.Compact(evidence)!;
             if (Text(metadata["reason"]) == missing) metadata.Remove("reason");
             if (metadata["condition"] is JsonObject condition)
             {
@@ -482,6 +634,29 @@ internal static class LegacySmokeAppDiagnostics
             progress(acquisition.Field, metadata);
         }
     }
+
+    private static JsonObject ProjectMediaAcquisition(JsonObject evidence)
+    {
+        var projected = new JsonObject();
+        foreach (string field in new[] { "observed", "observed_after_action", "polls", "timeout_ms", "candidate_observed", "reason" })
+            if (evidence.TryGetPropertyValue(field, out var value)) projected[field] = value?.DeepClone();
+        if (evidence["condition"] is JsonObject condition)
+        {
+            var conditionProjection = new JsonObject();
+            foreach (string field in new[] { "matched", "terminal" })
+                if (condition.TryGetPropertyValue(field, out var value)) conditionProjection[field] = value?.DeepClone();
+            projected["condition"] = conditionProjection;
+        }
+        return projected;
+    }
+
+    private static bool MissingFile(Exception error) => error is FileNotFoundException or DirectoryNotFoundException ||
+        error is IOException { InnerException: Win32Exception { NativeErrorCode: 2 or 3 } };
+
+    private static string ResolveFilePath(string raw, string? directory) => directory is null ? Path.GetFullPath(raw) : Path.GetFullPath(raw, directory);
+
+    private static Regex? FilePattern(FileAcquisition acquisition) => Text(acquisition.Options["pattern"]) is { } pattern
+        ? DiagnosticPattern(pattern) : acquisition.Kind == AcquisitionKind.Poll ? DiagnosticPattern("*.json") : null;
 
     private static Regex DiagnosticPattern(string pattern)
     {
@@ -515,12 +690,12 @@ internal static class LegacySmokeAppDiagnostics
             (OperatingSystem.IsWindows() ? RegexOptions.IgnoreCase : RegexOptions.None));
     }
 
-    private static JsonObject Merge(JsonObject probe, JsonObject payload)
+    private static JsonObject Merge(JsonObject probe, JsonObject payload, bool selectedMedia)
     {
         var merged = probe.DeepClone().AsObject();
         foreach (var (key, value) in payload)
         {
-            if (key is "wait_json" or "poll") continue;
+            if (key is "wait_json" or "poll" || selectedMedia && key == "correlation") continue;
             if ((key is "app" or "process" or "workspace") && merged[key] is JsonObject declared && value is JsonObject observed)
                 foreach (var (field, fieldValue) in observed) declared[field] = fieldValue?.DeepClone();
             else

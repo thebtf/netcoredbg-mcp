@@ -95,6 +95,14 @@ internal static class LinuxRegularJsonFile
         return OpenReader(DescriptorName(identity), admitted, maximumBytes);
     }
 
+    internal static (ulong Device, ulong Low, ulong High, ulong Size) ReadDiagnosticIdentity(SafeFileHandle file)
+    {
+        const uint required = StatInode | StatSize;
+        if (Stat(file, "", 0x1000, required, out var info) != 0) throw Error("diagnostic artifact");
+        if ((info.Mask & required) != required || info.Inode == 0) throw new IOException("Diagnostic identity is unavailable.");
+        return (info.Device, info.Inode, 0, info.Size);
+    }
+
     internal static decimal DiagnosticWriteNanoseconds(SafeFileHandle file)
     {
         const uint statMtime = 0x40;

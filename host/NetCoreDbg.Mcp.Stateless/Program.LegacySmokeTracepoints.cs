@@ -71,7 +71,7 @@ internal static partial class Program
             }
 
             async Task<JsonObject> ObserveAsync(JsonObject? probe, bool guarded, bool after, CancellationToken cancellationToken,
-                LegacySmokeV1TracepointStep? legacy = null)
+                LegacySmokeV1TracepointStep? legacy = null, LegacySmokeMediaTransition? media = null)
             {
                 const string kind = "debug.tracepoint";
                 var name = probe?["name"]?.GetValue<string>();
@@ -206,7 +206,7 @@ internal static partial class Program
                         && _legacyBreakpointPathComparer.Equals(other.File, file) && LegacyTraceObservationCurrent(other)
                         && (other.DapLine ?? other.Line) == boundLine))
                         return Block("The debugger bound the guarded tracepoint to a location already owned by another tracepoint.");
-                    return ProjectLegacySmokeTracepoint(result, probe, point, after, legacy, generation, owner);
+                    return ProjectLegacySmokeTracepoint(result, probe, point, after, legacy, generation, owner, media);
                 }
                 finally { _legacyGate.Release(); }
             }
@@ -378,7 +378,7 @@ internal static partial class Program
                 });
             }
 
-            return (new((probe, guarded, after, token) => ObserveAsync(probe, guarded, after, token),
+            return (new((probe, guarded, after, token, media) => ObserveAsync(probe, guarded, after, token, media: media),
                 ReadHit, RemoveAsync, RemoveExactAsync, CleanupAsync), RunV1Async);
         }
 
@@ -463,7 +463,7 @@ internal static partial class Program
         }
 
         private JsonObject ProjectLegacySmokeTracepoint(JsonObject result, JsonObject? probe, LegacyTracepoint point, bool after,
-            LegacySmokeV1TracepointStep? legacy, long generation, string? owner)
+            LegacySmokeV1TracepointStep? legacy, long generation, string? owner, LegacySmokeMediaTransition? media)
         {
             var scope = point.HitScope(generation, owner);
             var entries = _legacyTraceLog.Where(entry => entry.tracepoint_id == point.Id &&
@@ -472,7 +472,8 @@ internal static partial class Program
             int bytes = 2;
             for (int index = entries.Length - 1; index >= 0; index--)
             {
-                var encoded = JsonSerializer.SerializeToUtf8Bytes(entries[index]);
+                var entry = entries[index];
+                var encoded = JsonSerializer.SerializeToUtf8Bytes(media is null ? entry : entry with { value = LegacySmokeMediaRedactor.Replacement });
                 if (bytes + encoded.Length + 1 > MaximumSmokeTraceLogBytes) break;
                 bytes += encoded.Length + 1;
                 newestFirst.Add(JsonNode.Parse(encoded));
@@ -495,7 +496,15 @@ internal static partial class Program
                 return result;
             }
             var hits = point.SmokeHits.Scope == scope ? point.SmokeHits : default;
-            var value = new JsonObject { ["hit_count"] = hits.Recorded, ["logs"] = logs };
+            long recorded = hits.Recorded;
+            if (media is not null)
+            {
+                var last = entries.LastOrDefault();
+                bool reliable = LegacyRuntimeSmokeTraceHitFailure.Describe(hits.Outcome) is null && hits.Outcome != LegacyRuntimeSmokeTraceHit.Pending;
+                recorded = media.ObserveTrace(probe!, after, point.Id, after ? last?.Sequence ?? 0 : _legacyTraceAppendCount,
+                    recorded, last?.value, last?.thread_id, reliable);
+            }
+            var value = new JsonObject { ["hit_count"] = recorded, ["logs"] = logs };
             result["value"] = value;
             if (LegacyRuntimeSmokeTraceHitFailure.Describe(hits.Outcome) is { } failure)
             {
@@ -524,14 +533,14 @@ internal static partial class Program
                 var route = probe["expected_route"]?.GetValue<string>();
                 if (!string.IsNullOrEmpty(route)) expectedValue["route"] = route;
                 result["expected"] = expectedValue;
-                if (after && expected > 0 && hits.Recorded == 0 && !string.IsNullOrEmpty(route))
+                if (after && expected > 0 && recorded == 0 && !string.IsNullOrEmpty(route))
                 {
                     result["status"] = "BLOCKED";
                     result["classification"] = "NO_ROUTE_HIT";
                     result["reason"] = "expected tracepoint route was not hit";
                     result["next_step"] = "Verify handler routing before blaming the debugger.";
                 }
-                else if (after && hits.Recorded != expected)
+                else if (after && recorded != expected)
                 {
                     result["status"] = "FAIL";
                     result["reason"] = "tracepoint hit count did not match";

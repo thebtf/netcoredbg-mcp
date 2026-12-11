@@ -116,11 +116,11 @@ internal static partial class Program
                 bool RootCurrent() => OwnerCurrent() && ReferenceEquals(scope.InitialStateWindow, original) &&
                     JsonNode.DeepEquals(authority.Window, scope.WindowExplicitlySelected ? scope.Window : original.Window);
 
-                async Task<LegacySmokeUiReply> DispatchAsync(LegacySmokeUiCommand command, JsonObject arguments, CancellationToken ct)
+                async Task<LegacySmokeUiReply> DispatchAsync(LegacySmokeUiCommand command, JsonObject arguments, CancellationToken ct, LegacySmokeDragPlan? drag)
                 {
                     ct.ThrowIfCancellationRequested();
                     if (!RootCurrent()) return LegacySmokeUiReply.Refused("The original smoke window identity changed before dispatch.");
-                    bool pointer = command is LegacySmokeUiCommand.Click or LegacySmokeUiCommand.RightClick or LegacySmokeUiCommand.DoubleClick or LegacySmokeUiCommand.Hover ||
+                    bool pointer = command is LegacySmokeUiCommand.Click or LegacySmokeUiCommand.RightClick or LegacySmokeUiCommand.DoubleClick or LegacySmokeUiCommand.Hover or LegacySmokeUiCommand.Drag ||
                         command == LegacySmokeUiCommand.Grid && NativeUiGridContract.IsGesture((string?)arguments["action"]);
                     bool foreground = pointer || command is LegacySmokeUiCommand.Focus or LegacySmokeUiCommand.Keys;
                     if (foreground)
@@ -136,7 +136,7 @@ internal static partial class Program
                         lock (_lifetimeGate) return slot.HandoffStealthRestoreAsync(() => targetCurrent() && Current(), cancel);
                     }
                     var reply = await DispatchSmokeUiAsync(command, arguments, scope, binding, original, window, slot.LegacyStealthEffective,
-                        Current, Handoff, ct).ConfigureAwait(false);
+                        Current, Handoff, ct, drag).ConfigureAwait(false);
                     if (reply.Delivery == LegacySmokeUiDelivery.Completed && (foreground || command == LegacySmokeUiCommand.Invoke ||
                         command == LegacySmokeUiCommand.Grid && NativeUiGridContract.TryGetWriteKind(arguments, out _))) completedMutation = true;
                     return reply;
@@ -155,7 +155,7 @@ internal static partial class Program
 
         private static async Task<LegacySmokeUiReply> DispatchSmokeUiAsync(LegacySmokeUiCommand command, JsonObject args,
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NativeSceneSessionBinding.InitialStateRoot original,
-            JsonObject window, bool stealth, Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token)
+            JsonObject window, bool stealth, Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token, LegacySmokeDragPlan? drag)
         {
             var primary = binding.ActionsUseConfiguredBridge;
             switch (command)
@@ -173,6 +173,9 @@ internal static partial class Program
                     var clicked = await binding.ClickSelectorAsync(args, window, original, stealth, current,
                         stealth ? handoff : null, token).ConfigureAwait(false);
                     return SmokeControlReply(clicked, current, data => (bool?)data["clicked"] == true);
+                case LegacySmokeUiCommand.Drag:
+                    if (stealth) return LegacySmokeUiReply.Refused(NativePhysicalClick.StealthRefusal(NativePhysicalClick.DragTool));
+                    return await ExecuteLegacySmokeDragAsync(scope, binding, window, original, current, handoff, drag!, token).ConfigureAwait(false);
                 case LegacySmokeUiCommand.RightClick:
                 case LegacySmokeUiCommand.DoubleClick:
                 case LegacySmokeUiCommand.Hover:
@@ -221,7 +224,10 @@ internal static partial class Program
                         if (stealth && NativeUiActionContract.IsGridGesture(kind)) return LegacySmokeUiReply.Refused("Grid row gestures require non-stealth foreground mouse input.");
                         var requestGrid = new UiActionRequest(kind, null, null, null, null, null, GridRequest: args);
                         var result = await binding.ActAsync(kind, requestGrid, current, token, window).ConfigureAwait(false);
-                        return SmokeActionReply(result, current, data => data["status"] is not null);
+                        return SmokeActionReply(result, current, data => kind != UiActionKind.GridSelectSet
+                            ? data["status"] is not null
+                            : (string?)data["status"] is "FAIL" or "BLOCKED" ||
+                                (string?)data["status"] == "PASS" && (bool?)data["confirmed_selection"] == true);
                     }
                     if (!NativeUiGridContract.IsReadObservation(args)) return LegacySmokeUiReply.Refused("The Grid operation is not available through the owned provider.");
                     return await Observe(NativeUiGridContract.ToolGrid, args).ConfigureAwait(false);

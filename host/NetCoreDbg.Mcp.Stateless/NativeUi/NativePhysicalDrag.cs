@@ -41,7 +41,7 @@ internal static partial class NativePhysicalClick
     private sealed record ObservedDragEndpoint(string Id, CachePin Cache);
     private sealed record DragEndpoint(PhysicalClick Point, ObservedDragEndpoint? Observation = null);
     private sealed record Drag(DragEndpoint From, DragEndpoint To, int Duration, ImmutableArray<Modifier> Modifiers, JsonObject Request,
-        ShapedGesture? Shape = null) : Intent;
+        ShapedGesture? Shape = null, HeldGridGesture? HeldGrid = null) : Intent;
 
     internal readonly record struct ShapedDragEndpoint(PhysicalClick Point, ShapedDragElement? Element = null);
     internal sealed record ShapedDragElement(WindowRect Bounds, ImmutableArray<int> RuntimeId);
@@ -71,16 +71,12 @@ internal static partial class NativePhysicalClick
     }
 
     internal static TimeSpan ShapedDragWait(JsonObject request) =>
-        TimeSpan.FromMilliseconds(ReadShapedDrag(request)?.Shape?.WaitMs ?? 0);
+        TimeSpan.FromMilliseconds(ReadDrag(request)?.Duration ?? 0);
 
     private static JsonObject WriteShapedEndpoint(ShapedDragEndpoint endpoint)
     {
         var result = Position(endpoint.Point);
-        result["element"] = endpoint.Element is not { } element ? null : new JsonObject
-        {
-            ["left"] = element.Bounds.Left, ["top"] = element.Bounds.Top, ["right"] = element.Bounds.Right,
-            ["bottom"] = element.Bounds.Bottom, ["runtimeId"] = JsonSerializer.SerializeToNode(element.RuntimeId),
-        };
+        result["element"] = endpoint.Element is { } element ? WriteShapedElement(element) : null;
         return result;
     }
 
@@ -214,7 +210,7 @@ internal static partial class NativePhysicalClick
 
     private static Drag? ReadDrag(JsonObject input) =>
         input.Count == 3 && input.ContainsKey("fromCache") && input.ContainsKey("toCache") &&
-        input["arguments"] is JsonObject args && ReadDragArguments(args) is { } drag ? ResolveDrag(drag, input) : ReadShapedDrag(input);
+        input["arguments"] is JsonObject args && ReadDragArguments(args) is { } drag ? ResolveDrag(drag, input) : ReadShapedDrag(input) ?? ReadHeldGridDrag(input);
 
     private static Drag? ResolveDrag(DragArguments drag, JsonObject input)
     {
@@ -262,10 +258,11 @@ internal static partial class NativePhysicalClick
 
     private static bool MatchesDragPrepared(JsonObject request, JsonObject ready) =>
         request["dragRequest"] is JsonObject input && ReadDrag(input) is { } drag &&
-        ready["physicalDrag"] is JsonObject { Count: 3 } permit &&
+        ready["physicalDrag"] is JsonObject permit && permit.Count == (drag.HeldGrid is null ? 3 : 4) &&
+        (drag.HeldGrid is null || permit.ContainsKey("initialTarget")) &&
         permit["receiver"] is JsonValue receiver && receiver.TryGetValue<long>(out var native) && native != 0 &&
         JsonNode.DeepEquals(permit["request"], input) && JsonNode.DeepEquals(permit["route"],
-            drag.Shape is { } shape ? WriteSchedule(shape.Points) : RouteJson(DragRoute(drag)));
+            drag.Shape is { } shape ? WriteSchedule(shape.Points) : RouteJson(drag.HeldGrid?.AdmissionPoints() ?? DragRoute(drag)));
 
     private static JsonObject DragCompleted(PhysicalClick[] route, long duration) => new()
     {
@@ -276,7 +273,8 @@ internal static partial class NativePhysicalClick
     private static bool IsDragReport(JsonObject request, JsonObject data) =>
         request["dragRequest"] is JsonObject input && ReadDrag(input) is { } drag &&
         data["duration_ms"] is JsonValue value && value.TryGetValue<long>(out var ms) && ms >= drag.Duration &&
-        (drag.Shape is { } shape ? IsShapedDragReport(drag, shape, data, ms) : JsonNode.DeepEquals(data, DragCompleted(DragRoute(drag), ms)));
+        (drag.Shape is { } shape ? IsShapedDragReport(drag, shape, data, ms) :
+            drag.HeldGrid is { } held ? IsHeldGridReport(drag, held, data, ms) : JsonNode.DeepEquals(data, DragCompleted(DragRoute(drag), ms)));
 
     private sealed class ShapedTiming(int count)
     {
@@ -301,10 +299,7 @@ internal static partial class NativePhysicalClick
             ["hold_points"] = new JsonArray(shape.Points.Where(p => p.HoldMs > 0).Select(p => (JsonNode)Point(p.Point, p.HoldMs)).ToArray()),
             ["final_pointer"] = Point(pointer, shape.Points[^1].HoldMs),
             ["steps"] = shape.Points.Length - 1, ["duration_ms"] = duration,
-            ["modifier_cleanup"] = new JsonObject { ["released"] = JsonSerializer.SerializeToNode(drag.Modifiers.Select(key => key switch
-            {
-                Modifier.Ctrl => "CONTROL", Modifier.Shift => "SHIFT", Modifier.Alt => "ALT", _ => "LWIN",
-            })) },
+            ["modifier_cleanup"] = DragModifierCleanup(drag),
             ["pointer_cleanup"] = new JsonObject { ["left_button_released"] = true },
             ["execution"] = execution,
         };
@@ -315,6 +310,14 @@ internal static partial class NativePhysicalClick
         }
         return data;
     }
+
+    private static JsonObject DragModifierCleanup(Drag drag) => new()
+    {
+        ["released"] = JsonSerializer.SerializeToNode(drag.Modifiers.Select(key => key switch
+        {
+            Modifier.Ctrl => "CONTROL", Modifier.Shift => "SHIFT", Modifier.Alt => "ALT", _ => "LWIN",
+        })),
+    };
 
     private static bool IsShapedDragReport(Drag drag, ShapedGesture shape, JsonObject data, long duration)
     {
@@ -436,6 +439,21 @@ internal static partial class NativePhysicalClick
         owns() && !down() && edges.PressKey(EscapeKey) && AwaitState(down, owns) && edges.ReleaseEscape(owns) &&
         AwaitState(() => !down(), owns) && owns();
 
+    private static bool PermitHeldButtonRelease(DragEdges edges, Func<bool> canDrop, Func<bool> ownsAbort, Func<bool> escapeDown,
+        out bool dropped)
+    {
+        try { dropped = canDrop(); }
+        catch (Exception error) when (error is COMException or InvalidOperationException or Win32Exception) { dropped = false; }
+        if (dropped) return true;
+        try { return DispatchEscape(edges, ownsAbort, escapeDown) && ownsAbort() && !escapeDown(); }
+        catch (Exception error) when (error is COMException or InvalidOperationException or Win32Exception) { return false; }
+        finally
+        {
+            try { _ = edges.ReleaseEscape(ownsAbort); }
+            catch (Exception error) when (error is COMException or InvalidOperationException or Win32Exception) { }
+        }
+    }
+
     private static bool AwaitState(Func<bool> observed, Func<bool> safe)
     {
         var settle = Stopwatch.StartNew();
@@ -477,12 +495,17 @@ internal static partial class NativePhysicalClick
 
     private static int ExchangeDrag(Drag drag, Func<string?, CachePin?, PinnedElement?> pinElement, nint hwnd, int pid,
         JsonObject window, Func<bool> holds, Func<bool> prepareActivation, Action<JsonObject> send, Func<JsonObject?> readCommit,
-        Func<bool> connected, Func<ShapedDragEndpoint, PinnedElement?>? pinShapedEndpoint)
+        Func<bool> connected, Func<ShapedDragEndpoint, PinnedElement?>? pinShapedEndpoint,
+        Func<PhysicalClick, ShapedDragElement, bool>? gridReceives,
+        Func<ShapedDragEndpoint, ShapedDragElement, PinnedElement?>? pinGridRow, Func<JsonObject?>? observeGrid)
     {
         int Fail(string reason = DragRefused) { send(Failed(reason)); return 0; }
         var shape = drag.Shape;
-        var route = shape is null ? DragRoute(drag) : shape.Points.Select(p => p.Point).ToArray();
-        if (shape is null && Distance(route[0], route[^1]) < 5)
+        var grid = drag.HeldGrid;
+        var deadline = Stopwatch.StartNew();
+        bool InBudget() => grid is null || deadline.ElapsedMilliseconds < grid.RemainingMs;
+        var route = grid?.AdmissionPoints() ?? (shape is null ? DragRoute(drag) : shape.Points.Select(p => p.Point).ToArray());
+        if (grid is null && shape is null && Distance(route[0], route[^1]) < 5)
             return Fail("Drag distance is below the WPF drag threshold; use ui_click for a short action.");
         PinnedElement? Pin(DragEndpoint endpoint) => endpoint.Observation is { } observed
             ? pinElement(observed.Id, observed.Cache) : null;
@@ -492,11 +515,13 @@ internal static partial class NativePhysicalClick
             return pin is not null && pin.Point == endpoint.Point &&
                 endpoint.Element!.RuntimeId.AsSpan().SequenceEqual(pin.RuntimeId) ? pin : null;
         }
-        var from = shape is null ? Pin(drag.From) : shape.From.Element is null ? null : PinShaped(shape.From);
+        if (grid is not null && (gridReceives is null || pinGridRow is null || observeGrid is null)) return Fail();
+        var from = grid is not null ? pinGridRow!(grid.From, grid.Grid) :
+            shape is null ? Pin(drag.From) : shape.From.Element is null ? null : PinShaped(shape.From);
         if (from is null)
         {
             if (drag.From.Observation is not null) return 0;
-            if (shape?.From.Element is not null) return Fail();
+            if (grid is not null || shape?.From.Element is not null) return Fail();
         }
         var to = shape is null ? Pin(drag.To) : shape.To.Element is null ? null : PinShaped(shape.To);
         if (to is null)
@@ -514,27 +539,53 @@ internal static partial class NativePhysicalClick
             return MonitorFromPoint(point, 0) != 0 && OwnedHit(hwnd, pid, point) == receiver && Uncovered(hwnd, point) &&
                 ScreenToClient(receiver, ref local) && client.Contains(local);
         }
-        Func<PhysicalClick, bool> liveReceiver = p => connected() && Receives(p);
+        bool GridCurrent(PhysicalClick point) => grid is null || grid.Grid.Bounds.Contains(point) && gridReceives!(point, grid.Grid);
+        bool DestinationAllowed(PhysicalClick point) => bounds.Contains(point) && clip.Contains(point) && desktop.Move(point) is not null;
+        Func<PhysicalClick, bool> liveReceiver = p => connected() && InBudget() && Receives(p);
         bool Segment(PhysicalClick a, PhysicalClick b) => AdmitsDragSegment(a, b, liveReceiver);
         bool AdmittedRoute()
         {
+            if (grid is not null) return Segment(grid.From.Point, grid.Threshold) && GridCurrent(grid.From.Point) &&
+                GridCurrent(grid.Threshold);
             for (int i = 1; i < route.Length; i++)
                 if (!Segment(route[i - 1], route[i])) return false;
             return true;
         }
-        uint windowDpi = shape is null ? 0 : GetDpiForWindow(hwnd);
-        uint receiverDpi = shape is null ? 0 : GetDpiForWindow(receiver);
+        var requireDpi = shape is not null || grid is not null;
+        uint windowDpi = requireDpi ? GetDpiForWindow(hwnd) : 0;
+        uint receiverDpi = requireDpi ? GetDpiForWindow(receiver) : 0;
         bool SameWindow() => holds() && GetWindowRect(hwnd, out var live) && live == bounds && Desktop.Read() == desktop &&
             GetClientRect(receiver, out var area) && area == client && GetClipCursor(out var restriction) && restriction == clip &&
-            (shape is null || windowDpi != 0 && receiverDpi != 0 && GetDpiForWindow(hwnd) == windowDpi && GetDpiForWindow(receiver) == receiverDpi);
+            (!requireDpi || windowDpi != 0 && receiverDpi != 0 && GetDpiForWindow(hwnd) == windowDpi && GetDpiForWindow(receiver) == receiverDpi);
         bool EndpointsHold() => from?.StillReceives() != false && to?.StillReceives() != false;
-        if (route.Any(p => !bounds.Contains(p) || !clip.Contains(p) || desktop.Move(p) is null) ||
-            !AdmittedRoute() || !SameWindow() || !EndpointsHold()) return Fail();
+        bool Live() => connected() && InBudget() && SameWindow();
+        JsonObject? ObserveGrid() => Live() && observeGrid!() is { Count: 3 } scan && scan.ContainsKey("target") &&
+            scan.ContainsKey("scroll_percent") && JsonNode.DeepEquals(scan["grid"], grid!.Observation["grid"]) && Live() ? scan : null;
+        var initialScan = grid is null ? null : ObserveGrid();
+        var initialTarget = initialScan?["target"] as JsonObject;
+        if (grid is not null)
+        {
+            if (initialScan is null) return Fail();
+            if (initialScan["target"] is not null)
+            {
+                if (ReadHeldGridTarget(grid, initialTarget, fallback: true, grid.Down) is not { } target ||
+                    !DestinationAllowed(target.Endpoint.Point) || !Segment(grid.Threshold, target.Endpoint.Point) ||
+                    (to = pinGridRow!(target.Endpoint, grid.Grid)) is null) return Fail();
+            }
+            else if (grid.MaxScrolls == 0 || route.Skip(2).Any(p => !DestinationAllowed(p) || !GridCurrent(p)) ||
+                !EdgeAdmitted(grid.Edge(grid.Down)) || grid.ScanBothWays && !EdgeAdmitted(grid.Edge(!grid.Down))) return Fail();
+        }
+        bool EdgeAdmitted(PhysicalClick edge) => GridCurrent(edge) && Receives(edge) &&
+            new[] { edge with { X = edge.X - 1 }, edge with { X = edge.X + 1 } }.All(p =>
+                DestinationAllowed(p) && Receives(p) && GridCurrent(p));
+        if ((grid is null ? route.AsEnumerable() : route.Take(2)).Any(p => !DestinationAllowed(p)) ||
+            !AdmittedRoute() || !Live() || !EndpointsHold()) return Fail();
         var permit = new JsonObject
         {
             ["receiver"] = (long)receiver, ["request"] = drag.Request.DeepClone(),
             ["route"] = shape is null ? RouteJson(route) : WriteSchedule(shape.Points),
         };
+        if (grid is not null) permit["initialTarget"] = initialTarget?.DeepClone();
         send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["physicalDrag"] = permit.DeepClone() });
         if (readCommit() is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
             !JsonNode.DeepEquals(commit["window"], window) || !JsonNode.DeepEquals(commit["physicalDrag"], permit)) return 1;
@@ -554,9 +605,8 @@ internal static partial class NativePhysicalClick
             return true;
         }
         bool ReadyToPress(Modifier? arriving = null) => GetAsyncKeyState(1) >= 0 && OtherButtonsFree() && ModifiersMatch(arriving) &&
-            (shape?.Escape != true || GetAsyncKeyState(EscapeKey) >= 0);
+            (shape?.Escape != true && grid is null || GetAsyncKeyState(EscapeKey) >= 0);
         bool InFront() => GetForegroundWindow() == hwnd && GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid;
-        bool Live() => connected() && SameWindow();
         if (!Live() || !EndpointsHold() || !AdmittedRoute() || !ReadyToPress()) return Fail();
         var foreground = GetForegroundWindow();
         if (foreground != hwnd)
@@ -582,7 +632,7 @@ internal static partial class NativePhysicalClick
             CursorAt(expected) && Receives(expected);
         bool Move(PhysicalClick point)
         {
-            if (!connected() || !Emit(desktop.Move(point)!.Value)) return false;
+            if (!connected() || !InBudget() || !Emit(desktop.Move(point)!.Value)) return false;
             edges.Sent = true;
             expected = point;
             return AwaitState(() => CursorAt(point), connected);
@@ -600,7 +650,7 @@ internal static partial class NativePhysicalClick
         bool MoveAlongSegment(PhysicalClick next, bool last) => Segment(expected, next) &&
             (!last || to?.StillReceives() != false) && Live() && Gui(out var info) && MouseOwned(info) && HeldInputsMatch() && Move(next);
         bool OwnedHold() => Live() && Gui(out var info) && MouseOwned(info) && HeldInputsMatch() &&
-            (drag.Modifiers.Length == 0 && shape?.Escape != true || KeysOwned(info));
+            (drag.Modifiers.Length == 0 && shape?.Escape != true && grid is null || KeysOwned(info));
         bool OwnsEscape() => OwnedHold() && connected();
         bool WaitHeldPoint(int holdMs)
         {
@@ -609,6 +659,83 @@ internal static partial class NativePhysicalClick
             for (long pulse = end - holdMs + 100; pulse < end; pulse += 100)
                 if (!PauseUntil(pulse, OwnedHold) || !Move(expected)) return false;
             return PauseUntil(end, OwnedHold);
+        }
+        var heldRoute = grid is null ? null : new JsonArray(Position(route[0]));
+        var edgeReads = grid is null ? null : new JsonArray();
+        var resolvedDown = grid?.Down ?? false;
+        HeldGridTarget? finalTarget = null;
+        PinnedElement? finalPin = null;
+        var dropped = false;
+        bool CanDropHeldGrid() => finalPin is not null && OwnedHold() && finalPin.StillReceives() &&
+            GridCurrent(expected) && OwnedHold() && GetAsyncKeyState(EscapeKey) >= 0;
+        bool FollowHeldGrid(HeldGridGesture gesture)
+        {
+            bool Dwell(int ms) => PauseUntil(clock.ElapsedMilliseconds + ms, OwnedHold);
+            bool MoveHeld(PhysicalClick point)
+            {
+                if (!OwnedHold() || !GridCurrent(expected) || !DestinationAllowed(point) || !GridCurrent(point) ||
+                    !MoveAlongSegment(point, last: false) || !OwnedHold() || !GridCurrent(expected)) return false;
+                heldRoute!.Add(Position(point));
+                return true;
+            }
+            if (!AwaitState(HeldInputsMatch, () => Live() && Gui(out var info) && MouseOwned(info)) ||
+                !Dwell(GridDragGeometry.PointerDownSettleMs) || !MoveHeld(gesture.Threshold) ||
+                !Dwell(GridDragGeometry.ThresholdMoveSettleMs)) return false;
+            var alreadyVisible = initialTarget is not null;
+            var target = initialTarget;
+            if (!alreadyVisible)
+            {
+                if (!ScanEdge(gesture.Down, out target)) return false;
+                if (target is null && gesture.ScanBothWays && !ScanEdge(!gesture.Down, out target)) return false;
+                if (target is null || !MoveHeld(gesture.Neutral) || !Dwell(gesture.HoldMs) ||
+                    ObserveGrid()?["target"] is not JsonObject stabilized || !SameRow(target, stabilized)) return false;
+                target = stabilized;
+            }
+            if (ReadHeldGridTarget(gesture, target, alreadyVisible, resolvedDown) is not { } resolved ||
+                (finalPin = alreadyVisible ? to : pinGridRow!(resolved.Endpoint, gesture.Grid)) is null ||
+                !MoveHeld(resolved.Endpoint.Point) || !Dwell(gesture.FinalHoldMs) ||
+                ObserveGrid()?["target"] is not JsonObject confirmed || !JsonNode.DeepEquals(resolved.Witness, confirmed)) return false;
+            if (!CanDropHeldGrid()) return false;
+            finalTarget = resolved;
+            return true;
+
+            bool ScanEdge(bool down, out JsonObject? discovered)
+            {
+                discovered = null;
+                resolvedDown = down;
+                var edge = gesture.Edge(down);
+                if (!EdgeAdmitted(edge) || !MoveHeld(edge)) return false;
+                for (int step = 0; ; step++)
+                {
+                    if (!OwnedHold() || !GridCurrent(expected) || ObserveGrid() is not { } scan || !OwnedHold()) return false;
+                    var observed = scan["target"] as JsonObject;
+                    edgeReads!.Add(new JsonObject
+                    {
+                        ["phase"] = down ? "held_drag_edge_down" : "held_drag_edge_up", ["step"] = step,
+                        ["scroll_percent"] = scan["scroll_percent"]?.DeepClone(),
+                        ["resolved_row"] = observed?["resolved_row"]?.DeepClone(),
+                    });
+                    if (ReadHeldGridTarget(gesture, observed, fallback: false, down) is not null)
+                    {
+                        discovered = observed;
+                        return true;
+                    }
+                    if (step == gesture.MaxScrolls) return true;
+                    var start = clock.ElapsedMilliseconds;
+                    int offset = 1;
+                    for (var pulse = GridDragGeometry.EdgeHoldPulseMs; pulse < gesture.HoldMs; pulse += GridDragGeometry.EdgeHoldPulseMs)
+                    {
+                        if (!PauseUntil(start + pulse, OwnedHold) || !MoveHeld(edge with { X = edge.X + offset })) return false;
+                        offset = -offset;
+                    }
+                    if (!PauseUntil(start + gesture.HoldMs, OwnedHold) || !MoveHeld(edge)) return false;
+                }
+            }
+
+            static bool SameRow(JsonObject observed, JsonObject current) =>
+                JsonNode.DeepEquals(observed["element"]?["runtimeId"], current["element"]?["runtimeId"]) &&
+                JsonNode.DeepEquals(observed["resolved_row"]?["row_index"], current["resolved_row"]?["row_index"]) &&
+                JsonNode.DeepEquals(observed["resolved_row"]?["identity"], current["resolved_row"]?["identity"]);
         }
         bool FollowShape(ShapedGesture gesture, ShapedTiming measured)
         {
@@ -639,7 +766,7 @@ internal static partial class NativePhysicalClick
         bool DispatchDrag()
         {
             if (!Live() || !EndpointsHold() || !AdmittedRoute() || !Gui(out var gui) || gui.Capture != 0 || !ReadyToPress() ||
-                (drag.Modifiers.Length != 0 || shape?.Escape == true) && !KeysOwned(gui) || !Move(expected)) return false;
+                (drag.Modifiers.Length != 0 || shape?.Escape == true || grid is not null) && !KeysOwned(gui) || !Move(expected)) return false;
             foreach (var modifier in drag.Modifiers)
             {
                 if (!Live() || !Gui(out gui) || !MouseOwned(gui) || !KeysOwned(gui) || !ReadyToPress() ||
@@ -648,6 +775,7 @@ internal static partial class NativePhysicalClick
             }
             if (!Live() || from?.StillReceives() == false || !Gui(out gui) || !MouseOwned(gui) || !ReadyToPress() ||
                 !edges.PressButton()) return false;
+            if (grid is not null) return FollowHeldGrid(grid);
             if (shape is not null) return FollowShape(shape, timing!);
             var pressed = clock.ElapsedMilliseconds;
             for (int i = 1; i < route.Length; i++)
@@ -669,19 +797,33 @@ internal static partial class NativePhysicalClick
             }
             catch (Exception error) when (error is COMException or InvalidOperationException or Win32Exception) { return false; }
         }
-        bool ReleaseReadback() => shape is null || AwaitState(() => GetAsyncKeyState(1) >= 0 && OtherButtonsFree() &&
+        bool OwnsHeldAbort() => SameWindow() && Gui(out var info) && MouseOwned(info) && KeysOwned(info) &&
+            HeldInputsMatch() && GridCurrent(expected) && SameWindow() && Gui(out info) && MouseOwned(info) && KeysOwned(info) && HeldInputsMatch();
+        bool EscapeDown() => GetAsyncKeyState(EscapeKey) < 0;
+        bool ReleaseHeldButton() => PermitHeldButtonRelease(edges, () => finalTarget is not null && CanDropHeldGrid(),
+            OwnsHeldAbort, EscapeDown, out dropped);
+        bool ReleaseReadback() => !requireDpi || AwaitState(() => GetAsyncKeyState(1) >= 0 && OtherButtonsFree() &&
             PhysicalModifiers.All(key => GetAsyncKeyState((ushort)key) >= 0) &&
-            (!shape.Escape || GetAsyncKeyState(EscapeKey) >= 0), () => holds() && InFront());
-        var status = FinishDrag(edges, DispatchDrag, () => ReleaseOwned(mouse: true), () => ReleaseOwned(mouse: false),
-            ReleaseReadback, out var released);
+            (shape?.Escape != true && grid is null || !EscapeDown()), () => holds() && InFront());
+        var status = FinishDrag(edges, DispatchDrag, grid is null ? () => ReleaseOwned(mouse: true) : ReleaseHeldButton,
+            () => ReleaseOwned(mouse: false), ReleaseReadback, out var released);
         if (!connected()) return 0;
         if (status == "failed") return Fail();
+        bool CaptureReleased() => Gui(out var info) && info.Capture == 0;
+        if (grid is not null)
+        {
+            if (status == "complete" && dropped && finalTarget is { } final && AwaitState(CaptureReleased, Live) && Live() &&
+                CaptureReleased() && CursorAt(expected) && Receives(expected))
+                send(new JsonObject { ["status"] = "complete", ["data"] = CompleteHeldGridDrag(drag, heldRoute!, final.Witness,
+                    initialTarget is not null, resolvedDown, edgeReads!, clock.ElapsedMilliseconds) });
+            else send(new JsonObject { ["status"] = "unknown", ["releaseAccepted"] = released });
+            return 0;
+        }
         if (status == "complete" && shape is null)
         {
             send(new JsonObject { ["status"] = "complete", ["data"] = DragCompleted(route, clock.ElapsedMilliseconds) });
             return 0;
         }
-        bool CaptureReleased() => Gui(out var info) && info.Capture == 0;
         if (status == "complete" && shape is not null && AwaitState(CaptureReleased, Live) && Live() && CaptureReleased() &&
             GetPhysicalCursorPos(out var pointer) && pointer == shape.To.Point && Receives(pointer))
         {

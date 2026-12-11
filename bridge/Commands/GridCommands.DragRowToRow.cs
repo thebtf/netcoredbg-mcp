@@ -20,13 +20,10 @@ public static partial class GridCommands
         uint dwData,
         UIntPtr dwExtraInfo);
 
-    private const int RowDragThresholdPixels = 6;
-    private const int RowDragPointerDownSettleMs = 100;
-    private const int RowDragThresholdMoveSettleMs = 60;
-    private const int RowDragFinalDropSettleMs = 180;
-    private const int RowDragEdgeHoldPulseMs = 120;
-    private const double RowDragEdgeScrollDownRatio = 0.96;
-    private const double RowDragEdgeScrollUpRatio = 0.25;
+    private const int RowDragPointerDownSettleMs = GridDragGeometry.PointerDownSettleMs;
+    private const int RowDragThresholdMoveSettleMs = GridDragGeometry.ThresholdMoveSettleMs;
+    private const int RowDragFinalDropSettleMs = GridDragGeometry.FinalDropSettleMs;
+    private const int RowDragEdgeHoldPulseMs = GridDragGeometry.EdgeHoldPulseMs;
     private const double RowDragNeutralBandTopRatio = 0.33;
     private const double RowDragNeutralBandBottomRatio = 0.81;
     private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
@@ -176,7 +173,7 @@ public static partial class GridCommands
                     targetRowKey,
                     targetDirection,
                     maxScrolls,
-                    Math.Max(settleMs, 300),
+                    Math.Max(settleMs, GridDragGeometry.MinimumEdgeHoldMs),
                     out resolvedTargetDirection);
                 if (targetScan.Blocked is not null)
                 {
@@ -411,15 +408,40 @@ public static partial class GridCommands
         };
     }
 
+    internal static JsonObject? ReadHeldDragTarget(AutomationElement grid, GridReadScope scope, JsonObject request)
+    {
+        var refusal = ResolveOwnedVisibleRow(grid, scope, request, out var match);
+        var position = grid.Patterns.Scroll.TryGetPattern(out var scroll) ? SafeVerticalScrollPercent(scroll) : null;
+        if (refusal is not null)
+            return CanRevealGesture(refusal) ? new JsonObject { ["target"] = null, ["scroll_percent"] = position } : null;
+        var row = PinOwnedRow(match!, NativeUiInvokeCommand.ReadRuntimeId(grid), scope, ReadOptionalInt(request, "row_index"));
+        if (NativeUiLegacyDiscoveryCommand.SmokeDragElement(row.Match.Element, row.Id) is not { } endpoint) return null;
+        var live = RefreshRowBounds(row.Match);
+        var gridBounds = SafeRect(grid);
+        if (live["bounds"] is not JsonObject bounds || !JsonNode.DeepEquals(bounds, row.Match.Row["bounds"]) ||
+            !JsonNode.DeepEquals(endpoint, NativeUiLegacyDiscoveryCommand.SmokeDragElement(row.Match.Element, row.Id))) return null;
+        JsonNode? PointFor(DragScrollDirection direction, bool allowFallback) =>
+            TargetDropPoint(live, gridBounds, direction, allowFallback) is { } point ? DragPointJson(point) : null;
+        return new JsonObject
+        {
+            ["scroll_percent"] = position,
+            ["target"] = new JsonObject
+            {
+                ["element"] = endpoint, ["row"] = live,
+                ["resolved_row"] = CompactOwnedVisibilityRow(live, OwnedVisibilityColumns(request).Identity),
+                ["visible_down"] = PointFor(DragScrollDirection.Down, true),
+                ["visible_up"] = PointFor(DragScrollDirection.Up, true),
+                ["neutral_down"] = PointFor(DragScrollDirection.Down, false),
+                ["neutral_up"] = PointFor(DragScrollDirection.Up, false),
+            },
+        };
+    }
+
     private static Point DragThresholdPoint(JsonObject sourceBounds, Point sourcePoint)
     {
         var top = sourceBounds["y"]?.GetValue<int>() ?? sourcePoint.Y;
         var height = sourceBounds["height"]?.GetValue<int>() ?? 0;
-        var bottom = top + Math.Max(1, height) - 1;
-        var targetY = Math.Min(bottom, sourcePoint.Y + RowDragThresholdPixels);
-        if (targetY == sourcePoint.Y && sourcePoint.Y > top)
-            targetY = Math.Max(top, sourcePoint.Y - RowDragThresholdPixels);
-        return new Point(sourcePoint.X, targetY);
+        return GridDragGeometry.Threshold(sourcePoint, top, (long)top + Math.Max(1, height));
     }
 
     private static JsonObject DragPointJson(Point point)
@@ -551,12 +573,7 @@ public static partial class GridCommands
         var y = gridBounds["y"]?.GetValue<int>() ?? 0;
         var width = Math.Max(1, gridBounds["width"]?.GetValue<int>() ?? 1);
         var height = Math.Max(1, gridBounds["height"]?.GetValue<int>() ?? 1);
-        var centerX = x + (width / 2);
-        var ratio = direction == DragScrollDirection.Down
-            ? RowDragEdgeScrollDownRatio
-            : RowDragEdgeScrollUpRatio;
-        var edgeY = y + (int)Math.Round((height - 1) * ratio);
-        return new Point(centerX, edgeY);
+        return GridDragGeometry.Edge(new Point(x, y), width, height, direction == DragScrollDirection.Down);
     }
 
     private static DragScrollDirection ReverseDragScrollDirection(DragScrollDirection direction)
@@ -572,9 +589,7 @@ public static partial class GridCommands
         var y = gridBounds["y"]?.GetValue<int>() ?? 0;
         var width = Math.Max(1, gridBounds["width"]?.GetValue<int>() ?? 1);
         var height = Math.Max(1, gridBounds["height"]?.GetValue<int>() ?? 1);
-        return new Point(
-            x + (width / 2),
-            y + (height / 2));
+        return GridDragGeometry.Neutral(new Point(x, y), width, height);
     }
 
     private static RowSearchResult StabilizeHeldDragTarget(

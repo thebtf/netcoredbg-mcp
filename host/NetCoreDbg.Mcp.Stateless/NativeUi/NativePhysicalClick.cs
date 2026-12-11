@@ -293,7 +293,9 @@ internal static partial class NativePhysicalClick
     internal static int Exchange(Intent intent, Func<string?, CachePin?, PinnedElement?> pinElement,
         Func<AnnotatedLeft, PinnedElement?> pinAnnotation, nint hwnd, int pid, JsonObject window,
         Func<bool> holds, Func<bool> prepareActivation, Action<JsonObject> send, Func<JsonObject?> readCommit, Func<bool> connected,
-        Func<bool>? restoredForeground = null, Func<ShapedDragEndpoint, PinnedElement?>? pinShapedEndpoint = null)
+        Func<bool>? restoredForeground = null, Func<ShapedDragEndpoint, PinnedElement?>? pinShapedEndpoint = null,
+        Func<PhysicalClick, ShapedDragElement, bool>? gridReceives = null,
+        Func<ShapedDragEndpoint, ShapedDragElement, PinnedElement?>? pinGridRow = null, Func<JsonObject?>? observeGrid = null)
     {
         int Fail(string reason) { send(Failed(reason)); return 0; }
         var oldDpi = SetThreadDpiAwarenessContext(new nint(-4));
@@ -301,7 +303,8 @@ internal static partial class NativePhysicalClick
         try
         {
             if (intent is Drag drag)
-                return ExchangeDrag(drag, pinElement, hwnd, pid, window, holds, prepareActivation, send, readCommit, connected, pinShapedEndpoint);
+                return ExchangeDrag(drag, pinElement, hwnd, pid, window, holds, prepareActivation, send, readCommit, connected,
+                    pinShapedEndpoint, gridReceives, pinGridRow, observeGrid);
             var gesture = intent as ElementGesture;
             var annotation = intent as AnnotatedLeft;
             var pinned = gesture is null ? null : pinElement(null, gesture.Cache);

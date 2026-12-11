@@ -132,6 +132,38 @@ internal static class LegacySmokeMediaCorrelation
             : Observe(source, origin, null, null, admitted, redactor);
     }
 
+    internal static JsonObject Project(LegacySmokeMediaSample sample, LegacySmokeMediaRedactor redactor, int? thread, int? frame)
+    {
+        JsonObject? provenance = null;
+        if (sample.Origin is { } origin)
+        {
+            static string? Label(string? value, LegacySmokeMediaRedactor filter) => value is null ? null : filter.RedactLabel(value);
+            provenance = new JsonObject
+            {
+                ["session_id"] = Label(origin.SessionId, redactor),
+                ["debuggee"] = new JsonObject
+                {
+                    ["pid"] = origin.ProcessId, ["sequence"] = null,
+                    ["generation"] = $"{origin.Generation.ToString(CultureInfo.InvariantCulture)}:{origin.ProcessBirth.ToString(CultureInfo.InvariantCulture)}",
+                },
+                ["run"] = new JsonObject
+                {
+                    ["id"] = Label(origin.RunId, redactor), ["case_id"] = Label(origin.CaseId, redactor),
+                    ["transition_id"] = Label(origin.TransitionId, redactor), ["transition_index"] = origin.TransitionIndex,
+                    ["action"] = new JsonObject { ["id"] = Label(origin.ActionId, redactor), ["kind"] = Label(origin.ActionKind, redactor) },
+                },
+                ["thread_id"] = thread, ["frame_id"] = frame,
+            };
+        }
+        var envelope = new JsonObject
+        {
+            ["schema"] = Schema, ["status"] = sample.Identity is null ? NotComparable : "OBSERVED",
+            ["provenance"] = provenance, ["media_identity"] = sample.Identity?.Project(),
+        };
+        if (sample.Reason is { } reason) envelope["reason"] = reason;
+        return envelope;
+    }
+
     internal static JsonObject? Compare(LegacySmokeMediaPolicy? policy, LegacySmokeMediaOrigin? expectedOrigin,
         IEnumerable<LegacySmokeMediaSample> samples, LegacySmokeMediaRedactor redactor)
     {
@@ -194,7 +226,7 @@ internal static class LegacySmokeMediaCorrelation
 
     private static string Digest(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
 
-    private static string? DecodeDapString(string? value)
+    internal static string? DecodeDapString(string? value)
     {
         if (value?.Trim() is not { Length: >= 2 } trimmed || trimmed[0] != '"' || trimmed[^1] != '"')
             return value;
@@ -206,15 +238,19 @@ internal static class LegacySmokeMediaCorrelation
 /// <summary>Removes observed media identities before evidence leaves the run that observed them.</summary>
 public sealed class LegacySmokeMediaRedactor
 {
-    private const string Replacement = "<redacted correlation identity>";
+    internal const string Replacement = "<redacted correlation identity>";
+    private readonly object _sync = new();
     private readonly HashSet<string> _values = new(StringComparer.Ordinal);
     private Regex? _pattern;
 
     internal void ObserveIdentity(string? engine, string? instance)
     {
-        bool addedEngine = engine is { Length: > 0 } && _values.Add(engine);
-        bool addedInstance = instance is { Length: > 0 } && _values.Add(instance);
-        if (addedEngine || addedInstance) _pattern = null;
+        lock (_sync)
+        {
+            bool addedEngine = engine is { Length: > 0 } && _values.Add(engine);
+            bool addedInstance = instance is { Length: > 0 } && _values.Add(instance);
+            if (addedEngine || addedInstance) _pattern = null;
+        }
     }
 
     /// <summary>Redacts whole-token identity literals in one public label.</summary>
@@ -228,7 +264,51 @@ public sealed class LegacySmokeMediaRedactor
     public JsonObject RedactResultRecord(JsonObject value, bool redactConditionValues = false) =>
         (JsonObject)Redact(value, Pattern(), redactConditionValues, resultRecord: true)!;
 
+    internal JsonObject StreamDiagnostic(JsonObject row)
+    {
+        var progress = new JsonObject();
+        foreach (string key in new[] { "transition_index", "phase", "status" })
+            if (row.TryGetPropertyValue(key, out var value)) progress[key] = value?.DeepClone();
+        foreach (string key in new[] { "case_id", "probe", "evidence_ref" })
+            if (LegacySmokeMediaCorrelation.Text(row[key]) is { } label) progress[key] = RedactLabel(label);
+        progress["reason"] = LegacySmokeMediaCorrelation.Text(row["status"]) == "RUNNING"
+            ? "waiting for app_diagnostics" : "app_diagnostics observation completed";
+        if (row["progress"] is JsonObject acquisition)
+        {
+            string? field = LegacySmokeMediaCorrelation.Text(acquisition["field"]);
+            progress["progress"] = new JsonObject
+            {
+                ["field"] = field is "wait_json" or "poll" ? field : "acquisition",
+                ["metadata"] = new JsonObject(),
+            };
+        }
+        return progress;
+    }
+
+    internal JsonObject StreamTrace(JsonObject page)
+    {
+        if (page["entries"] is JsonArray rows)
+            foreach (var row in rows.OfType<JsonObject>())
+            {
+                if (row.ContainsKey("value")) row["value"] = Replacement;
+                foreach (string key in new[] { "file", "expression", "tracepoint_id" })
+                    if (LegacySmokeMediaCorrelation.Text(row[key]) is { } label) row[key] = RedactLabel(label);
+            }
+        return page;
+    }
+
+    internal void ObserveRawIdentity(JsonObject? raw) => ObserveIdentity(
+        LegacySmokeMediaCorrelation.Text(raw?["media_engine_id"])?.Trim(),
+        LegacySmokeMediaCorrelation.Text(raw?["media_instance_id"])?.Trim());
+
+    internal JsonObject RedactRun(JsonObject run) => (JsonObject)Redact(run, Pattern(), false, resultRecord: true, protocol: true)!;
+
     private Regex? Pattern()
+    {
+        lock (_sync) return CompilePattern();
+    }
+
+    private Regex? CompilePattern()
     {
         if (_values.Count == 0) return null;
         if (_pattern is not null) return _pattern;
@@ -262,7 +342,7 @@ public sealed class LegacySmokeMediaRedactor
         return escaped.ToString();
     }
 
-    private static JsonNode? Redact(JsonNode? value, Regex? pattern, bool redactConditionValues, bool resultRecord)
+    private static JsonNode? Redact(JsonNode? value, Regex? pattern, bool redactConditionValues, bool resultRecord, bool protocol = false)
     {
         if (value is JsonObject mapping)
         {
@@ -281,12 +361,13 @@ public sealed class LegacySmokeMediaRedactor
             foreach ((string key, JsonNode? item) in mapping)
             {
                 if (IsRawIdentity(key, item) || condition && key is ("expected" or "value")) continue;
-                string outputKey = resultRecord && IsResultKey(key) ? key : Replace(pattern, key);
+                string outputKey = resultRecord && IsResultKey(key) || protocol && IsProtocolKey(key) ? key : Replace(pattern, key);
                 outputKey = UniqueKey(outputKey, key, mapping, output, ref suffixes,
                     reserved: outputKey == "redacted_fields" && redactedFields is not null);
-                output.Add(outputKey, resultRecord && key is ("kind" or "status" or "route") && item is JsonValue
-                    ? item.DeepClone()
-                    : Redact(item, pattern, redactConditionValues, resultRecord: false));
+                bool stable = (resultRecord || protocol) && key is ("kind" or "status" or "route" or "schema" or "scope" or "comparison");
+                bool structure = protocol && key is not ("value" or "actual" or "expected" or "before" or "after" or "diff" or "fields");
+                output.Add(outputKey, stable && item is JsonValue ? item.DeepClone()
+                    : Redact(item, pattern, redactConditionValues, resultRecord: false, protocol: structure));
             }
             if (redactedFields is not null) output.Add("redacted_fields", redactedFields);
             return output;
@@ -295,7 +376,7 @@ public sealed class LegacySmokeMediaRedactor
         {
             var output = new JsonArray();
             foreach (var item in array)
-                output.Add(Redact(item, pattern, redactConditionValues, resultRecord: false));
+                output.Add(Redact(item, pattern, redactConditionValues, resultRecord: false, protocol: protocol));
             return output;
         }
         return pattern is not null && LegacySmokeMediaCorrelation.Text(value) is { } text
@@ -306,8 +387,15 @@ public sealed class LegacySmokeMediaRedactor
 
     private static bool IsRawIdentity(string key, JsonNode? value) => key is "media_engine_id" or "media_instance_id" ||
         key == "correlation" && value is JsonObject candidate &&
-        (LegacySmokeMediaCorrelation.Text(candidate["schema"]) == LegacySmokeMediaCorrelation.Schema ||
+        (LegacySmokeMediaCorrelation.Text(candidate["schema"]) == LegacySmokeMediaCorrelation.Schema && !candidate.ContainsKey("status") ||
          candidate.ContainsKey("media_engine_id") && candidate.ContainsKey("media_instance_id"));
+
+    private static bool IsProtocolKey(string key) => key is "kind" or "status" or "route" or "schema" or "scope" or "comparison" or
+        "id" or "case_id" or "session_id" or "transition_id" or "transition_index" or "action" or "actions" or "cases" or
+        "transitions" or "probes" or "before" or "after" or "diff" or "compact" or "cleanup" or "reason" or "result" or
+        "evidence_refs" or "evidence_ref" or "name" or "expected" or "value" or "correlation" or "correlations" or
+        "correlation_source" or "sources" or "identity" or "media_identity" or "provenance" or "run" or "debuggee" or
+        "thread_id" or "frame_id" or "media_engine_sha256" or "media_instance_sha256" or "receipt" or "sequence";
 
     private static bool IsResultKey(string key) => key is "name" or "kind" or "status" or "value" or "expected" or
         "reason" or "result" or "selector" or "duration_ms" or "route" or "blocked" or "evidence_ref" or "correlation_source";

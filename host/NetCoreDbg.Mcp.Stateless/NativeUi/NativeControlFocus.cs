@@ -358,6 +358,85 @@ internal static class NativeControlFocus
                     endpoint.Element is { } element ? PinAt(endpoint.Point, element.Bounds,
                         runtimeId => element.RuntimeId.AsSpan().SequenceEqual(runtimeId), HoldsClick,
                         "The drag endpoint or its receiver changed; no drag was dispatched.") : null;
+                IUIAutomationElement? heldGrid = null;
+                (IUIAutomationElement Hit, IUIAutomationElement Target)? FindGridHit(NativePhysicalClick.PhysicalClick point,
+                    NativePhysicalClick.ShapedDragElement grid, NativePhysicalClick.ShapedDragElement? row = null)
+                {
+                    if (!HoldsClick() || !grid.Bounds.Contains(point)) return null;
+                    var hit = automation.ElementFromPoint(new tagPOINT { x = point.X, y = point.Y });
+                    var walker = automation.RawViewWalker;
+                    IUIAutomationElement? target = null;
+                    var local = hit;
+                    for (int depth = 0; local is not null && depth < 64; depth++, local = walker.GetParentElement(local))
+                    {
+                        if (local.CurrentProcessId != launch.ProcessId) return null;
+                        var native = new IntPtr(local.CurrentNativeWindowHandle);
+                        if (native != IntPtr.Zero && GetAncestor(native, 2) != hwnd) return null;
+                        var runtime = local.GetRuntimeId();
+                        if (grid.RuntimeId.AsSpan().SequenceEqual(runtime))
+                        {
+                            if (!CurrentBounds(local, grid) || !InPinnedRoot(local) || !HoldsClick() ||
+                                heldGrid is not null && automation.CompareElements(heldGrid, local) == 0) return null;
+                            heldGrid ??= local;
+                            return row is null ? (hit, local) : target is not null ? (hit, target) : null;
+                        }
+                        if (local.CurrentControlType is UIA_ControlTypeIds.UIA_DataGridControlTypeId or UIA_ControlTypeIds.UIA_TableControlTypeId)
+                            return null;
+                        if (row is not null && target is null)
+                        {
+                            if (row.RuntimeId.AsSpan().SequenceEqual(runtime) && CurrentBounds(local, row)) target = local;
+                            else if (local.CurrentControlType is UIA_ControlTypeIds.UIA_ButtonControlTypeId or
+                                UIA_ControlTypeIds.UIA_EditControlTypeId or UIA_ControlTypeIds.UIA_CheckBoxControlTypeId or
+                                UIA_ControlTypeIds.UIA_ComboBoxControlTypeId or UIA_ControlTypeIds.UIA_HyperlinkControlTypeId)
+                                return null;
+                        }
+                    }
+                    return null;
+
+                    static bool CurrentBounds(IUIAutomationElement element, NativePhysicalClick.ShapedDragElement pin)
+                    {
+                        var bounds = element.CurrentBoundingRectangle;
+                        return element.CurrentIsEnabled != 0 && element.CurrentIsOffscreen == 0 &&
+                            pin.Bounds == new NativePhysicalClick.WindowRect(bounds.left, bounds.top, bounds.right, bounds.bottom);
+                    }
+                }
+                bool GridReceives(NativePhysicalClick.PhysicalClick point, NativePhysicalClick.ShapedDragElement grid)
+                {
+                    try { return FindGridHit(point, grid) is not null; }
+                    catch (COMException) { return false; }
+                }
+                NativePhysicalClick.PinnedElement? PinGridRow(NativePhysicalClick.ShapedDragEndpoint endpoint,
+                    NativePhysicalClick.ShapedDragElement grid)
+                {
+                    try
+                    {
+                        if (endpoint.Element is not { } row || FindGridHit(endpoint.Point, grid, row) is not { } first ||
+                            first.Hit.GetRuntimeId() is not { Length: > 0 and <= 64 } hitId) return null;
+                        bool StillReceives()
+                        {
+                            try
+                            {
+                                return FindGridHit(endpoint.Point, grid, row) is { } live && hitId.AsSpan().SequenceEqual(live.Hit.GetRuntimeId()) &&
+                                    automation.CompareElements(first.Hit, live.Hit) != 0 && automation.CompareElements(first.Target, live.Target) != 0;
+                            }
+                            catch (COMException) { return false; }
+                        }
+                        return new NativePhysicalClick.PinnedElement(endpoint.Point, row.RuntimeId.ToArray(), StillReceives);
+                    }
+                    catch (COMException) { return null; }
+                }
+                JsonObject? ObserveHeldGrid()
+                {
+                    if (!primary || !HoldsClick() || !Connected()) return null;
+                    try
+                    {
+                        Send(new JsonObject { ["status"] = NativePhysicalClick.HeldGridObserve });
+                        return Read(id, out _) is { Count: 2 } response &&
+                            (string?)response["operation"] == NativePhysicalClick.HeldGridObserve && HoldsClick() && Connected()
+                            ? response["data"] as JsonObject : null;
+                    }
+                    catch (IOException) { return null; }
+                }
                 JsonObject? ReadClick() => Read(id, out _);
                 bool Connected() => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                 if (primary && intent is NativePhysicalClick.CoordinateLeft coordinate && IsIconic(hwnd))
@@ -366,7 +445,8 @@ internal static class NativeControlFocus
                         (foreground, send) => NativePhysicalClick.Exchange(coordinate, PinElement, PinAnnotation, hwnd, launch.ProcessId,
                             window, HoldsClick, PrepareActivation, send, ReadClick, Connected, foreground));
                 return NativePhysicalClick.Exchange(intent, PinElement, PinAnnotation, hwnd, launch.ProcessId, window, HoldsClick,
-                    PrepareActivation, Send, ReadClick, Connected, pinShapedEndpoint: PinShapedEndpoint);
+                    PrepareActivation, Send, ReadClick, Connected, pinShapedEndpoint: PinShapedEndpoint,
+                    gridReceives: GridReceives, pinGridRow: PinGridRow, observeGrid: ObserveHeldGrid);
             }
             var minimized = primary && IsIconic(hwnd);
             var element = minimized ? null : Resolve(root);

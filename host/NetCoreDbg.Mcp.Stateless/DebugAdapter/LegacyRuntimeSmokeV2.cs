@@ -51,6 +51,7 @@ internal static class LegacyRuntimeSmokeV2
             {
                 string prefix = $"cases[{ci}].transitions[{ti}]";
                 if (transitions[ti] is not JsonObject transition) { errors.Add($"{prefix} must be an object"); continue; }
+                _ = LegacySmokeMediaPolicy.Parse(transition["correlation"], prefix, errors);
                 JsonNode? actionNode = transition["action"];
                 if (actionNode is not null && actionNode is not JsonObject) errors.Add($"{prefix}.action must be an object");
                 else if (actionNode is JsonObject action)
@@ -60,6 +61,7 @@ internal static class LegacyRuntimeSmokeV2
                     {
                         if (!Contains(Actions, action["kind"])) errors.Add($"{prefix}.action.kind is not accepted: {PyString(action["kind"])}");
                         if (action.ContainsKey("input_policy")) LegacyRuntimeSmokeValidation.ValidateInputPolicy(prefix + ".action.input_policy", action["input_policy"], errors);
+                        ValidateCorrelationSource(action, prefix + ".action", errors);
                     }
                 }
                 if (Get(transition, "probes", new JsonArray()) is not JsonArray probes) { errors.Add($"{prefix}.probes must be a list"); continue; }
@@ -72,7 +74,9 @@ internal static class LegacyRuntimeSmokeV2
                     if (phaseError is not null) { errors.Add($"{probePrefix}.{phaseError}"); continue; }
                     if (!Contains(Probes, probe["kind"])) { errors.Add($"{probePrefix}.kind is not accepted: {PyString(probe["kind"])}"); continue; }
                     string kind = PyString(probe["kind"]);
+                    ValidateCorrelationSource(probe, probePrefix, errors);
                     if (kind is "oracle_pack" or "app_diagnostics") LegacyRuntimeSmokeValidation.ValidateDiagnostic(probe, kind, errors);
+                    if (kind is "debug.evaluate" or "debug.tracepoint") ValidateMediaDebugProbe(probe, probePrefix, kind == "debug.evaluate", errors);
                     if (kind == "debug.tracepoint")
                     {
                         string expression = Truth(probe["expression"]) ? NormalizeExpression(PyString(probe["expression"])).Trim() : "";
@@ -89,6 +93,35 @@ internal static class LegacyRuntimeSmokeV2
                 }
             }
         }
+    }
+
+    private static void ValidateCorrelationSource(JsonObject record, string prefix, List<string> errors)
+    {
+        if (record.TryGetPropertyValue("correlation_source", out var source) &&
+            string.IsNullOrWhiteSpace(LegacySmokeMediaCorrelation.Text(source)))
+            errors.Add($"{prefix}.correlation_source must be a non-empty string");
+    }
+
+    private static void ValidateMediaDebugProbe(JsonObject probe, string prefix, bool evaluation, List<string> errors)
+    {
+        static bool Bounded(JsonNode? value) => LegacySmokeMediaCorrelation.Text(value) is { Length: > 0 and <= 4096 } text &&
+            !string.IsNullOrWhiteSpace(text);
+        bool hasThread = probe.TryGetPropertyValue("thread_id", out var thread);
+        if (hasThread && (!JsonIntegerInput.TryRead(thread, out long threadId) || threadId is < 1 or > int.MaxValue))
+            errors.Add($"{prefix}.thread_id must be a positive integer");
+        if (probe.TryGetPropertyValue("frame_name", out var frame) && (!hasThread || !Bounded(frame)))
+            errors.Add($"{prefix}.frame_name requires a thread_id and a non-empty string");
+        if (probe["identity"] is not { } raw) return;
+        if (raw is not JsonObject identity || identity.Any(pair => pair.Key is not ("composite_expression" or "separator" or "engine_expression" or "instance_expression")
+            || !Bounded(pair.Value)))
+        {
+            errors.Add($"{prefix}.identity requires supported non-empty expression strings and separator");
+            return;
+        }
+        bool composite = identity["composite_expression"] is not null && identity["separator"] is not null;
+        bool separate = identity["engine_expression"] is not null && identity["instance_expression"] is not null;
+        if (evaluation && !composite && !separate || !evaluation && identity["separator"] is null)
+            errors.Add($"{prefix}.identity does not declare a usable media identity shape");
     }
 
     private static string NormalizeExpression(string expression)

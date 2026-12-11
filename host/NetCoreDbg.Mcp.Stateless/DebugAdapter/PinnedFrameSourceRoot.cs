@@ -74,8 +74,41 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
         return identity is not null;
     }
 
+    internal readonly record struct DiagnosticFileVersion(ulong Device, ulong Low, ulong High, ulong Size, decimal Modified);
+
+    internal static DiagnosticFileVersion ReadDiagnosticFileVersion(SafeFileHandle file)
+    {
+        var (device, low, high, size) = ReadDiagnosticIdentity(file);
+        return new(device, low, high, size, DiagnosticWriteNanoseconds(file));
+    }
+
+    internal (ulong Device, ulong Low, ulong High) ReadDiagnosticDirectoryIdentity(string full)
+    {
+        full = Path.TrimEndingDirectorySeparator(full);
+        if (full == prefix[..^1]) return DirectoryIdentity(directory);
+        if (OperatingSystem.IsWindows() && full.Equals(prefix[..^1], StringComparison.OrdinalIgnoreCase))
+        {
+            NativeShimStage.VerifyScopedSourceDirectoryAlias(directory, full);
+            return DirectoryIdentity(directory);
+        }
+        using var folder = OperatingSystem.IsWindows()
+            ? NativeShimStage.OpenScopedDiagnosticDirectory(directory, RelativeWorkspacePath(full))
+            : LinuxRegularJsonFile.OpenScopedDiagnosticDirectory(directory, RelativeWorkspacePath(full));
+        return DirectoryIdentity(folder);
+    }
+
+    private static (ulong, ulong, ulong) DirectoryIdentity(SafeFileHandle handle)
+    {
+        var (device, low, high, _) = ReadDiagnosticIdentity(handle);
+        return (device, low, high);
+    }
+
+    private static (ulong Device, ulong Low, ulong High, ulong Size) ReadDiagnosticIdentity(SafeFileHandle handle) =>
+        OperatingSystem.IsWindows() ? NativeShimStage.ReadDiagnosticIdentity(handle) : LinuxRegularJsonFile.ReadDiagnosticIdentity(handle);
+
     internal (FileStream? File, string Path, decimal Modified)? FindNewestDiagnostic(string full, Func<string, bool> matches,
-        (decimal Modified, string Name)? since, int maximumBytes, bool open, CancellationToken token)
+        (decimal Modified, string Name)? since, int maximumBytes, bool open, CancellationToken token,
+        Func<SafeFileHandle, bool>? eligible = null, (ulong Device, ulong Low, ulong High)? expectedDirectory = null)
     {
         full = Path.TrimEndingDirectorySeparator(full);
         SafeFileHandle? folder = null;
@@ -109,6 +142,8 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
                 }
             }
             var parentHandle = folder ?? directory;
+            if (expectedDirectory is { } expected && DirectoryIdentity(parentHandle) != expected)
+                throw new IOException("The diagnostic directory changed before enumeration.");
             IEnumerable<string> names = explicitName is not null ? [explicitName] : OperatingSystem.IsWindows()
                 ? NativeShimStage.EnumerateScopedDiagnosticNames(parentHandle)
                 : LinuxRegularJsonFile.EnumerateScopedDiagnosticNames(parentHandle);
@@ -123,6 +158,7 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
                 if (candidate is null) continue;
                 try
                 {
+                    if (eligible is not null && !eligible(candidate)) continue;
                     decimal modified = DiagnosticWriteNanoseconds(candidate);
                     if (best is { } boundary && (modified < boundary.Modified ||
                         modified == boundary.Modified && CompareDiagnosticNames(name, boundary.Name) <= 0)) continue;

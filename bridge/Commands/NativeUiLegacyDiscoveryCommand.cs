@@ -111,6 +111,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 NativeUiPropertyContract.ToolText => ObserveText(automation, boundProcessId, windows, scope, envelope.Arguments),
                 NativeUiSelectionContract.ToolSelectedItem => ObserveSelectedItem(automation, boundProcessId, windows, scope, envelope.Arguments),
                 NativeUiGridContract.ToolGrid => ObserveGrid(boundProcessId, windows, scope, envelope.Arguments),
+                NativeUiReadContract.SmokeDrag => ObserveSmokeDrag(boundProcessId, windows, scope, envelope.Arguments),
                 NativeTextObservation.Extract or NativeTextObservation.State => ObserveTextField(envelope.Tool, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocus => ObserveFocus(automation, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocusedElement => ObserveFocusedElement(automation, boundProcessId, windows, scope, envelope.Arguments, envelope.SelectedWindow is null),
@@ -194,7 +195,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             return false;
         }
 
-        if (tool == NativeUiGridContract.ToolGrid && (selectedWindow is null || !NativeUiGridContract.IsReadObservation(arguments)))
+        if (tool == NativeUiGridContract.ToolGrid && (selectedWindow is null || !NativeUiGridContract.IsReadObservation(arguments)) ||
+            tool == NativeUiReadContract.SmokeDrag && selectedWindow is null)
             return false;
 
         envelope = new LegacyDiscoveryEnvelope(tool, identity, hwnd, arguments, selectedWindow);
@@ -360,14 +362,15 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     /// </summary>
     private sealed class DiscoveryWalk
     {
-        private const int InspectionLimit = MaximumNodes + MaximumEnumeratedRoots;
-
+        private readonly int _nodeLimit;
         private readonly int _excludedLimit;
         private int _admissions;
         private int _excluded;
         private int _inspections;
 
-        private DiscoveryWalk(int excludedLimit) => _excludedLimit = excludedLimit;
+        private DiscoveryWalk(int excludedLimit, int nodeLimit) => (_excludedLimit, _nodeLimit) = (excludedLimit, nodeLimit);
+
+        private int InspectionLimit => _nodeLimit + MaximumEnumeratedRoots;
 
         /// <summary>
         /// A read of one root. <paramref name="rootCount"/> is the already enumerated
@@ -376,8 +379,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         /// tree read walks every root in turn, so at most that many sibling edges can be
         /// stepped over across the whole read.
         /// </summary>
-        internal static DiscoveryWalk For(int rootCount) =>
-            new(Math.Clamp(rootCount, 0, MaximumEnumeratedRoots));
+        internal static DiscoveryWalk For(int rootCount, int nodeLimit = MaximumNodes) =>
+            new(Math.Clamp(rootCount, 0, MaximumEnumeratedRoots), nodeLimit);
 
         /// <summary>
         /// True when <paramref name="count"/> more identities could still be read in
@@ -396,7 +399,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         /// <summary>Charges one element published as this root's content.</summary>
         internal bool TryAdmit()
         {
-            if (_admissions >= MaximumNodes || !TryInspect())
+            if (_admissions >= _nodeLimit || !TryInspect())
                 return false;
             _admissions++;
             return true;

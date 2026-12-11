@@ -88,7 +88,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
 
     internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
         Func<JsonObject, CancellationToken, Task<bool>> authorizeWindow, Process helper, CancellationToken token,
-        bool smokeControl = false, JsonNode? expectedRecipient = null)
+        bool smokeControl = false, JsonNode? expectedRecipient = null, Func<CancellationToken, Task<JsonObject?>>? observeGrid = null)
     {
         var scroll = (string?)request["tool"] == NativeProviderScroll.Tool;
         var theme = (string?)request["tool"] == "ui_send_system_event";
@@ -123,7 +123,24 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             await _pipe.ConnectAsync(token).ConfigureAwait(false);
             if (!ConnectedTo(helper)) return Failed("The window state helper could not be authenticated before dispatch.");
             await WriteRequestAsync(nonce, id, request, token).ConfigureAwait(false);
-            var ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+            JsonObject? initialGrid = null, latestGrid = null;
+            async Task<JsonObject> ReadWindowReplyAsync(int readLimit, bool preparing)
+            {
+                for (int reads = 0; ; reads++)
+                {
+                    var response = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+                    if (response.Count != 1 || (string?)response["status"] != NativePhysicalClick.HeldGridObserve) return response;
+                    if (observeGrid is null || reads >= readLimit || !ConnectedTo(helper))
+                        throw new InvalidDataException("Unexpected held Grid observation request.");
+                    var read = latestGrid = await observeGrid(token).WaitAsync(token).ConfigureAwait(false);
+                    if (preparing) initialGrid = read;
+                    await WriteRequestAsync(nonce, id, new JsonObject
+                    {
+                        ["operation"] = NativePhysicalClick.HeldGridObserve, ["data"] = read,
+                    }, token).ConfigureAwait(false);
+                }
+            }
+            var ready = await ReadWindowReplyAsync(1, preparing: true).ConfigureAwait(false);
             var focus = (string?)request["tool"] == "ui_set_focus";
             if (focus && (bool?)request["primary"] == true && (string?)ready["status"] == "focus_window_required")
             {
@@ -167,6 +184,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
                 !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) ||
                 clickRestoreApproved && !JsonNode.DeepEquals(request["selectedWindow"], window)) return Failed("The owned window changed before dispatch.");
+            if (observeGrid is not null && (initialGrid is null || !JsonNode.DeepEquals(initialGrid["target"], ready["physicalDrag"]?["initialTarget"])))
+                return Failed("The exact Grid observation changed before dispatch.");
             if (expectedRecipient is not null && !JsonNode.DeepEquals(expectedRecipient, ready["elementRuntimeId"]))
                 return Failed("The focused keyboard recipient changed before dispatch.");
             if (!await authorizeWindow(window, token).ConfigureAwait(false)) return Failed("The owned window changed before dispatch.");
@@ -183,7 +202,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             }
             await WriteRequestAsync(nonce, id, decision, token).ConfigureAwait(false);
             var reply = keys ? await ReadKeyCompletionAsync(nonce, id, tool == NativeKeySequence.Tool, token).ConfigureAwait(false)
-                : await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+                : await ReadWindowReplyAsync(2 * NativeUiGridContract.MaximumScrolls + 6, preparing: false).ConfigureAwait(false);
             if (selectorClick && (bool?)request["stealth"] == true && (string?)ready["ownedClick"]?["route"] == "invoke" &&
                 reply.Remove(NativeSelectorClickWire.ForegroundTrace, out var trace) &&
                 NativeSelectorClickWire.MatchesForegroundTrace(trace, request, window, (string?)reply["status"]))
@@ -197,15 +216,21 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 return reply;
             if ((physical || selectorClick) && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
                 reply["releaseAccepted"] is JsonValue release && release.TryGetValue<bool>(out var released))
-                return tool == NativePhysicalClick.DragTool ? new JsonObject
+            {
+                if (tool != NativePhysicalClick.DragTool) return WithRestoreContext(PhysicalUncertain(released));
+                var uncertain = new JsonObject
                 {
                     ["status"] = "unknown",
                     ["message"] = NativePhysicalClick.DragUnknown + (released
                         ? " No accepted button or modifier down remains owed by the helper."
                         : " The helper could not safely finish all owed releases."),
-                } : WithRestoreContext(PhysicalUncertain(released));
+                };
+                if (observeGrid is not null) uncertain["releaseAccepted"] = released;
+                return uncertain;
+            }
             if (reply.Count == (tool == NativeKeySequence.Tool ? 3 : 2) && (string?)reply["status"] == "complete" &&
                 (tool != NativeKeySequence.Tool || reply["releaseDebt"] is JsonObject) && reply["data"] is JsonObject body &&
+                (observeGrid is null || latestGrid?["target"] is JsonObject target && JsonNode.DeepEquals(target, body["execution"]?["target"])) &&
                 (selectorClick ? NativeSelectorClickWire.MatchesReport(request, ready["ownedClick"], body)
                     : tool == NativePhysicalClick.HoverTool ? NativePhysicalClick.IsHoverReport(request, ready["physicalHover"], window, body)
                     : IsCommittedWindowReply(request, window, body)))
