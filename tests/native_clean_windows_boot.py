@@ -210,21 +210,18 @@ def command(log, argv, timeout):
         )
 
 
-def allow_kvm(stack, output):
+def allow_kvm(stack, output, phase):
     try:
         with KVM.open("r+b"):
             return
     except PermissionError:
-        with (output / "kvm-acl-before.txt").open("wb") as stream:
+        baseline = output / f"{phase}-acl-before.txt"
+        with baseline.open("wb") as stream:
             subprocess.run(["getfacl", "-p", str(KVM)], stdout=stream, check=True, timeout=5)
-        stack.callback(
-            command,
-            output / "kvm-acl-restore.log",
-            ["sudo", "-n", "setfacl", f"--restore={output / 'kvm-acl-before.txt'}"],
-            5,
-        )
+        stack.callback(command, output / f"{phase}-acl-restore.log",
+                       ["sudo", "-n", "setfacl", f"--restore={baseline}"], 5)
         command(
-            output / "kvm-acl-grant.log",
+            output / f"{phase}-acl-grant.log",
             ["sudo", "-n", "setfacl", "-m", f"u:{os.getuid()}:rw", str(KVM)],
             5,
         )
@@ -886,6 +883,7 @@ def observe_kvm(monitor):
 def admit_qemu_kvm(scratch, output, cleanup):
     qmp_socket = scratch / "kvm-admission.sock"
     with ExitStack() as probe:
+        allow_kvm(probe, output, "kvm-admission")
         process = start_owned(probe, output, scratch, cleanup, "qemu-kvm-admission", [
             "qemu-system-x86_64", "-machine", KVM_MACHINE, "-cpu", "host", "-smp", "2", "-m", "4096",
             "-no-user-config", "-nodefaults", "-display", "none", "-nic", "none", "-S",
@@ -1004,6 +1002,7 @@ def boot(stack, scratch, output, evidence, cleanup, media=None):
             ]
         )
     evidence["qemu_command"] = argv
+    allow_kvm(stack, output, "kvm-guest")
     process = start_owned(stack, output, scratch, cleanup, "qemu", argv)
     with (
         connect_owned(qmp_socket, process) as connection,
@@ -1159,7 +1158,6 @@ def main():
                 120,
             )
             command(output / "host-packages.log", ["dpkg-query", "-W", *packages], 10)
-            allow_kvm(stack, output)
             stage = "qemu-kvm-admission"
             evidence["host"]["kvm_admission"] = admit_qemu_kvm(scratch, output, evidence["cleanup"])
             if interactive:

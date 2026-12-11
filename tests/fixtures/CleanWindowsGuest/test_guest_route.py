@@ -524,6 +524,41 @@ class OverlayStagingTests(unittest.TestCase):
 
 
 class ApplianceHostTests(unittest.TestCase):
+    def test_scoped_kvm_access_restores_each_phase_baseline(self):
+        acl = b"initial owner and group"
+        granted = b"temporary runner permission"
+
+        def open_kvm(mode):
+            if acl != granted:
+                raise PermissionError("runner cannot open KVM")
+            return boot.ExitStack()
+
+        def read_baseline(args, *, stdout, **kwargs):
+            stdout.write(acl)
+
+        def update_acl(log, args, timeout):
+            nonlocal acl
+            acl = Path(args[-1].removeprefix("--restore=")).read_bytes() if args[-1].startswith("--restore=") else granted
+
+        device = Mock()
+        device.open.side_effect = open_kvm
+        with (
+            tempfile.TemporaryDirectory(dir=Path.cwd()) as temp,
+            patch.object(boot, "KVM", device),
+            patch.object(boot.os, "getuid", return_value=1001, create=True),
+            patch.object(boot.subprocess, "run", side_effect=read_baseline),
+            patch.object(boot, "command", side_effect=update_acl),
+        ):
+            with boot.ExitStack() as admission:
+                boot.allow_kvm(admission, Path(temp), "kvm-admission")
+                self.assertEqual(acl, granted)
+            self.assertEqual(acl, b"initial owner and group")
+            acl = b"new baseline after appliance"
+            with boot.ExitStack() as guest:
+                boot.allow_kvm(guest, Path(temp), "kvm-guest")
+                self.assertEqual(acl, granted)
+            self.assertEqual(acl, b"new baseline after appliance")
+
     def test_qemu_without_enabled_kvm_is_not_admitted(self):
         for response in ({"present": True, "enabled": False}, {"present": True}, {"present": True, "enabled": 1}):
             with self.subTest(response=response):
