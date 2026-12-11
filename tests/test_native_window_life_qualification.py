@@ -48,19 +48,144 @@ def test_framework_move_requires_physical_receiver_effect_beyond_acknowledgment(
         framework_effect(answer, before, before, 'primary')
 
 
-def test_modal_reply_without_original_hwnd_retirement_cannot_qualify():
+@pytest.mark.parametrize(('profile', 'reason'), [
+    ('primary', "FlaUI bridge error: Internal error: No window with title containing 'Discovery Modal' found for the connected process."),
+    ('fallback', 'FlaUI bridge required for WindowPattern'),
+])
+def test_modal_title_refusal_requires_both_original_windows(profile, reason):
     from .native_window_state_consumer import framework_close
 
-    root, modal = {'hwnd': '401'}, {'hwnd': '404'}
-    before = {'windows': {'main': root, 'modal': modal}, 'closed': {}}
-    after = {'windows': {'main': root}, 'closed': {'modal': '404'}, 'retired': 0}
+    root, modal = {'hwnd': '401', 'pid': 12}, {'hwnd': '404', 'pid': 12}
+    before = {'windows': {'main': root, 'modal': modal}, 'closed': {}, 'retired': None}
+    after = {**before, 'retired': 12}
     args = {'window_title': 'Discovery Modal'}
-    answer = life.Call('ui_close_window', args, {}, {'result': {'structuredContent': {'closed': True, **args}}})
+    answer = life.Call('ui_close_window', args, {}, {'result': {'structuredContent': {'error': reason}}})
+    assert framework_close(answer, before, after, profile)['error'] == reason
+    with pytest.raises(ValueError, match='changed|refusal'):
+        framework_close(answer, before, {**after, 'windows': {'main': root}}, profile)
+    success = life.Call('ui_close_window', args, {}, {'result': {'structuredContent': {'closed': True, **args}}})
+    with pytest.raises(ValueError, match='refusal'):
+        framework_close(success, before, after, profile)
+
+
+def test_selected_modal_reply_requires_original_hwnd_retirement():
+    from .native_window_state_consumer import framework_close
+
+    root, modal = {'hwnd': '401', 'pid': 12}, {'hwnd': '404', 'pid': 12}
+    before = {'windows': {'main': root, 'modal': modal}, 'closed': {}, 'retired': 12}
+    after = {'windows': {'main': root}, 'closed': {'modal': '404'}, 'retired': 0}
+    reply = {'closed': True, 'window_title': 'Discovery Modal'}
+    answer = life.Call('ui_close_window', {}, {}, {'result': {'structuredContent': reply}})
     assert framework_close(answer, before, after, 'primary')['receiverRetired'] is True
-    with pytest.raises(ValueError, match='retire the original modal'):
-        framework_close(answer, before, {**after, 'closed': {'modal': '999'}}, 'primary')
-    with pytest.raises(ValueError, match='retire the original modal'):
-        framework_close(answer, before, {**after, 'retired': 800}, 'primary')
+    for corrupted in (before, {**after, 'closed': {'modal': '999'}}, {**after, 'retired': 800}):
+        with pytest.raises(ValueError, match='retire the original modal'):
+            framework_close(answer, before, corrupted, 'primary')
+
+
+@pytest.mark.asyncio
+async def test_modal_replay_pairs_title_refusals_and_preserves_the_native_only_close():
+    from .native_window_discovery_consumer import nested_selector
+
+    title, selector = 'Discovery Modal', {'name': 'Discovery Modal'}
+    titled_close = {'name': 'ui_close_window', 'arguments': {'window_title': title}}
+    switch = {'name': 'ui_switch_window', 'arguments': selector}
+    selected_close = {'name': 'ui_close_window', 'arguments': {}}
+
+    async def replay(side, profile, *, wrong_probe=False):
+        pid, handle = (12, '404') if side == 'reference' else (21, '504')
+        main = {'hwnd': str(int(handle) - 3), 'pid': pid}
+        live = {'main': main, 'modal': {'hwnd': handle, 'pid': pid}}
+        frames, samples = [], []
+
+        def reply(params, body):
+            ident = len(frames) // 2 + 1
+            request = {'id': ident, 'method': 'tools/call', 'params': params}
+            response = {'id': ident, 'result': {'structuredContent': body}}
+            frames.extend({'direction': direction, 'text': json.dumps(message)}
+                          for direction, message in (('sent', request), ('received', response)))
+
+        def sample(label, *, original=False, closed=False):
+            samples.append({'label': label, 'nextRequest': len(frames) // 2 + 1, 'observation': {
+                'windows': {'main': main} if closed else live,
+                'closed': {'modal': handle} if closed else {},
+                'fixture': {'windows': [{'role': 'modal', 'automationId': 'DiscoveryModalWindow'}]},
+                'retiredHwnd': None if original else '999' if closed and wrong_probe else handle,
+                'retired': None if original else 0 if closed else pid,
+            }})
+
+        sample('original-modal', original=True)
+        reason = ('FlaUI bridge required for WindowPattern' if profile == 'fallback' else
+                  f"FlaUI bridge error: Internal error: No window with title containing '{title}' found for the connected process.")
+        reply(titled_close, {'error': reason})
+        sample('after-modal-title-refusal')
+        if profile == 'primary':
+            reply(switch, {'error': nested_selector(selector)} if side == 'reference' else
+                  {'switched': True, 'title': title, 'automationId': 'DiscoveryModalWindow'})
+            sample('after-modal-selection')
+            if side == 'candidate':
+                reply(selected_close, {'closed': True, 'window_title': title})
+                sample('closed-modal', closed=True)
+        reply({'name': 'stop_debug', 'arguments': {}}, {'state': 'idle'})
+        decoys = [{**entry, 'observation': {}} for entry in samples]
+        channel = life.FrameworkReplay(wire_pairs(frames), samples, decoys)
+
+        async def sample_owned(label, roles=('main',), *, action='snapshot-sample', retired=None):
+            own, _ = await channel.sample(label, roles, action, retired, None)
+            return own
+
+        recorder = life.Recorder('winforms', side, profile)
+        await life._observe_framework_close(channel, sample_owned, recorder, side, profile)
+        await channel.finish()
+        return recorder
+
+    def requests(row):
+        return [pair['request']['params'] for pair in row['calls']]
+
+    for profile in ('primary', 'fallback'):
+        left, right = await replay('reference', profile), await replay('candidate', profile)
+        rows = life._compare_framework_controls(left, right, ('ui_close_window',), profile)
+        titled, = rows['tool:ui_close_window']
+        assert requests(titled['reference']) == requests(titled['actual']) == [titled_close]
+        assert titled['reference']['facts']['receiverRetired'] is titled['actual']['facts']['receiverRetired'] is False
+        if profile == 'primary':
+            selected, = rows['tool:ui_close_window/selected-modal']
+            assert requests(selected['reference']) == [switch]
+            assert requests(selected['actual']) == [switch, selected_close]
+            assert selected['reference']['facts']['receiverRetired'] is False
+            assert selected['actual']['facts']['receiverRetired'] is True
+        else:
+            assert len(rows) == 1
+    with pytest.raises(ValueError, match='wrong framework HWND ownership probe'):
+        await replay('candidate', 'primary', wrong_probe=True)
+
+
+def test_framework_resize_accepts_only_the_measured_size_correction():
+    from copy import deepcopy
+
+    from .native_window_state_consumer import framework_effect
+    from .test_native_window_geometry_consumer import report
+
+    body, observed = report()
+    body['window_title'] = 'Discovery Main'
+    for actual in body['target_comparability']['actual'].values():
+        actual['coordinate_space'] = 'screen'
+    args = {'window_title': 'Discovery Main', 'width': 180, 'height': 90}
+    before = {'hwnd': observed['windows']['B']['hwnd'], 'dpi': 144, 'state': 'Normal', 'bounds': [24, 36, 654, 381]}
+    after = {**before, 'bounds': [24, 36, 384, 231]}
+
+    def recorded(reply, witness=after):
+        answer = life.Call('ui_resize_window', args, {}, {'result': {'structuredContent': reply}})
+        return framework_effect(answer, before, witness, 'primary')
+
+    facts = recorded(body)
+    assert facts['physicalSize'] == [360, 195] and facts['comparability'] == 'MISMATCH'
+    for key in ('status', 'mismatch_fields', 'actual'):
+        damaged = deepcopy(body)
+        damaged['target_comparability'][key] = {'status': 'MATCHED', 'mismatch_fields': [], 'actual': {}}[key]
+        with pytest.raises(ValueError):
+            recorded(damaged)
+    with pytest.raises(ValueError, match='physical resize'):
+        recorded(body, before)
 
 
 def test_frozen_focus_assertion_refusal_requires_focused_editor_without_effect():
@@ -103,12 +228,14 @@ def test_an_unanswered_or_twice_answered_window_call_has_no_receipt():
         wire_pairs(frames + [frames[1]])
 
 
-@pytest.mark.parametrize('leaked_denial', [False, True])
-def test_shared_window_pair_requires_originals_and_drained_peers(monkeypatch, tmp_path, leaked_denial):
+@pytest.mark.parametrize(('leaked_denial', 'diagnostic'), [(False, False), (True, False), (False, True)])
+def test_shared_window_pair_requires_originals_and_drained_peers(monkeypatch, tmp_path, leaked_denial, diagnostic):
     from . import native_ui_qualification_pair as pair
-    from .test_native_ui_qualification_pair import qualification_inputs
+    from .test_native_ui_qualification_pair import CONTRACT_GAPS, qualification_inputs
 
-    scratch, package, wheel, released_bridge, fixtures, _ = qualification_inputs(monkeypatch, tmp_path)
+    scratch, package, wheel, released_bridge, fixtures, boundary = qualification_inputs(
+        monkeypatch, tmp_path, **(CONTRACT_GAPS if diagnostic else {}),
+    )
     debugger = scratch / 'netcoredbg.exe'
     debugger.write_bytes(b'debugger')
     requirements = scratch / 'lock' / 'dependencies.txt'
@@ -152,10 +279,19 @@ def test_shared_window_pair_requires_originals_and_drained_peers(monkeypatch, tm
         monkeypatch.setattr(life, 'DIGEST', prepared.wheel['sha256'])
         monkeypatch.setattr(life, 'maintained_install', stage_delta)
         monkeypatch.setattr(life, 'capture_side', observe)
-        monkeypatch.setattr(life, 'capture_frameworks', lambda *_: {})
+        def capture_frameworks(_prepared, _debugger, _runtime, _root, _output, stamp, *_pairs):
+            assert stamp['scope'] == boundary['purpose']
+            return {}
+
+        monkeypatch.setattr(life, 'capture_frameworks', capture_frameworks)
         monkeypatch.setattr(life, 'compare_pair', lambda *_: {})
         monkeypatch.setattr(life, 'compare_foreground', lambda *_: {})
         monkeypatch.setenv('PARITY_STATE_CASE', 'wrong-stage')
+        if diagnostic:
+            receipt = life.capture_prepared_window_life(prepared, debugger, output, maintained_requirements=requirements,
+                                                        framework_only=True)
+            assert receipt == {'frameworks': {}, 'applicability': 'framework-applicability.json'} and not seen
+            return
         failure = (pytest.raises(ValueError, match='cleanup unconfirmed') if leaked_denial
                    else pytest.raises(FileNotFoundError, match='wpf-reference-wire.json'))
         with failure:

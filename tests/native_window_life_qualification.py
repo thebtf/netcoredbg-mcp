@@ -20,12 +20,17 @@ from .native_foreground_consumer import (
 )
 from .native_replacement_verify import check_equal, frozen, identity, load, require, save, sha256
 from .native_target_binding_consumer import require_runner
-from .native_window_discovery_consumer import Call, DecoyOracle, Oracle, Recorder, call, read_observation, require_fresh_pair, state, witness_log
+from .native_window_discovery_consumer import (
+    TITLES, Call, DecoyOracle, Oracle, Recorder, call, nested_selector, read_observation, require_fresh_pair, state,
+    switch_facts, witness_log,
+)
 from .native_window_discovery_runner import capture_side
 from .native_window_focus_consumer import framework_focus, framework_focus_arguments
 from .native_window_focus_consumer import journey as reads
 from .native_window_read_pair import compare_pair, drained, run
-from .native_window_state_consumer import FRAMEWORK_GEOMETRY, FRAMEWORK_STATES, framework_close, framework_effect
+from .native_window_state_consumer import (
+    FRAMEWORK_GEOMETRY, FRAMEWORK_STATES, framework_close, framework_effect, require_retained_modal,
+)
 from .native_window_state_consumer import TOOLS as STATES
 from .native_window_state_consumer import journey as states
 from .native_window_state_consumer import snapshot
@@ -40,10 +45,14 @@ CASES = ('AC-029-1', 'AC-029-2')
 FRAMEWORK_FIXTURES = {'winforms': 'SmokeTestApp.dll', 'avalonia': 'AvaloniaSmokeApp.dll'}
 BACKENDS = ('primary', 'fallback')
 FRAMEWORK_JOURNEYS = {'framework-controls': (*READS, *CONTROLS), 'framework-foreground': FRONT}
+MODAL_SWITCH = {'name': 'ui_switch_window', 'arguments': {'name': TITLES['modal']}}
+SELECTED_MODAL_CLOSE = 'tool:ui_close_window/selected-modal'
+SELECTED_CLOSE_EXPECTATION = 'released-selection-refusal/native-selected-close'
 FRAMEWORK_CASES = {
     (framework, profile, journey, operation): (
         'maintained-foreground' if operation in FRONT else
         'released-refusal' if profile == 'fallback' and operation not in ('ui_set_focus', 'ui_get_focused_element') else
+        'released-title-refusal' if operation == 'ui_close_window' else
         'released-supported'
     )
     for framework in FRAMEWORK_FIXTURES for profile in BACKENDS
@@ -119,19 +128,20 @@ class FrameworkLive:
             require(self.desktop.owner(int(hwnd)) == pid, 'cannot seed a different window')
             self.minimize(int(hwnd), 6)  # SW_MINIMIZE, initial fixture state only
         seq = self.oracle.send(action)
+        settling = label not in ('after-modal-title-refusal', 'after-modal-selection')
         async with asyncio.timeout(25):
             while True:
                 raw = read_observation(self.oracle.directory)
                 if raw and raw['seq'] == seq:
                     require(not any(row['seq'] == seq for row in raw['rejections']), f'fixture rejected {action}')
-                    if {item['role'] for item in raw['windows']} == set(roles):
+                    if not settling or {item['role'] for item in raw['windows']} == set(roles):
                         break
                 await asyncio.sleep(.06)
         own = state(raw, required=roles)
         windows = {role: self.window(row['hwnd'], own['pid']) for role, row in own['windows'].items()}
         foreground = self.desktop.foreground()
         witness = {'fixture': raw, 'windows': windows, 'foreground': [foreground, self.desktop.owner(foreground)],
-                   'retired': None if retired is None else self.desktop.owner(int(retired))}
+                   'retiredHwnd': retired, 'retired': None if retired is None else self.desktop.owner(int(retired))}
         _, other = await self.decoy.bracket()
         foreign = {'fixture': other, 'window': self.window(other['handle'], other['pid'])}
         for directory, side in ((self.oracle.directory, witness), (self.decoy.directory, foreign)):
@@ -150,13 +160,14 @@ class FrameworkReplay:
         check_equal(row['request']['params'], {'name': operation, 'arguments': args or {}}, 'wrong original framework request')
         return Call(operation, args or {}, row['request'], row['response'])
 
-    async def sample(self, label, _roles, _action, _retired, _owner):
+    async def sample(self, label, _roles, _action, retired, _owner):
         result = []
         for journal in (self.samples, self.decoys):
             require(len(journal) > 0, f'missing original {label} witness')
             row = journal.popleft()
             check_equal((row['label'], row['nextRequest']), (label, self.calls[0]['request']['id']), 'wrong framework receiver bracket')
             result.append(row['observation'])
+        check_equal(result[0]['retiredHwnd'], retired, 'wrong framework HWND ownership probe')
         return result
 
     async def finish(self):
@@ -166,8 +177,6 @@ class FrameworkReplay:
 
 
 async def framework_journey(channel, fixture, directory, framework, side, profile, *, front):
-    from .native_window_discovery_consumer import TITLES
-
     recorder = Recorder(framework, side, profile)
     started = await channel.call('start_debug', {
         'program': str(fixture), 'cwd': str(fixture.parent), 'pre_build': False, 'stop_at_entry': False,
@@ -264,13 +273,40 @@ async def framework_journey(channel, fixture, directory, framework, side, profil
         recorder.record(key, 'original physical HWND, state and geometry were witnessed before and after the request', facts, [answer])
         before = after
 
-    modal = await sample('original-modal', ('main', 'modal'), action='open-modal')
-    answer = await channel.call('ui_close_window', {'window_title': TITLES['modal']})
-    roles = ('main',) if profile == 'primary' else ('main', 'modal')
-    after = await sample('closed-modal', roles, retired=modal['windows']['modal']['hwnd'])
-    facts = framework_close(answer, modal, after, profile)
-    recorder.record('tool:ui_close_window', 'original modal was independently distinguished from its retained parent', facts, [answer])
+    await _observe_framework_close(channel, sample, recorder, side, profile)
     return recorder, owner, foreign['fixture']
+
+
+async def _observe_framework_close(channel, sample, recorder, side, profile):
+    roles = ('main', 'modal')
+    modal = await sample('original-modal', roles, action='open-modal')
+    hwnd = modal['windows']['modal']['hwnd']
+    answer = await channel.call('ui_close_window', {'window_title': TITLES['modal']})
+    require(answer.error is not None, 'the direct modal title close unexpectedly reported success')
+    retained = await sample('after-modal-title-refusal', roles, retired=hwnd)
+    facts = framework_close(answer, modal, retained, profile)
+    recorder.record('tool:ui_close_window', 'modal title close refused with both owned windows and the decoy unchanged', facts, [answer])
+    if profile == 'fallback':
+        return
+
+    selector = MODAL_SWITCH['arguments']
+    switched = await channel.call('ui_switch_window', selector)
+    selected = await sample('after-modal-selection', roles, retired=hwnd)
+    require_retained_modal(retained, selected)
+    if side == 'reference':
+        require(switched.error == nested_selector(selector), f'wrong released modal selection refusal: {switched.envelope}')
+        recorder.record(SELECTED_MODAL_CLOSE, 'released modal selection refused; both owned windows and the decoy remained',
+                        {'error': switched.error, 'receiverRetired': False}, [switched])
+        return
+
+    automation_id = next(window['automationId'] for window in modal['fixture']['windows'] if window['role'] == 'modal')
+    require(switch_facts(switched) == {'switched': True, 'title': TITLES['modal'], 'automationId': automation_id},
+            'the public selection did not identify the original modal')
+    answer = await channel.call('ui_close_window')
+    require(answer.error is None and answer.body.get('closed') is True, f'selected modal close failed: {answer.envelope}')
+    after = await sample('closed-modal', retired=hwnd)
+    facts = framework_close(answer, selected, after, profile)
+    recorder.record(SELECTED_MODAL_CLOSE, 'selected original modal HWND retired while its parent and decoy remained', facts, [switched, answer])
 
 
 def capture_prepared_window_life(prepared, debugger: Path, output: Path, *, maintained_requirements: Path,
@@ -319,7 +355,7 @@ def capture_prepared_window_life(prepared, debugger: Path, output: Path, *, main
     require(str(receiver) == wpf['exe'] and sha256(receiver) == wpf['exeSha256']
             and sha256(fixture) == wpf['dllSha256'], 'window receiver changed')
     stamp.update(packageSha256=prepared.identity['packageSha256'], hostSha256=attached['hostSha256'],
-                 wheelSha256=DIGEST, referenceCommit=RELEASE, scope='qualification', requestedProfiles=list(PROFILES),
+                 wheelSha256=DIGEST, referenceCommit=RELEASE, scope=prepared.boundary['purpose'], requestedProfiles=list(PROFILES),
                  fixtureSha256=wpf['dllSha256'], stockDebuggerSha256=sha256(debugger),
                  candidateBridgeSha256=attached['bridgeSha256'], referenceBridgeSha256=prepared.reference_bridge['sha256'])
     root = prepared.work / 'window-life'
@@ -375,7 +411,11 @@ def capture_frameworks(prepared, debugger, runtime, root, output, stamp, delta, 
     output.mkdir(parents=True, exist_ok=True)
     save(output / 'framework-applicability.json', {
         'cases': [dict(framework=framework, profile=profile, journey=journey, operation=tool, expectation=expected)
-                  for (framework, profile, journey, tool), expected in FRAMEWORK_CASES.items()],
+                  for (framework, profile, journey, tool), expected in FRAMEWORK_CASES.items()] + [
+                      dict(framework=framework, profile='primary', journey='framework-controls', operation='ui_close_window',
+                           variant='selected-modal', expectation=SELECTED_CLOSE_EXPECTATION)
+                      for framework in FRAMEWORK_FIXTURES
+                  ],
         'nonApplicablePermutations': [dict(journey=journey, operation=tool, **basis)
                                       for (journey, tool), basis in FRAMEWORK_EXCLUSIONS.items()],
     })
@@ -422,7 +462,7 @@ def capture_frameworks(prepared, debugger, runtime, root, output, stamp, delta, 
                         rows = {'tool:' + FRONT[0]: [{'framework': framework,
                                 'observed': 'maintained foreground restored and activated the independently observed original HWND', **paired}]}
                     else:
-                        rows = compare_pair(a, b, tools)
+                        rows = _compare_framework_controls(a, b, tools, profile)
                 except Exception as error:
                     save(raw / f'{profile}-gap.json', {'framework': framework, 'profile': profile, 'journey': stage,
                          'phase': phase, 'operations': list(tools), 'error': f'{type(error).__name__}: {error}',
@@ -431,7 +471,8 @@ def capture_frameworks(prepared, debugger, runtime, root, output, stamp, delta, 
                 for key, records in rows.items():
                     operation = key.removeprefix('tool:').partition('/')[0]
                     for row in records:
-                        row['expectation'] = FRAMEWORK_CASES[(framework, profile, stage, operation)]
+                        row['expectation'] = (SELECTED_CLOSE_EXPECTATION if key == SELECTED_MODAL_CLOSE else
+                                              FRAMEWORK_CASES[(framework, profile, stage, operation)])
                         for column, side in (('reference', 'reference'), ('actual', 'candidate')):
                             prefix = f'raw/{stage}/{framework}/{_cell_label(profile, side, framework)}'
                             row[column]['receiver'] = {name: f'{prefix}-{suffix}' for name, suffix in (
@@ -443,6 +484,35 @@ def capture_frameworks(prepared, debugger, runtime, root, output, stamp, delta, 
                 save(raw / f'{profile}-comparison.json', rows)
                 cells[profile][f'{stage}/{framework}'] = rows
     return cells
+
+
+def _framework_calls_match(key, reference, actual):
+    if key == SELECTED_MODAL_CLOSE:
+        return reference == [MODAL_SWITCH] and actual == [MODAL_SWITCH, {'name': 'ui_close_window', 'arguments': {}}]
+    return reference == actual
+
+
+def _compare_framework_controls(reference, candidate, tools, profile):
+    if profile == 'fallback':
+        require(SELECTED_MODAL_CLOSE not in reference.rows and SELECTED_MODAL_CLOSE not in candidate.rows,
+                'selected modal close is only admitted on primary')
+        return compare_pair(reference, candidate, tools)
+    keys = reference.rows.keys()
+    required = {'tool:' + name for name in tools} | {SELECTED_MODAL_CLOSE}
+    require(keys == candidate.rows.keys() and required <= keys,
+            'missing or unmatched installed framework observations')
+    rows = reference.merge(candidate, sorted(keys - {SELECTED_MODAL_CLOSE}))
+    left, right = reference.rows[SELECTED_MODAL_CLOSE], candidate.rows[SELECTED_MODAL_CLOSE]
+    require(_framework_calls_match(SELECTED_MODAL_CLOSE, [p['request']['params'] for p in left['raw']],
+                                   [p['request']['params'] for p in right['raw']]), 'wrong requests for selected modal close')
+    rows[SELECTED_MODAL_CLOSE] = [{
+        'framework': candidate.framework,
+        'observed': 'released modal selection refused; native closed the independently observed selected HWND',
+        'request': {'calls': [call.frame() for call in right['calls']]},
+        'reference': {'calls': left['raw'], 'facts': left['facts']},
+        'actual': {'calls': right['raw'], 'facts': right['facts']},
+    }]
+    return rows
 
 
 async def capture_framework_cell(side, framework, profile, paths, workspace, output, tools, *, front):
@@ -683,13 +753,13 @@ def add_framework_rows(record, tool, cells):
             rows = cells.get(profile, {}).get(f'{stage}/{framework}', {})
             canonical = 'tool:' + tool
             require(bool(rows.get(canonical)), f'missing replayed {framework}/{profile}/{tool}')
-            variants = [row for key, records in rows.items() if key == canonical or key.startswith(canonical + '/')
+            variants = [(key, row) for key, records in rows.items() if key == canonical or key.startswith(canonical + '/')
                         for row in records]
-            for row in variants:
+            for key, row in variants:
                 left, right = row['reference'], row['actual']
                 calls = [pair['request'] for pair in right['calls']]
-                require(row['framework'] == framework and
-                        [call['params'] for call in calls] == [pair['request']['params'] for pair in left['calls']],
+                require(row['framework'] == framework and _framework_calls_match(
+                        key, [pair['request']['params'] for pair in left['calls']], [call['params'] for call in calls]),
                         f'wrong framework or paired arguments for {framework}/{profile}/{tool}')
                 requests = [call for call in calls if call['params']['name'] == tool]
                 require(bool(requests), f'{framework}/{profile}: no original {tool} call')

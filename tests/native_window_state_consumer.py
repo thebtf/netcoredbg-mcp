@@ -1,6 +1,7 @@
 """Observe the three public WindowPattern operations in a single owned session per installed backend."""
 
 import asyncio
+import math
 import os
 from functools import partial
 
@@ -282,28 +283,61 @@ def framework_effect(answer, before, after, profile, *, wanted=None):
 
     width, height = args['width'], args['height']
     size = (edge_x - x, edge_y - y)
-    geometry = body['geometry']
-    require(body['resized'] is True and body['window_title'] == title and (body['width'], body['height']) == (width, height)
-            and (left, top) == (x, y) and size == (width, height) != (right - left, bottom - top)
-            and geometry['status'] == 'available' and geometry['dpi']['value'] == after['dpi']
-            and str(geometry['hwnd']) == after['hwnd']
-            and geometry['window_bounds']['physical_px'] == dict(left=x, top=y, right=edge_x, bottom=edge_y),
-            f'{name}: wrong report or no matching physical resize of the original window')
-    return {'resized': True, **args, 'physicalSize': list(size)}
+    require((left, top) == (x, y) and size != (right - left, bottom - top),
+            f'{name}: no physical resize of the original window at the same origin')
+    require(body['resized'] is True and body['window_title'] == title and (body['width'], body['height']) == (width, height),
+            f'{name}: wrong resize reply')
+    requested = {'width': width, 'height': height, 'unit': 'uia_pattern_units', 'coordinate_space': 'UIA.TransformPattern.Resize'}
+    geometry, comparison = body['geometry'], body['target_comparability']
+    require(body['request'] == comparison['requested'] == requested, 'lost requested resize dimensions or units')
+    dpi = after['dpi']
+    require(geometry['status'] == 'available' and str(geometry['hwnd']) == after['hwnd'] and geometry['dpi']['value'] == dpi
+            and geometry['dpi_scale']['value'] == dpi / 96 and geometry['dpi_scale']['reference_dpi'] == 96,
+            'resize geometry does not identify the original window at its own DPI')
+    require(geometry['window_bounds']['physical_px'] == dict(left=x, top=y, right=edge_x, bottom=edge_y),
+            'reported physical bounds differ from the original window')
+    mismatches = []
+    for key, label, api in (('uia_bounds', 'uia', 'UIA.BoundingRectangle'), ('window_bounds', 'window', 'GetWindowRect')):
+        bounds = geometry[key]
+        px = bounds['physical_px']
+        require(bounds['source_api'] == api and bounds['coordinate_space'] == 'screen'
+                and all(math.isclose(bounds['dip'][axis], px[axis] * 96 / dpi) for axis in ('left', 'top', 'right', 'bottom')),
+                'resize bounds lost their source, screen coordinates or physical-to-DIP conversion')
+        measured = {'width': px['right'] - px['left'], 'height': px['bottom'] - px['top']}
+        actual = comparison['actual'].get(key, {})
+        require(actual.get('unit') == 'physical_px' and actual.get('source_api') == api
+                and all(actual.get(axis) == value for axis, value in measured.items()),
+                'reported size contradicts the resize bounds')
+        mismatches.extend(label + '_' + axis for axis in measured if measured[axis] != requested[axis])
+    status = 'MISMATCH' if mismatches else 'MATCHED'
+    require(comparison['mismatch_fields'] == mismatches and comparison['status'] == status,
+            'resize match classification is incorrect')
+    return {'resized': True, **args, 'physicalSize': list(size), 'comparability': status}
+
+
+def require_retained_modal(before, after):
+    require(after['windows'] == before['windows'] and not after['closed']
+            and after['retired'] == before['windows']['modal']['pid'],
+            'refusal or selection changed an original owned window')
 
 
 def framework_close(answer, before, after, profile):
+    from .native_window_discovery_consumer import TITLES as DISCOVERY_TITLES
+
+    title = DISCOVERY_TITLES['modal']
+    if answer.arguments == {'window_title': title}:
+        reason = (UNSUPPORTED if profile == 'fallback' else
+                  f"FlaUI bridge error: Internal error: No window with title containing '{title}' found for the connected process.")
+        require(answer.error == reason, f'wrong modal title refusal: {answer.envelope}')
+        require_retained_modal(before, after)
+        return {'error': reason, 'receiverRetired': False}
+    require(profile == 'primary' and answer.arguments == {}, 'selected modal close must omit the title on primary')
     modal = before['windows']['modal']
-    require(after['windows']['main'] == before['windows']['main'], 'close changed or replaced the original main window')
-    if profile == 'fallback':
-        require(answer.error == UNSUPPORTED and after['windows']['modal'] == modal and not after['closed']
-                and after['retired'] == modal['pid'],
-                'bridge-less close changed an owned window or lost its refusal')
-        return {'error': UNSUPPORTED}
-    require(answer.error is None and answer.body == {'closed': True, 'window_title': 'Discovery Modal'}
+    require(after['windows'].get('main') == before['windows']['main'], 'close changed or replaced the original main window')
+    require(answer.error is None and answer.body == {'closed': True, 'window_title': title}
             and set(after['windows']) == {'main'} and after['closed'] == {'modal': modal['hwnd']}
             and type(after['retired']) is int and after['retired'] == 0, 'close did not retire the original modal HWND')
-    return {'closed': True, 'window_title': 'Discovery Modal', 'receiverRetired': True}
+    return {'closed': True, 'window_title': title, 'receiverRetired': True}
 
 
 def run_case(case):
