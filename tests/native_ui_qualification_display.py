@@ -39,8 +39,7 @@ class LiveDisplay:
         remaining = self.deadline - time.perf_counter() - _CLEANUP_RESERVE_SECONDS
         if remaining <= 0:
             raise TimeoutError("display lease has no time for another capture and its cleanup")
-        async with asyncio.timeout(remaining):
-            return await operation(*args, **kwargs)
+        return await asyncio.wait_for(operation(*args, **kwargs), timeout=remaining)
 
 
 def _wait_for_pair(controller, ready: Path, identity: dict) -> tuple[list[dict], float]:

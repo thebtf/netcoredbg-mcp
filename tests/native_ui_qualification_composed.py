@@ -186,9 +186,9 @@ def check_crop(reply, sample, raw, crop, *, side):
         require(original.format == cropped.format == 'PNG' and original.size == size and cropped.size == (width, height)
                 and inline.format == 'WEBP' and inline.size == preview_size == (meta['width'], meta['height']),
                 'wrong decoded raster size or codec')
-        pixels = cropped.convert('RGB')
-        require(pixels.tobytes() == original.crop((x, y, x + width, y + height)).convert('RGB').tobytes()
-                and pixels.getpixel((width // 2, height // 2)) == MARKER,
+        pixels = cropped.convert('RGBA')
+        require(pixels.tobytes() == original.crop((x, y, x + width, y + height)).convert('RGBA').tobytes()
+                and pixels.getpixel((width // 2, height // 2)) == (*MARKER, 255),
                 'cropped pixels did not come from the independent marker on the original PNG')
         point = ((x + width // 2) * preview_size[0] // size[0], (y + height // 2) * preview_size[1] // size[1])
         require(max(abs(a - b) for a, b in zip(inline.convert('RGB').getpixel(point), MARKER, strict=True)) <= 20,
@@ -390,6 +390,8 @@ async def journey(channel, fixture, directory, framework, profile, side):
     else:
         require(SWITCH_REASON in (selected.error or ''), 'bridge-less switch lost the released refusal')
     current = await sample('selected')
+    if not primary:
+        check_packets(initial, current, [])
     if wpf:
         closed = await channel.call(FIND, keys.CHILD_SELECTOR)
         if primary:
@@ -398,6 +400,8 @@ async def journey(channel, fixture, directory, framework, profile, side):
             require(FIND_MISSING_REASON in (closed.error or '') and not keyboard(current)['submenuOpen'],
                     'bridge-less search did not refuse the closed submenu')
         before = await sample('popup-closed')
+        if not primary:
+            check_packets(current, before, [])
         enter = await channel.call(keys.TOOL, keys.arguments(keys.MENU_SELECTOR, ['ENTER']))
         opened = await sample('popup-enter')
         if primary:
@@ -505,12 +509,8 @@ async def capture_cell(prepared, debugger, root, *, framework, profile, side, fi
             live = Live(wire, directory, decoy, desktop, output)
             result = await journey(live, program, directory, framework, profile, side)
 
-    paths = fixture, entry, bridge, debugger, prepared.fixture_runtime
-    try:
-        await capture_side(side, framework, paths, workspace, output, proof, profile, journey=observe,
-                           tools=TOOLS, decoy_environment={'NATIVE_DISCOVERY_SCOPED_KEYS': '1'} if framework == 'wpf' else None)
-    finally:
-        # Capture failed attempts too: a bad reply after key-down cannot be treated as cleared.
+    def record_retirement():
+        # A bad reply after key-down still needs an independent retirement sample.
         with DesktopWitness() as desktop:
             retired = {'pressed': held.pressed(desktop), 'files': artifact_files(workspace) if workspace.is_dir() else {}}
             if live is not None and live.last is not None:
@@ -519,6 +519,19 @@ async def capture_cell(prepared, debugger, root, *, framework, profile, side, fi
             if result is not None:
                 retired['decoyOwner'] = desktop.owner(int(result[1]['handle']))
         save(output / 'retirement.json', retired)
+        return retired
+
+    paths = fixture, entry, bridge, debugger, prepared.fixture_runtime
+    try:
+        await capture_side(side, framework, paths, workspace, output, proof, profile, journey=observe,
+                           tools=TOOLS, decoy_environment={'NATIVE_DISCOVERY_SCOPED_KEYS': '1'} if framework == 'wpf' else None)
+    except BaseException as error:
+        try:
+            record_retirement()
+        except Exception as retirement_error:
+            raise error from retirement_error
+        raise
+    retired = record_retirement()
     process_file = output / f'{label}-processes.json'
     processes = load(process_file)
     require(drained(processes), 'peer or decoy did not retire after EOF')

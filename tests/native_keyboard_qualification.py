@@ -479,7 +479,11 @@ def replay_selectors(proof, current, side, profile):
         reply = proof.take(case.tool, case.arguments(before))
         after = proof.keyboard(case.after, fresh=True)
         keys.check_selector_effect(case, side, reply, before, after)
-        text.unchanged_decoy(decoy, proof.observe(case.after, foreign=True))
+        decoy_after = proof.observe(case.after, foreign=True)
+        before_seq, after_seq = decoy.get('sampledSeq'), decoy_after.get('sampledSeq')
+        require(type(before_seq) is int and type(after_seq) is int and 0 < before_seq == after_seq - 1,
+                f'{case.label}: decoy sample sequence is not consecutive')
+        text.unchanged_decoy(decoy, decoy_after)
         proof.record(case.group, reply)
         current = after
     return current
@@ -524,8 +528,9 @@ def replay_editor_variant(proof, *, primary, shortcut):
         refused = proof.take(text.BATCH, {**text.LONG_BATCH_ARGS, 'delay_ms': 2147483647})
         text.check_long_refusal(refused, before, proof.keyboard('long-batch-refused', fresh=True))
         sent = proof.take(text.BATCH, {**text.LONG_BATCH_ARGS, 'delay_ms': text.LONG_BATCH_DELAY})
+        text.check_long_batch_reply(sent, primary)
         after = proof.keyboard('long-batch-complete', fresh=True)
-        text.check_long_batch(sent, before, after, primary)
+        text.check_long_batch(before, after)
         calls, prefix, tool = [refused, sent], 'long-batch', text.BATCH
     require(proof.keyboard(prefix + '-settled', fresh=True) == after, 'editor input replayed after the final call')
     text.unchanged_decoy(decoy, proof.observe(prefix + '-after', foreign=True))

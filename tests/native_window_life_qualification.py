@@ -210,7 +210,7 @@ async def framework_journey(channel, fixture, directory, framework, side, profil
         require(identity == owner and all(other[key] == start[key] for key in ('pid', 'processStartTicks', 'handle', 'title', 'visible', 'root', 'marker'))
                 and foreign['window'] == decoy['window']
                 and all(other['events'][key] == start['events'][key] for key in ('key', 'mouse', 'invoke'))
-                and other['childEvents']['mouse'] == start['childEvents']['mouse'], 'decoy changed lifetime, geometry or received input')
+                and other['childEvents']['mouse'] == start['childEvents']['mouse'], 'decoy samples differ in lifetime, geometry or input')
         editor = target['fixture']['composedCapture']
         require(editor['hwnd'] == identity[2] and not editor['packets'] and editor['text'] == '',
                 'editor witness named a different original root or received input')
@@ -241,9 +241,11 @@ async def framework_journey(channel, fixture, directory, framework, side, profil
         require(facts['receiverTransition'], 'no actual foreground transition to the original framework HWND')
         calls = [answer]
         if profile == 'primary':
+            original_root = before['fixture']['windows'][0]['automationId']
             tree = await channel.call('ui_get_window_tree', {'max_depth': 1, 'max_children': 2})
             require(tree.error is None and tree.body['count'] == len(tree.body['windows']) == 1
-                    and tree.body['windows'][0]['name'] == tree.body['primary'] == TITLES['main'],
+                    and tree.body['windows'][0]['name'] == tree.body['primary'] == TITLES['main']
+                    and tree.body['windows'][0].get('automationId') == original_root,
                     'foreground provider lost the original framework root')
             facts['providerRoot'] = tree.body['primary']
             calls.append(tree)
@@ -466,6 +468,7 @@ def capture_frameworks(prepared, debugger, runtime, root, output, stamp, delta, 
                 except Exception as error:
                     save(raw / f'{profile}-gap.json', {'framework': framework, 'profile': profile, 'journey': stage,
                          'phase': phase, 'operations': list(tools), 'error': f'{type(error).__name__}: {error}',
+                         **({'cleanupError': str(error.__cause__)} if isinstance(error.__cause__, _FrameworkCleanupError) else {}),
                          'raw': sorted(path.name for path in raw.iterdir())})
                     raise
                 for key, records in rows.items():
@@ -515,6 +518,10 @@ def _compare_framework_controls(reference, candidate, tools, profile):
     return rows
 
 
+class _FrameworkCleanupError(ValueError):
+    """The process archive could not prove that the failed cell drained."""
+
+
 async def capture_framework_cell(side, framework, profile, paths, workspace, output, tools, *, front):
     from .native_grid_qualification import require_process
     from .native_physical_click_consumer import DesktopWitness
@@ -532,13 +539,27 @@ async def capture_framework_cell(side, framework, profile, paths, workspace, out
         return output / f'{label}-{suffix}'
 
     processes = file('processes.json')
+
+    def checked_cleanup():
+        message = f'{label}: cleanup unconfirmed; no further fixture may start'
+        try:
+            report = load(processes)
+        except (ValueError, OSError) as error:
+            raise _FrameworkCleanupError(f'{message}: {error}') from error
+        if not drained(report):
+            raise _FrameworkCleanupError(message)
+        return report
+
     try:
         captured = await capture_side(side, framework, paths, workspace, output, {}, profile,
                                       journey=observe, tools=tools, window_stage='foreground' if front else 'reads')
-    finally:
-        if processes.is_file():
-            require(drained(load(processes)), f'{label}: cleanup unconfirmed; no further fixture may start')
-    proof = load(processes)
+    except BaseException as error:
+        try:
+            checked_cleanup()
+        except _FrameworkCleanupError as cleanup_error:
+            raise error from cleanup_error
+        raise
+    proof = checked_cleanup()
     frames = load(file('wire.json'))
     originals = wire_pairs(frames)
     replay = FrameworkReplay(originals, witness_rows(file('fixture-witnesses.jsonl')), witness_rows(file('decoy-witnesses.jsonl')))

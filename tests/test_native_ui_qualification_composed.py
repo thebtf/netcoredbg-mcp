@@ -66,21 +66,26 @@ def encoded(image, codec):
         return stream.getvalue()
 
 
-def raster(report, *, marker=composed.MARKER, alter_crop=False):
+def raster(report, *, marker=composed.MARKER, alter_crop=False, alpha=None):
     args = composed.raster_arguments(report)
     bounds, client, dpi = report['desktop']['geometry']
     size = args['expected_physical_width'], args['expected_physical_height']
     rect = {key: args['crop_' + key] for key in ('x', 'y', 'width', 'height')}
     x, y, width, height = rect.values()
-    with Image.new('RGB', size, marker) as original:
+    mode = 'RGB' if alpha is None else 'RGBA'
+    with Image.new(mode, size, marker if alpha is None else (*marker, 255)) as original:
+        if alpha == 'both':
+            original.putpixel((x + width // 2, y + height // 2), (*marker, 0))
         raw = encoded(original, 'PNG')
         with original.crop((x, y, x + width, y + height)) as region:
             if alter_crop:
                 region.putpixel((0, 0), (0, 0, 0))
+            if alpha == 'crop':
+                region.putpixel((width // 2, height // 2), (*marker, 0))
             crop = encoded(region, 'PNG')
         preview_width = min(size[0], args['max_width'])
         preview_height = size[1] * preview_width // size[0]
-        with original.resize((preview_width, preview_height)) as miniature:
+        with original.convert('RGB').resize((preview_width, preview_height)) as miniature:
             preview = encoded(miniature, 'WEBP')
     meta = {
         'hwnd': 333, 'process_id': 55, 'dpi': dpi, 'window_bounds': bounds, 'client_rect': client,
@@ -119,11 +124,13 @@ def test_wheel_preview_without_digest_still_requires_the_released_codec_and_pixe
         composed.check_crop(reply, report, raw, crop, side='reference')
 
 
-@pytest.mark.parametrize('changed', ['other-hwnd', 'other-dpi', 'consistent-foreign-colour', 'consistent-wrong-crop'])
+@pytest.mark.parametrize('changed', ['other-hwnd', 'other-dpi', 'consistent-foreign-colour', 'consistent-wrong-crop',
+                                    'transparent-crop', 'transparent-original-and-crop'])
 def test_permitted_crop_refuses_plausible_but_unrelated_evidence(changed):
     report = sample()
     reply, raw, crop = raster(report, marker=(10, 20, 30) if changed == 'consistent-foreign-colour' else composed.MARKER,
-                             alter_crop=changed == 'consistent-wrong-crop')
+                             alter_crop=changed == 'consistent-wrong-crop',
+                             alpha={'transparent-crop': 'crop', 'transparent-original-and-crop': 'both'}.get(changed))
     if changed == 'other-hwnd':
         report['fixture']['windows'][0]['handle'] = '334'
     if changed == 'other-dpi':
@@ -297,6 +304,34 @@ def test_composed_retirement_accepts_only_focus_and_activation_drift(
         assert asyncio.run(outcome)['decoy'] == {'pid': 56, 'birth': decoy['processStartTicks'], 'hwnd': 334}
 
 
+@pytest.mark.parametrize('scenario_fails', [False, True])
+def test_composed_retirement_write_failure_preserves_the_scenario_error(tmp_path, monkeypatch, scenario_fails):
+    scenario = ValueError('lost keyboard receiver')
+    retirement = OSError('retirement storage failed')
+    original_save = composed.save
+
+    async def capture_side(*args, **kwargs):
+        if scenario_fails:
+            raise scenario
+
+    def save(path, data):
+        if path.name == 'retirement.json':
+            raise retirement
+        original_save(path, data)
+
+    monkeypatch.setattr(composed, 'capture_side', capture_side)
+    monkeypatch.setattr(composed, 'DesktopWitness', nullcontext)
+    monkeypatch.setattr(composed.held, 'pressed', lambda _: [])
+    monkeypatch.setattr(composed, 'save', save)
+    prepared = SimpleNamespace(work=tmp_path / 'work', fixture_runtime=tmp_path / 'runtime.exe')
+    with pytest.raises(ValueError if scenario_fails else OSError) as failure:
+        asyncio.run(composed.capture_cell(prepared, None, tmp_path, framework='winforms', profile='primary',
+                                          side='reference', fixture=None, entry=None, bridge=None))
+    assert failure.value is (scenario if scenario_fails else retirement)
+    if scenario_fails:
+        assert failure.value.__cause__ is retirement
+
+
 def sample_at(seq, request_id, label, action):
     target = sample()
     target['fixture'].update(seq=seq, appliedActions=[action])
@@ -329,11 +364,28 @@ def test_replay_binds_the_wheel_capability_probe_between_protected_samples(tmp_p
         asyncio.run(exercise())
 
 
-def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tmp_path):
+@pytest.mark.parametrize(('framework', 'input_at'), [
+    ('winforms', None), ('winforms', 'selected'), ('wpf', None), ('wpf', 'popup-closed'),
+])
+def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tmp_path, framework, input_at):
+    from .native_keyboard_qualification_editor import FALLBACK_REASON
+
     fixture_path = tmp_path / 'SmokeTestApp.dll'
     directory = tmp_path / 'fixture'
     target = sample()
-    other = {'pid': 56, 'handle': '334', 'processStartTicks': '638983064568770001',
+    env = {'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_COMPOSED_CAPTURE': '1'}
+    if framework == 'wpf':
+        env.update(NATIVE_DISCOVERY_SCOPED_KEYS='1', NATIVE_DISCOVERY_SCOPED_KEYS_BOUNDARY='1')
+        target['desktop']['siblingOwner'] = 55
+        target['fixture']['keyboard'] = {
+            'hwnd': '333', 'foreground': '333', 'focus': composed.keys.EDITOR, 'text': '', 'nextText': '',
+            'packets': [], 'submenuOpen': False, 'submenuInvocations': 0,
+            'sibling': {'hwnd': '334', 'packets': [], 'topology': {
+                'separateNativeRoots': True, 'sameProcess': True, 'nestedInPrimaryUia': True,
+                'duplicateEditors': 2, 'siblingEditors': 1,
+            }},
+        }
+    other = {'pid': 56, 'handle': '335', 'processStartTicks': '638983064568770001',
              'events': {'key': 0, 'mouse': 0, 'invoke': 0}, 'childEvents': {'focus': 0, 'mouse': 0}}
     wire, receiver, decoy = [], [], []
 
@@ -343,6 +395,8 @@ def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tm
 
     def observe(label, *, protected=False):
         seq = len(receiver) + 1
+        if label == input_at:
+            composed.keyboard(target)['text'] = 'unexpected input'
         fixture_report = deepcopy(target)
         fixture_report['fixture'].update(seq=seq, appliedActions=[composed.PROTECT if label == 'protected-before' else composed.held.SAMPLE])
         fixture_report['desktop']['affinity'] = 0x11 if protected else 0
@@ -355,12 +409,17 @@ def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tm
 
     respond('start_debug', {'program': str(fixture_path), 'cwd': str(tmp_path), 'pre_build': False,
                             'stop_at_entry': False, 'stealth_mode': False,
-                            'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_COMPOSED_CAPTURE': '1'}},
-            {'data': {'success': True}})
+                            'env': env}, {'data': {'success': True}})
     observe('original')
     respond('get_debug_state', {}, {'data': {'debuggeePid': 55}})
     respond('ui_switch_window', {'name': TITLES['main']}, {'error': composed.SWITCH_REASON})
     observe('selected')
+    if framework == 'wpf':
+        respond(composed.FIND, composed.keys.CHILD_SELECTOR, {'error': composed.FIND_MISSING_REASON})
+        observe('popup-closed')
+        respond(composed.keys.TOOL, composed.keys.arguments(composed.keys.MENU_SELECTOR, ['ENTER']),
+                {'status': 'BLOCKED', 'unsupported': True, 'backend': 'pywinauto', 'reason': FALLBACK_REASON})
+        observe('popup-enter')
     editor_name = {'name': 'Owned keyboard editor', 'control_type': 'Edit'}
     selector = {**composed.EDITOR, 'control_type': 'Edit', 'root_id': 'ScopedRoot'}
     respond(composed.FIND, selector, {'data': {'name': editor_name['name'], 'automationId': composed.keys.EDITOR}})
@@ -388,12 +447,16 @@ def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tm
 
     async def replay_cell(originals):
         replay = composed.Replay(originals, receiver, decoy, tmp_path)
-        owner, foreign, final = await composed.journey(replay, fixture_path, directory, 'winforms', 'fallback', 'candidate')
+        owner, foreign, final = await composed.journey(replay, fixture_path, directory, framework, 'fallback', 'candidate')
         await replay.finish()
         assert owner == (55, target['fixture']['processStartTicks'], '333')
         assert foreign['pid'] == 56 and final['desktop']['affinity'] == 0x11
-        assert len(replay.origins[composed.keys.TOOL]) == 1
+        assert len(replay.origins[composed.keys.TOOL]) == (2 if framework == 'wpf' else 1)
 
+    if input_at:
+        with pytest.raises(ValueError, match='changed application state'):
+            asyncio.run(replay_cell(wire))
+        return
     asyncio.run(replay_cell(wire))
     decoy[-1]['observation']['childEvents'] = {'focus': 1, 'mouse': 0}
     with pytest.raises(ValueError, match='decoy received'):
