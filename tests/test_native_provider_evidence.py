@@ -1187,6 +1187,57 @@ def test_matching_blocked_property_replies_cannot_omit_recovery_fields(omitted):
         assert replay_read_rows(*args) == rows.keys()
 
 
+@pytest.mark.parametrize(
+    "outcome", ["startup-timeout", "timed-out-bytes", "timed-out-text", "child-exit", "success"],
+)
+def test_read_matches_observer_preserves_the_last_phase(monkeypatch, outcome):
+    import asyncio
+    import subprocess
+
+    from . import native_pattern_actions_consumer as patterns
+
+    command = ["observer", "-ReadMatches"]
+    monkeypatch.setattr(patterns, "owned_pattern_command", lambda _bound, _proof: command)
+    stderr = (
+        "ReadMatches phase entered window-bind 5ms\r\n"
+        "ReadMatches phase completed window-bind 6ms\r\n"
+        + "provider error\r\n" * 50
+        + "ReadMatches phase entered scope-lookup 7ms\r\n"
+        "ReadMatches phase completed scope-lookup 10ms\r\n"
+        "ReadMatches phase entered scoped-lookup 11ms\r\n"
+        "ReadMatches phase completed scoped-lookup 11"
+    )
+    evidence = {"rootId": "AmbiguousReadScope", "readMatches": ["First", "Second"],
+                "windowMatches": ["Outside", "First", "Second"]}
+
+    def run(argv, *, timeout, **_):
+        assert timeout == 12
+        if outcome == "startup-timeout":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if outcome.startswith("timed-out"):
+            captured = stderr.encode() if outcome.endswith("bytes") else stderr
+            raise subprocess.TimeoutExpired(argv, timeout, stderr=captured)
+        if outcome == "child-exit":
+            return subprocess.CompletedProcess(argv, 1, "", stderr)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(evidence), stderr)
+
+    monkeypatch.setattr(patterns.subprocess, "run", run)
+    if outcome == "success":
+        assert asyncio.run(patterns.inspect_owned_patterns({}, proof="ReadMatches")) == evidence
+        return
+    error_type = ValueError if outcome == "child-exit" else subprocess.TimeoutExpired
+    with pytest.raises(error_type) as failure:
+        asyncio.run(patterns.inspect_owned_patterns({}, proof="ReadMatches"))
+    message = str(failure.value)
+    if outcome == "startup-timeout":
+        assert "last entered=none; last completed=none" in message
+    else:
+        assert "last entered=scoped-lookup 11ms; last completed=scope-lookup 10ms" in message
+    assert len(message) < 800
+    cause = "provider error" if outcome == "child-exit" else "timed out after 12 seconds"
+    assert cause in message
+
+
 @pytest.mark.parametrize(("case", "gap"), [
     ("first-match", None), ("first-match", "wrong-recipient"), ("first-match", "missing-second"),
     ("first-match", "root-does-not-change-the-first-match"),

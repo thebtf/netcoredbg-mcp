@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 from contextlib import asynccontextmanager, suppress
@@ -1521,13 +1522,39 @@ async def retained_selector_observer(bound):
     require(process.returncode == 0 and not stdout, f"owned selector observer did not close naturally: {stderr[:512]!r}")
 
 
+def _read_matches_progress(stderr):
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("ascii", errors="replace")
+    phases = {"entered": "none", "completed": "none"}
+    for match in re.finditer(
+        r"^ReadMatches phase (entered|completed) ([a-z-]{1,24} [0-9]{1,12}ms)\r?$",
+        stderr or "", re.MULTILINE,
+    ):
+        phases[match[1]] = match[2]
+    return f"ReadMatches last entered={phases['entered']}; last completed={phases['completed']}"
+
+
+class ReadMatchesTimeoutExpired(subprocess.TimeoutExpired):
+    def __str__(self):
+        return f"{super().__str__()}; {_read_matches_progress(self.stderr)}"
+
+
 async def inspect_owned_patterns(bound, *, proof=None):
-    result = await asyncio.to_thread(
-        subprocess.run,
-        owned_pattern_command(bound, proof),
-        capture_output=True, timeout=12, encoding="ascii", errors="replace",
-    )
-    require(result.returncode == 0, f"owned pattern inspection failed: {result.stderr[:512]}")
+    command = owned_pattern_command(bound, proof)
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run, command,
+            capture_output=True, timeout=12, encoding="ascii", errors="replace",
+        )
+    except subprocess.TimeoutExpired as error:
+        if proof != "ReadMatches":
+            raise
+        raise ReadMatchesTimeoutExpired(
+            error.cmd, error.timeout, output=error.output, stderr=error.stderr,
+        ) from error
+    if result.returncode != 0:
+        progress = f"{_read_matches_progress(result.stderr)}; " if proof == "ReadMatches" else ""
+        require(False, f"owned pattern inspection failed: {progress}{result.stderr[:512]}")
     return json.loads(result.stdout)
 
 
