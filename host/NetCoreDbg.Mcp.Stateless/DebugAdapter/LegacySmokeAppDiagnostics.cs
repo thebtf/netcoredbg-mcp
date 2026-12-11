@@ -294,7 +294,18 @@ internal static class LegacySmokeAppDiagnostics
 
         var rawCorrelation = payload?["correlation"] as JsonObject;
         bool admitted = media is MediaFileBoundary && payload is not null && !invalid && Text(freshness?["status"]) != "FAIL";
-        observeMedia?.Invoke(admitted ? rawCorrelation : null, admitted);
+        if (admitted && ProcessId(payload!) is { } claimed)
+        {
+            var actual = (freshness?["process"] as JsonObject)?["process_id"];
+            if (actual is null && JsonIntegerInput.TryRead(claimed, out long sourcePid) && sourcePid is > 0 and <= int.MaxValue)
+            {
+                var original = await freshnessObserver(new((int)sourcePid, null, null, [], [], [], true), token).ConfigureAwait(false);
+                actual = original["process"]?["process_id"];
+            }
+            admitted = JsonIntegerInput.TryRead(claimed, out long claimedPid) && JsonIntegerInput.TryRead(actual, out long observedPid) &&
+                claimedPid > 0 && observedPid == claimedPid;
+        }
+        observeMedia?.Invoke(rawCorrelation, admitted);
         LegacySmokeMediaRedactor? mediaRedactor = null;
         if (selectedMedia)
         {
@@ -711,7 +722,7 @@ internal static class LegacySmokeAppDiagnostics
         var workspace = probe["workspace"] as JsonObject;
         var modules = probe["modules"] as JsonObject;
         var result = new Dictionary<string, JsonElement>();
-        Set("expected_process_id", app?["process_id"] ?? app?["expected_process_id"] ?? process?["process_id"] ?? process?["id"] ?? process?["expected_process_id"] ?? process?["expected_id"]);
+        Set("expected_process_id", ProcessId(probe));
         Set("expected_process_name", app?["process_name"] ?? app?["expected_process_name"] ?? process?["process_name"] ?? process?["name"] ?? process?["expected_process_name"] ?? process?["expected_name"]);
         Set("expected_workspace", workspace is null ? probe["workspace"] : workspace["path"] ?? workspace["expected"] ?? workspace["expected_path"] ?? workspace["root"]);
         Set("expected_sources", app?["expected_sources"] ?? probe["loaded_sources"] ?? probe["sources"] ?? workspace?["sources"]);
@@ -726,6 +737,14 @@ internal static class LegacySmokeAppDiagnostics
         {
             if (value is not null) result.Add(key, JsonSerializer.SerializeToElement(value));
         }
+    }
+
+    private static JsonNode? ProcessId(JsonObject source)
+    {
+        var app = source["app"] as JsonObject;
+        var process = source["process"] as JsonObject;
+        return app?["process_id"] ?? app?["expected_process_id"] ?? process?["process_id"] ?? process?["id"] ??
+            process?["expected_process_id"] ?? process?["expected_id"];
     }
 
     private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;

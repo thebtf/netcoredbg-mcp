@@ -5,6 +5,23 @@ using FlaUIBridge.Commands;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
+internal sealed class LegacySmokeReceiptHistory
+{
+    private readonly Dictionary<Receiver, long> _seen = new();
+
+    internal readonly record struct Receiver(long Generation, string Session, int Pid, ulong Birth, string RuntimeId);
+
+    internal static Receiver Bind(LegacySmokeMediaOrigin origin, int[] runtimeId) =>
+        new(origin.Generation, origin.SessionId, origin.ProcessId, origin.ProcessBirth, string.Join(',', runtimeId));
+
+    internal bool TryAdvance(Receiver receiver, long baseline, long observed)
+    {
+        if (observed <= baseline || _seen.TryGetValue(receiver, out long previous) && observed <= previous) return false;
+        _seen[receiver] = observed;
+        return true;
+    }
+}
+
 internal sealed record LegacySmokeMediaReceipt(JsonObject Selector, int TimeoutMs, int PollMs)
 {
     internal static string? Validate(JsonObject action) => action["receipt"] is null || Read(action) is not null
@@ -12,7 +29,7 @@ internal sealed record LegacySmokeMediaReceipt(JsonObject Selector, int TimeoutM
 
     internal static LegacySmokeMediaReceipt? Read(JsonObject action)
     {
-        if (LegacySmokeMediaTransition.Label(action) is null || action["receipt"] is not JsonObject receipt ||
+        if (action["receipt"] is not JsonObject receipt ||
             LegacySmokeUiAction.SelectorFrom(receipt["selector"]) is not { Count: > 0 } selector ||
             !Duration(receipt, "timeout_ms", 2000, allowZero: true, out int timeout) ||
             !Duration(receipt, "poll_interval_ms", 25, allowZero: true, out int poll)) return null;
@@ -33,12 +50,14 @@ internal sealed record LegacySmokeMediaReceipt(JsonObject Selector, int TimeoutM
         var before = await dispatch(LegacySmokeUiCommand.TextRead, Selector, token).ConfigureAwait(false);
         var receiver = before.Data?["receiptRuntimeId"];
         string? initial = Text(before.Data);
-        long? sequence = null;
-        if (before.Delivery == LegacySmokeUiDelivery.Completed && NativeUiActionContract.ReadPreparedRuntimeId(receiver).Length > 0)
-            sequence = initial == "" ? -1 : Sequence(Parse(initial));
-        media.ObserveReceipt(Parse(initial), false);
+        var baselineReceipt = Parse(initial);
+        var binding = before.Delivery == LegacySmokeUiDelivery.Completed && NativeUiActionContract.ReadPreparedRuntimeId(receiver) is { Length: > 0 } observedRuntime
+            ? media.BindReceipt(observedRuntime) : null;
+        long? sequence = initial == "" ? -1 : Sequence(baselineReceipt);
+        media.ObserveReceipt(baselineReceipt, false);
+        await media.MarkBeforeDispatchAsync(token).ConfigureAwait(false);
         var delivery = await action(dispatch, token).ConfigureAwait(false);
-        if (delivery.Delivery != LegacySmokeUiDelivery.Completed || sequence is null)
+        if (delivery.Delivery != LegacySmokeUiDelivery.Completed || binding is null || sequence is null)
         {
             if (delivery.Delivery == LegacySmokeUiDelivery.Completed)
                 media.ObserveReceipt(null, false, new JsonObject { ["receipt"] = "no_baseline" });
@@ -64,7 +83,7 @@ internal sealed record LegacySmokeMediaReceipt(JsonObject Selector, int TimeoutM
                 var text = Text(read.Data);
                 receipt = Parse(text);
                 var current = Sequence(receipt);
-                fresh = current > sequence;
+                fresh = current is long next && media.AdvanceReceipt(binding.Value, sequence.Value, next);
                 evidence["receipt"] = fresh ? "parsed" : current is not null ? "stale_sequence"
                     : receipt is not null ? "missing_identity" : string.IsNullOrWhiteSpace(text) ? "unreadable" : "not_json";
                 if (current is long observed) evidence["sequence"] = observed;

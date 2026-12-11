@@ -264,15 +264,19 @@ public sealed class LegacySmokeMediaRedactor
     public JsonObject RedactResultRecord(JsonObject value, bool redactConditionValues = false) =>
         (JsonObject)Redact(value, Pattern(), redactConditionValues, resultRecord: true)!;
 
-    internal JsonObject StreamDiagnostic(JsonObject row)
+    internal static JsonObject StreamDiagnostic(JsonObject row)
     {
-        var progress = new JsonObject();
-        foreach (string key in new[] { "transition_index", "phase", "status" })
-            if (row.TryGetPropertyValue(key, out var value)) progress[key] = value?.DeepClone();
-        foreach (string key in new[] { "case_id", "probe", "evidence_ref" })
-            if (LegacySmokeMediaCorrelation.Text(row[key]) is { } label) progress[key] = RedactLabel(label);
-        progress["reason"] = LegacySmokeMediaCorrelation.Text(row["status"]) == "RUNNING"
-            ? "waiting for app_diagnostics" : "app_diagnostics observation completed";
+        var progress = new JsonObject
+        {
+            ["kind"] = "app_diagnostics",
+            ["case_index"] = row["case_index"]!.GetValue<int>(),
+            ["transition_index"] = row["transition_index"]!.GetValue<int>(),
+            ["probe_index"] = row["probe_index"]!.GetValue<int>(),
+            ["phase"] = row["phase"]!.GetValue<string>(),
+            ["status"] = row["status"]?.DeepClone(),
+            ["reason"] = LegacySmokeMediaCorrelation.Text(row["status"]) == "RUNNING"
+                ? "waiting for app_diagnostics" : "app_diagnostics observation completed",
+        };
         if (row["progress"] is JsonObject acquisition)
         {
             string? field = LegacySmokeMediaCorrelation.Text(acquisition["field"]);
@@ -285,14 +289,14 @@ public sealed class LegacySmokeMediaRedactor
         return progress;
     }
 
-    internal JsonObject StreamTrace(JsonObject page)
+    internal static JsonObject StreamTrace(JsonObject page)
     {
         if (page["entries"] is JsonArray rows)
             foreach (var row in rows.OfType<JsonObject>())
             {
+                if (row.ContainsKey("file")) row["file"] = Replacement;
+                if (row.ContainsKey("expression")) row["expression"] = Replacement;
                 if (row.ContainsKey("value")) row["value"] = Replacement;
-                foreach (string key in new[] { "file", "expression", "tracepoint_id" })
-                    if (LegacySmokeMediaCorrelation.Text(row[key]) is { } label) row[key] = RedactLabel(label);
             }
         return page;
     }
@@ -395,6 +399,8 @@ public sealed class LegacySmokeMediaRedactor
         "transitions" or "probes" or "before" or "after" or "diff" or "compact" or "cleanup" or "reason" or "result" or
         "evidence_refs" or "evidence_ref" or "name" or "expected" or "value" or "correlation" or "correlations" or
         "correlation_source" or "sources" or "identity" or "media_identity" or "provenance" or "run" or "debuggee" or
+        "attempted" or "failures" or "failed_case_cleanups" or "tracepoints_removed" or "isolated_profiles_torn_down" or
+        "debug_stop" or "process_registry_after" or "pending_file_worker" or
         "thread_id" or "frame_id" or "media_engine_sha256" or "media_instance_sha256" or "receipt" or "sequence";
 
     private static bool IsResultKey(string key) => key is "name" or "kind" or "status" or "value" or "expected" or

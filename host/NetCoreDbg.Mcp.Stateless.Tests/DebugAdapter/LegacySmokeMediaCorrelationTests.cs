@@ -43,6 +43,23 @@ public sealed class LegacySmokeMediaCorrelationTests
     }
 
     [Fact]
+    public void RolledBackReceiptCannotCertifyTheSameReceiverButCanAdvanceOnANewLifetime()
+    {
+        var history = Activator.CreateInstance(Type("LegacySmokeReceiptHistory"), nonPublic: true)!;
+        object Bind(object origin, int id) => Call("LegacySmokeReceiptHistory", "Bind", null, origin, new[] { 4, id })!;
+        bool Accepted(object receiver, long before, long after) =>
+            (bool)Call("LegacySmokeReceiptHistory", "TryAdvance", history, receiver, before, after)!;
+        var first = Bind(Origin(), 9);
+        Assert.True(Accepted(first, 8, 9));
+        Assert.False(Accepted(Bind(Origin(6, "second-transition"), 9), 2, 3));
+        Assert.False(Accepted(first, 2, 9));
+        Assert.False(Accepted(first, 11, 10));
+        Assert.True(Accepted(first, 2, 10));
+        Assert.True(Accepted(Bind(Origin(3, 83), 9), 2, 3));
+        Assert.True(Accepted(Bind(Origin(), 10), 2, 3));
+    }
+
+    [Fact]
     public void RequiredSourcesUsePlanOrderAndTheReferenceLowercaseDigests()
     {
         var origin = Origin();
@@ -211,6 +228,74 @@ public sealed class LegacySmokeMediaCorrelationTests
         Assert.Equal(new[] { Redacted }, Strings(comparison["invalid_sources"]));
         Assert.Equal(new[] { $"probe-{Redacted}" }, Strings(comparison["missing_sources"]));
         Assert.Equal(new[] { Redacted, $"probe-{Redacted}" }, Strings(comparison["sources"]));
+    }
+
+    [Theory]
+    [InlineData(0, true, "BLOCKED", "NOT_COMPARABLE")]
+    [InlineData(1, true, "PASS", "SAME_MEDIA_INSTANCE")]
+    [InlineData(1, false, "BLOCKED", "NOT_COMPARABLE")]
+    [InlineData(2, true, "FAIL", "NOT_COMPARABLE")]
+    public async Task OnlyOneRetainedTraceAfterDispatchCanCertifyMedia(int afterCount, bool retain, string status, string comparison)
+    {
+        var registryType = Production.GetType("NetCoreDbg.Mcp.Stateless.Program", throwOnError: true)!
+            .GetNestedType("DebugSessionRegistry", BindingFlags.NonPublic)!;
+        System.Type Nested(string name) => registryType.GetNestedType(name, BindingFlags.NonPublic)!;
+        await using var registry = (IAsyncDisposable)Activator.CreateInstance(registryType, Methods, null, [null], null)!;
+        const string pointId = "tp-1";
+        const string owner = "trace-owner";
+        const string prepValue = "prep-engine|prep-media";
+        const string handlerValue = "handler-engine|handler-media";
+        var point = Activator.CreateInstance(Nested("LegacyTracepoint"), [pointId, "Fixture.cs", 3, "handler", 1L, 1L])!;
+        var scope = point.GetType().GetMethod("HitScope", Methods)!.Invoke(point, [7L, owner])!;
+        var queue = registryType.GetField("_legacyTraceLog", Methods)!.GetValue(registry)!;
+        void Append(long sequence, string value)
+        {
+            var entry = Activator.CreateInstance(Nested("LegacyTraceEntry"), ["Fixture.cs", 3, "handler", value, 42, pointId])!;
+            entry.GetType().GetProperty("SmokeScope", Methods)!.SetValue(entry, scope);
+            entry.GetType().GetProperty("Sequence", Methods)!.SetValue(entry, sequence);
+            queue.GetType().GetMethod("Enqueue")!.Invoke(queue, [entry]);
+            registryType.GetField("_legacyTraceAppendCount", Methods)!.SetValue(registry, sequence);
+        }
+        void SetHits(long hits)
+        {
+            var state = Activator.CreateInstance(Nested("LegacySmokeTraceHits"),
+                [scope, 0L, hits, Enum.ToObject(Type("LegacyRuntimeSmokeTraceHit"), 0)])!;
+            point.GetType().GetProperty("SmokeHits", Methods)!.SetValue(point, state);
+            point.GetType().GetProperty("HitCount", Methods)!.SetValue(point, hits);
+        }
+
+        var transitionType = Type("LegacySmokeMediaTransition");
+        var constructor = Assert.Single(transitionType.GetConstructors(Methods));
+        var history = Activator.CreateInstance(Type("LegacySmokeReceiptHistory"), nonPublic: true);
+        var transition = constructor.Invoke([Policy("handler"), Redactor(), history, null]);
+        var origin = Origin();
+        transitionType.GetProperty("Origin", Methods)!.SetValue(transition, origin);
+        var probe = new JsonObject { ["correlation_source"] = "handler", ["expected_hit_count"] = 1, ["expected_route"] = "handler" };
+        var project = registryType.GetMethod("ProjectLegacySmokeTracepoint", Methods)!;
+        JsonObject Project(bool after, object? watermark = null) =>
+            (JsonObject)project.Invoke(registry, [new JsonObject(), probe, point, after, null, 7L, owner, transition, watermark])!;
+
+        Assert.Equal(0L, (long?)Project(false)["value"]?["hit_count"]);
+        Append(1, prepValue);
+        SetHits(1);
+        var watermark = Assert.Single(Nested("LegacySmokeDispatchTrace").GetConstructors(Methods)).Invoke([point, scope, 1L, 1L]);
+        for (int i = 0; retain && i < afterCount; i++) Append(2 + i, handlerValue);
+        SetHits(1 + afterCount);
+
+        var row = Project(true, watermark);
+        Call("LegacySmokeMediaTransition", "AddProbe", transition, probe, row, origin, true);
+        var envelope = Assert.IsType<JsonObject>(Call("LegacySmokeMediaTransition", "Compare", transition, true));
+        Assert.Equal(status, (string?)row["status"]);
+        Assert.Equal(retain ? afterCount : 0L, (long?)row["value"]?["hit_count"]);
+        Assert.Equal(comparison, (string?)envelope["comparison"]);
+        if (comparison == "SAME_MEDIA_INSTANCE")
+        {
+            var redactor = Redactor();
+            var expected = Compare(Policy("handler"), origin, redactor, Observe("handler", origin, redactor, "handler-engine", "handler-media"));
+            Assert.True(JsonNode.DeepEquals(expected?["identity"], envelope["identity"]));
+        }
+        Assert.DoesNotContain(prepValue, row.ToJsonString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(handlerValue, row.ToJsonString(), StringComparison.Ordinal);
     }
 
     private static void AssertUnequal(JsonNode? result)

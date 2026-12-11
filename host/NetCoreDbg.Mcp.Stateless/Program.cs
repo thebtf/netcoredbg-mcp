@@ -626,6 +626,7 @@ internal static partial class Program
             public double timestamp { get; private set; }
             internal string? Caller { get; init; }
             internal LegacyTraceHitScope? SmokeScope { get; init; }
+            internal LegacyRuntimeSmokeTraceHit SmokeFailure { get; init; }
             internal long DebuggerGeneration { get; init; }
             internal long Sequence { get; init; }
 
@@ -3512,7 +3513,7 @@ internal static partial class Program
                                 && session.LegacyBreakpointEventsComplete;
                             var entry = new LegacyTraceEntry(point.File, point.Line, point.Expression, value, threadId, point.Id)
                                 { Caller = point.Caller, SmokeScope = originalBinding ? attempt.Scope : null,
-                                    DebuggerGeneration = generation, Sequence = _legacyTraceAppendCount + 1 };
+                                    SmokeFailure = attempt.Failure, DebuggerGeneration = generation, Sequence = _legacyTraceAppendCount + 1 };
                             if (_legacyTraceLog.Count == 1000) { _legacyTraceLog.Dequeue(); _legacyTraceDropCount++; }
                             _legacyTraceLog.Enqueue(entry);
                             _legacyTraceAppendCount++;

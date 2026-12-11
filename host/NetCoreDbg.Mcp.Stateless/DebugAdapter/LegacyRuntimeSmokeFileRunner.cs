@@ -799,6 +799,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         var mediaRedactor = executable.Any(item => item.Transitions.Any(transition => transition.Media is not null))
             ? effect?.MediaRedactor ?? new LegacySmokeMediaRedactor() : null;
         string? mediaRunId = mediaRedactor is null ? null : effect?.MediaRunId ?? Guid.NewGuid().ToString("N");
+        var receiptHistory = mediaRedactor is null ? null : new LegacySmokeReceiptHistory();
         var budgets = plan!["budgets"] as JsonObject;
         BigInteger? maxActions = budgets?["max_actions"] is { } actionsLimit
             ? BigInteger.Parse(actionsLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
@@ -1014,15 +1015,23 @@ internal static class LegacyRuntimeSmokeFileRunner
                         bool FileObservationRetained() => fileObservation?.CleanupFailure is not null ||
                             LinuxFileObservationOwnership.Shared.UnresolvedReason is not null;
 
-                        JsonObject DiagnosticRow(JsonObject probe, bool afterPhase, string? status) => new()
-                        {
-                            ["case_id"] = caseResult["id"]?.DeepClone(), ["transition_index"] = returned.Count,
-                            ["phase"] = afterPhase ? "after" : "before", ["probe"] = Text(probe["name"]) ?? "app_diagnostics",
-                            ["status"] = status,
-                        };
+                        bool selectedMedia = effect?.MediaRedactor is not null;
+                        JsonObject DiagnosticRow(JsonObject probe, bool afterPhase, int probeIndex, string? status) => selectedMedia
+                            ? new JsonObject
+                            {
+                                ["case_index"] = nextCase - 1, ["transition_index"] = returned.Count, ["probe_index"] = probeIndex,
+                                ["phase"] = afterPhase ? "after" : "before", ["status"] = status,
+                            }
+                            : new JsonObject
+                            {
+                                ["case_id"] = caseResult["id"]?.DeepClone(), ["transition_index"] = returned.Count,
+                                ["phase"] = afterPhase ? "after" : "before", ["probe"] = Text(probe["name"]) ?? "app_diagnostics",
+                                ["status"] = status,
+                            };
 
                         var mediaAction = transition.Data["action"] as JsonObject;
-                        var media = transition.Media is { } policy ? new LegacySmokeMediaTransition(policy, mediaRedactor!) : null;
+                        var media = transition.Media is { } policy
+                            ? new LegacySmokeMediaTransition(policy, mediaRedactor!, receiptHistory!, tracepoints?.MarkBeforeDispatch) : null;
                         if (effect is not null) effect.Media = media;
                         async ValueTask<LegacySmokeMediaOrigin?> ObserveOriginAsync()
                         {
@@ -1035,7 +1044,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         }
 
                         var viewports = new Dictionary<(string Path, string? Source), LegacySmokeUiProbe.Viewport>();
-                        async Task<JsonObject> ObserveLeafAsync(JsonObject probe, bool afterPhase, string? pack = null, string? source = null)
+                        async Task<JsonObject> ObserveLeafAsync(JsonObject probe, bool afterPhase, int probeIndex, string? pack = null, string? source = null)
                         {
                             CheckDeadline();
                             string kind = Text(probe["kind"])!;
@@ -1066,11 +1075,15 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 {
                                     effect.DiagnosticAcquisitionProgress = (field, metadata) =>
                                     {
-                                        var row = DiagnosticRow(probe, afterPhase, "RUNNING");
-                                        row["reason"] = Text(metadata["reason"]) ?? $"waiting for app_diagnostics.{field}";
-                                        row["progress"] = new JsonObject { ["field"] = field, ["metadata"] = metadata };
-                                        string appName = Text(probe["app"]?["name"]) ?? "app";
-                                        row["evidence_ref"] = $"diagnostic:app_diagnostics:{appName}";
+                                        var row = DiagnosticRow(probe, afterPhase, probeIndex, "RUNNING");
+                                        if (selectedMedia) row["progress"] = new JsonObject { ["field"] = field };
+                                        else
+                                        {
+                                            row["reason"] = Text(metadata["reason"]) ?? $"waiting for app_diagnostics.{field}";
+                                            row["progress"] = new JsonObject { ["field"] = field, ["metadata"] = metadata };
+                                            string appName = Text(probe["app"]?["name"]) ?? "app";
+                                            row["evidence_ref"] = $"diagnostic:app_diagnostics:{appName}";
+                                        }
                                         publish(row);
                                     };
                                     try { observation = await probeObserver(request, executionToken).ConfigureAwait(false); }
@@ -1094,9 +1107,10 @@ internal static class LegacyRuntimeSmokeFileRunner
                             }
                             if (kind == "app_diagnostics" && effect?.DiagnosticProgress is { } complete)
                             {
-                                var row = DiagnosticRow(probe, afterPhase, Text(observation["status"]));
-                                foreach (var key in new[] { "reason", "value", "evidence_ref" })
-                                    if (observation.ContainsKey(key)) row[key] = Compact(observation[key]);
+                                var row = DiagnosticRow(probe, afterPhase, probeIndex, Text(observation["status"]));
+                                if (!selectedMedia)
+                                    foreach (var key in new[] { "reason", "value", "evidence_ref" })
+                                        if (observation.ContainsKey(key)) row[key] = Compact(observation[key]);
                                 complete(row);
                             }
                             if (mediaSource)
@@ -1109,6 +1123,7 @@ internal static class LegacyRuntimeSmokeFileRunner
 
                         async Task<bool> ObservePhaseAsync(List<JsonObject> probes, JsonArray results, bool afterPhase)
                         {
+                            int probeIndex = 0;
                             foreach (var probe in probes)
                             {
                                 string path = ProbeKey(probe);
@@ -1117,9 +1132,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 {
                                     CheckDeadline();
                                     observation = await ObserveOraclePackAsync(probe,
-                                        (source, leaf) => ObserveLeafAsync(leaf, afterPhase, path, source), FileObservationRetained).ConfigureAwait(false);
+                                        (source, leaf) => ObserveLeafAsync(leaf, afterPhase, probeIndex++, path, source), FileObservationRetained).ConfigureAwait(false);
                                 }
-                                else observation = await ObserveLeafAsync(probe, afterPhase).ConfigureAwait(false);
+                                else observation = await ObserveLeafAsync(probe, afterPhase, probeIndex++).ConfigureAwait(false);
                                 observation["path"] = path;
                                 results.Add(observation);
                                 unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
@@ -1573,6 +1588,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             ["status"] = "BLOCKED", ["route"] = unavailable.Kind, ["reason"] = unavailable.Reason, ["delivery"] = "Refused", ["duration_ms"] = 0,
         };
+        if (action is not LegacySmokeInvalidWait && media is not null) await media.MarkBeforeDispatchAsync(token).ConfigureAwait(false);
         JsonObject result;
         if (action is LegacySmokeInvalidWait invalid)
             result = new JsonObject

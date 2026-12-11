@@ -1,0 +1,128 @@
+"""Private hosted ETW evidence for the original WPF diagnostics publisher."""
+
+import asyncio
+import json
+import os
+import re
+from contextlib import asynccontextmanager
+from pathlib import PureWindowsPath
+from typing import cast
+
+LABELS = ("live", "conflict")
+LOSSES = ("eventsLost", "logBuffersLost", "realTimeBuffersLost", "sourceEventsLost")
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(f"WPF publication: {reason}")
+
+
+def validate_publication(witness, pid, birth, phase, paths, snapshots):
+    require((witness["kind"], witness["pid"], witness["birth"], witness["phase"], witness["stopped"])
+            == ("publication", pid, birth, phase, True), "wrong original lifetime, phase or trace session")
+    require(pid > 0 and birth > 0 and witness["hwnd"] > 0 and witness["tid"] > 0
+            and witness["observerPid"] > 0 and witness["observerPid"] != pid,
+            "missing original window thread or independent observer")
+    require(all(witness[name] == 0 for name in LOSSES), "trace lost events")
+    start, stop, events = witness["start"], witness["stop"], witness["events"]
+    require(0 < start < stop and all(start < row["qpc"] < stop for row in events), "out-of-phase event")
+    require(set(paths) == set(witness["files"]) == set(LABELS) and witness["volume"] > 0 and witness["rootId"] > 0
+            and witness["nativeRoot"].startswith("\\Device\\"), "wrong pinned publication directory")
+
+    def one(rows, reason):
+        require(len(rows) == 1, reason)
+        return rows[0]
+
+    def completed(row, limit):
+        end = one([event for event in events if event["kind"] == "end" and event["irp"] == row["irp"]
+                   and row["qpc"] < event["qpc"] <= limit], "missing or ambiguous operation completion")
+        require(row["irp"] != 0 and end["info"] == 0, "file operation did not succeed")
+        return end["qpc"]
+
+    def original(row):
+        return (row["pid"], row["tid"]) == (pid, witness["tid"])
+
+    for label in LABELS:
+        path = PureWindowsPath(paths[label])
+        sample, snapshot = witness["files"][label], snapshots[label]
+        dest = str(PureWindowsPath(witness["nativeRoot"]) / path.name).casefold()
+        temp = dest + ".tmp"
+        require(path.is_absolute() and sample["path"] == str(path) and sample["volume"] == witness["volume"]
+                and (sample["inode"], sample["sha256"]) == (snapshot["inode"], snapshot["sha256"])
+                and sample["inode"] > 0 and re.fullmatch(r"[a-f0-9]{64}", sample["sha256"])
+                and 0 < sample["length"] <= 32768 and start < sample["before"] < sample["after"] < stop,
+                "independent handle did not read the archived snapshot")
+
+        def named(row, name):
+            return (row["path"] or "").casefold() == name
+
+        path_opens = [row for row in events if row["kind"] == "open" and named(row, dest)]
+        temp_opens = [row for row in events if row["kind"] == "open" and named(row, temp)]
+        require(all(original(row) for row in temp_opens) and all(row["info"] == 1 for row in path_opens),
+                "unexpected temporary access or final-path overwrite")
+        observer = one([row for row in path_opens if row["pid"] == witness["observerPid"]
+                        and sample["before"] < row["qpc"] < sample["after"]], "no exact final-path open")
+        read = one([row for row in events if row["kind"] == "read" and row["pid"] == observer["pid"]
+                    and row["tid"] == observer["tid"] and row["fileObject"] == observer["fileObject"]
+                    and observer["qpc"] < row["qpc"] < sample["after"]], "no read from the final handle")
+        require(observer["fileObject"] > 0 and completed(observer, read["qpc"]) < read["qpc"]
+                and read["key"] > 0 and read["offset"] == 0 and read["size"] == sample["length"],
+                "final handle lacked a complete file-key read")
+        completed(read, sample["after"])
+
+        key = read["key"]
+        mutations = [row for row in events if row["key"] == key
+                     and row["kind"] in {"write", "rename", "rename-path", "change", "delete", "link-path"}]
+        require(all(original(row) and row["qpc"] < sample["before"] for row in mutations)
+                and not any(row["kind"] in {"delete", "link-path"} for row in mutations),
+                "foreign or intervening file mutation")
+        require(all(row["key"] == key for row in events
+                    if row["kind"] in {"rename-path", "delete", "link-path"}
+                    and (named(row, dest) or named(row, temp))), "unexpected named publication")
+        write = one([row for row in mutations if row["kind"] == "write"], "missing or ambiguous original write")
+        rename = one([row for row in mutations if row["kind"] == "rename"], "missing or ambiguous original rename")
+        rename_path = one([row for row in mutations if row["kind"] == "rename-path"], "missing rename destination")
+        require(named(rename_path, dest) and rename_path["irp"] == rename["irp"]
+                and rename_path["fileObject"] == rename["fileObject"] and rename["qpc"] <= rename_path["qpc"]
+                and write["offset"] == 0 and write["size"] == sample["length"], "wrong rename destination or write extent")
+        for operation, opens in ((write, {2, 5}), (rename, {1})):
+            opening = one([row for row in temp_opens if row["fileObject"] == operation["fileObject"]
+                           and row["info"] in opens and row["qpc"] < operation["qpc"]],
+                          "operation did not originate on the exact temporary path")
+            completed(opening, operation["qpc"])
+        require(completed(write, rename["qpc"]) < rename["qpc"]
+                and rename_path["qpc"] <= completed(rename, sample["before"]), "file operations were out of order")
+
+
+@asynccontextmanager
+async def watch_publications(executable, pid, birth, hwnd, phase, paths, stderr_path):
+    with stderr_path.open("xb") as stderr:
+        observer = await asyncio.create_subprocess_exec(
+            executable, "--publication", str(pid), str(birth), str(hwnd), phase, *(str(paths[label]) for label in LABELS),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr,
+            env={**os.environ, "NCD009_MEDIA_PUBLICATION": "1"}, limit=8 * 1024 * 1024,
+        )
+        writer, reader = cast(asyncio.StreamWriter, observer.stdin), cast(asyncio.StreamReader, observer.stdout)
+
+        async def finish():
+            async with asyncio.timeout(12):
+                writer.write(b"stop\n")
+                await writer.drain()
+                writer.close()
+                raw, trailing = await reader.readline(), await reader.read()
+                require(await observer.wait() == 0 and raw and not trailing, "trace ended without an original receipt")
+                return json.loads(raw)
+
+        try:
+            async with asyncio.timeout(10):
+                raw = await reader.readline()
+                require(raw, "observer could not arm its owned ETW session")
+                ready = json.loads(raw)
+                require((ready["kind"], ready["pid"], ready["birth"], ready["hwnd"], ready["phase"])
+                        == ("publication-ready", pid, birth, hwnd, phase), "observer armed another lifetime or phase")
+            yield finish
+        finally:
+            writer.close()
+            if observer.returncode is None:
+                async with asyncio.timeout(12):
+                    await observer.wait()

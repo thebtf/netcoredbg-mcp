@@ -1,14 +1,25 @@
+import asyncio
 import hashlib
 import json
+import os
+from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 from .native_smoke_media_pair import (
     DELTA,
+    MARK,
+    REDACTED,
+    STOP,
+    Capture,
     EvidenceError,
     MediaCase,
+    MediaPeer,
+    after_diagnostic_slot,
     assert_comparison,
     check_public_text,
+    diagnostic_at,
     public_replies,
 )
 
@@ -190,3 +201,173 @@ def test_public_wire_scans_earlier_rows_against_the_later_conflicting_identity()
     check_public_text(early, set(IDENTITY))
     with pytest.raises(EvidenceError, match="raw identity"):
         check_public_text(early, {*IDENTITY, CONFLICT[1]})
+
+
+def test_selected_live_and_stopped_wire_never_echo_later_identity(tmp_path):
+    host = (
+        Path(__file__).resolve().parents[1]
+        / "host"
+        / "NetCoreDbg.Mcp.Stateless"
+        / "bin"
+        / "Debug"
+        / "net8.0"
+        / ("NetCoreDbg.Mcp.Stateless.exe" if os.name == "nt" else "NetCoreDbg.Mcp.Stateless")
+    )
+    if not host.is_file():
+        pytest.skip("requires a built Debug native host")
+
+    identity = f"receiver-{uuid4().hex}"
+    early_name = f"early-{identity}"
+    case_id = f"cleanup-{identity}"
+    early, selected, pending = (tmp_path / f"{name}.json" for name in ("early", "selected", "held"))
+    payload = {
+        "schema": "netcoredbg.runtime_smoke.diagnostics.v1",
+        "app": {"name": f"fixture-{identity}"},
+        "status": "PASS",
+        "observations": [],
+    }
+
+    def diagnostic(name, path, source=None):
+        probe = {
+            **payload,
+            "kind": "app_diagnostics",
+            "phase": "after",
+            "name": name,
+            "redaction": {"omit_fields": []},
+            "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32768},
+            "wait_json": {"path": str(path), "timeout_ms": 8000, "poll_interval_ms": 25},
+        }
+        if source is not None:
+            probe["correlation_source"] = source
+        return probe
+
+    plan = {
+        "schema": "netcoredbg.runtime_smoke.v2",
+        "name": f"headless {identity}",
+        "cases": [
+            {
+                "id": case_id,
+                "cleanup": [{"kind": "process.registry.assert_empty"}],
+                "transitions": [
+                    {
+                        "id": "before-source",
+                        "action": {"kind": "wait", "idle_ms": 600},
+                        "settle": {"idle_ms": 0},
+                        "probes": [diagnostic(early_name, early)],
+                    },
+                    {
+                        "id": "learn-then-hold",
+                        "action": {"kind": "noop"},
+                        "settle": {"idle_ms": 0},
+                        "correlation": {
+                            "scope": "media_instance", "required_sources": ["original"]
+                        },
+                        "probes": [
+                            diagnostic("selected", selected, "original"),
+                            diagnostic("held", pending),
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+
+    async def exercise():
+        process = await asyncio.create_subprocess_exec(
+            str(host),
+            "--legacy-compat",
+            "--project",
+            str(tmp_path),
+            cwd=tmp_path,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        capture = Capture(MediaPeer(process, tmp_path), tmp_path, tmp_path)
+        try:
+            await capture.peer.initialize()
+            capture.case = "headless-redaction"
+            args, source = await capture.validate(plan)
+            run = await capture.start(args, source)
+            cursor = (await capture.read(MARK, run, "live", agent_mode=True))["cursor"]
+            assert cursor["sources"]["app_diagnostics"]["entry_count"] == 0
+            foreign = {"generation": 1, "session_id": identity}
+            fake_sources = {
+                "debug_output": {"session": foreign, "after_sequence": 0, "trimmed_before": 0},
+                "trace_source": {
+                    "session": foreign, "after_sequence": 0, "tracepoint_id": identity
+                },
+            }
+            stale = await capture.read(
+                DELTA, run, "forged-source-cursors", cursor=dict(cursor, sources=fake_sources)
+            )
+            stale_pages = stale["source_deltas"]
+            assert set(stale_pages) == {"debug_output", "trace_source"}
+            assert all(
+                page["stale_cursor"] and not page["entries"] for page in stale_pages.values()
+            )
+
+            unread = []
+
+            async def through(predicate):
+                nonlocal cursor
+                async with asyncio.timeout(5):
+                    while True:
+                        while unread:
+                            row = unread.pop(0)
+                            if predicate(row):
+                                return row
+                        delta = await capture.read(DELTA, run, "live", cursor=cursor, event_limit=8)
+                        cursor = delta["cursor"]
+                        diagnostics = delta["source_deltas"]["app_diagnostics"]
+                        assert delta["final"] is False and diagnostics["stale_cursor"] is False
+                        unread.extend(diagnostics["entries"])
+                        if not unread:
+                            await asyncio.sleep(0.025)
+
+            first = await through(lambda row: row["status"] == "RUNNING")
+            early.write_text(json.dumps(payload), encoding="utf-8")
+            await through(lambda row: row["transition_index"] == 1 and row["status"] == "RUNNING")
+            correlation = {
+                "schema": SCHEMA, "media_engine_id": "fixture-engine", "media_instance_id": identity
+            }
+            selected.write_text(
+                json.dumps(dict(payload, correlation=correlation)), encoding="utf-8"
+            )
+            completed = await through(
+                lambda row: row["transition_index"] == 1 and row["status"] == "PASS"
+            )
+            await through(lambda row: row["transition_index"] == 1 and row["status"] == "RUNNING")
+            stopped = await capture.read(STOP, run, "stop")
+            assert stopped == await capture.read(STOP, run, "stop-repeat")
+            assert stopped == await capture.final(run, stopped=True)
+            assert stopped["cleanup"]["status"] == "PASS"
+            leaks = {
+                name
+                for name, result in (
+                    ("early diagnostic", first),
+                    ("stopped cleanup", stopped),
+                    ("foreign cursor", stale),
+                )
+                if identity in json.dumps(result)
+            }
+            assert not leaks
+            assert stopped["cleanup"]["attempted"] == [
+                f"case:cleanup-{REDACTED}:process.registry.assert_empty"
+            ]
+            public_replies(capture.peer.frames, capture.calls, {identity, "fixture-engine"})
+            early_slot = after_diagnostic_slot(plan, case_id, "before-source", early_name)
+            selected_slot = after_diagnostic_slot(plan, case_id, "learn-then-hold", "selected")
+            assert diagnostic_at(first, early_slot, "RUNNING")
+            assert diagnostic_at(completed, selected_slot, "PASS")
+        finally:
+            assert process.stdin is not None
+            process.stdin.close()
+            try:
+                async with asyncio.timeout(5):
+                    await process.wait()
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+
+    asyncio.run(exercise())

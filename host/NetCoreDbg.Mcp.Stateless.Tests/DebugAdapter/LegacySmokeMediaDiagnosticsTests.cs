@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Text.Json.Nodes;
 using NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
@@ -144,6 +145,35 @@ public sealed class LegacySmokeMediaDiagnosticsTests
         Assert.Null(raw);
     }
 
+    [Theory]
+    [InlineData(341, true)]
+    [InlineData(342, false)]
+    public async Task OriginalProcessClaimCannotBeOverriddenByThePlan(int publisher, bool expected)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        string root = ModernMcpScratchDirectory.Create();
+        try
+        {
+            string path = Path.Combine(root, "publication.json");
+            var probe = Probe(path, "wait_json");
+            probe["app"]!["expected_process_id"] = 341;
+            var boundary = Prepare(probe, root);
+            Publish(path, publisher: publisher);
+            var observed = new JsonObject { ["status"] = "PASS", ["process"] = new JsonObject { ["process_id"] = 341 } };
+            var observe = Diagnostics.GetMethod("ObserveAsync", Methods)!;
+            var signature = observe.GetParameters()[2].ParameterType;
+            var args = signature.GetMethod("Invoke")!.GetParameters().Select(parameter => Expression.Parameter(parameter.ParameterType)).ToArray();
+            var freshness = Expression.Lambda(signature, Expression.Constant(Task.FromResult(observed)), args).Compile();
+            var samples = new List<bool>();
+            Action<JsonObject?, bool> sample = (_, admitted) => samples.Add(admitted);
+            var output = await (Task<JsonObject>)observe.Invoke(null, [probe, root, freshness, CancellationToken.None, null, null, boundary, sample])!;
+            Assert.Equal(expected, Assert.Single(samples));
+            Assert.Equal("PASS", (string?)output["status"]);
+            AssertPublic(output);
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(root); }
+    }
+
     private static void AssertPublic(JsonObject result)
     {
         string text = result.ToJsonString();
@@ -179,7 +209,7 @@ public sealed class LegacySmokeMediaDiagnosticsTests
         ["media_instance_id"] = instance,
     };
 
-    private static void Publish(string path, string instance = Instance)
+    private static void Publish(string path, string instance = Instance, int? publisher = null)
     {
         string temporary = path + ".tmp";
         var payload = new JsonObject
@@ -187,6 +217,7 @@ public sealed class LegacySmokeMediaDiagnosticsTests
             ["correlation"] = Claims(instance),
             ["observations"] = new JsonArray(new JsonObject { ["status"] = "PASS", ["value"] = $"report {Engine} {instance}" }),
         };
+        if (publisher is int id) payload["process"] = new JsonObject { ["process_id"] = id };
         File.WriteAllText(temporary, payload.ToJsonString());
         File.SetLastWriteTimeUtc(temporary, DateTime.UnixEpoch.AddYears(30));
         File.Move(temporary, path, overwrite: true);

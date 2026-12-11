@@ -1,7 +1,9 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-050' && 'Clean Linux MCP transport / NCD-050' ||
+  ${{ inputs.card == 'NCD-009' && inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows' && inputs.install_platform == 'windows-x64' && 'Native replacement / NCD-009' ||
+      inputs.card == 'NCD-009' && format('Smoke diagnostic / {0}', inputs.scope) ||
+      inputs.card == 'NCD-050' && 'Clean Linux MCP transport / NCD-050' ||
       inputs.card == 'NCD-044' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope != 'smoke-plan-files' && format('Native diagnostic / NCD-044 / {0}', inputs.scope || 'preflight') ||
       inputs.card == 'NCD-043' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'all' && 'Native replacement / NCD-043' ||
@@ -133,6 +135,7 @@ on:
             NCD-028,
             NCD-007,
             NCD-008,
+            NCD-009,
             NCD-010,
             NCD-035,
             NCD-036,
@@ -235,6 +238,7 @@ on:
             smoke-probe-guard,
             smoke-package-assembled,
             smoke-package-file-effects,
+            smoke-installed-windows,
             smoke-file-open-clock,
             smoke-fixture-restore,
             smoke-fixture-restore-v2,
@@ -290,6 +294,10 @@ on:
           ]
         default: qualification
         required: true
+      smoke_evidence_recipient:
+        description: Public age recipient for private NCD-009 originals
+        type: string
+        required: false
       install_platform:
         description: One install platform for diagnosis, or all five for acceptance
         type: choice
@@ -2414,6 +2422,242 @@ jobs:
           name: diagnostic-NCD-044-file-open-clock-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd044-open-clock-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
+
+  smoke-installed-windows:
+    name: NCD-009 / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-009' && inputs.scope == 'smoke-installed-windows' && inputs.mode == 'qualification' && inputs.install_platform == 'windows-x64'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Check the joined smoke contracts without opening fixture windows
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter
+          'FullyQualifiedName~LegacySmokeMediaCorrelationTests|FullyQualifiedName~LegacySmokeMediaDiagnosticsTests|FullyQualifiedName~LegacySmokeUiBindingTests|FullyQualifiedName~LegacySmokeDragPlanTests|FullyQualifiedName~NativePhysicalDragContractTests|FullyQualifiedName~LegacySmokeV1UiTests'
+      - name: Install only the external MCP observer dependencies
+        run: python -m pip install mcp==1.25.0 psutil==7.2.2 uv==0.13.5
+      - name: Bind the exact hosted job identity
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the exact running NCD-009 attempt' }
+          $jobs = @($pages | ForEach-Object { $_.jobs } | Where-Object {
+            $_.name -ceq 'NCD-009 / windows-x64' -and $_.head_sha -ceq $env:GITHUB_SHA -and
+            $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress'
+          })
+          if ($jobs.Count -ne 1 -or $jobs[0].id -le 0) { throw 'Expected one bound NCD-009 Windows job' }
+          "NCD009_JOB_ID=$($jobs[0].id)" >> $env:GITHUB_ENV
+      - name: Authenticate the original frozen Windows reference inputs
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = Join-Path $env:RUNNER_TEMP "ncd009-frozen-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -Path $root -ItemType Directory | Out-Null
+          @'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+          from tests.native_installed_pair import sha256
+          from tests.native_smoke_qualification_capture import HISTORICAL_SCENARIOS, historical_reference
+          root = Path(sys.argv[1])
+          for scenario in HISTORICAL_SCENARIOS:
+              pin = historical_reference("windows-x64", scenario)
+              if pin is None:
+                  raise ValueError(f"Missing frozen Windows source for {scenario}")
+              identifier = pin["artifactId"]
+              path = root / f"{identifier}.zip"
+              with path.open("xb") as archive:
+                  subprocess.run(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{identifier}/zip"],
+                                 stdout=archive, check=True, timeout=45)
+              if sha256(path) != pin["artifactSha256"]:
+                  raise ValueError(f"Frozen Windows upload digest differs: {identifier}")
+          '@ | python -B - $root
+          "NCD044_FROZEN_REFERENCE_DIR=$root" >> $env:GITHUB_ENV
+      - name: Prepare the independent judge's private evidence transport
+        shell: pwsh
+        env:
+          NCD009_RECIPIENT: ${{ inputs.smoke_evidence_recipient }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:NCD009_RECIPIENT -cnotmatch '^age1[a-z0-9]{50,3000}$') { throw 'Expected the independent judge public age recipient' }
+          $zip = Join-Path $env:RUNNER_TEMP "ncd009-age-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.zip"
+          $dir = [IO.Path]::ChangeExtension($zip, $null)
+          Invoke-WebRequest -Uri 'https://github.com/FiloSottile/age/releases/download/v1.3.1/age-v1.3.1-windows-amd64.zip' -OutFile $zip -TimeoutSec 60
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine 'c56e8ce22f7e80cb85ad946cc82d198767b056366201d3e1a2b93d865be38154') {
+            throw 'The age tool digest differs from its release'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $tool = @(Get-ChildItem -LiteralPath $dir -Filter 'age.exe' -File -Recurse)
+          if ($tool.Count -ne 1) { throw 'Expected the single pinned age executable' }
+          "NCD009_AGE_EXE=$($tool[0].FullName)" >> $env:GITHUB_ENV
+      - name: Observe the installed product in one isolated Windows session
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not [Environment]::UserInteractive) { throw 'An isolated interactive Windows session is required.' }
+          @'
+          import asyncio
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+          from tests.installed_python_reference import RELEASE, fetch_wheel
+          from tests.native_installed_pair import (
+              HOSTS, admission, build, command, owned_evidence, owned_scratch, packaged_host_sha,
+              save, sha256, stock_adapter, unpack,
+          )
+          from tests.native_smoke_actions_pair import observe_actions
+          from tests.native_smoke_framework_pair import observe_frameworks
+          from tests.native_smoke_generated_pair import observe_generated
+          from tests.native_smoke_frozen_windows import compare_ordinary, observe_frozen
+          from tests.native_smoke_media_pair import observe_media
+          from tests.native_smoke_windows_receipt import assemble, observe_profiles
+          from tests.native_ui_qualification_pair import install_released_reference
+
+          platform = "windows-x64"
+          checkout = Path.cwd()
+          run_id, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
+          source = os.environ["GITHUB_SHA"]
+          receipt = admission("NCD-009", platform, checkout, source, run_id=run_id, attempt=attempt, owned_children=0)
+          root = owned_scratch("009", platform, run_id, attempt)
+          evidence = owned_evidence("009", platform, run_id, attempt)
+          root.mkdir()
+          evidence.mkdir()
+          package = build(platform, checkout, root)
+          candidate = unpack(package, root / "install", HOSTS[platform])
+          if sha256(candidate) != packaged_host_sha(package, HOSTS[platform]):
+              raise ValueError("The installed executable does not match the exact package")
+          stock = stock_adapter(platform, root)
+          fixture = checkout / "tests/fixtures/WpfSmokeApp"
+          fixture_output = root / "fixture"
+          command(["dotnet", "publish", str(fixture / "WpfSmokeApp.csproj"), "-c", "Debug", "-o", str(fixture_output)], checkout, 240)
+          program, fixture_source = fixture_output / "WpfSmokeApp.dll", fixture / "MainWindow.xaml.cs"
+          def fixture_program(name):
+              project = checkout / "tests/fixtures" / name / f"{name}.csproj"
+              output = root / name
+              command(["dotnet", "publish", str(project), "-c", "Debug", "-o", str(output)], checkout, 240)
+              return output / f"{name}.dll"
+
+          action_program, winforms, avalonia = map(fixture_program, ("ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp"))
+          publisher = fixture_program("HostedFileOpenClock").with_suffix(".exe")
+          frozen = root / "frozen"
+          frozen.mkdir()
+          reference = install_released_reference(frozen, fetch_wheel(frozen), frozen)
+          bridge_archive, bridge_source = frozen / "bridge-source.zip", frozen / "source"
+          command(["git", "archive", "--format=zip", f"--output={bridge_archive}", RELEASE, "bridge"], checkout, 60)
+          with ZipFile(bridge_archive) as archive:
+              archive.extractall(bridge_source)
+          bridge_output = frozen / "bridge"
+          command(["dotnet", "publish", str(bridge_source / "bridge/FlaUIBridge.csproj"), "-c", "Release", "-o", str(bridge_output)], checkout, 240)
+          reference_bridge = bridge_output / "FlaUIBridge.exe"
+          receipt.update(jobId=int(os.environ["NCD009_JOB_ID"]), packageSha256=sha256(package), hostSha256=sha256(candidate), stockSha256=sha256(stock),
+                         fixtureSha256=sha256(program), fixtureSourceSha256=sha256(fixture_source),
+                         actionFixtureSha256=sha256(action_program), winformsFixtureSha256=sha256(winforms),
+                         avaloniaFixtureSha256=sha256(avalonia), referenceBridgeSha256=sha256(reference_bridge),
+                         publisherSha256=sha256(publisher))
+          save(evidence / "reservation.json", receipt)
+          async def observe():
+              lanes = {
+                  "actions": lambda: observe_actions(candidate, stock, action_program, root / "actions",
+                                                    evidence / "actions", wpf_fixture=program),
+                  "actions-reference": lambda: observe_frozen(reference, reference_bridge, stock, action_program,
+                                                               root / "reference-windows", evidence / "actions-reference",
+                                                               wpf_fixture=program),
+                  "frameworks": lambda: observe_frameworks(candidate, stock, reference, reference_bridge,
+                                                            root / "frameworks", evidence / "frameworks",
+                                                            winforms_fixture=winforms, avalonia_fixture=avalonia),
+                  "generated": lambda: observe_generated(candidate, stock, program, root / "generated",
+                                                          evidence / "generated", reference=reference,
+                                                          reference_bridge=reference_bridge, provider_fixture=action_program),
+                  "media": lambda: observe_media(candidate, stock, program, fixture_source, root / "media",
+                                                 evidence / "media", publisher=publisher),
+                  "installed-profiles": lambda: observe_profiles(receipt, package, candidate, stock, root, evidence,
+                                                                 reference=reference),
+              }
+              outcomes = {}
+              for name, lane in lanes.items():
+                  try:
+                      observation = await lane()
+                      outcomes[name] = "returned" if observation is None else observation.get("status", "returned")
+                  except Exception as error:
+                      outcomes[name] = type(error).__name__
+              save(evidence / "reservation-outcomes.json", outcomes)
+              if any(status not in {"returned", "OBSERVED"} for status in outcomes.values()):
+                  raise ValueError("One or more installed smoke observers did not finish; see the retained case evidence")
+              comparison = compare_ordinary(evidence / "actions", evidence / "actions-reference")
+              save(evidence / "ordinary-comparison.json", comparison)
+              assemble(receipt, package, candidate, evidence, media_private=root / "media" / "private", job_id=receipt["jobId"])
+
+          asyncio.run(observe())
+          '@ | python -B -
+      - name: Seal original media frames for the independent judge
+        id: ncd009-seal
+        if: always() && env.NCD009_AGE_EXE != ''
+        shell: pwsh
+        env:
+          NCD009_RECIPIENT: ${{ inputs.smoke_evidence_recipient }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = Join-Path $env:RUNNER_TEMP "ncd-009-windows-x64-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $private = Join-Path $root 'media/private'
+          if (-not (Test-Path -LiteralPath $private -PathType Container)) { return }
+          $raw = Join-Path $root 'media-original.zip'
+          $sealed = "$raw.age"
+          python -B -m zipfile -c $raw $private
+          & $env:NCD009_AGE_EXE --encrypt --recipient $env:NCD009_RECIPIENT --output $sealed $raw
+          "sealed=$sealed" >> $env:GITHUB_OUTPUT
+      - name: Retain encrypted original media observations separately
+        id: ncd009-private-media
+        if: always() && steps.ncd009-seal.outputs.sealed != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-009-private-media-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.ncd009-seal.outputs.sealed }}
+          if-no-files-found: error
+          compression-level: 0
+      - name: Retain the exact installed Windows package
+        id: ncd009-package
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-009-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-009-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-windows-x64.zip
+          compression-level: 0
+          if-no-files-found: warn
+      - name: Retain only the redacted smoke evidence
+        id: ncd009-evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-009-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-009-evidence-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+      - name: Emit the exact NCD-009 acceptance receipt
+        env:
+          NCD009_EVIDENCE_DIGEST: ${{ steps.ncd009-evidence.outputs.artifact-digest }}
+          NCD009_PRIVATE_MEDIA_DIGEST: ${{ steps.ncd009-private-media.outputs.artifact-digest }}
+          NCD009_PACKAGE_DIGEST: ${{ steps.ncd009-package.outputs.artifact-digest }}
+        run: python -B -m tests.native_smoke_windows_receipt --receipt
 
   smoke-assembled-diagnostic:
     name: ${{ inputs.scope == 'qualification' && 'NCD-044' || inputs.scope == 'smoke-package-file-effects' && 'Installed file-plan effects' || 'Assembled installed smoke diagnostic' }} / ${{ matrix.platform }}

@@ -90,8 +90,14 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
             ? LegacySmokeUiReply.Refused("action requires global input")
             : Selector.Count == 0 && Action is not Drag ? LegacySmokeUiReply.Refused("invalid selector")
             : bind is null ? LegacySmokeUiReply.Refused("owned native UI service is unavailable")
-            : await bind(receipt is null || media is null ? ExecuteBoundAsync :
+            : await bind(media is null ? ExecuteBoundAsync : receipt is null ? DispatchWithTraceAsync :
                 (dispatch, ct) => receipt.ObserveAsync(dispatch, ExecuteBoundAsync, media, ct), token).ConfigureAwait(false);
+
+        async Task<LegacySmokeUiReply> DispatchWithTraceAsync(LegacySmokeUiDispatch dispatch, CancellationToken ct)
+        {
+            await media!.MarkBeforeDispatchAsync(ct).ConfigureAwait(false);
+            return await ExecuteBoundAsync(dispatch, ct).ConfigureAwait(false);
+        }
         var result = new JsonObject
         {
             ["status"] = Status(reply), ["route"] = Route, ["delivery"] = reply.Delivery.ToString(),

@@ -20,7 +20,9 @@ from . import native_installed_pair as pair
 from . import native_smoke_plan_files as plans
 from . import wpf_media_consumer as media
 from .native_expression_consumer import Owned, Peer, same_path, spawn_options
+from .native_file_open_clock import creation_filetime
 from .native_inspection_runner import tool_body
+from .native_media_publication import LABELS, validate_publication, watch_publications
 from .native_smoke_qualification_capture import wire_message
 
 MARK = "runtime_smoke_mark_event_cursor"
@@ -34,6 +36,7 @@ PUBLIC = {plans.VALIDATE, plans.RUN, plans.RESULT, MARK, DELTA, TAIL, BUNDLE, WA
 SOURCES = ("play-action", "engine-state", "play-handler", "app-state")
 RAW_FIELDS = {"media_engine_id", "media_instance_id"}
 CLEANUP = {"kind": "debug.tracepoint.remove"}
+REDACTED = "<redacted correlation identity>"
 OWNER = "ncd009-media"
 FOREIGN = "ncd009-media-foreign"
 HOLD_MS = 20_000
@@ -372,7 +375,8 @@ class Capture:
             bundle.get("result") == waited.get("result")
             and bool(bundle.get("result"))
             and bundle["result"].get("status") == result.get("status")
-            and bundle["result"].get("compact") == result.get("compact"),
+            and bundle["result"].get("compact") == result.get("compact")
+            and (not stopped or waited["cleanup"] == bundle["cleanup"] == result["cleanup"]),
             "wait and final bundle lost the original compact result",
         )
         self.active = None
@@ -404,6 +408,8 @@ class Fixture:
     process: tuple[int, float]
     hwnd: int
     files: dict[str, Path]
+    publisher: Path
+    publisher_birth: int
     thread: int = 0
     stop_requested: bool = False
     seed: tuple[str, str] = ("", "")
@@ -454,11 +460,14 @@ class Fixture:
     def snapshot(self, phase):
         result = {}
         for label, path in self.files.items():
-            before = path.stat()
-            original = path.read_bytes()
-            after = path.stat()
+            with path.open("rb") as sample:
+                before = os.fstat(sample.fileno())
+                original = sample.read()
+                after = os.fstat(sample.fileno())
+            named = path.stat()
             require(
-                before.st_mtime_ns == after.st_mtime_ns and before.st_ino == after.st_ino,
+                (before.st_mtime_ns, before.st_ino) == (after.st_mtime_ns, after.st_ino)
+                == (named.st_mtime_ns, named.st_ino),
                 "diagnostic artifact changed during independent sampling",
             )
             document = json.loads(original)
@@ -476,6 +485,21 @@ class Fixture:
                 "file": output.name,
             }
         return result
+
+    def publication(self):
+        phase = self.capture.case
+        return watch_publications(
+            self.publisher, self.process[0], self.publisher_birth, self.hwnd, phase,
+            {label: self.files[label] for label in LABELS},
+            self.capture.private / f"{phase}-publication.stderr",
+        )
+
+    def retain_publication(self, witness, snapshots, record):
+        phase = self.capture.case
+        pair.save(self.capture.private / f"{phase}-publication.json", witness)
+        validate_publication(witness, self.process[0], self.publisher_birth, phase,
+                             {label: self.files[label] for label in LABELS}, snapshots)
+        record["publisherBirthFileTime"] = self.publisher_birth
 
     async def rendezvous(self):
         captured = self.capture
@@ -522,7 +546,7 @@ class Fixture:
                 await asyncio.sleep(media.RENDEZVOUS_POLL_SECONDS)
 
 
-async def launch(capture, owned, program, source):
+async def launch(capture, owned, program, source, publisher):
     files = {
         label: capture.project / f"{capture.case}-{label}.json"
         for label in ("live", "conflict", "baseline")
@@ -557,7 +581,8 @@ async def launch(capture, owned, program, source):
             ]
             require(len(targets) <= 1, "multiple owned WPF debugger targets")
             if targets and all(path.is_file() for path in files.values()):
-                fixture = Fixture(capture, owned, source, targets[0], 0, files)
+                fixture = Fixture(capture, owned, source, targets[0], 0, files,
+                                  publisher, creation_filetime(targets[0][0]))
                 windows = fixture.window()
                 require(len(windows) <= 1, "multiple original WPF windows")
                 if windows:
@@ -627,6 +652,7 @@ def media_plan(fixture: Fixture, name: str) -> dict:
             }
         )
     elif name == "held":
+        case["cleanup"][0]["id"] = f"held-cleanup:{fixture.seed[1]}"
         case["transitions"].insert(
             0,
             {
@@ -644,6 +670,35 @@ def media_plan(fixture: Fixture, name: str) -> dict:
         }
         transition["probes"].append(pending)
     return plan
+
+
+def after_diagnostic_slot(plan, case_name, transition_name, probe_name):
+    (case_index, case), = (
+        (index, case) for index, case in enumerate(plan["cases"]) if case["id"] == case_name
+    )
+    (transition_index, transition), = (
+        (index, transition)
+        for index, transition in enumerate(case["transitions"])
+        if transition["id"] == transition_name
+    )
+    after = [probe for probe in transition["probes"] if probe["phase"] in {"after", "both"}]
+    (probe_index,) = (
+        index for index, probe in enumerate(after)
+        if probe["kind"] == "app_diagnostics" and probe["name"] == probe_name
+    )
+    return case_index, transition_index, probe_index
+
+
+def diagnostic_at(row, slot, status):
+    indices = tuple(row.get(key) for key in ("case_index", "transition_index", "probe_index"))
+    return (
+        all(type(index) is int for index in indices)
+        and indices == slot
+        and row.get("kind") == "app_diagnostics"
+        and row.get("phase") == "after"
+        and row.get("status") == status
+        and not {"case_id", "probe", "evidence_ref", "value"} & row.keys()
+    )
 
 
 async def check_effect(fixture, before, original):
@@ -691,13 +746,13 @@ async def trace_effect(fixture, trace_cursor, identity):
 
 def trace_cleanup(result, name):
     cleanup = result["cleanup"]
-    prefix = f"case:{name}:debug.tracepoint.remove:"
+    label = f"held-cleanup:{REDACTED}" if name == "held" else ""
+    attempted = f"case:{name}:debug.tracepoint.remove:{label}"
     require(
         cleanup.get("status") == "PASS"
         and cleanup.get("failures") == []
         and cleanup.get("tracepoints_removed") == 1
-        and len(cleanup.get("attempted", [])) == 1
-        and cleanup["attempted"][0].startswith(prefix),
+        and cleanup.get("attempted") == [attempted],
         "case-owned handler tracepoint was not removed exactly once",
     )
 
@@ -716,7 +771,8 @@ async def measure(fixture, name, record):
     capture.case = name
     before = await fixture.receipt("receiver-before-validation")
     original = fixture.snapshot("before")
-    args, source = await capture.validate(media_plan(fixture, name))
+    plan = media_plan(fixture, name)
+    args, source = await capture.validate(plan)
     require(
         await fixture.receipt("receiver-after-validation") == before
         and all(
@@ -725,9 +781,11 @@ async def measure(fixture, name, record):
         "validate-only changed the original receiver or its files",
     )
     trace = (await capture.call("mark_trace_cursor", "private-before-handler"))["cursor"]
-    run = await capture.start(args, source)
-    result = await capture.final(run)
-    after, files = await check_effect(fixture, before, original)
+    async with fixture.publication() as finish_publication:
+        run = await capture.start(args, source)
+        result = await capture.final(run)
+        after, files = await check_effect(fixture, before, original)
+        fixture.retain_publication(await finish_publication(), files, record)
     record.update(
         runId=run,
         process=fixture.process,
@@ -775,21 +833,17 @@ async def measure(fixture, name, record):
     await check_trace_retired(fixture)
     cursor = await capture.mark(run, "mark-retained")
     session = cursor["sources"]["trace_source"]["session"]["session_id"]
+    slot = after_diagnostic_slot(plan, name, "play", "app-state")
+    (app_state,) = [probe for probe in probes["after"] if probe.get("name") == "app-state"]
     while True:
-        delta = await capture.read(DELTA, run, "retained-sources", cursor=cursor, limit=4)
+        delta = await capture.read(DELTA, run, "retained-sources", cursor=cursor, event_limit=4)
         diagnostic = delta["source_deltas"]["app_diagnostics"]
         rows = diagnostic["entries"]
         require(
             diagnostic.get("stale_cursor") is False and 0 < len(rows) <= 4,
             "retained public diagnostic completion row was missing",
         )
-        if any(
-            row.get("case_id") == name
-            and row.get("phase") == "after"
-            and row.get("probe") == "app-state"
-            and row.get("status") in {"PASS", "FAIL", "BLOCKED"}
-            for row in rows
-        ):
+        if any(diagnostic_at(row, slot, app_state["status"]) for row in rows):
             break
         next_cursor = delta["cursor"]
         require(
@@ -818,55 +872,71 @@ async def stop_held(fixture, record):
     capture.case = "held"
     before = await fixture.receipt("receiver-before")
     original = fixture.snapshot("before")
-    args, source = await capture.validate(media_plan(fixture, "held"))
+    plan = media_plan(fixture, "held")
+    measured = after_diagnostic_slot(plan, "held", "play", "app-state")
+    held = after_diagnostic_slot(plan, "held", "play", "held-diagnostic")
+    args, source = await capture.validate(plan)
     trace = (await capture.call("mark_trace_cursor", "private-before-handler"))["cursor"]
-    run = await capture.start(args, source)
-    cursor = await capture.mark(run, "mark-live-before-invoke")
-    require(
-        cursor["sources"]["app_diagnostics"]["entry_count"] == 0,
-        "first mark missed the pre-effect window",
-    )
-    pending = capture.project / "never-published.json"
-    page_cursor = cursor
-    public_hits = []
-    async with asyncio.timeout(12):
-        while True:
-            bundle = await capture.read(BUNDLE, run, "bundle-live", event_limit=2)
-            require(
-                bundle.get("final") is False
-                and bundle.get("lifecycle_status") == "RUNNING"
-                and not pending.exists(),
-                "did not reach a live after-probe hold",
-            )
-            delta = await capture.read(DELTA, run, "delta-live", cursor=page_cursor, limit=4)
-            sources = delta["source_deltas"]
-            page_cursor = delta["cursor"]
-            public_hits.extend(sources["trace_source"]["entries"])
-            require(
-                delta.get("final") is False
-                and all(page["stale_cursor"] is False for page in sources.values()),
-                "live source cursor did not resume its own run",
-            )
-            if any(
-                row.get("status") == "RUNNING"
-                and row.get("probe") == "held-diagnostic"
-                and row.get("case_id") == "held"
-                and row.get("phase") == "after"
-                and row.get("transition_index") == 1
-                for row in sources["app_diagnostics"]["entries"]
-            ):
+    async with fixture.publication() as finish_publication:
+        run = await capture.start(args, source)
+        cursor = await capture.mark(run, "mark-live-before-invoke")
+        require(
+            cursor["sources"]["app_diagnostics"]["entry_count"] == 0,
+            "first mark missed the pre-effect window",
+        )
+        pending = capture.project / "never-published.json"
+        page_cursor = cursor
+        public_hits = []
+        measured_completed = False
+        async with asyncio.timeout(12):
+            while True:
+                bundle = await capture.read(BUNDLE, run, "bundle-live", event_limit=2)
+                require(
+                    bundle.get("final") is False
+                    and bundle.get("lifecycle_status") == "RUNNING"
+                    and not pending.exists(),
+                    "did not reach a live after-probe hold",
+                )
+                delta = await capture.read(
+                    DELTA, run, "delta-live", cursor=page_cursor, event_limit=4
+                )
+                sources = delta["source_deltas"]
+                page_cursor = delta["cursor"]
+                public_hits.extend(sources["trace_source"]["entries"])
+                require(
+                    delta.get("final") is False
+                    and all(page["stale_cursor"] is False for page in sources.values()),
+                    "live source cursor did not resume its own run",
+                )
+                for row in sources["app_diagnostics"]["entries"]:
+                    if diagnostic_at(row, measured, "PASS"):
+                        measured_completed = True
+                    if diagnostic_at(row, held, "RUNNING"):
+                        require(
+                            measured_completed
+                            and row.get("progress") == {"field": "wait_json", "metadata": {}},
+                            "held probe did not wait after the declared media file observation",
+                        )
+                        break
+                else:
+                    await asyncio.sleep(0.04)
+                    continue
                 hit = await trace_effect(fixture, trace, media_identity(before))
+                locator = ("tracepoint_id", "line", "thread_id", "timestamp")
                 require(
                     any(
-                        row.get("tracepoint_id") == hit["tracepoint_id"]
-                        and row.get("line") == hit["line"]
+                        all(row.get(key) == hit[key] for key in locator)
+                        and all(
+                            row.get(key) in {None, REDACTED}
+                            for key in ("file", "expression", "value")
+                        )
                         for row in public_hits
                     ),
-                    "live public trace page lost the independently observed hit",
+                    "live trace lost the independently observed hit or exposed its text",
                 )
                 break
-            await asyncio.sleep(0.04)
-    after, files = await check_effect(fixture, before, original)
+        after, files = await check_effect(fixture, before, original)
+        fixture.retain_publication(await finish_publication(), files, record)
     await capture.call(DELTA, "foreign-live-cursor", refused=True, run=run, cursor=cursor)
     timed = await capture.read(WAIT, run, "zero-time-live-wait", timeout_ms=0)
     require(
@@ -985,7 +1055,7 @@ async def recover(fixture, old_cursor, record):
     capture.case = "recovery"
     old_run = old_cursor["run_id"]
     stale = await capture.read(
-        DELTA, old_run, "original-cursor-after-replacement", cursor=old_cursor, limit=8
+        DELTA, old_run, "original-cursor-after-replacement", cursor=old_cursor, event_limit=8
     )
     require(
         stale.get("final") is True
@@ -1071,6 +1141,7 @@ async def observe_media(
     scratch: Path,
     evidence: Path,
     *,
+    publisher: Path,
     environment: dict[str, str] | None = None,
 ) -> dict:
     """Run once in the coordinator's Windows reservation; return terminal observer evidence."""
@@ -1081,12 +1152,13 @@ async def observe_media(
         and os.environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp",
         "the installed media observer requires its hosted Windows executor",
     )
-    candidate, stock, program, source = (
-        path.resolve(strict=True) for path in (candidate, stock, program, source)
+    candidate, stock, program, source, publisher = (
+        path.resolve(strict=True) for path in (candidate, stock, program, source, publisher)
     )
     require(
-        all(path.is_file() for path in (candidate, stock, program, source))
-        and len({candidate, stock, program, source}) == 4
+        all(path.is_file() for path in (candidate, stock, program, source, publisher))
+        and len({candidate, stock, program, source, publisher}) == 5
+        and publisher.is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve(strict=True))
         and source.name == media.TRACEPOINT_FILE_NAME,
         "expected separate authenticated host, stock adapter, WPF program and matching source",
     )
@@ -1125,6 +1197,7 @@ async def observe_media(
                 ("stock", stock),
                 ("program", program),
                 ("source", source),
+                ("publisher", publisher),
             )
         },
     }
@@ -1166,7 +1239,7 @@ async def observe_media(
                 require(PUBLIC <= set(tools), "missing advertised smoke routes")
                 async with asyncio.timeout(160):
                     capture.case = "original"
-                    fixture = await launch(capture, owned, program, source)
+                    fixture = await launch(capture, owned, program, source, publisher)
                     await measure(fixture, "plain", record["cases"].setdefault("plain", {}))
                     capture.case = "worker"
                     await fixture.rendezvous()
@@ -1178,7 +1251,7 @@ async def observe_media(
                     await retire(fixture, record["cases"]["held"])
                     fixture = None
                     capture.case = "replacement"
-                    fixture = await launch(capture, owned, program, source)
+                    fixture = await launch(capture, owned, program, source, publisher)
                     require(
                         fixture.process != original
                         and fixture.seed[0] == original_identity[0]
@@ -1244,7 +1317,7 @@ async def observe_media(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("candidate", "stock", "program", "source", "scratch", "evidence"):
+    for name in ("candidate", "stock", "program", "source", "scratch", "evidence", "publisher"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     report = asyncio.run(observe_media(**vars(parser.parse_args())))
     return int(report["status"] != "OBSERVED")

@@ -2,20 +2,24 @@ using System.Text.Json.Nodes;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
-internal sealed class LegacySmokeMediaTransition(LegacySmokeMediaPolicy policy, LegacySmokeMediaRedactor redactor)
+internal sealed class LegacySmokeMediaTransition(LegacySmokeMediaPolicy policy, LegacySmokeMediaRedactor redactor,
+    LegacySmokeReceiptHistory receiptHistory, Func<LegacySmokeMediaTransition, CancellationToken, Task>? markTraceBeforeDispatch = null)
 {
     private readonly List<(JsonObject Row, LegacySmokeMediaSample Sample, int? Thread, int? Frame)> _observations = [];
-    private readonly Dictionary<JsonObject, (string Point, long Sequence, long Hits)> _traceBoundaries = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<JsonObject, LegacySmokeAppDiagnostics.MediaBoundary?> _diagnosticBoundaries = new(ReferenceEqualityComparer.Instance);
     private (JsonObject Probe, string? Engine, string? Instance, string? Composite, int? Thread, int? Frame, bool Admitted)? _dap;
     private (JsonObject Probe, JsonObject? Raw, bool Admitted)? _diagnostic;
-    private (JsonObject Probe, string Point, long Sequence, long Hits, string? Value, int? Thread, bool Fresh)? _trace;
+    internal readonly record struct TraceResult(string Value, int Thread);
+    private (JsonObject Probe, TraceResult Result)? _trace;
     private (JsonObject? Raw, bool Admitted, JsonObject? Evidence)? _receipt;
 
     internal LegacySmokeMediaOrigin? Origin { get; set; }
     internal bool AfterPhase { get; set; }
 
-    internal static string? Label(JsonObject declaration) => LegacySmokeMediaCorrelation.Text(declaration["correlation_source"]);
+    internal static string? Label(JsonObject declaration) => LegacySmokeMediaCorrelation.Text(declaration["correlation_source"]) ??
+        (LegacySmokeMediaCorrelation.Text(declaration["kind"]) == "app_diagnostics"
+            ? LegacySmokeMediaCorrelation.Text(declaration["name"]) is { Length: > 0 } name ? name : "app_diagnostics"
+            : null);
     internal static string? Separator(JsonObject declaration) => declaration["identity"] is JsonObject identity
         ? LegacySmokeMediaCorrelation.Text(identity["separator"]) : null;
 
@@ -41,30 +45,28 @@ internal sealed class LegacySmokeMediaTransition(LegacySmokeMediaPolicy policy, 
         _dap = (probe, engine, instance, composite, thread, frame, admitted);
     }
 
+    internal LegacySmokeReceiptHistory.Receiver? BindReceipt(int[] runtimeId) => Origin is { } origin
+        ? LegacySmokeReceiptHistory.Bind(origin, runtimeId) : null;
+
+    internal bool AdvanceReceipt(LegacySmokeReceiptHistory.Receiver receiver, long baseline, long current) =>
+        receiptHistory.TryAdvance(receiver, baseline, current);
+
     internal void ObserveReceipt(JsonObject? raw, bool admitted, JsonObject? evidence = null)
     {
         redactor.ObserveRawIdentity(raw);
         _receipt = (raw, admitted, evidence);
     }
 
-    internal long ObserveTrace(JsonObject probe, bool after, string point, long sequence, long hits, string? value, int? thread, bool fresh)
-    {
-        if (!after)
-        {
-            if (fresh) _traceBoundaries[probe] = (point, sequence, hits);
-            return 0;
-        }
+    internal Task MarkBeforeDispatchAsync(CancellationToken token) => markTraceBeforeDispatch?.Invoke(this, token) ?? Task.CompletedTask;
 
-        _trace = (probe, point, sequence, hits, value, thread, fresh);
-        return _traceBoundaries.TryGetValue(probe, out var prior) && prior.Point == point && hits >= prior.Hits
-            ? hits - prior.Hits : hits;
-    }
+    internal void ObserveTrace(JsonObject probe, TraceResult result) => _trace = (probe, result);
 
     internal void AddAction(JsonObject declaration, JsonObject row, LegacySmokeMediaOrigin? sourceOrigin)
     {
-        if (Label(declaration) is { } label)
+        string? label = Label(declaration);
+        if (label is not null || _receipt is not null)
         {
-            var sample = LegacySmokeMediaCorrelation.ObserveRaw(label, sourceOrigin, _receipt?.Raw,
+            var sample = LegacySmokeMediaCorrelation.ObserveRaw(label ?? "", sourceOrigin, _receipt?.Raw,
                 _receipt?.Admitted == true && sourceOrigin is not null && IsPass(row), redactor);
             _observations.Add((row, sample, null, null));
         }
@@ -89,11 +91,9 @@ internal sealed class LegacySmokeMediaTransition(LegacySmokeMediaPolicy policy, 
             }
             else if (_trace is { } trace && ReferenceEquals(trace.Probe, probe))
             {
-                bool currentHit = _traceBoundaries.TryGetValue(probe, out var opening) && trace.Fresh && trace.Point == opening.Point &&
-                    trace.Sequence > opening.Sequence && trace.Hits - opening.Hits == 1;
-                var sample = LegacySmokeMediaCorrelation.ObserveDapComposite(label, sourceOrigin, trace.Value, Separator(probe) ?? "|",
-                    usable && currentHit && trace.Thread is > 0, redactor);
-                _observations.Add((row, sample, trace.Thread, null));
+                var sample = LegacySmokeMediaCorrelation.ObserveDapComposite(label, sourceOrigin, trace.Result.Value, Separator(probe) ?? "|",
+                    usable && trace.Result.Thread > 0, redactor);
+                _observations.Add((row, sample, trace.Result.Thread, null));
             }
             else if (_diagnostic is { } diagnostic && ReferenceEquals(diagnostic.Probe, probe))
             {
@@ -116,7 +116,7 @@ internal sealed class LegacySmokeMediaTransition(LegacySmokeMediaPolicy policy, 
     {
         foreach (var (row, sample, thread, frame) in _observations)
         {
-            row["correlation_source"] = redactor.RedactLabel(sample.Source);
+            if (sample.Source.Length != 0) row["correlation_source"] = redactor.RedactLabel(sample.Source);
             row["correlation"] = LegacySmokeMediaCorrelation.Project(sample, redactor, thread, frame);
         }
         return LegacySmokeMediaCorrelation.Compare(policy, complete ? Origin : null, _observations.Select(row => row.Sample), redactor)!;

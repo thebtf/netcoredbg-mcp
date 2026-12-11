@@ -400,12 +400,15 @@ def action_originals(evidence, candidate, reservation):
 
 
 def media_originals(evidence, private, candidate, reservation):
+    from .native_media_publication import validate_publication
+
     root = evidence / "media"
     report = load(root / "media-observations.json")
     project = private.parent / "project"
     birth = exact_peer(report, candidate, project)
     for name, key in (("candidate", "hostSha256"), ("stock", "stockSha256"),
-                      ("program", "fixtureSha256"), ("source", "fixtureSourceSha256")):
+                      ("program", "fixtureSha256"), ("source", "fixtureSourceSha256"),
+                      ("publisher", "publisherSha256")):
         path = Path(report["inputs"][name]["path"])
         require(pair.sha256(path) == report["inputs"][name]["sha256"] == reservation[key],
                 f"media observer used foreign {name}")
@@ -414,6 +417,16 @@ def media_originals(evidence, private, candidate, reservation):
     calls = {int(key): item for key, item in load(private / "requests.json").items()}
     transactions(frames, single_session=True)
     wire = replay.Connection(frames)
+    publications = {}
+    for origin in ("original", "replacement"):
+        (request_id,) = (key for key, row in calls.items() if row["case"] == origin and row["phase"] == "launch")
+        arguments, started, _, _ = wire.take(request_id, "start_debug")
+        paths = {label: project / f"{origin}-{label}.json" for label in ("live", "conflict")}
+        require(started["success"] is True and arguments["program"] == report["inputs"]["program"]["path"]
+                and arguments["env"]["WPF_SMOKE_MEDIA_DIAGNOSTICS"] == str(paths["live"])
+                and arguments["env"]["WPF_SMOKE_MEDIA_CONFLICT"] == str(paths["conflict"]),
+                f"{origin}: diagnostic publication paths did not come from the original fixture launch")
+        publications[origin] = paths
     tokens = set()
     identities = {}
     for name, record in report["cases"].items():
@@ -433,6 +446,15 @@ def media_originals(evidence, private, candidate, reservation):
                 and record["after"]["live"]["mtimeNs"] > record["before"]["live"]["mtimeNs"]
                 and record["after"]["baseline"] | {"file": record["before"]["baseline"]["file"]} == record["before"]["baseline"],
                 f"{name}: no independent original receiver advance or freshness")
+        pid, birth_seconds = record["process"]
+        publisher_birth = record["publisherBirthFileTime"]
+        require(type(publisher_birth) is int
+                and abs((publisher_birth - 116_444_736_000_000_000) / 10_000_000 - birth_seconds) < 0.00001,
+                f"{name}: publisher FILETIME is not the observed WPF lifetime")
+        publication = load(private / f"{name}-publication.json")
+        require(publication["hwnd"] == record["hwnd"], f"{name}: publisher witness names another WPF receiver")
+        origin = "replacement" if name == "fresh" else "original"
+        validate_publication(publication, pid, publisher_birth, name, publications[origin], record["after"])
         identities[name] = changed
     replies = media.public_replies(frames, calls, tokens)
     require(replies == load(root / "public-replies.json"), "published media replies differ from the private originals")
@@ -546,6 +568,8 @@ def media_originals(evidence, private, candidate, reservation):
                                              "before": {"call": receiver_before[3], "sequence": first["sequence"], "state": first["state"]},
                                              "after": {"call": receiver_after[3], "sequence": last["sequence"], "state": last["state"]}}
             independent_proof["diagnostics"] = {phase: record[phase] for phase in ("before", "after")}
+            independent_proof["publication"] = {"privateMember": f"{name}-publication.json",
+                                                "publisherBirthFileTime": record["publisherBirthFileTime"]}
         records[name] = {"plan": source_member(evidence, root / f"{name}-plan.json"), "runId": run,
                          "lifecycle": lifecycle, "independent": independent_proof,
                          "requests": [checked, admitted, finished], "terminal": record["verdict"],

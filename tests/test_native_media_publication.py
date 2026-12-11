@@ -1,0 +1,80 @@
+"""Check admission using private kernel-event-shaped records without starting ETW or WPF."""
+
+from pathlib import PureWindowsPath
+
+import pytest
+
+from .native_media_publication import validate_publication
+
+
+ROOT = PureWindowsPath(r"D:\runner\media\project")
+PATHS = {label: ROOT / f"original-{label}.json" for label in ("live", "conflict")}
+NT_ROOT = r"\Device\HarddiskVolume4\runner\media\project"
+PID, BIRTH, HWND, TID, OBSERVER = 79, 133000000000000001, 999, 808, 56
+DIGEST = "ab" * 32
+
+
+def row(kind, qpc, obj=0, key=0, irp=0, *, pid=PID, tid=TID, path=None, size=0, info=0):
+    return dict(kind=kind, qpc=qpc, pid=pid, tid=tid, fileObject=obj, key=key, irp=irp,
+                path=path, size=size, offset=0, info=info)
+
+
+def packet():
+    witness = dict(kind="publication", phase="positive", pid=PID, birth=BIRTH, hwnd=HWND, tid=TID,
+                   observerPid=OBSERVER, start=10, stop=90, nativeRoot=NT_ROOT, rootId=123, volume=8,
+                   eventsLost=0, logBuffersLost=0, realTimeBuffersLost=0, sourceEventsLost=0, stopped=True,
+                   files={}, events=[])
+    snapshots = {}
+    for i, (label, path) in enumerate(PATHS.items(), 1):
+        at = i * 27
+        key, wr, rename, reader = i * 7, i * 20, i * 20 + 1, i * 20 + 2
+        dest = str(PureWindowsPath(NT_ROOT) / path.name)
+        witness["events"].extend([
+            row("open", at, wr, irp=wr, path=dest + ".tmp", info=5),
+            row("end", at + 1, irp=wr),
+            row("write", at + 2, wr, key, wr + 2, size=321),
+            row("end", at + 3, irp=wr + 2),
+            row("open", at + 4, rename, irp=rename, path=dest + ".tmp", info=1),
+            row("end", at + 5, irp=rename),
+            row("rename", at + 6, rename, key, rename + 11),
+            row("rename-path", at + 7, rename, key, rename + 11, path=dest),
+            row("end", at + 8, irp=rename + 11),
+            row("open", at + 10, reader, irp=reader + 21, pid=OBSERVER, tid=809, path=dest, info=1),
+            row("end", at + 11, irp=reader + 21),
+            row("read", at + 12, reader, key, reader + 22, pid=OBSERVER, tid=809, size=321),
+            row("end", at + 13, irp=reader + 22),
+        ])
+        witness["files"][label] = dict(path=str(path), inode=10 + i, volume=8, length=321, sha256=DIGEST,
+                                        before=at + 9, after=at + 14)
+        snapshots[label] = dict(inode=10 + i, sha256=DIGEST)
+    return witness, snapshots
+
+
+def test_original_writer_and_same_archived_file_are_admitted():
+    witness, snapshots = packet()
+    validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
+
+
+@pytest.mark.parametrize("change", ["foreign-writer", "foreign-overwrite", "different-object", "wrong-destination",
+                                    "wrong-birth", "trace-loss", "rename-failed", "different-snapshot"])
+def test_incomplete_or_foreign_publication_is_refused(change):
+    witness, snapshots = packet()
+    events = witness["events"]
+    if change == "foreign-writer":
+        events[2]["pid"] = PID + 1
+    elif change == "foreign-overwrite":
+        events.append(row("write", 36, 555, 7, 555, pid=PID + 1, size=321))
+    elif change == "different-object":
+        events[11]["key"] += 1
+    elif change == "wrong-destination":
+        events[7]["path"] += ".other"
+    elif change == "wrong-birth":
+        witness["birth"] += 1
+    elif change == "trace-loss":
+        witness["realTimeBuffersLost"] = 1
+    elif change == "rename-failed":
+        events[8]["info"] = 0xC0000022
+    else:
+        snapshots["live"]["inode"] += 1
+    with pytest.raises(ValueError):
+        validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
