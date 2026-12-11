@@ -231,6 +231,26 @@ def allow_kvm(stack, output):
             pass
 
 
+def prepare_appliance_host(scratch, kernel: Path, modules: Path):
+    report = {"kernelPresent": kernel.is_file(), "modulesPresent": modules.is_dir(), "kernelReadable": False}
+    if report["kernelPresent"]:
+        report["kernelReadable"] = os.access(kernel, os.R_OK)
+    if report["kernelPresent"] and report["modulesPresent"] and not report["kernelReadable"]:
+        # Ubuntu may restrict vmlinuz to root. The rootless appliance reads only our copy.
+        copy = scratch / kernel.name
+        with copy.open("xb") as output:
+            subprocess.run(["sudo", "-n", "cat", "--", str(kernel)], stdin=subprocess.DEVNULL,
+                           stdout=output, check=True, timeout=15)
+        size = kernel.stat().st_size
+        if not size or copy.stat().st_size != size:
+            raise ValueError("The runner's private appliance kernel copy is incomplete")
+        report["kernelCopySha256"] = file_sha256(copy)
+        os.environ["SUPERMIN_KERNEL"] = str(copy)
+        os.environ["SUPERMIN_MODULES"] = str(modules)
+    os.environ["LIBGUESTFS_CACHEDIR"] = str(scratch)
+    return report
+
+
 def start_owned(stack, output, scratch, cleanup, name, argv):
     log = stack.enter_context((output / f"{name}.log").open("wb"))
     process = subprocess.Popen(
@@ -1116,12 +1136,16 @@ def main():
             allow_kvm(stack, output)
             if interactive:
                 stage = "guestfs-appliance"
+                kernel = platform.release()
+                evidence["host"]["appliance"] = prepare_appliance_host(
+                    scratch, Path("/boot") / f"vmlinuz-{kernel}", Path("/lib/modules") / kernel
+                )
                 probe = scratch / "appliance-probe.qcow2"
                 command(output / "guestfs-disk.log", ["qemu-img", "create", "-f", "qcow2", str(probe), "1M"], 10)
                 command(
                     output / "guestfs-appliance.log",
                     ["/usr/bin/python3", "-c",
-                     "import guestfs,sys; from pathlib import Path; "
+                     "import os,sys; os.environ['LIBGUESTFS_DEBUG']='1'; import guestfs; from pathlib import Path; "
                      "from tests.native_clean_windows_overlay import guestfs_session; "
                      "print(guestfs.__file__, flush=True); "
                      "handle=guestfs_session(Path(sys.argv[1]), writable=False); handle.shutdown(); handle.close()",

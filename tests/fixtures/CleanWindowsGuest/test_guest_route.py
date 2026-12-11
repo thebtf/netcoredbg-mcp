@@ -494,6 +494,43 @@ class OverlayStagingTests(unittest.TestCase):
             self.assertEqual(record["support_limit"], boot.overlay_answer.SUPPORT_LIMIT)
 
 
+class ApplianceHostTests(unittest.TestCase):
+    def test_root_only_runner_kernel_is_read_from_an_owned_copy(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp, patch.dict(os.environ):
+            root = Path(temp)
+            kernel, modules, scratch = root / "vmlinuz-host", root / "modules", root / "private"
+            modules.mkdir()
+            scratch.mkdir()
+            original = b"kernel bytes from the admitted host"
+            kernel.write_bytes(original)
+
+            def privileged_read(args, *, stdout, **kwargs):
+                stdout.write(Path(args[-1]).read_bytes())
+
+            with patch.object(boot.os, "access", return_value=False), patch.object(
+                boot.subprocess, "run", side_effect=privileged_read
+            ):
+                report = boot.prepare_appliance_host(scratch, kernel, modules)
+            published = Path(os.environ["SUPERMIN_KERNEL"])
+            self.assertEqual(published.parent, scratch)
+            self.assertEqual(published.read_bytes(), original)
+            self.assertEqual(kernel.read_bytes(), original)
+            self.assertEqual(report["kernelCopySha256"], hashlib.sha256(original).hexdigest())
+
+    def test_incomplete_privileged_read_does_not_admit_a_kernel(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp, patch.dict(os.environ):
+            root = Path(temp)
+            kernel, modules, scratch = root / "vmlinuz-host", root / "modules", root / "private"
+            modules.mkdir()
+            scratch.mkdir()
+            kernel.write_bytes(b"complete kernel image")
+            before = os.environ.get("SUPERMIN_KERNEL")
+            with patch.object(boot.os, "access", return_value=False), patch.object(boot.subprocess, "run"):
+                with self.assertRaisesRegex(ValueError, "kernel copy is incomplete"):
+                    boot.prepare_appliance_host(scratch, kernel, modules)
+            self.assertEqual(os.environ.get("SUPERMIN_KERNEL"), before)
+
+
 class GuestRouteTests(unittest.TestCase):
     def audited_launch(self, output, image):
         media, evidence, receipts, _, _ = completed_receipts(output)
