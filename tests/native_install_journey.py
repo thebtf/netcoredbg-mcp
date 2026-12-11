@@ -525,7 +525,12 @@ def installed_intel_companion(platform, entry):
 
 
 async def exchange(label, entry, config, cwd, env, client_root, expected_root, project, output, *,
-                   native, launches=(), bare=None, expected_adapter=None):
+                   native, launches=(), bare=None, expected_adapter=None, startup_probe=None):
+    if startup_probe is not None:
+        require(INTEL_MAC and native and label == 'candidate-emitted'
+                and expected_adapter is not None and launches == ((False, 'from-tool'),)
+                and os.environ.get('NCD_INTEL_RUNTIME_OBSERVE') == '1',
+                'startup phase requires the one original Intel route and loader witnesses')
     from mcp import ClientSession, StdioServerParameters, types
     from mcp.client.stdio import stdio_client
 
@@ -587,6 +592,7 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                 # Intel macOS only: one named entry receipt, fresh per start request.
                                 # Tool arguments still outrank the launch profile's own variables.
                                 receipt = entry_receipt(project.parent) if INTEL_MAC else None
+                                runtime_trace = None
                                 if receipt is not None:
                                     launch_env[ENTRY_RECEIPT] = receipt['token']
                                     if (not prebuild or expected_adapter is not None) and os.environ.get('NCD_INTEL_RUNTIME_OBSERVE') == '1':
@@ -600,11 +606,28 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                 wall_requested = time.time()
                                 if receipt is not None:
                                     receipt['asked'] = wall_requested
-                                pending = asyncio.create_task(call('start_debug', **args))
+                                replied_at = None
+
+                                async def start_debug():
+                                    nonlocal replied_at
+                                    try:
+                                        return await call('start_debug', **args)
+                                    finally:
+                                        replied_at = (time.monotonic(), time.time())
+
+                                pending = asyncio.create_task(start_debug())
                                 failure = None
+                                phase = None
                                 try:
                                     while not pending.done():
-                                        family.sample(target)
+                                        complete = family.sample(target)
+                                        if (startup_probe is not None and phase is None and complete
+                                                and adapter_trace is not None
+                                                and runtime_trace is not None):
+                                            phase = await startup_probe(
+                                                family, pending, target, Path(env['DOTNET_HOST_PATH']),
+                                                expected_adapter, adapter_trace, runtime_trace,
+                                            )
                                         await asyncio.wait((pending,), timeout=.1)
                                     start = await pending
                                 except BaseException as raised:  # a cancelled request still has a window
@@ -614,7 +637,10 @@ async def exchange(label, entry, config, cwd, env, client_root, expected_root, p
                                         pending.cancel()
                                         await asyncio.gather(pending, return_exceptions=True)
                                 event(**start_window(family, receipt, marker, failure, start,
-                                                     wall_requested, time.monotonic(), time.time()))
+                                                     wall_requested, *(replied_at or (time.monotonic(), time.time()))))
+                                if startup_probe is not None:
+                                    event(kind='intel-startup-phase', launch=marker,
+                                          **(phase or {'status': 'start-ended-before-admission'}))
                                 loaded_adapter = None
                                 if adapter_trace is not None and (expected_adapter is not None or not prebuild):
                                     adapter_path = str(expected_adapter.adapter) if expected_adapter is not None else runtime_env['NETCOREDBG_PATH']

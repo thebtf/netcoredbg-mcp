@@ -82,9 +82,13 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.card == 'NCD-010' && inputs.scope == 'reference-attach' && 'Frozen POSIX reference attach / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach' && 'Installed Linux ARM64 attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-startup-pair' && 'Linux arm64 launch startup pair / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'darwin-stock-attach' && (inputs.mode == 'preflight' && 'Darwin gated attach control / NCD-010' || 'Installed Darwin stock attach / NCD-010') ||
       inputs.card == 'NCD-010' && inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'posix-provision-choice' && 'POSIX debugger provisioning / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'posix-native-path' && 'Native POSIX setup PATH / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'posix-qualification' && 'Native replacement / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'intel-startup-phase' && 'Intel startup phase / NCD-010' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
@@ -277,8 +281,12 @@ on:
             reference-attach,
             linux-arm64-attach,
             darwin-clr-custody,
+            darwin-stock-attach,
+            linux-arm64-startup-pair,
             posix-provision-choice,
             posix-native-path,
+            posix-qualification,
+            intel-startup-phase,
           ]
         default: qualification
         required: true
@@ -1740,6 +1748,100 @@ jobs:
           if-no-files-found: warn
           overwrite: false
 
+  installed-darwin-stock-attach:
+    name: NCD-010 ${{ inputs.mode == 'preflight' && 'Darwin ack control' || 'installed stock attach' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'darwin-stock-attach'
+    runs-on: ${{ fromJSON('{"macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-x64, macos-arm64]
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      ATTACH_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        if: inputs.mode != 'preflight'
+        with:
+          python-version: "3.12"
+      - name: Install the observer dependency
+        if: inputs.mode != 'preflight'
+        id: darwin_handoff_dependencies
+        run: python -m pip install psutil==7.2.2
+      - name: Check Mac attach admission and CLR endpoint validation
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~RetirePassiveAttach_UnansweredDarwinAcknowledgementRetiresAdapterAndArtifacts' || 'FullyQualifiedName~DarwinClrAttachTargetTests' }}'
+      - name: Observe the installed server refusing configuration after the original target exits
+        if: ${{ !cancelled() && inputs.mode != 'preflight' && steps.darwin_handoff_dependencies.outcome == 'success' }}
+        run: python -m tests.native_darwin_stock_attach "$ATTACH_PLATFORM"
+      - name: Retain original stock wire and lifetime evidence without a qualification receipt
+        if: always() && inputs.mode != 'preflight'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-darwin-stock-attach-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+          overwrite: false
+
+  linux-arm64-startup-pair:
+    name: NCD-010 / Linux arm64 startup pair
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-startup-pair' && inputs.mode == 'diagnostic' && inputs.install_platform == 'linux-arm64'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.405
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external process observation dependency
+        run: python -m pip install psutil==7.2.2
+      - name: Fetch the exact failed package and its launch evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16529374972/zip" > "$RUNNER_TEMP/ncd010-arm64-package.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16531237270/zip" > "$RUNNER_TEMP/ncd010-arm64-failure.zip"
+      - name: Compare one installed start with one direct stock start
+        run: >-
+          python -m tests.native_install_arm64_startup
+          "$RUNNER_TEMP/ncd010-arm64-package.zip" "$RUNNER_TEMP/ncd010-arm64-failure.zip"
+      - name: Retain the original launch phase observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-linux-arm64-startup-pair-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/observation.json
+          if-no-files-found: warn
+          overwrite: false
+
   installed-linux-arm64-attach:
     name: NCD-010 installed attach / linux-arm64
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach'
@@ -1831,6 +1933,148 @@ jobs:
         with:
           name: diagnostic-NCD-010-provision-choice-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-010-provision-choice-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+
+  posix-qualification:
+    name: NCD-010 / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'posix-qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'all'
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x64, linux-arm64, macos-x64, macos-arm64]
+    env:
+      QUALIFICATION_PLATFORM: ${{ matrix.platform }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      NCD_INTEL_RUNTIME_OBSERVE: ${{ matrix.platform == 'macos-x64' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 mcp==1.25.0 pytest==9.0.2
+      - name: Check the receipt binding without a debugger
+        run: python -m pytest -q -o addopts= tests/test_native_posix_qualification.py
+      - name: Check Darwin original-process and cleanup boundaries
+        if: runner.os == 'macOS'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~DarwinClrAttachTargetTests|FullyQualifiedName~PassiveStockAdapterStageTests'
+      - name: Resolve the numeric job for this exact hosted attempt
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($jobs.total_count -ne $jobs.jobs.Count) { throw 'Incomplete job listing.' }
+          $match = @($jobs.jobs | Where-Object { $_.name -ceq "NCD-010 / $env:QUALIFICATION_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
+          if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Expected one running job for this platform, run, attempt and SHA.' }
+          "POSIX_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
+      - name: Fetch current Samsung release metadata separately from both installed peers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          metadata="$RUNNER_TEMP/ncd010-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-samsung-latest.json"
+          gh api repos/samsung/netcoredbg/releases/latest > "$metadata"
+          printf 'POSIX_LATEST_METADATA=%s\n' "$metadata" >> "$GITHUB_ENV"
+      - name: Install one candidate and observe both acceptance cases
+        run: python -m tests.native_posix_qualification capture "$QUALIFICATION_PLATFORM"
+      - name: Retain the exact installed candidate package
+        id: package
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-010-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/candidate.tar.gz
+          if-no-files-found: warn
+          compression-level: 0
+      - name: Retain raw wires, samples and setup output
+        id: archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-010-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+      - name: Print the receipt for this uploaded package and archive
+        shell: pwsh
+        env:
+          ARCHIVE_DIGEST: ${{ steps.archive.outputs.artifact-digest }}
+          PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
+        run: python -m tests.native_posix_qualification receipt $env:QUALIFICATION_PLATFORM --job $env:POSIX_JOB_ID --archive-digest $env:ARCHIVE_DIGEST --package-digest $env:PACKAGE_DIGEST
+      - name: Preserve partial observations without an acceptance receipt
+        if: failure() && steps.archive.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: incomplete-NCD-010-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
+  intel-startup-phase:
+    name: NCD-010 / Intel startup phase
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'intel-startup-phase' && inputs.mode == 'diagnostic' && inputs.install_platform == 'macos-x64' && github.run_attempt == '1'
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    env:
+      NCD_INTEL_RUNTIME_OBSERVE: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install only the pinned Intel SDK and runtime
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/ncd010-intel-dotnet"
+          archive="$RUNNER_TEMP/ncd010-intel-dotnet-sdk-8.0.428.tar.gz"
+          curl --fail --silent --show-error --location --max-time 120 \
+            'https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.428/dotnet-sdk-8.0.428-osx-x64.tar.gz' \
+            --output "$archive"
+          printf '%s  %s\n' '273bfca1f5b5019d4dbec47dce3543ebe825510934e2fb86f5433ca32e0690a824261d1e561a9d3140b8f806048dc1a280c979058de0a966c1acc672abf7c0bb' "$archive" | shasum -a 512 --check
+          mkdir -m 700 "$sdk"
+          tar -xzf "$archive" -C "$sdk"
+          printf '%s\n' "$sdk" >> "$GITHUB_PATH"
+          printf 'DOTNET_ROOT=%s\n' "$sdk" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install only the external consumer
+        run: python -m pip install psutil==7.2.2 mcp==1.25.0
+      - name: Fetch the exact failed Intel candidate TAR artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/thebtf/netcoredbg-mcp/actions/artifacts/16524747218/zip > "$RUNNER_TEMP/ncd010-intel-original.zip"
+      - name: Observe one ordinary installed no-build launch
+        run: python -m tests.native_install_intel_startup "$RUNNER_TEMP/ncd010-intel-original.zip"
+      - name: Retain only the reduced phase receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-intel-startup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/observation.json
           if-no-files-found: warn
 
   verify-stock-metadata:

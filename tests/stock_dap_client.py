@@ -22,11 +22,13 @@ class StockDapClient:
         self.sink.write(data)
         await self.sink.drain()
 
-    async def read_frame(self):
+    async def read_frame(self, *, first_header_byte_already_read=False):
         try:
             header = await self.source.readuntil(b"\r\n\r\n")
             if self.received is not None:
                 self.received.write(header)
+            if first_header_byte_already_read and header.lower().startswith(b"ontent-length:"):
+                header = b"C" + header
             lengths = [
                 line.partition(b":")[2].strip()
                 for line in header.splitlines()
