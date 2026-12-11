@@ -6,12 +6,14 @@ using FlaUIBridge.Commands;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
-internal enum LegacySmokeUiCommand { Find, Focus, Invoke, Click, RightClick, DoubleClick, Hover, Drag, Keys, Property, TextRead, TextState, Grid }
+internal enum LegacySmokeUiCommand { Find, Focus, Invoke, Click, RightClick, DoubleClick, Hover, Drag, Keys, Property, TextRead, TextState, Grid,
+    LegacySetFocus, FocusAssert, FocusedKeys, ListInvoke, ListToggle, InvokeFallback, LegacyGrid, LegacyProperty }
 internal enum LegacySmokeUiDelivery { Refused, Completed, Unknown }
 
 internal readonly record struct LegacySmokeUiReply(LegacySmokeUiDelivery Delivery, JsonObject? Data = null, string? Reason = null,
     JsonNode? Recipient = null)
 {
+    internal bool CanFallback { get; init; }
     internal static LegacySmokeUiReply Refused(string reason, JsonObject? data = null) => new(LegacySmokeUiDelivery.Refused, data, reason);
     internal static LegacySmokeUiReply Completed(JsonObject data, JsonNode? recipient = null) => new(LegacySmokeUiDelivery.Completed, data, Recipient: recipient);
     internal static LegacySmokeUiReply Unknown(string reason, JsonObject? data = null) => new(LegacySmokeUiDelivery.Unknown, data, reason);
@@ -23,7 +25,9 @@ internal delegate Task<LegacySmokeUiReply> LegacySmokeUiWork(LegacySmokeUiDispat
 internal delegate Task<LegacySmokeUiReply> LegacySmokeUiBinding(LegacySmokeUiWork work, CancellationToken token);
 
 internal abstract record LegacySmokeAction(bool NoGlobalInput);
-internal sealed record LegacySmokeHeadlessAction(int? WaitMs, bool Protected) : LegacySmokeAction(Protected);
+internal sealed record LegacySmokeNoop(bool Protected) : LegacySmokeAction(Protected);
+internal sealed record LegacySmokeWait(System.Numerics.BigInteger Milliseconds, bool Protected) : LegacySmokeAction(Protected);
+internal sealed record LegacySmokeInvalidWait(JsonNode? Requested, bool Protected) : LegacySmokeAction(Protected);
 internal sealed record LegacySmokeUnavailableAction(string Kind, bool Protected) : LegacySmokeAction(Protected)
 {
     internal string Reason { get; init; } = "owned native action is not available";
@@ -113,7 +117,7 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
         return result;
     }
 
-    private async Task<LegacySmokeUiReply> ExecuteBoundAsync(LegacySmokeUiDispatch dispatch, CancellationToken token)
+    internal async Task<LegacySmokeUiReply> ExecuteBoundAsync(LegacySmokeUiDispatch dispatch, CancellationToken token)
     {
         switch (Action)
         {

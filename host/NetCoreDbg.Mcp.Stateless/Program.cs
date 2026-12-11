@@ -4601,7 +4601,12 @@ internal static partial class Program
             var uiAuthority = new SmokeUiAuthority();
             Task<LegacySmokeUiReply> BindUi(LegacySmokeUiWork work, CancellationToken token) =>
                 BindLegacySmokeUiAsync(generation, sessionId, owner, uiAuthority, work, token);
-            Task<string?> DisconnectUi() => DisconnectLegacySmokeUiAsync(generation, sessionId, owner, uiAuthority);
+            async Task<string?> DisconnectUi()
+            {
+                var result = await DisconnectLegacySmokeUiAsync(generation, sessionId, owner, uiAuthority).ConfigureAwait(false);
+                return (string?)result?["status"] == "FAIL" ? (string?)result["reason"] : null;
+            }
+            Task<JsonObject?> DisconnectV1Ui() => DisconnectLegacySmokeUiAsync(generation, sessionId, owner, uiAuthority, v1: true);
             var hasHygiene = LegacyRuntimeSmokeFileRunner.UsesBaselineHygiene(plan);
             var fixtureProjectRoot = LegacyRuntimeSmokeFileRunner.UsesFixtureRestore(plan) ? projectRoot : null;
             if (!v1 && !LegacyRuntimeSmokeFileRunner.UsesBaselineLaunch(plan))
@@ -4616,15 +4621,17 @@ internal static partial class Program
             var runV1Trace = v1Points is null ? null : CreateLegacySmokeTracepointScope(generation, sessionId, owner, v1Points).RunV1;
             var (v1Stops, v1UsesTeardownDebugger) = LegacyRuntimeSmokeV1.DescribeDebuggerDrain(plan);
             var cleanup = v1 || LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan) || LegacyRuntimeSmokeFileRunner.UsesCaseDebugCleanup(plan)
-                ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId, v1 ? V1Stopped : null) : default;
+                ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId, v1 ? V1Stopped : null,
+                    v1 ? DisconnectV1Ui : null) : default;
             LegacyRuntimeSmokeTracepointScope? tracepoints = null;
             Func<JsonObject, CancellationToken, Task<JsonObject>>? observer = null;
             var effect = new LegacyRuntimeSmokeEffect
             {
                 CursorOrigin = sessionId is null ? null : new(generation, sessionId),
                 MediaRedactor = LegacyRuntimeSmokeFileRunner.UsesMedia(plan) ? new() : null,
-                Ui = v1 ? null : BindUi,
+                Ui = BindUi,
                 DisconnectUi = v1 ? null : DisconnectUi,
+                V1DisconnectUi = v1 ? DisconnectV1Ui : null,
                 V1 = v1 ? new(projectRoot, RunV1Step, (teardown, fixtures) => cleanup.Scope.FinishV1!(teardown, fixtures)) : null,
                 BaselineLaunch = v1 ? null : (launch, runEffect, token) => Launch(launch.Deserialize<Dictionary<string, JsonElement>>()!, runEffect, token),
                 BaselineHygiene = hasHygiene ? RunHygiene : null,
@@ -4776,7 +4783,8 @@ internal static partial class Program
                 generation = publishedGeneration;
                 sessionId = publishedSessionId;
                 runEffect.CursorOrigin = new(publishedGeneration, publishedSessionId);
-                if (cleanup.Scope is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId, v1 ? V1Stopped : null);
+                if (cleanup.Scope is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId,
+                    v1 ? V1Stopped : null, v1 ? DisconnectV1Ui : null);
                 if (v1)
                 {
                     if (v1Points is not null)
@@ -5093,7 +5101,7 @@ internal static partial class Program
 
         private (LegacyRuntimeSmokeCleanupScope Scope, Func<CancellationToken, Task<string?>>? StopV1, Func<CancellationToken, Task<JsonObject>>? CountV1)
             CreateLegacySmokeCleanupScope(long generation, string? sessionId, string? owner, bool sequential = false,
-                RequestId requestId = default, Action<long>? v1Stopped = null)
+                RequestId requestId = default, Action<long>? v1Stopped = null, Func<Task<JsonObject?>>? v1DisconnectUi = null)
         {
             const string uncertain = "Debug session cleanup is unconfirmed.";
             const string changed = "Debug session changed before runtime smoke cleanup.";
@@ -5177,6 +5185,14 @@ internal static partial class Program
                                 : new JsonObject { ["status"] = "FAIL", ["reason"] = changed, ["group"] = groups[index] };
                     }
                     var groupsBefore = _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray();
+                    JsonObject? disconnected = null;
+                    if (teardown.Stop && v1DisconnectUi is not null)
+                    {
+                        _legacyGate.Release();
+                        try { disconnected = await v1DisconnectUi().ConfigureAwait(false); }
+                        catch (Exception error) { disconnected = new JsonObject { ["status"] = "FAIL", ["reason"] = error.Message }; }
+                        finally { await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); }
+                    }
                     var stopError = teardown.Stop ? await StopUnderGate().ConfigureAwait(false) : stopFailure;
                     LegacyFixtureRestoreOutcome[]? restored = null;
                     if (fixtures is not null && teardown.Restores is { } requests)
@@ -5185,7 +5201,7 @@ internal static partial class Program
                         try { restored = await fixtures.RestoreCleanupAsync(requests).ConfigureAwait(false); }
                         finally { await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); }
                         if (!HasScope())
-                            return new(stopError, null, changed, groupsBefore, null, null) { GroupClears = groupClears, Restores = restored };
+                            return new(stopError, null, changed, groupsBefore, null, null) { GroupClears = groupClears, Restores = restored, UiDisconnect = disconnected };
                     }
                     JsonObject? hygiene = null;
                     if (teardown.Hygiene)
@@ -5206,7 +5222,7 @@ internal static partial class Program
                         else _legacyOutputEvidence.Clear();
                     }
                     return new(stopError, resetError, null, groupsBefore,
-                        _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray(), _legacyOutputEvidence.CheckpointNames()) { Hygiene = hygiene, GroupClears = groupClears, Restores = restored };
+                        _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray(), _legacyOutputEvidence.CheckpointNames()) { Hygiene = hygiene, GroupClears = groupClears, Restores = restored, UiDisconnect = disconnected };
                 }
                 finally { _legacyGate.Release(); }
             }

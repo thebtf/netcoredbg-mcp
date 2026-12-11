@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUIBridge.Commands;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
@@ -16,6 +17,7 @@ internal static partial class Program
             internal NativeSceneSessionBinding? Scene;
             internal NativeSceneSessionBinding.InitialStateRoot? Original;
             internal JsonObject? Window;
+            internal bool Disconnected;
         }
 
         private async Task<LegacySmokeUiReply> BindLegacySmokeUiAsync(long generation, string? id, string? owner,
@@ -39,6 +41,7 @@ internal static partial class Program
                     if (!scope.TryEnter()) return LegacySmokeUiReply.Refused("Another window operation is in progress.");
                 }
                 authority.Scene = scene;
+                authority.Disconnected = false;
                 _legacyCompositeEvaluations++;
             }
             finally { _legacyGate.Release(); }
@@ -59,33 +62,38 @@ internal static partial class Program
             }
         }
 
-        private bool SmokeUiSessionMatches(long generation, string id, string? owner) =>
+        private bool SmokeUiSessionMatches(long generation, string id, string? owner, bool draining = false) =>
             Volatile.Read(ref _legacySessionGeneration) == generation && Volatile.Read(ref _legacySessionId) == id &&
             Volatile.Read(ref _legacyHasOwner) && Volatile.Read(ref _legacyOwner) == owner &&
             !Volatile.Read(ref _legacyStarting) && !Volatile.Read(ref _legacySessionStopActive) &&
-            !Volatile.Read(ref _legacyDrainingSmoke) && !Volatile.Read(ref _legacyAttachClosing);
+            (draining || !Volatile.Read(ref _legacyDrainingSmoke)) && !Volatile.Read(ref _legacyAttachClosing);
 
-        private async Task<string?> DisconnectLegacySmokeUiAsync(long generation, string? id, string? owner, SmokeUiAuthority authority)
+        private async Task<JsonObject?> DisconnectLegacySmokeUiAsync(long generation, string? id, string? owner, SmokeUiAuthority authority, bool v1 = false)
         {
-            if (authority.Scene is not { } scene) return null;
+            if (authority.Disconnected || !v1 && authority.Scene is null) return null;
             await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
             try
             {
-                if (id is null || !SmokeUiSessionMatches(generation, id, owner) ||
-                    !_nativeSceneBindings.TryGetValue(id, out var current) || !ReferenceEquals(current, scene))
-                    return "UI cleanup cannot confirm the original debug launch.";
+                if (v1 && authority.Scene is null && (_legacyWpfScope is not { InitialStateWindow: not null } existing || existing.SessionId != id || existing.Owner != owner)) return null;
+                if (id is null || !SmokeUiSessionMatches(generation, id, owner, draining: v1) ||
+                    !_nativeSceneBindings.TryGetValue(id, out var scene) || authority.Scene is not null && !ReferenceEquals(authority.Scene, scene))
+                    return Failure("UI cleanup cannot confirm the original debug launch.");
                 // UI providers are one-shot. Only an unsettled helper can remain; a disconnected run must not release another UI owner's debt.
                 if (_legacyWpfScope is not { } scope || scope.SessionId != id || scope.Owner != owner || !scope.TryEnter())
-                    return "UI provider cleanup could not acquire the original window owner.";
+                    return Failure("UI provider cleanup could not acquire the original window owner.");
                 try
                 {
                     lock (_lifetimeGate)
-                        if (_scopedKeyLease is not null) return "UI cleanup cannot release a caller's retained keyboard custody.";
-                    return scene.TryClearRetainedUiHelper() ? null : "Owned UI provider cleanup is unconfirmed.";
+                        if (_scopedKeyLease is not null) return Failure("UI cleanup cannot release a caller's retained keyboard custody.");
+                    if (!scene.TryClearRetainedUiHelper()) return Failure("Owned UI provider cleanup is unconfirmed.");
+                    if (v1) authority.Disconnected = true;
+                    return new JsonObject { ["status"] = "PASS", ["reason"] = "ui backend disconnected" };
                 }
                 finally { scope.Exit(); }
             }
             finally { _legacyGate.Release(); }
+
+            static JsonObject Failure(string reason) => new() { ["status"] = "FAIL", ["reason"] = reason };
         }
 
         private async Task<LegacySmokeUiReply> CallLegacyWpfAsync(LegacySmokeUiWork work, SmokeUiAuthority authority,
@@ -121,8 +129,10 @@ internal static partial class Program
                     ct.ThrowIfCancellationRequested();
                     if (!RootCurrent()) return LegacySmokeUiReply.Refused("The original smoke window identity changed before dispatch.");
                     bool pointer = command is LegacySmokeUiCommand.Click or LegacySmokeUiCommand.RightClick or LegacySmokeUiCommand.DoubleClick or LegacySmokeUiCommand.Hover or LegacySmokeUiCommand.Drag ||
-                        command == LegacySmokeUiCommand.Grid && NativeUiGridContract.IsGesture((string?)arguments["action"]);
-                    bool foreground = pointer || command is LegacySmokeUiCommand.Focus or LegacySmokeUiCommand.Keys;
+                        command is LegacySmokeUiCommand.Grid or LegacySmokeUiCommand.LegacyGrid && NativeUiGridContract.IsGesture((string?)arguments["action"]);
+                    bool foreground = pointer || command is LegacySmokeUiCommand.Focus or LegacySmokeUiCommand.Keys or
+                        LegacySmokeUiCommand.LegacySetFocus or LegacySmokeUiCommand.FocusedKeys or LegacySmokeUiCommand.ListInvoke or
+                        LegacySmokeUiCommand.InvokeFallback;
                     if (foreground)
                     {
                         lock (_lifetimeGate)
@@ -135,10 +145,21 @@ internal static partial class Program
                     {
                         lock (_lifetimeGate) return slot.HandoffStealthRestoreAsync(() => targetCurrent() && Current(), cancel);
                     }
-                    var reply = await DispatchSmokeUiAsync(command, arguments, scope, binding, original, window, slot.LegacyStealthEffective,
+                    LegacySmokeUiReply reply;
+                    if (command == LegacySmokeUiCommand.InvokeFallback)
+                    {
+                        var keys = arguments["selector"]!.AsObject().ToDictionary(pair => pair.Key, pair => JsonSerializer.SerializeToElement(pair.Value));
+                        foreach (var field in new[] { "modifiers", "keys" })
+                            keys.Add(field, JsonSerializer.SerializeToElement(new JsonArray(arguments[field]!.AsArray()
+                                .Select(value => (JsonNode?)JsonValue.Create(LegacyRuntimeSmokeV2.PyString(value))).ToArray())));
+                        reply = NativeKeySequence.TryRead(keys, out var sequence, out var invalid)
+                            ? await RunScopedKeysAsync(sequence, scope, binding, slot.LegacyStealthEffective, Current, ct).ConfigureAwait(false)
+                            : LegacySmokeUiReply.Completed(invalid);
+                    }
+                    else reply = await DispatchSmokeUiAsync(command, arguments, scope, binding, original, window, slot.LegacyStealthEffective,
                         Current, Handoff, ct, drag).ConfigureAwait(false);
-                    if (reply.Delivery == LegacySmokeUiDelivery.Completed && (foreground || command == LegacySmokeUiCommand.Invoke ||
-                        command == LegacySmokeUiCommand.Grid && NativeUiGridContract.TryGetWriteKind(arguments, out _))) completedMutation = true;
+                    if (reply.Delivery == LegacySmokeUiDelivery.Completed && (foreground || command is LegacySmokeUiCommand.Invoke or LegacySmokeUiCommand.ListToggle ||
+                        command is LegacySmokeUiCommand.Grid or LegacySmokeUiCommand.LegacyGrid && NativeUiGridContract.TryGetWriteKind(arguments, out _))) completedMutation = true;
                     return reply;
                 }
             }
@@ -167,7 +188,9 @@ internal static partial class Program
                     if (primary) return await InvokeLegacyBridgeSelectorAsync(args, request, scope, binding, window, current, token).ConfigureAwait(false);
                     if (!string.IsNullOrEmpty(request.XPath)) return LegacySmokeUiReply.Refused("XPath Invoke requires the configured provider.");
                     var invoked = await binding.ActAsync(UiActionKind.Invoke, request, current, token, window).ConfigureAwait(false);
-                    return SmokeActionReply(invoked, current, data => (bool?)data["invoked"] == true && (string?)data["method"] == "InvokePattern");
+                    return SmokeActionReply(invoked, current, data => (bool?)data["invoked"] == true && (string?)data["method"] == "InvokePattern") with
+                    { CanFallback = current() && NativeUiActionContract.ReadStatus(invoked) == "refused" &&
+                        NativeUiActionContract.ReadCode(invoked) == NativeUiActionContract.RefusedPatternUnsupported };
                 case LegacySmokeUiCommand.Click:
                     if (!NativeSelectorClickWire.ValidSelector(args)) return LegacySmokeUiReply.Refused("An exact click selector is required.");
                     var clicked = await binding.ClickSelectorAsync(args, window, original, stealth, current,
@@ -199,12 +222,18 @@ internal static partial class Program
                         _ => (bool?)data["double_clicked"] == true,
                     });
                 case LegacySmokeUiCommand.Focus:
+                case LegacySmokeUiCommand.LegacySetFocus:
                     var focus = await binding.ChangeControlAsync("ui_set_focus", args, window, original, current, handoff, token, smokeControl: true).ConfigureAwait(false);
                     return SmokeControlReply(focus, current, data => (bool?)data["focused"] == true && (bool?)data["focus_within"] != false &&
-                        NativeUiActionContract.ReadPreparedRuntimeId(focus["elementRuntimeId"]).Length > 0);
+                        (command == LegacySmokeUiCommand.LegacySetFocus || NativeUiActionContract.ReadPreparedRuntimeId(focus["elementRuntimeId"]).Length > 0));
+                case LegacySmokeUiCommand.FocusAssert:
+                    var focusArgs = args.DeepClone().AsObject();
+                    focusArgs["action"] = NativeUiFocusObservation.AcceptedAction;
+                    return await Observe(NativeUiFocusObservation.ToolFocus, focusArgs).ConfigureAwait(false);
                 case LegacySmokeUiCommand.Keys:
+                case LegacySmokeUiCommand.FocusedKeys:
                     var keys = (string)args["keys"]!;
-                    if (NativeUiActionContract.ReadPreparedRuntimeId(args["recipient"]).Length == 0)
+                    if (command == LegacySmokeUiCommand.Keys && NativeUiActionContract.ReadPreparedRuntimeId(args["recipient"]).Length == 0)
                         return LegacySmokeUiReply.Refused("The focus action did not establish a keyboard recipient.");
                     var keyInput = new JsonObject { ["selector"] = new JsonObject(), ["keys"] = keys, ["delay_ms"] = 0, ["flash"] = false };
                     TimeSpan scheduled;
@@ -216,8 +245,50 @@ internal static partial class Program
                     catch (ArgumentException error) { return LegacySmokeUiReply.Refused(error.Message); }
                     var sent = await binding.SendTextKeysAsync(NativeTextKeys.Focused, keyInput, window, original, current, handoff, token,
                         scheduled, keys.Length == 0 ? null : args["recipient"]).ConfigureAwait(false);
-                    return SmokeControlReply(sent, current, data => (string?)data["sent"] == keys);
+                    var delivered = SmokeControlReply(sent, current, data => (string?)data["sent"] == keys);
+                    if (command != LegacySmokeUiCommand.FocusedKeys || delivered.Delivery != LegacySmokeUiDelivery.Completed) return delivered;
+                    return LegacySmokeUiReply.Completed(new JsonObject { ["keys"] = keys, ["result"] = delivered.Data });
+                case LegacySmokeUiCommand.ListInvoke:
+                case LegacySmokeUiCommand.ListToggle:
+                    if (!primary) return LegacySmokeUiReply.Completed(new JsonObject
+                    {
+                        ["status"] = "UNSUPPORTED", ["unsupported"] = true, ["backend"] = "pywinauto",
+                        ["reason"] = "FlaUI bridge required for scoped list item evidence. The pywinauto backend cannot prove item-scoped child operations.",
+                    });
+                    var listKind = command == LegacySmokeUiCommand.ListInvoke ? UiActionKind.ListInvoke : UiActionKind.ListToggle;
+                    if (listKind == UiActionKind.ListInvoke)
+                    {
+                        args = args.DeepClone().AsObject();
+                        args["stealth"] = stealth;
+                    }
+                    if (!NativeUiActionContract.TryReadSelector(listKind, args, out var list))
+                        return LegacySmokeUiReply.Refused("Invalid scoped list request.");
+                    var applied = await binding.ActAsync(listKind, list, current, token, window).ConfigureAwait(false);
+                    var listReply = SmokeActionReply(applied, current, data => (string?)data["status"] is "PASS" or "FAIL");
+                    if (listReply.Data is not { } listData || !listData.Remove("listRecipient", out var recipient)) return listReply;
+                    if (listReply.Delivery != LegacySmokeUiDelivery.Completed) return listReply;
+                    LegacySmokeUiReply enter;
+                    try
+                    {
+                        enter = await DispatchSmokeUiAsync(LegacySmokeUiCommand.Keys, new JsonObject { ["keys"] = "{ENTER}", ["recipient"] = recipient },
+                            scope, binding, original, window, stealth, current, handoff, token, null).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return LegacySmokeUiReply.Unknown("List selection or focus changed before Enter could be confirmed. Do not automatically retry.", listData);
+                    }
+                    if (LegacySmokeUiAction.Status(enter) != "PASS")
+                        return LegacySmokeUiReply.Unknown(enter.Reason ?? "List selection occurred but Enter was not confirmed. Do not automatically retry.", listData);
+                    listData["invoked"] = true;
+                    return listReply;
                 case LegacySmokeUiCommand.Grid:
+                case LegacySmokeUiCommand.LegacyGrid:
+                    if (!primary && command == LegacySmokeUiCommand.LegacyGrid && (string?)args["action"] is not ("viewport" or "select_set"))
+                        return LegacySmokeUiReply.Completed(new JsonObject
+                        {
+                            ["status"] = "UNSUPPORTED", ["unsupported"] = true, ["backend"] = "pywinauto",
+                            ["reason"] = "FlaUI bridge required for DataGrid evidence. The pywinauto backend cannot provide UIA Grid/Selection proof.",
+                        });
                     if (!primary || args["xpath"] is not null) return LegacySmokeUiReply.Refused("The exact owned Grid selector or provider is unavailable.");
                     if (NativeUiGridContract.TryGetWriteKind(args, out var kind))
                     {
@@ -232,6 +303,7 @@ internal static partial class Program
                     if (!NativeUiGridContract.IsReadObservation(args)) return LegacySmokeUiReply.Refused("The Grid operation is not available through the owned provider.");
                     return await Observe(NativeUiGridContract.ToolGrid, args).ConfigureAwait(false);
                 case LegacySmokeUiCommand.Property:
+                case LegacySmokeUiCommand.LegacyProperty:
                     var property = (string)args["property"]!;
                     var propertySelector = args.DeepClone().AsObject();
                     propertySelector.Remove("property");
@@ -239,7 +311,7 @@ internal static partial class Program
                     {
                         var text = await Observe(NativeTextObservation.Extract, propertySelector).ConfigureAwait(false);
                         return text.Delivery == LegacySmokeUiDelivery.Completed && text.Data?.TryGetPropertyValue("text", out var value) == true
-                            ? LegacySmokeUiReply.Completed(new JsonObject { ["value"] = value?.DeepClone() }) : text;
+                            ? LegacySmokeUiReply.Completed(PropertyResult(value, text.Data!)) : text;
                     }
                     var found = await Observe("ui_find_element", propertySelector).ConfigureAwait(false);
                     if (found.Delivery != LegacySmokeUiDelivery.Completed || found.Data is not { } element) return found;
@@ -249,7 +321,11 @@ internal static partial class Program
                         "automationid" or "automation_id" => "automationId", "controltype" or "control_type" => "controlType",
                         "classname" or "class_name" => "className", "name" => "name", _ => property,
                     };
-                    return LegacySmokeUiReply.Completed(new JsonObject { ["value"] = element[key]?.DeepClone() });
+                    return LegacySmokeUiReply.Completed(PropertyResult(element[key], element));
+
+                    JsonObject PropertyResult(JsonNode? value, JsonObject result) => command == LegacySmokeUiCommand.LegacyProperty
+                        ? new JsonObject { ["value"] = value?.DeepClone(), ["result"] = result }
+                        : new JsonObject { ["value"] = value?.DeepClone() };
                 case LegacySmokeUiCommand.Find:
                     return await Observe("ui_find_element", args).ConfigureAwait(false);
                 case LegacySmokeUiCommand.TextState:

@@ -1030,7 +1030,8 @@ internal static partial class Program
             {
                 var message = (string?)result["message"] ?? "Invocation could not be confirmed.";
                 return delivery is "unknown" or "invoked" || (string?)result["kind"] == "ui_invoke_observed_success"
-                    ? LegacySmokeUiReply.Unknown(message) : LegacySmokeUiReply.Refused(message);
+                    ? LegacySmokeUiReply.Unknown(message) : LegacySmokeUiReply.Refused(message) with
+                    { CanFallback = (string?)result["code"] == "UI_INVOKE_PATTERN_UNSUPPORTED" };
             }
             var payload = new JsonObject();
             foreach (var key in new[] { "found", "automationId", "name", "controlType", "className", "rect" })

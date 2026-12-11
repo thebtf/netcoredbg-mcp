@@ -55,6 +55,7 @@ internal sealed record LegacySmokeV1CleanupObservation(string? StopError, string
     string[]? GroupsBefore, string[]? RemainingGroups, string[]? RemainingCheckpoints)
 {
     internal JsonObject? Hygiene { get; init; }
+    internal JsonObject? UiDisconnect { get; init; }
     internal JsonObject[]? GroupClears { get; init; }
     internal LegacyFixtureRestoreOutcome[]? Restores { get; init; }
 }
@@ -185,8 +186,12 @@ internal static class LegacyRuntimeSmokeV1
             }
         if (root["budgets"] is JsonObject budgets && budgets.Any(pair => pair.Key is not ("max_actions" or "max_elapsed_seconds")))
             return "unsupported v1 budget field";
-        if (root[Launch] is JsonObject launch && Add(launch, Launch, Launch, Launch, out invalid) is { } launchError)
-            return launchError;
+        if (root[Launch] is JsonObject launch)
+        {
+            if (Add(launch, Launch, Launch, Launch, out invalid) is { } launchError) return launchError;
+            if (Phases.Any(phase => root[phase.Collection] is JsonArray items && items.OfType<JsonObject>().Any(LegacySmokeV1UiStep.UsesUi)))
+                steps.Add(LegacySmokeV1UiStep.Prepare("ui", "ui.ensure_connected", new JsonObject()));
+        }
         if (root[Freshness] is JsonObject freshness && Add(freshness, Freshness, Freshness, VerifyFreshness, out invalid) is { } freshnessError)
             return freshnessError;
         foreach (var (collection, phase) in Phases)
@@ -316,6 +321,15 @@ internal static class LegacyRuntimeSmokeV1
                 steps.Add(step);
                 return null;
             }
+            if (name is not null && LegacySmokeV1UiStep.Supports(name))
+            {
+                var values = args?.DeepClone().AsObject() ?? new JsonObject();
+                if (publicOp)
+                    foreach (var (key, value) in raw)
+                        if (key is not ("id" or "op" or "args")) values[key] = value?.DeepClone();
+                steps.Add(LegacySmokeV1UiStep.Prepare(phase, name, values));
+                return null;
+            }
             if (name is not (Checkpoint or AssertSince)) return $"{location} is outside the native v1 operation subset";
 
             string checkpointKey = name == Checkpoint ? "name" : "checkpoint";
@@ -416,17 +430,9 @@ internal static class LegacyRuntimeSmokeV1
         return true;
     }
 
-    private static string? OperationName(JsonObject raw, string? defaultName = null) => raw.ContainsKey("op") ? Text(raw["op"]) switch
-    {
-        Launch => Launch,
-        Restore => Restore,
-        "instrumentation.group_clear" => GroupClear,
-        "debug.freshness.verify" => VerifyFreshness,
-        "debug.hygiene_preflight" => Hygiene,
-        "debug.output_checkpoint" => Checkpoint,
-        "debug.output_assert_since" => AssertSince,
-        _ => null,
-    } : raw.ContainsKey("name") ? Text(raw["name"]) : defaultName;
+    private static string? OperationName(JsonObject raw, string? defaultName = null) => raw.ContainsKey("op")
+        ? LegacyRuntimeSmokeValidation.OperationAlias(Text(raw["op"]))
+        : raw.ContainsKey("name") ? Text(raw["name"]) : defaultName;
 
     private static string? TryCleanup(JsonObject root, out LegacySmokeV1Teardown teardown)
     {
@@ -519,6 +525,7 @@ internal static class LegacyRuntimeSmokeV1
                     observed = step switch
                     {
                         InputCheck check => await CheckInputAsync(check, execution.Token).ConfigureAwait(false),
+                        LegacySmokeV1UiStep ui => await ui.RunAsync(effect, execution.Token).ConfigureAwait(false),
                         InputRefusal refusal => RefuseInput(refusal.Window, refusal.Reason),
                         LegacySmokeV1RestoreStep restore => await fixtures!.RestoreAsync(restore.Restore, execution.Token).ConfigureAwait(false),
                         _ when scope is null => new JsonObject { ["status"] = "BLOCKED", ["reason"] = "owned runtime smoke operation service unavailable" },
@@ -801,6 +808,14 @@ internal static class LegacyRuntimeSmokeV1
                 ["operation"] = "runtime_smoke_residue", ["reason"] = "runtime smoke state still owns instrumentation groups",
                 ["remaining_runtime_smoke_state"] = RuntimeState(groups, null),
             });
+        if (observation.UiDisconnect is { } disconnect)
+        {
+            attempted.Add("ui.disconnect");
+            if (Text(disconnect["status"]) != "PASS") failures.Add(new JsonObject
+            {
+                ["operation"] = "ui.disconnect", ["reason"] = Text(disconnect["reason"]), ["result"] = disconnect.DeepClone(),
+            });
+        }
         if (teardown.Stop || observation.StopError is not null)
         {
             if (teardown.Stop) attempted.Add("stop_debug:graceful");
@@ -845,7 +860,8 @@ internal static class LegacyRuntimeSmokeV1
         return new()
         {
             ["status"] = failures.Count == 0 ? "PASS" : "FAIL", ["attempted"] = attempted, ["failures"] = failures,
-            ["restored_files"] = restoredFiles, ["debug_stop"] = debugStop, ["reset_failures"] = resetFailures,
+            ["restored_files"] = restoredFiles, ["debug_stop"] = debugStop, ["ui_disconnect"] = observation.UiDisconnect,
+            ["reset_failures"] = resetFailures,
             ["remaining_runtime_smoke_state"] = remaining,
         };
 

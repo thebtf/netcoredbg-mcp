@@ -38,7 +38,7 @@ internal sealed partial class NativeSceneSessionBinding
             return kind == UiActionKind.Invoke ? Task.FromResult(NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED")) :
                 ActOnOriginalRootAsync(bridgePath, target, kind, selector, selectedWindow, SameSession, cancellationToken);
 
-        if (kind is UiActionKind.Realize or UiActionKind.FileDialog || NativeUiActionContract.IsGridAction(kind))
+        if (kind is UiActionKind.Realize or UiActionKind.FileDialog || NativeUiActionContract.IsGridAction(kind) || NativeUiActionContract.IsListAction(kind))
             return Task.FromResult(NativeUiActionTransport.Refused(NativeUiActionContract.RefusedUnavailable));
         if (!TryGetBoundWindowHandle(out var hwnd))
             return Task.FromResult(NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE"));
@@ -83,7 +83,7 @@ internal sealed partial class NativeSceneSessionBinding
         bool Current() => PatternOwnerCurrent(root, target, sameSession);
         if (!Current()) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
         var runtimeId = root.RuntimeId;
-        if (NativeUiActionContract.IsGridAction(kind) && selectedWindow is not null)
+        if ((NativeUiActionContract.IsGridAction(kind) || NativeUiActionContract.IsListAction(kind)) && selectedWindow is not null)
         {
             if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(selectedWindow, out var selectedHwnd, out var selectedId))
                 return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");

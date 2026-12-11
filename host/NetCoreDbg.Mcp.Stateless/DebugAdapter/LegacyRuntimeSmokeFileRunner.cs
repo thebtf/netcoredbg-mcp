@@ -507,11 +507,12 @@ internal static class LegacyRuntimeSmokeFileRunner
         switch (Text(action["kind"]))
         {
             case "noop" or "ui.noop" when Only(action, "kind", "input_policy"):
-                prepared = new LegacySmokeHeadlessAction(null, noGlobalInput);
+                prepared = new LegacySmokeNoop(noGlobalInput);
                 return null;
             case "wait" when Only(action, "kind", "idle_ms", "input_policy"):
-                if (!TryDuration(action, 0, out int duration)) return "wait idle_ms must be a non-negative integer of at most 2147483647 milliseconds";
-                prepared = new LegacySmokeHeadlessAction(duration, noGlobalInput);
+                prepared = !action.TryGetPropertyValue("idle_ms", out var idle) ? new LegacySmokeWait(0, noGlobalInput)
+                    : ReadWait(idle) is BigInteger milliseconds && milliseconds.Sign >= 0 ? new LegacySmokeWait(milliseconds, noGlobalInput)
+                    : new LegacySmokeInvalidWait(idle, noGlobalInput);
                 return null;
             case "ui.invoke" or "ui.click" or "ui.hover" or "ui.drag" or "ui.input.ensure_target" or "ui.click_verified" or
                 "ui.right_click_verified" or "ui.double_click_verified" or "ui.key_sequence" or "ui.text.type_replace_selection" or
@@ -522,6 +523,37 @@ internal static class LegacyRuntimeSmokeFileRunner
             default:
                 return "unsupported runtime smoke action or action fields";
         }
+    }
+
+    private static BigInteger? ReadWait(JsonNode? raw)
+    {
+        if (Text(raw) is string text)
+        {
+            var trimmed = text.Trim();
+            if (BigInteger.TryParse(trimmed, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var direct)) return direct;
+            var digits = new StringBuilder(trimmed.Length);
+            bool previousDigit = false;
+            foreach (var rune in trimmed.EnumerateRunes())
+            {
+                if (rune.Value is '+' or '-' && digits.Length == 0) digits.Append((char)rune.Value);
+                else if (rune.Value == '_' && previousDigit) { }
+                else if (Rune.GetUnicodeCategory(rune) == UnicodeCategory.DecimalDigitNumber)
+                {
+                    digits.Append((char)('0' + (int)Rune.GetNumericValue(rune)));
+                    previousDigit = true;
+                    continue;
+                }
+                else return null;
+                previousDigit = false;
+            }
+            return previousDigit && BigInteger.TryParse(digits.ToString(), NumberStyles.AllowLeadingSign,
+                CultureInfo.InvariantCulture, out var normalized) ? normalized : null;
+        }
+        if (raw?.GetValueKind() != JsonValueKind.Number) return null;
+        string literal = raw.ToJsonString();
+        if (BigInteger.TryParse(literal, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var number)) return number;
+        return double.TryParse(literal, NumberStyles.Float, CultureInfo.InvariantCulture, out var floating) &&
+            double.IsFinite(floating) && Math.Truncate(floating) == floating ? new BigInteger(floating) : null;
     }
 
     private static bool TryDuration(JsonObject input, int fallback, out int duration, string field = "idle_ms")
@@ -1542,12 +1574,26 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["status"] = "BLOCKED", ["route"] = unavailable.Kind, ["reason"] = unavailable.Reason, ["delivery"] = "Refused", ["duration_ms"] = 0,
         };
         JsonObject result;
-        if (((LegacySmokeHeadlessAction)action).WaitMs is int waitMs)
+        if (action is LegacySmokeInvalidWait invalid)
+            result = new JsonObject
+            {
+                ["status"] = "BLOCKED", ["route"] = "wait", ["reason"] = "invalid wait duration", ["duration_ms"] = 0,
+                ["requested"] = new JsonObject { ["idle_ms"] = invalid.Requested?.DeepClone() },
+                ["accepted"] = new JsonObject { ["idle_ms"] = "non-negative integer milliseconds" },
+                ["next_step"] = "Provide wait idle_ms as a non-negative integer.",
+            };
+        else if (action is LegacySmokeWait wait)
         {
             var started = Stopwatch.GetTimestamp();
-            if (waitMs != 0) await Task.Delay(waitMs, token).ConfigureAwait(false);
+            for (var remaining = wait.Milliseconds; remaining.Sign > 0;)
+            {
+                int chunk = (int)BigInteger.Min(remaining, int.MaxValue);
+                await Task.Delay(chunk, token).ConfigureAwait(false);
+                remaining -= chunk;
+            }
             var elapsed = Stopwatch.GetElapsedTime(started).Ticks / TimeSpan.TicksPerMillisecond;
-            result = new JsonObject { ["status"] = "PASS", ["route"] = "wait", ["idle_ms"] = waitMs, ["duration_ms"] = elapsed };
+            result = new JsonObject { ["status"] = "PASS", ["route"] = "wait",
+                ["idle_ms"] = JsonNode.Parse(wait.Milliseconds.ToString(CultureInfo.InvariantCulture)), ["duration_ms"] = elapsed };
         }
         else result = new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 };
         if (action.NoGlobalInput)
