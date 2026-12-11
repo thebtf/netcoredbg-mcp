@@ -1,0 +1,186 @@
+from copy import deepcopy
+from json import dumps
+from pathlib import PureWindowsPath
+
+import pytest
+
+from netcoredbg_mcp.session.runtime_smoke_v2.generate import expand_generated_cases
+
+from .installed_python_reference import DIGEST, RELEASE
+from .native_smoke_generated_pair import (
+    JOURNAL,
+    TEMPLATES,
+    check_journal,
+    check_terminal,
+    compare_generated,
+    generated_plan,
+)
+
+PROJECT = PureWindowsPath("C:/reservation/generated/candidate/project")
+READY = {
+    "cause": "ready",
+    "mode": 0,
+    "selected": [True, False, False],
+    "toggle": 0,
+    "consumer": "0",
+    "row": 0,
+    "effect": "disabled",
+    "applyCount": 0,
+}
+
+
+def journal(*states):
+    return {
+        "sequence": len(states) - 1,
+        "states": list(states),
+        "applyCount": states[-1]["applyCount"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("template", "ids", "route"),
+    [
+        ("radio-group-set", ["mode.1", "mode.2", "mode.0"], "ui.key_sequence"),
+        ("toggle-setting-ab", ["setting.1", "setting.0"], "ui.key_sequence"),
+        ("setting-ab-row-effect", ["row.row-0.1", "row.row-0.0"], "ui.key_sequence"),
+        ("novascript-action-oracle", ["apply"], "ui.invoke"),
+    ],
+)
+def test_original_plans_expand_into_real_named_cases(template, ids, route):
+    plan = generated_plan(template, PROJECT / JOURNAL)
+    cases, errors = expand_generated_cases(plan)
+    assert (
+        errors,
+        [case["id"] for case in cases],
+        [case["transitions"][0]["action"]["kind"] for case in cases],
+    ) == ([], ids, [route] * len(ids))
+
+
+def test_radio_rejects_an_unchanged_sibling_that_remained_selected():
+    template = "radio-group-set"
+    matrix = generated_plan(template, PROJECT / JOURNAL)["generate"]["matrix"]
+    scanning = {**READY, "cause": "radio", "mode": 1, "selected": [False, True, False]}
+    transcribe = {**READY, "cause": "radio", "mode": 2, "selected": [False, False, True]}
+    generic = {**READY, "cause": "radio"}
+    check_journal(template, matrix, journal(READY), journal(READY, scanning, transcribe, generic))
+    with pytest.raises(ValueError, match="unrelated receiver state"):
+        check_journal(
+            template,
+            matrix,
+            journal(READY),
+            journal(READY, {**scanning, "selected": [True, True, False]}, transcribe, generic),
+        )
+
+
+def test_toggle_round_trip_rejects_an_unrelated_profile_change():
+    template = "toggle-setting-ab"
+    matrix = generated_plan(template, PROJECT / JOURNAL)["generate"]["matrix"]
+    enabled = {**READY, "cause": "toggle", "toggle": 1, "consumer": "1"}
+    disabled = {**READY, "cause": "toggle"}
+    check_journal(template, matrix, journal(READY), journal(READY, enabled, disabled))
+    with pytest.raises(ValueError, match="unrelated receiver state"):
+        check_journal(
+            template, matrix, journal(READY), journal(READY, {**enabled, "row": 1}, disabled)
+        )
+
+
+def test_novascript_refuses_a_true_value_that_predates_its_invoke():
+    template = "novascript-action-oracle"
+    matrix = generated_plan(template, PROJECT / JOURNAL)["generate"]["matrix"]
+    applied = {**READY, "cause": "apply", "applyCount": 1}
+    check_journal(template, matrix, journal(READY), journal(READY, applied))
+    with pytest.raises(ValueError, match="already-true"):
+        check_journal(
+            template, matrix, journal(applied), journal(applied, {**applied, "applyCount": 2})
+        )
+
+
+def test_grid_replay_rejects_stale_visible_cells_despite_pass_and_new_dap_value():
+    template = "setting-ab-row-effect"
+    plan = generated_plan(template, PROJECT / JOURNAL)
+    enabled = {**READY, "cause": "row", "row": 1, "effect": "enabled"}
+    disabled = {**READY, "cause": "row"}
+    matrix = plan["generate"]["matrix"]
+    pairs = check_journal(template, matrix, journal(READY), journal(READY, enabled, disabled))
+
+    def probes(state):
+        return [
+            {
+                "name": "setting",
+                "kind": "debug.evaluate",
+                "status": "PASS",
+                "value": str(state["row"]),
+            },
+            {
+                "name": "row_effect",
+                "kind": "ui.grid",
+                "status": "PASS",
+                "value": [
+                    {"index": 0, "cells": {"Identity": "target", "Effect": state["effect"]}},
+                    {"index": 1, "cells": {"Identity": "decoy", "Effect": "unchanged"}},
+                ],
+            },
+        ]
+
+    action = {
+        "kind": "ui.key_sequence",
+        "route": "key_sequence",
+        "status": "PASS",
+        "keys": "{SPACE}",
+        "selector": {"automation_id": "GeneratedRowToggle"},
+    }
+    result = {
+        "status": "PASS",
+        "generated_case_count": 2,
+        "action_count": 2,
+        "cleanup": {"status": "PASS", "attempted": ["ui.disconnect"], "failures": []},
+        "cases": [
+            {
+                "id": f"row.row-0.{value}",
+                "status": "PASS",
+                "rendered_from": record,
+                "actions": [action],
+                "transitions": [
+                    {
+                        "status": "PASS",
+                        "actions": [action],
+                        "probes": {"before": probes(before), "after": probes(after)},
+                    }
+                ],
+            }
+            for value, record, (before, after) in zip((1, 0), matrix, pairs, strict=True)
+        ],
+    }
+    check_terminal(plan, result, pairs, PROJECT / JOURNAL, reference=False)
+    stale = deepcopy(result)
+    stale["cases"][0]["transitions"][0]["probes"]["after"][1] = probes(READY)[1]
+    with pytest.raises(ValueError, match="missed the independently observed row effect"):
+        check_terminal(plan, stale, pairs, PROJECT / JOURNAL, reference=False)
+
+
+def test_state_only_uses_the_existing_replay():
+    assert "state-only-file-json" not in TEMPLATES
+    with pytest.raises(ValueError, match="foreign generated template"):
+        generated_plan("state-only-file-json", PROJECT / JOURNAL)
+
+
+def test_pinned_release_identity_without_original_peers_cannot_count_as_coverage(tmp_path):
+    (tmp_path / "identity.json").write_text(
+        dumps(
+            {
+                "referenceReleaseCommit": RELEASE,
+                "referenceWheel": {"sha256": DIGEST},
+                "referenceInstallation": {"version": "0.23.17", "sha256": DIGEST},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "comparison.json").write_text(
+        dumps({"status": "OBSERVED", "rows": dict.fromkeys(TEMPLATES)}), encoding="utf-8"
+    )
+    result = compare_generated(tmp_path)
+    assert (result["status"], result["rows"], set(result["errors"])) == (
+        "UNPROVEN",
+        {},
+        {"candidate", "reference"},
+    )

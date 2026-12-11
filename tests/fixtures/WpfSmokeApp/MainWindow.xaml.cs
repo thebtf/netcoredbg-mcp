@@ -149,6 +149,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         AutomationProperties.SetAutomationId(NativeDiscoveryActionButton, Guid.NewGuid().ToString("N"));
         DataContext = _viewModel;
+        ConfigureGeneratedSmoke();
         _mutableFile = Environment.GetEnvironmentVariable("WPF_SMOKE_MUTABLE_FILE");
         _hoverCloseTimer = new DispatcherTimer
         {
@@ -600,6 +601,7 @@ public partial class MainWindow : Window
         {
             schema = "netcoredbg.runtime_smoke.diagnostics.v1",
             app = new { name = "WpfSmokeApp" },
+            process = new { process_id = Environment.ProcessId },
             status = "PASS",
             observations = new[] { new { kind = "media.playback", status = "PASS" } },
             redaction = new { omit_fields = Array.Empty<string>() },
