@@ -86,8 +86,7 @@ internal static class LegacyLaunchSummary
     {
         try
         {
-            using var stream = OpenProjectFile(path);
-            var bytes = ReadBounded(stream);
+            var bytes = ReadBoundedProjectFile(path);
             var preamble = System.Text.Encoding.UTF8.Preamble;
             var hasBom = bytes.AsSpan().StartsWith(preamble);
             // Only the former stream-based shim probe accepted a BOM.
@@ -123,8 +122,7 @@ internal static class LegacyLaunchSummary
         try
         {
             var path = Path.Combine(directory, stem + ".deps.json");
-            using var stream = OpenProjectFile(path);
-            using var document = JsonDocument.Parse(ReadBounded(stream));
+            using var document = JsonDocument.Parse(ReadBoundedProjectFile(path));
             if (document.RootElement.ValueKind != JsonValueKind.Object ||
                 !document.RootElement.TryGetProperty("targets", out var targets) ||
                 targets.ValueKind != JsonValueKind.Object) return null;
@@ -147,11 +145,10 @@ internal static class LegacyLaunchSummary
         entry.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String &&
         name.GetString() is { } value && GuiFrameworkMarkers.Any(marker => value.Contains(marker, StringComparison.Ordinal));
 
-    private static FileStream OpenProjectFile(string path) =>
-        new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
-
-    private static byte[] ReadBounded(Stream stream)
+    internal static byte[] ReadBoundedProjectFile(string path)
     {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
         var length = stream.Length;
         if (length > MaximumProjectFileBytes) throw new IOException("Project file exceeds the bound.");
         var bytes = new byte[(int)length];

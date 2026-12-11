@@ -3,6 +3,12 @@ name: Native replacement
 run-name: >-
   ${{ inputs.card == 'NCD-009' && inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows' && inputs.install_platform == 'windows-x64' && 'Native replacement / NCD-009' ||
       inputs.card == 'NCD-009' && format('Smoke diagnostic / {0}', inputs.scope) ||
+      github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest boot diagnostic / NCD-051' ||
+      github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'preflight' && inputs.install_platform == 'windows-x64' && 'Clean Windows MCP transport / NCD-051' ||
+      github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'guest-paired' && inputs.mode == 'qualification' && inputs.install_platform == 'windows-x64' && 'Clean Windows MCP transport / NCD-051' ||
+      github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'guest-paired' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest direct and ordinary MCP / NCD-051' ||
+      github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'stock-first-loose' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest stock-first loose diagnostic / NCD-051' ||
+      github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'stock-first' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest stock-first diagnostic / NCD-051' ||
       inputs.card == 'NCD-050' && 'Clean Linux MCP transport / NCD-050' ||
       inputs.card == 'NCD-044' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope != 'smoke-plan-files' && format('Native diagnostic / NCD-044 / {0}', inputs.scope || 'preflight') ||
@@ -156,6 +162,7 @@ on:
             NCD-045,
             NCD-046,
             NCD-050,
+            NCD-051,
           ]
         default: NCD-027
         required: true
@@ -174,6 +181,9 @@ on:
             console-qualification,
             console-qualification-continue,
             console-stock-guardian,
+            stock-first,
+            stock-first-loose,
+            guest-paired,
             literal-prompt-grid,
             literal-prompt-open,
             winforms-modal,
@@ -433,6 +443,224 @@ permissions:
   contents: read
 
 jobs:
+  clean-windows-boot:
+    name: NCD-051 / windows-x64 boot diagnostic
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Observe the Microsoft evaluation guest boot
+        env:
+          BOOT_CARD: ${{ inputs.card }}
+          BOOT_SCOPE: ${{ inputs.scope }}
+          BOOT_MODE: ${{ inputs.mode }}
+          BOOT_PLATFORM: ${{ inputs.install_platform }}
+        shell: bash
+        run: python3 -m tests.native_clean_windows_boot
+      - name: Retain original boot observations
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-051-windows-x64-boot-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-051-boot-evidence/
+          retention-days: 7
+          if-no-files-found: error
+
+  clean-windows-probe-inputs:
+    name: Build independent Windows guest inputs
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.install_platform == 'windows-x64' && ((inputs.scope == 'preflight' && inputs.mode == 'preflight') || (inputs.scope == 'guest-paired' && (inputs.mode == 'diagnostic' || inputs.mode == 'qualification')) || ((inputs.scope == 'stock-first' || inputs.scope == 'stock-first-loose') && inputs.mode == 'diagnostic'))
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      archive-id: ${{ steps.upload.outputs.artifact-id }}
+      archive-digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        if: inputs.scope != 'stock-first-loose'
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Publish the standalone SDK client and ordinary WPF receiver
+        if: inputs.scope != 'stock-first-loose' && inputs.scope != 'guest-paired'
+        env:
+          STOCK_FIRST: ${{ inputs.scope == 'stock-first' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = Join-Path $env:RUNNER_TEMP 'ncd-051-build'
+          dotnet publish tests/fixtures/CleanWindowsMcpProbe/CleanWindowsMcpProbe.csproj -c Release -r win-x64 --self-contained true -o (Join-Path $root 'client')
+          if ($env:STOCK_FIRST -ne 'true') {
+            dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o (Join-Path $root 'fixture')
+          }
+      - name: Publish the exact-head consumer package and clean guest receiver
+        if: inputs.scope == 'guest-paired'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sha = git rev-parse HEAD
+          if ($sha -cne $env:GITHUB_SHA) { throw 'Paired guest inputs require the exact workflow head' }
+          $root = (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'ncd-051-build')).FullName
+          dotnet publish tests/fixtures/CleanWindowsMcpProbe/CleanWindowsMcpProbe.csproj -c Release -r win-x64 --self-contained true -p:RuntimeFrameworkVersion=8.0.34 -o (Join-Path $root 'client')
+          dotnet publish tests/fixtures/CleanWindowsReceiver/CleanWindowsReceiver.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:RuntimeFrameworkVersion=8.0.34 -o (Join-Path $root 'fixture')
+          $publish = Join-Path $env:RUNNER_TEMP 'ncd-051-native-publish'
+          dotnet msbuild tools/native-bundle/NativeBundle.proj -restore -target:Publish -p:Configuration=Release "-p:NativeBundleOutput=$publish" -nr:false -p:UseSharedCompilation=false
+          $candidate = Join-Path $root 'candidate.zip'
+          Compress-Archive -Path (Join-Path $publish '*') -DestinationPath $candidate
+          $digest = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $root 'candidate.sha256'), "$digest`n", [Text.Encoding]::ASCII)
+          Set-Content -LiteralPath (Join-Path $root 'candidate-source.txt') -Encoding ascii $sha
+      - uses: actions/setup-dotnet@v5
+        if: inputs.scope == 'stock-first-loose'
+        with:
+          dotnet-version: "10.0.405"
+      - name: Publish the direct observer and matched loose fixture
+        if: inputs.scope == 'stock-first-loose'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $receiver = 'tests/fixtures/ProviderAttachFixture'
+          if ((git rev-parse "HEAD:$receiver") -cne 'aa2d9004be20a0bb4a86451f6e2b343d26447531' -or
+              (git rev-parse 'HEAD:tests/fixtures/NativeDiscoveryFixture') -cne '0093f36b21aa5f816d4deeb7173cb9ec3962feb1') {
+            throw 'Receiver source differs from the original WPF observer build'
+          }
+          $root = (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'ncd-051-build')).FullName
+          $pin = (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'ncd-051-sdk-pin')).FullName
+          Set-Content -LiteralPath (Join-Path $pin 'global.json') -Encoding utf8NoBOM '{"sdk":{"version":"10.0.405","rollForward":"disable"}}'
+          Set-Location -LiteralPath $pin
+          $sdk = dotnet --version
+          if ($sdk -cne '10.0.405') { throw 'The selected .NET SDK differs from the original builder installation' }
+          Set-Content -LiteralPath (Join-Path $root 'publish-sdk.txt') -Encoding ascii $sdk
+          dotnet publish (Join-Path $env:GITHUB_WORKSPACE 'tests/fixtures/CleanWindowsMcpProbe/CleanWindowsMcpProbe.csproj') -c Release -r win-x64 --self-contained true -p:RuntimeFrameworkVersion=8.0.34 -o (Join-Path $root 'client')
+          dotnet publish (Join-Path $env:GITHUB_WORKSPACE "$receiver/ProviderAttachFixture.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:RuntimeFrameworkVersion=8.0.34 -o (Join-Path $root 'fixture')
+      - uses: actions/upload-artifact@v7
+        id: upload
+        with:
+          name: NCD-051-observer-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-051-build/
+          if-no-files-found: error
+          retention-days: 7
+
+  clean-windows-interactive:
+    name: NCD-051 / windows-x64${{ inputs.mode == 'diagnostic' && format(' {0} diagnostic', inputs.scope) || '' }}
+    needs: clean-windows-probe-inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Authenticate the guest inputs and registered Windows package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ARTIFACT_ID: ${{ needs.clean-windows-probe-inputs.outputs.archive-id }}
+          BUILD_ARTIFACT_DIGEST: ${{ needs.clean-windows-probe-inputs.outputs.archive-digest }}
+          OBSERVATION_SCOPE: ${{ inputs.scope }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          proof="$RUNNER_TEMP/ncd-051-host-inputs"
+          payload="$RUNNER_TEMP/ncd-051-payload"
+          mkdir "$proof" "$payload"
+          [[ "$BUILD_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          build_sha="${BUILD_ARTIFACT_DIGEST#sha256:}"
+          [[ "$build_sha" =~ ^[0-9a-f]{64}$ ]]
+          download_observers() {
+            local api="repos/$GITHUB_REPOSITORY/actions/artifacts/$1" sha="$2" run="$3" digest="$4" label="$5"
+            local archive="$RUNNER_TEMP/ncd051-$label.zip"
+            gh api "$api" > "$proof/$label-upload.json"
+            jq -e --argjson id "$1" --arg sha "$sha" --argjson run "$run" --arg digest "sha256:$digest" \
+              '.id == $id and .workflow_run.head_sha == $sha and .workflow_run.id == $run and .digest == $digest and .expired == false' \
+              "$proof/$label-upload.json"
+            gh api "$api/zip" > "$archive"
+            printf '%s  %s\n' "$digest" "$archive" | sha256sum --check
+          }
+          download_observers "$BUILD_ARTIFACT_ID" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$build_sha" observer
+          if [[ "$OBSERVATION_SCOPE" == stock-first || "$OBSERVATION_SCOPE" == stock-first-loose ]]; then
+            download_observers 16539332850 e48e2b7fb63b16c1f3d9f0b2e1d62b8c0094b1d4 48818844610 \
+              b1b34c1229cb8c06112cc670e81fbbb238127270fb640958419ac6b050945460 prior-fixture
+          fi
+          if [[ "$OBSERVATION_SCOPE" == stock-first-loose ]]; then
+            published="$RUNNER_TEMP/ncd051-loose-publish"
+            unzip -q "$RUNNER_TEMP/ncd051-observer.zip" -d "$published"
+            mv "$published/client" "$payload/client"
+            (cd "$payload/client" && sha256sum CleanWindowsMcpProbe.exe CleanWindowsMcpProbe.dll) > "$proof/direct-observer.sha256"
+            python3 -m tests.native_clean_windows_payload "$RUNNER_TEMP/ncd051-prior-fixture.zip" "$payload" \
+              --loose-publish "$published" --loose-source-sha "$GITHUB_SHA" > "$proof/loose-fixture.json"
+          else
+            unzip -q "$RUNNER_TEMP/ncd051-observer.zip" -d "$payload"
+            if [[ "$OBSERVATION_SCOPE" == stock-first ]]; then
+              [[ ! -e "$payload/fixture" ]]
+              unzip -q "$RUNNER_TEMP/ncd051-prior-fixture.zip" 'fixture/*' -d "$payload"
+            fi
+          fi
+          if [[ "$OBSERVATION_SCOPE" == guest-paired ]]; then
+            [[ "$(tr -d '\r\n' < "$payload/candidate-source.txt")" == "$GITHUB_SHA" ]]
+            stamp="$(<"$payload/candidate.sha256")"
+            [[ "$stamp" =~ ^[0-9a-f]{64}$ ]]
+            printf '%s  %s\n' "$stamp" "$payload/candidate.zip" | sha256sum --check
+            mv "$payload/candidate-source.txt" "$proof/candidate-source.txt"
+            cp "$payload/candidate.sha256" "$proof/candidate.sha256"
+          else
+            package_api="repos/$GITHUB_REPOSITORY/actions/artifacts/15860226205"
+            gh api "$package_api" > "$proof/source-package.json"
+            jq -e '
+              .id == 15860226205 and .expired == false and .size_in_bytes == 122433079 and
+              .name == "package-NCD-046-windows-x64-47370887181-1" and
+              .workflow_run.id == 47370887181 and .workflow_run.head_sha == "2f1b50d67b43bdb3588fd3692e1f753774531b4f" and
+              .digest == "sha256:dc0489bf20077d3c21355f480af611c261518f258ede5daaac572496ad5d0585"
+            ' "$proof/source-package.json"
+            gh api "$package_api/zip" > "$RUNNER_TEMP/ncd051-package.zip"
+            python3 -m tests.native_clean_windows_payload "$RUNNER_TEMP/ncd051-package.zip" "$payload"
+          fi
+          stock="$RUNNER_TEMP/ncd051-stock.zip"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            'https://github.com/Samsung/netcoredbg/releases/download/3.2.0-1092/netcoredbg-win64.zip' -o "$stock"
+          printf '%s  %s\n' '3c410a45fa502415203a94fcb88654af65bf8e3dac158a5527a722e7a6b9274a' "$stock" | sha256sum --check
+          unzip -q "$stock" -d "$RUNNER_TEMP/ncd051-stock"
+          mapfile -d '' -t stock_entries < <(find "$RUNNER_TEMP/ncd051-stock" -type f -name netcoredbg.exe -print0)
+          [[ "${#stock_entries[@]}" == 1 ]]
+          mv "$(dirname "${stock_entries[0]}")" "$payload/stock"
+          (cd "$payload" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$proof/payload-members.sha256"
+      - name: Run the selected Windows guest observation
+        env:
+          BOOT_CARD: ${{ inputs.card }}
+          BOOT_SCOPE: ${{ inputs.scope }}
+          BOOT_MODE: ${{ inputs.mode }}
+          BOOT_PLATFORM: ${{ inputs.install_platform }}
+        shell: bash
+        run: /usr/bin/python3 -m tests.native_clean_windows_boot --interactive "$RUNNER_TEMP/ncd-051-payload"
+      - name: Retain original input and guest observations
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-051-${{ inputs.mode == 'diagnostic' && format('{0}-', inputs.scope) || '' }}windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ncd-051-host-inputs/
+            ${{ runner.temp }}/ncd-051-interactive-evidence/
+          retention-days: 7
+          if-no-files-found: error
+
   clean-linux-transport:
     name: NCD-050 / linux-x64
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-050' && inputs.scope == 'preflight' && inputs.install_platform == 'linux-x64'
