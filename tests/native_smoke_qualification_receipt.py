@@ -420,15 +420,25 @@ def profile_inputs():
             for tool, fields in rows.items() for key, witness in fields.items()}
 
 
+def profile_work_root(identity):
+    path_type = PureWindowsPath if identity["platform"] == "windows-x64" else PurePosixPath
+    reservation = path_type(identity["package"]).parent
+    work = path_type(identity["scenarioWorkRoot"]) if "scenarioWorkRoot" in identity else reservation / "work"
+    require(work.is_absolute() and work.is_relative_to(reservation) and work != reservation
+            and ".." not in work.parts, "profile work root is outside the installed reservation")
+    return work
+
+
 def installed_process(identity, observation, image_check):
     path_type = PureWindowsPath if identity["platform"] == "windows-x64" else PurePosixPath
     entry = path_type(identity["host"])
     process = observation["installedProcess"]
     cwd = path_type(process["cwd"])
+    work = profile_work_root(identity)
     require(observation["command"][0] == str(entry) and path_type(process["image"]) == entry
             and image_check(process["image"], str(entry))
             and observation["cwd"] == process["cwd"] and not cwd.is_relative_to(path_type(capture.install.REPO))
-            and cwd.is_relative_to(entry.parent.parent / "work") and cwd.is_absolute(), "candidate bypassed the installed consumer path")
+            and cwd.is_relative_to(work) and cwd.is_absolute(), "candidate bypassed the installed consumer path")
     targets = (identity["runtimeLibrary"], "NetCoreDbg.Mcp.Stateless.dll", "YamlDotNet.dll")
     mapped = {path_type(path) for path in process["mapped"]}
     require(all(entry.parent / name in mapped for name in targets), "bundled runtime, server or YAML reader not observed in the installed process")
@@ -1409,7 +1419,7 @@ def replay_guard(folder, observation, identity, *, side, observer_pid):
     source = project / name / "Program.cs"
     csproj = source.with_name(f"{name}.csproj")
     program = csproj.parent / "bin" / "Debug" / "net8.0" / f"{name}.dll"
-    work = path_type(identity["package"]).parent / "work" / scenario / side
+    work = profile_work_root(identity) / scenario / side
     require(project.is_absolute() and project == work / "project" and observation["cwd"] == str(work)
             and observation["command"][0] == identity["host" if side == "candidate" else "reference"]
             and retained["project"] == str(csproj) and retained["program"] == str(program)

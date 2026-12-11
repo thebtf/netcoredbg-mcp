@@ -49,6 +49,20 @@ def test_profile_claim_requires_original_paired_wire(tmp_path, mutation):
             receipt.verify_profile_records(tmp_path, [row], receipt.profile_ids())
 
 
+def test_held_plan_remains_private_and_is_bound_by_its_original_bytes(tmp_path):
+    original = tmp_path / "held.plan.json"
+    retained = tmp_path / "held.json"
+    raw = b'{"cleanup":{"steps":[{"id":"fixture-identifier-from-private-receipt"}]}}'
+    original.write_bytes(raw)
+    retained.write_bytes(raw)
+    proof = receipt.private_plan_reference(original, retained)
+    assert proof == {"privateMember": "held.plan.json", "sha256": receipt.pair.sha256(retained)}
+    assert "fixture-identifier" not in json.dumps(proof)
+    retained.write_bytes(raw.replace(b"fixture-identifier", b"replaced-identifier"))
+    with pytest.raises(ValueError, match="private plan changed"):
+        receipt.private_plan_reference(original, retained)
+
+
 def test_reservation_rejects_a_foreign_installed_host(tmp_path):
     installed = tmp_path / "install"
     installed.mkdir()

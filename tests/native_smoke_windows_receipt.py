@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -72,6 +73,12 @@ def reservation_identity(reservation, package, candidate):
             "installed UI bridge is not the package member")
     members[bridge] = bridge_hash
     return stamp, members
+
+
+def private_plan_reference(original, retained):
+    raw = original.read_bytes()
+    require(raw == retained.read_bytes(), "private plan changed")
+    return {"privateMember": original.name, "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def source_member(evidence, path):
@@ -194,6 +201,7 @@ async def capture_profiles(stamp, members, reservation, package, candidate, stoc
     sdk = pair.dotnet_host()
     require(sdk is not None, "the paired profile observer requires the installed .NET SDK")
     identity = {**stamp, "captureMode": "qualification", "host": str(candidate), "package": str(package),
+                "scenarioWorkRoot": str(scratch / "work"),
                 "buildSdk": str(sdk), "server": str(candidate.parent / "NetCoreDbg.Mcp.Stateless.dll"),
                 "serverSha256": members["NetCoreDbg.Mcp.Stateless.dll"], "runtimeSha256": members["coreclr.dll"],
                 "runtimeLibrary": "coreclr.dll", "packageMembers": members, "reference": str(reference_entry),
@@ -489,7 +497,7 @@ def media_originals(evidence, private, candidate, reservation):
         path = private / f"{name}.plan.json"
         args = {"plan_path": str(project / f"{name}.json")}
         src = capture.plans.plan_source(project / f"{name}.json", "json")
-        require(path.read_bytes() == (project / f"{name}.json").read_bytes(), f"{name}: private plan changed")
+        plan_reference = private_plan_reference(path, project / f"{name}.json")
         _, prepared, _, checked = wire.take(validation, capture.plans.VALIDATE, args)
         _, started, _, admitted = wire.take(admission, capture.plans.RUN, args)
         _, result, _, finished = wire.take(terminal, capture.plans.RESULT, {"run_id": run})
@@ -499,9 +507,6 @@ def media_originals(evidence, private, candidate, reservation):
                 and capture.plans.run_id_of(started) == result["run_id"] == run
                 and result["status"] == record["verdict"] and result["final"] is True,
                 f"{name}: mismatched retained plan, admission or terminal read")
-        plan_text = path.read_text(encoding="utf-8")
-        media.check_public_text(plan_text, tokens)
-        pair.save(root / f"{name}-plan.json", json.loads(plan_text))
         lifecycle = {}
         independent_proof = {}
         if name == "held":
@@ -570,7 +575,7 @@ def media_originals(evidence, private, candidate, reservation):
             independent_proof["diagnostics"] = {phase: record[phase] for phase in ("before", "after")}
             independent_proof["publication"] = {"privateMember": f"{name}-publication.json",
                                                 "publisherBirthFileTime": record["publisherBirthFileTime"]}
-        records[name] = {"plan": source_member(evidence, root / f"{name}-plan.json"), "runId": run,
+        records[name] = {"plan": plan_reference, "runId": run,
                          "lifecycle": lifecycle, "independent": independent_proof,
                          "requests": [checked, admitted, finished], "terminal": record["verdict"],
                          "independentIdentity": media.identity_digests(identities[name]["live"]) if name in identities else {}}

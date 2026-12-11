@@ -27,6 +27,32 @@ def wire_pair(ident, tool, args, data):
     ]
 
 
+@pytest.mark.parametrize("subroot, expected", [("", "work"), ("profile-capture/work", "profile-capture/work")])
+def test_installed_peer_cwd_stays_in_its_bound_scenario_root(subroot, expected):
+    root = PureWindowsPath("C:/hosted-reservation")
+    entry = root / "install" / "NetCoreDbg.Mcp.Stateless.exe"
+    cwd = root / expected / "plan-files" / "candidate"
+    identity = {"platform": "windows-x64", "host": str(entry), "package": str(root / "package.zip"),
+                "runtimeLibrary": "coreclr.dll"}
+    if subroot:
+        identity["scenarioWorkRoot"] = str(root / subroot)
+    names = ("coreclr.dll", "NetCoreDbg.Mcp.Stateless.dll", "YamlDotNet.dll")
+    install = {"pid": 2, "birth": 1234, "parentPid": 1, "image": str(entry), "cwd": str(cwd),
+               "mapped": [str(entry.parent / name) for name in names]}
+    observed = {"installedProcess": install, "cwd": str(cwd), "command": [str(entry)],
+                "cleanup": {"observed": [{"pid": 2, "create_time": 1234, "parent": [1],
+                                           "role": "server", "executable": str(entry)}]},
+                "pythonPathProbe": {"directories": ["private"], "lookups": dict.fromkeys(receipt.pair.PYTHON_NAMES)}}
+    receipt.installed_process(identity, observed, lambda a, b: a == b)
+    assert receipt.profile_work_root(identity) / "probe-guard" / "reference" == root / expected / "probe-guard" / "reference"
+    observed["cwd"] = install["cwd"] = str(root / "another-work" / "plan-files" / "candidate")
+    with pytest.raises(ValueError, match="bypassed the installed"):
+        receipt.installed_process(identity, observed, lambda a, b: a == b)
+    identity["scenarioWorkRoot"] = str(root / ".." / "another-work")
+    with pytest.raises(ValueError, match="outside the installed reservation"):
+        receipt.profile_work_root(identity)
+
+
 def test_probe_profile_reads_the_same_run_and_original_file(tmp_path):
     fixture = tmp_path / "probe-profiles"
     marker = fixture / "marker.json"
