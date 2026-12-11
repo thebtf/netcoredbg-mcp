@@ -518,9 +518,7 @@ def test_scoped_reference_invoke_reobserves_only_the_missing_owned_root(initial_
     ({"ids": 2}, {}, 0, "unconfirmed"),
     ({"scoped": 0}, {}, 0, "unconfirmed"),
     ({"names": 2}, {}, 0, "unconfirmed"),
-    ({"roots": 0, "names": 0, "scoped": 0}, {}, 1, None),
-    ({"roots": 0, "names": 0, "scoped": 0}, {"started": "1201"}, 1, "owned window"),
-    ({"roots": 0, "names": 0, "scoped": 0}, {"button": {"roots": 0, "ids": 0, "names": 0, "scoped": 0, "receiver": None}}, 1, "unconfirmed"),
+    ({"roots": 0, "names": 0, "scoped": 0}, {}, 0, "unconfirmed"),
     ({}, {"hwnd": "another window"}, 1, "owned window"),
     ({}, {"button": {"ids": 0, "receiver": None}}, 1, "unconfirmed"),
 ])
@@ -544,17 +542,13 @@ def test_exact_reference_invoke_reobserves_the_inconsistent_owned_id(change, fre
 
     selector = {"automation_id": "PatternInvoke"}
     if error is None:
-        actual = asyncio.run(require_released_invoke(first, selector, bound, refresh, framework="avalonia"))
+        actual = asyncio.run(require_released_invoke(first, selector, bound, refresh))
         assert actual == response
         assert asyncio.run(require_released_invoke(actual, selector, bound, None)) == response
     else:
         with pytest.raises(ObservationError, match=error):
-            asyncio.run(require_released_invoke(first, selector, bound, refresh, framework="avalonia"))
+            asyncio.run(require_released_invoke(first, selector, bound, refresh))
     assert len(refreshes) == max_reads
-    if change.get("roots") == 0:
-        with pytest.raises(ObservationError, match="unconfirmed"):
-            asyncio.run(require_released_invoke(first, selector, bound, refresh, framework="wpf"))
-        assert len(refreshes) == max_reads
 
 
 def test_scope_refusal_must_identify_the_missing_target_not_an_unavailable_helper():

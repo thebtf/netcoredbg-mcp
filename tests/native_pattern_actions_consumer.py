@@ -1315,33 +1315,25 @@ def pinned_fallback_receiver(report, selector, bound):
     return root, element
 
 
-PRIMARY_INVOKE_SCOPE_WITNESS = "owned-provider-patterns/primary-scope"
+PRIMARY_INVOKE_WITNESS = "owned-provider-patterns/primary-invoke"
+INVOKE_XPATH = {"xpath": "//*[@AutomationId='PatternInvoke']"}
 
 
-def missing_avalonia_invoke_scope(report, selector):
+def primary_invoke_reader_selector(selector):
     from .native_pywinauto_invoke_witness import SELECTORS
 
-    button = report.get("button", {})
-    return (selector == SELECTORS[2] and type(button.get("roots")) is int and button["roots"] == 0
-            and type(button.get("scoped")) is int and button["scoped"] == 0
-            and can_invoke_released_button(report, {"name": selector["name"]}))
+    require(selector in (*SELECTORS, INVOKE_XPATH), "unexpected primary Avalonia Invoke selector")
+    return SELECTORS[0] if selector == INVOKE_XPATH else selector
 
 
-def require_avalonia_invoke_scope(report, selector, bound, lookup, readers):
-    from .native_pywinauto_invoke_witness import SELECTORS
-
-    require_invoke_window(report, bound)
-    require(missing_avalonia_invoke_scope(report, selector), "unexpected managed evidence for Avalonia Invoke corroboration")
+def primary_invoke_receiver(lookup, selector, report, bound):
     body = lookup.body
-    require(not lookup.error and body.get("found") is True and body.get("automationId") == "PatternInvoke"
-            and body.get("name") == "Pattern action" and body.get("controlType") == "Button"
-            and isinstance(body.get("patterns"), list) and "Invoke" in body["patterns"],
-            "primary scoped read did not find the exact owned InvokePattern Button; no request sent")
-    require(isinstance(readers, list) and len(readers) == 2 and all(isinstance(read, dict) for read in readers),
-            "primary scope corroboration needs both independent selectors")
-    by_id, scoped = readers
-    require(pinned_fallback_receiver(by_id, SELECTORS[0], bound) == pinned_fallback_receiver(scoped, selector, bound),
-            "primary scope corroboration changed the original receiver; no request sent")
+    require(lookup.arguments == selector and not lookup.error and body.get("found") is True
+            and body.get("automationId") == "PatternInvoke" and body.get("name") == "Pattern action"
+            and body.get("controlType") == "Button" and isinstance(body.get("patterns"), list)
+            and "Invoke" in body["patterns"],
+            "primary Avalonia lookup did not expose the original InvokePattern button; no request sent")
+    return pinned_fallback_receiver(report, primary_invoke_reader_selector(selector), bound)
 
 
 async def inspect_pinned_fallback_receiver(bound, selector, site_packages):
@@ -1368,7 +1360,7 @@ async def inspect_pinned_fallback_receiver(bound, selector, site_packages):
     return await asyncio.to_thread(collect)
 
 
-async def require_released_invoke(report, selector, bound, refresh, *, framework=None):
+async def require_released_invoke(report, selector, bound, refresh):
     require_invoke_window(report, bound)
     if refresh is not None and not can_invoke_released_button(report, selector):
         button = report.get("button", {})
@@ -1377,11 +1369,9 @@ async def require_released_invoke(report, selector, bound, refresh, *, framework
         if all(type(count) is int for count in (ids, names, roots, scoped)):
             counts = (ids, names, roots, scoped)
             incomplete_global = counts == (0, 1, 1, 1) and button.get("receiver") is None
-            empty_avalonia = (framework == "avalonia" and selector == {"automation_id": "PatternInvoke"}
-                              and counts == (0, 0, 0, 0) and button.get("receiver") is None)
             incomplete_scope = ("root_id" in selector and roots in (0, 1) and scoped == 0 and
                                 can_invoke_released_button(report, unscoped))
-            if incomplete_global or empty_avalonia or incomplete_scope:
+            if incomplete_global or incomplete_scope:
                 report = await refresh()
                 require_invoke_window(report, bound)
     require(can_invoke_released_button(report, selector),
@@ -1553,20 +1543,22 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
     tools = ("ui_expand", "ui_collapse", "ui_set_value") if controls_only else ("ui_invoke",) if invoke_only else ("ui_select_items", "ui_get_selected_item") if selection_only else TOOLS
     calls = {tool: [] for tool in tools}
     facts = {tool: [] for tool in tools}
-    pinned_fallback = assembled and fallback and recorder.framework == "avalonia" and recorder.side == "reference"
-    require(not pinned_fallback or reference_site_packages is not None, "missing pinned Avalonia reference environment")
+    avalonia_reference = assembled and recorder.framework == "avalonia" and recorder.side == "reference"
+    pinned_fallback = avalonia_reference and fallback
+    primary_avalonia = avalonia_reference and not fallback
+    require(not avalonia_reference or reference_site_packages is not None, "missing pinned Avalonia reference environment")
     if not selection_only and not pins_only and not controls_only:
         owned_patterns = pinned_identity = None
         cases = ([{"name": "Pattern action"}, {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"}]
                  if named_only else [{"automation_id": "PatternInvoke"}])
-        if assembled and recorder.side == "reference" and not pinned_fallback:
+        if assembled and recorder.side == "reference" and not avalonia_reference:
             owned_patterns = await inspect_owned_patterns(bound)
             witness_log(directory, "owned-provider-patterns", owned_patterns, next_request=wire.next_id)
             require_invoke_window(owned_patterns, bound)
         if not named_only and (invoke_only or assembled):
             cases += [{"name": "Pattern action"},
                       {"name": "Pattern action", "control_type": "Button", "root_id": "PatternGroup"},
-                      {"xpath": "//*[@AutomationId='PatternInvoke']"}]
+                      INVOKE_XPATH]
         invoke_witness = owned_patterns
         can_refresh = True
 
@@ -1585,20 +1577,21 @@ async def observe(wire, recorder, directory, bound, decoy, *, fallback, check_en
                     require(pinned_identity is None or pinned_identity == identity, "fallback invocation changed its original receiver")
                     pinned_identity = identity
                     witness_log(directory, FALLBACK_INVOKE_WITNESS, report, next_request=wire.next_id)
-                elif recorder.framework == "avalonia" and not fallback and missing_avalonia_invoke_scope(invoke_witness, args):
-                    require(reference_site_packages is not None, "missing pinned Avalonia reference environment")
-                    readers = [await inspect_pinned_fallback_receiver(bound, selection, reference_site_packages)
-                               for selection in ({"automation_id": "PatternInvoke"}, args)]
+                elif primary_avalonia:
+                    report = await inspect_pinned_fallback_receiver(
+                        bound, primary_invoke_reader_selector(args), reference_site_packages)
                     lookup = await call(wire, "ui_find_element", args)
                     check_envelope(lookup, "running", error=lookup.error)
                     require(await oracle.sample(bound, wire.next_id) == previous,
-                            "primary scoped read changed the fixture; no request sent")
-                    require_avalonia_invoke_scope(invoke_witness, args, bound, lookup, readers)
-                    witness_log(directory, PRIMARY_INVOKE_SCOPE_WITNESS, {"readers": readers}, next_request=wire.next_id)
+                            "primary Avalonia lookup changed the fixture; no request sent")
+                    identity = primary_invoke_receiver(lookup, args, report, bound)
+                    require(pinned_identity is None or identity == pinned_identity,
+                            "primary Avalonia lookup changed the original receiver; no request sent")
+                    pinned_identity = identity
+                    witness_log(directory, PRIMARY_INVOKE_WITNESS, report, next_request=wire.next_id)
                 else:
                     invoke_witness = await require_released_invoke(
-                        invoke_witness, args, bound, refresh_invoke_witness if can_refresh else None,
-                        framework=recorder.framework if not fallback else None)
+                        invoke_witness, args, bound, refresh_invoke_witness if can_refresh else None)
             answer = await call(wire, "ui_invoke", args)
             current = await oracle.sample(bound, wire.next_id)
             facts["ui_invoke"].append(invoke_observation(

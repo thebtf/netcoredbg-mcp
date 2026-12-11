@@ -767,32 +767,28 @@ def replay_pinned_fallback_invokes(row, journal):
 
 
 def replay_avalonia_primary_invoke(row, journal, originals, wire):
-    from .native_pattern_actions_consumer import (PRIMARY_INVOKE_SCOPE_WITNESS, can_invoke_released_button,
-                                                 require_avalonia_invoke_scope, require_invoke_window)
+    from .native_pattern_actions_consumer import INVOKE_XPATH, PRIMARY_INVOKE_WITNESS, primary_invoke_receiver
     from .native_pywinauto_invoke_witness import SELECTORS
 
     samples, bound = journal
-    selector = SELECTORS[2]
     requests = [pair["request"] for pair in row["calls"]]
-    scopes = [r["id"] for r in requests if r["params"] == {"name": "ui_invoke", "arguments": selector}]
-    require(len(scopes) == 1, "expected one original scoped primary Invoke")
-    ident = scopes[0]
-    managed = [mark for mark in samples if mark["label"] in ("owned-provider-patterns", "owned-provider-patterns/invoke-refresh")
-               and requests[0]["id"] <= mark["nextRequest"] <= ident]
-    require(bool(managed), "primary scoped Invoke lacks a live managed window observation")
-    observation = managed[-1]["observation"]
-    require_invoke_window(observation, bound)
-    proofs = [(i, mark) for i, mark in enumerate(samples) if mark["label"] == PRIMARY_INVOKE_SCOPE_WITNESS]
-    if can_invoke_released_button(observation, selector):
-        require(not proofs, "unneeded primary scope corroboration")
-        return
-    require(len(proofs) == 1 and proofs[0][1]["nextRequest"] == ident, "missing or duplicated primary scope corroboration")
-    i, proof = proofs[0]
-    require(any(mark["label"] == "pattern-sample" and mark["nextRequest"] == ident for mark in samples[:i])
-            and any(mark["label"] == "pattern-sample" and mark["nextRequest"] == ident + 1 for mark in samples[i+1:]),
-            "primary scope corroboration is outside the receiver bracket")
-    lookup = preceding_provider_find(wire, originals, ident, journal, selector, "primary scoped Invoke capability read")
-    require_avalonia_invoke_scope(observation, selector, bound, lookup, proof["observation"].get("readers"))
+    require([request["params"] for request in requests] ==
+            [{"name": "ui_invoke", "arguments": selector} for selector in (*SELECTORS, INVOKE_XPATH)],
+            "missing or reordered primary Avalonia Invoke selectors")
+    proofs = [(i, mark) for i, mark in enumerate(samples) if mark["label"] == PRIMARY_INVOKE_WITNESS]
+    require([mark["nextRequest"] for _, mark in proofs] == [request["id"] for request in requests],
+            "missing, duplicated or reordered primary Avalonia Invoke witness")
+    original = None
+    for request, (i, proof) in zip(requests, proofs, strict=True):
+        ident = request["id"]
+        require(any(mark["label"] == "pattern-sample" and mark["nextRequest"] == ident for mark in samples[:i])
+                and any(mark["label"] == "pattern-sample" and mark["nextRequest"] == ident + 1 for mark in samples[i+1:]),
+                "primary Avalonia witness is outside the receiver bracket")
+        selector = request["params"]["arguments"]
+        lookup = preceding_provider_find(wire, originals, ident, journal, selector, "primary Avalonia Invoke lookup")
+        identity = primary_invoke_receiver(lookup, selector, proof["observation"], bound)
+        require(original is None or identity == original, "primary Avalonia Invoke changed the original receiver")
+        original = identity
 
 
 def replay_pattern_rows(rows, journal, framework, profile, side, *,

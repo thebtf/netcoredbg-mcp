@@ -817,52 +817,60 @@ def test_fallback_invoke_admission_keeps_the_live_owned_button(gap):
         replay_pinned_fallback_invokes({"calls": calls}, (journal, bound))
 
 
-@pytest.mark.parametrize("gap", [None, "no-pattern", "changed-runtime", "late-read", "duplicate", "outside-bracket"])
-def test_primary_avalonia_scope_requires_the_original_read_and_same_receiver(gap):
-    from .native_pattern_actions_consumer import PRIMARY_INVOKE_SCOPE_WITNESS
+@pytest.mark.parametrize("gap", [None, "no-pattern", "wrong-id", "changed-runtime", "foreign-birth",
+                                  "late-read", "duplicate", "missing", "outside-bracket"])
+def test_primary_avalonia_admits_each_selector_only_with_its_original_receiver(gap):
+    from .native_pattern_actions_consumer import INVOKE_XPATH, PRIMARY_INVOKE_WITNESS
     from .native_provider_evidence import replay_avalonia_primary_invoke
     from .native_provider_reads_consumer import released_envelope
     from .native_pywinauto_invoke_witness import SELECTORS
     from .native_window_discovery_consumer import state
 
-    fixture = {**provider_selection_fixture(), "seq": 3}
+    fixture = {**provider_selection_fixture(), "seq": 10}
     bound = state(fixture, required=("main",))
     identity = {"pid": bound["pid"], "started": bound["started"], "hwnd": bound["windows"]["main"]["hwnd"]}
     target = {"automationId": "PatternInvoke", "name": "Pattern action", "controlType": "Button"}
-    observation = {**identity, "button": {"ids": 1, "names": 1, "roots": 0, "scoped": 0, "receiver": {
-        "automationId": "PatternInvoke", "name": "Pattern action", "type": "ControlType.Button", "enabled": True, "hasPattern": True}}}
 
-    def readback(selector, runtime, scope):
-        return {**identity, "readerPid": 123, "pywinauto": "0.6.9", "selector": selector, "matchCount": 1,
-                "rootRuntimeId": [7, 1], "scopeRuntimeId": scope, "receiver": {**target, "pid": bound["pid"],
-                "wrapper": "ButtonWrapper", "runtimeId": runtime, "enabled": True, "hasPattern": True}}
+    def sample(ident, count):
+        return {"label": "pattern-sample", "nextRequest": ident,
+                "observation": {**fixture, "seq": ident, "patternControls": {"invokeCount": count}}}
 
-    selector = SELECTORS[2]
-    witness = {"label": PRIMARY_INVOKE_SCOPE_WITNESS, "nextRequest": 12, "observation": {"readers": [
-        readback(SELECTORS[0], [7, 3], None), readback(selector, [7, 4 if gap == "changed-runtime" else 3], [7, 2])]}}
-    samples = [
-        {"label": "owned-provider-patterns", "nextRequest": 10, "observation": observation},
-        *({"label": "pattern-sample", "nextRequest": ident, "observation": {**fixture, "seq": ident,
-           "patternControls": {"invokeCount": int(ident == 13)}}} for ident in (11, 12, 13)),
-    ]
-    samples.insert(2 if gap == "outside-bracket" else 3, witness)
-    if gap == "duplicate":
-        samples.insert(3, witness)
-    direct, find, scoped = (exchange(ident) for ident in (10, 11, 12))
-    for item, tool, args in ((direct, "ui_invoke", SELECTORS[0]), (find, "ui_find_element", selector),
-                             (scoped, "ui_invoke", selector)):
-        item["request"]["params"] = {"name": tool, "arguments": args}
-    found = {**target, "found": True, "patterns": [] if gap == "no-pattern" else ["Invoke"]}
-    find["response"]["result"] = released_tool_result({**released_envelope("running"), "data": found})
-    wire = [{"direction": direction, "text": json.dumps(pair[field])} for pair in (direct, find, scoped)
+    samples, calls, pairs = [sample(10, 0)], [], []
+    for i, selector in enumerate((*SELECTORS, INVOKE_XPATH)):
+        ident = 10 + i * 2
+        find, invoke = exchange(ident), exchange(ident + 1)
+        find["request"]["params"] = {"name": "ui_find_element", "arguments": selector}
+        invoke["request"]["params"] = {"name": "ui_invoke", "arguments": selector}
+        found = {**target, "found": True, "patterns": [] if i == 0 and gap == "no-pattern" else ["Invoke"]}
+        if i == 0 and gap == "wrong-id":
+            found["automationId"] = "OtherButton"
+        find["response"]["result"] = released_tool_result({**released_envelope("running"), "data": found})
+        calls.append(invoke)
+        pairs.extend((find, invoke))
+        report = {**identity, "readerPid": 123, "pywinauto": "0.6.9", "matchCount": 1,
+                  "selector": SELECTORS[0] if selector == INVOKE_XPATH else selector,
+                  "rootRuntimeId": [7, 1], "scopeRuntimeId": [7, 2] if "root_id" in selector else None,
+                  "receiver": {**target, "pid": bound["pid"], "wrapper": "ButtonWrapper",
+                               "runtimeId": [7, 4 if i == 1 and gap == "changed-runtime" else 3],
+                               "enabled": True, "hasPattern": True}}
+        if i == 0 and gap == "foreign-birth":
+            report["started"] = "other"
+        witness = {"label": PRIMARY_INVOKE_WITNESS, "nextRequest": ident + 1, "observation": report}
+        samples.append(sample(ident + 1, i))
+        if not (i == 0 and gap == "missing"):
+            samples.insert(len(samples) - int(i == 0 and gap == "outside-bracket"), witness)
+        if i == 0 and gap == "duplicate":
+            samples.append(witness)
+        samples.append(sample(ident + 2, i + 1))
+    wire = [{"direction": direction, "text": json.dumps(pair[field])} for pair in pairs
             for direction, field in (("sent", "request"), ("received", "response"))]
     if gap == "late-read":
-        wire[3], wire[4] = wire[4], wire[3]
-    inputs = ({"calls": [direct, scoped]}, (samples, bound), original_tool_pairs(wire), wire)
+        wire[1], wire[2] = wire[2], wire[1]
+    inputs = ({"calls": calls}, (samples, bound), original_tool_pairs(wire), wire)
     if gap is None:
         replay_avalonia_primary_invoke(*inputs)
     else:
-        with pytest.raises(ValueError, match="primary scope|primary scoped"):
+        with pytest.raises(ValueError, match="primary Avalonia|owned window"):
             replay_avalonia_primary_invoke(*inputs)
 
 
