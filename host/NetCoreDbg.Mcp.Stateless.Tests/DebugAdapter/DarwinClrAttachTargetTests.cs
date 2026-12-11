@@ -28,7 +28,7 @@ public sealed class DarwinClrAttachTargetTests
         Assert.Throws<IOException>(() => TemporaryDirectory(Args(env)));
 
     [Fact]
-    public void OrdinaryMacBuild_DoesNotAdmitOrSuggestStockAttach()
+    public void OrdinaryMacBuild_AdmitsStockAttach()
     {
         if (!OperatingSystem.IsMacOS()) return;
 
@@ -37,8 +37,8 @@ public sealed class DarwinClrAttachTargetTests
         var session = host.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.NetCoreDbgSession", throwOnError: true)!;
         var registry = host.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!;
 
-        Assert.False((bool)session.GetProperty("SupportsAttach", member)!.GetValue(null)!);
-        Assert.DoesNotContain("attach_debug", (string[])registry.GetMethod("LegacyActions", member)!.Invoke(null, ["idle"])!);
+        Assert.True((bool)session.GetProperty("SupportsAttach", member)!.GetValue(null)!);
+        Assert.Contains("attach_debug", (string[])registry.GetMethod("LegacyActions", member)!.Invoke(null, ["idle"])!);
     }
 
     [Theory]

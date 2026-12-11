@@ -1,4 +1,4 @@
-"""Observe the installed private server refusing configuration of an exited Mac CLR."""
+"""Observe the installed server refusing configuration of an exited Mac CLR."""
 
 from __future__ import annotations
 
@@ -29,8 +29,7 @@ def main() -> int:
               "runId": int(os.environ["GITHUB_RUN_ID"]), "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
               "productStatus": "NOT_QUALIFIED", "verdict": "setup-or-inconclusive"}
     try:
-        installed = prepare_native_package(platform, root, direct_publish_args=("-p:NativeDarwinStockAttachProof=true",))
-        record["buildProfile"] = "private-darwin-stock-attach-proof"
+        installed = prepare_native_package(platform, root)
         save(output / "inputs.json", installed)
         record.update(packageSha256=installed["packageSha256"], hostSha256=installed["hostSha256"],
                       serverSha256=installed["serverSha256"], runtimeSha256=installed["runtimeSha256"],

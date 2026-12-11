@@ -9,9 +9,6 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <DefineConstants>$(DefineConstants);NETCOREDBG_MODERN_MCP</DefineConstants>
   </PropertyGroup>
-  <PropertyGroup Condition="'$(NativeDarwinStockAttachProof)' == 'true' And ('$(RuntimeIdentifier)' == 'osx-x64' Or '$(RuntimeIdentifier)' == 'osx-arm64')">
-    <DefineConstants>$(DefineConstants);NCD_DARWIN_STOCK_ATTACH_PROOF</DefineConstants>
-  </PropertyGroup>
   <PropertyGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-')) Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows')))">
     <DefineConstants>$(DefineConstants);WINDOWS_SCREENSHOT_CODEC</DefineConstants>
     <_IncludeWindowsScreenshotCodec>true</_IncludeWindowsScreenshotCodec>

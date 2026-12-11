@@ -1768,11 +1768,11 @@ jobs:
       - name: Install the observer dependency
         id: darwin_handoff_dependencies
         run: python -m pip install psutil==7.2.2
-      - name: Check that an ordinary Mac build does not admit stock attach
+      - name: Check Mac attach admission and CLR endpoint validation
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          -p:EnableWindowsTargeting=true --filter FullyQualifiedName~OrdinaryMacBuild_DoesNotAdmitOrSuggestStockAttach
-      - name: Observe the installed private DLL at the acknowledged Darwin attach handoff
+          -p:EnableWindowsTargeting=true --filter FullyQualifiedName~DarwinClrAttachTargetTests
+      - name: Observe the installed server refusing configuration after the original target exits
         if: ${{ !cancelled() && steps.darwin_handoff_dependencies.outcome == 'success' }}
         run: python -m tests.native_darwin_stock_attach "$ATTACH_PLATFORM"
       - name: Retain original stock wire and lifetime evidence without a qualification receipt
