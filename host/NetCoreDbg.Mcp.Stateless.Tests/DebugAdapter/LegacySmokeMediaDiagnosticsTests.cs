@@ -109,6 +109,35 @@ public sealed class LegacySmokeMediaDiagnosticsTests
     }
 
     [Fact]
+    public async Task DeclaredLaunchWithoutBaselineAdmitsOnlyThePostActionPublication()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        string root = ModernMcpScratchDirectory.Create();
+        try
+        {
+            string path = Path.Combine(root, "declared.json");
+            var contract = new JsonObject { ["evidence"] = new JsonObject { ["path"] = path, ["directory"] = root } };
+            var probe = (JsonObject)Diagnostics.GetMethod("BindDeclaredLaunch", Methods)!
+                .Invoke(null, [Probe(null, "wait_json"), contract])!;
+            Publish(path, WrongInstance);
+            var boundary = Prepare(probe, root);
+            var stale = await Observe(probe, root, boundary, null, Refused);
+            Assert.Equal("BLOCKED", (string?)stale["status"]);
+
+            Publish(path);
+            var fresh = await Observe(probe, root, boundary, null, (raw, admitted) =>
+            {
+                Assert.True(admitted);
+                Assert.Equal(Instance, (string?)raw?["media_instance_id"]);
+            });
+            Assert.Equal("PASS", (string?)fresh["status"]);
+            Assert.True((bool?)fresh["value"]?["wait_json"]?["observed_after_action"]);
+            AssertPublic(fresh);
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(root); }
+    }
+
+    [Fact]
     public async Task BeforeActionCanReadStartupButNeverSubmitItAsAFreshSample()
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;

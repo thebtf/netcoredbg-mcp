@@ -71,6 +71,9 @@ internal static class LegacySmokeAppDiagnostics
         return bound;
     }
 
+    private static LaunchSource? DeclaredLaunch(JsonObject probe) => probe[DeclaredLaunchField] is JsonObject declaration
+        ? new(declaration, Environment.CurrentDirectory, boundary: null, advertisedBoundary: null) : null;
+
     internal sealed class LaunchSource(JsonObject contract, string? workingDirectory, (decimal Modified, string Name)? boundary,
         (decimal Modified, string Name)? advertisedBoundary)
     {
@@ -191,6 +194,7 @@ internal static class LegacySmokeAppDiagnostics
     {
         token.ThrowIfCancellationRequested();
         if (project is null || !OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported) return null;
+        launch ??= DeclaredLaunch(probe);
         var acquisition = FileSource(probe);
         string? launchDirectory = null;
         if (acquisition is null && launch is not null)
@@ -257,8 +261,7 @@ internal static class LegacySmokeAppDiagnostics
     {
         bool selectedMedia = media is not null || observeMedia is not null;
         bool requireMediaBoundary = selectedMedia && media != MediaBoundary.BeforeAction;
-        if (!requireMediaBoundary && launch is null && probe[DeclaredLaunchField] is JsonObject declared)
-            launch = new(declared, Environment.CurrentDirectory, boundary: null, advertisedBoundary: null);
+        launch ??= DeclaredLaunch(probe);
         var acquisition = FileSource(probe);
         using var root = project is not null && (acquisition is not null || launch is not null || probe["artifacts"] is not null)
             ? PinnedFrameSourceRoot.TryOpen(project) : null;

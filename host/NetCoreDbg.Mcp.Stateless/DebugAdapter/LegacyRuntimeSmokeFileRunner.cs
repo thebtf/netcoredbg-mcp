@@ -1043,11 +1043,23 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 returned.Count, Text(mediaAction["id"]) ?? "action", Text(mediaAction["kind"])!);
                         }
 
+                        Dictionary<JsonObject, JsonObject>? declaredRequests = null;
+                        JsonObject DiagnosticRequest(JsonObject probe, bool prepare = false)
+                        {
+                            if (declaredDiagnostics is null || effect?.DiagnosticLaunch is not null) return probe;
+                            if (declaredRequests?.TryGetValue(probe, out var request) == true) return request;
+                            var bound = LegacySmokeAppDiagnostics.BindDeclaredLaunch(probe, declaredDiagnostics);
+                            if (prepare && !ReferenceEquals(bound, probe))
+                                (declaredRequests ??= new(ReferenceEqualityComparer.Instance)).Add(probe, bound);
+                            return bound;
+                        }
+
                         var viewports = new Dictionary<(string Path, string? Source), LegacySmokeUiProbe.Viewport>();
                         async Task<JsonObject> ObserveLeafAsync(JsonObject probe, bool afterPhase, int probeIndex, string? pack = null, string? source = null)
                         {
                             CheckDeadline();
                             string kind = Text(probe["kind"])!;
+                            var request = kind == "app_diagnostics" ? DiagnosticRequest(probe) : probe;
                             bool mediaSource = media is not null && LegacySmokeMediaTransition.Label(probe) is not null;
                             if (media is not null) media.AfterPhase = afterPhase;
                             var sourceOrigin = mediaSource && afterPhase ? await ObserveOriginAsync().ConfigureAwait(false) : null;
@@ -1069,8 +1081,6 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 observation = MissingObserver(probe, kind);
                             else
                             {
-                                var request = kind == "app_diagnostics" && declaredDiagnostics is not null && effect?.DiagnosticLaunch is null
-                                    ? LegacySmokeAppDiagnostics.BindDeclaredLaunch(probe, declaredDiagnostics) : probe;
                                 if (kind == "app_diagnostics" && effect is { DiagnosticProgress: { } publish })
                                 {
                                     effect.DiagnosticAcquisitionProgress = (field, metadata) =>
@@ -1116,7 +1126,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                             if (mediaSource)
                             {
                                 var current = sourceOrigin is null ? null : await ObserveOriginAsync().ConfigureAwait(false);
-                                media!.AddProbe(probe, observation, current == sourceOrigin ? current : null, afterPhase);
+                                media!.AddProbe(request, observation, current == sourceOrigin ? current : null, afterPhase);
                             }
                             return observation;
                         }
@@ -1178,8 +1188,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                                         foreach (var probe in LeafProbes(transition.After))
                                         {
                                             if (Text(probe["kind"]) == "app_diagnostics" && LegacySmokeMediaTransition.Label(probe) is not null)
-                                                media.RememberDiagnostic(probe, LegacySmokeAppDiagnostics.PrepareMediaBoundary(probe,
+                                            {
+                                                var request = DiagnosticRequest(probe, prepare: true);
+                                                media.RememberDiagnostic(request, LegacySmokeAppDiagnostics.PrepareMediaBoundary(request,
                                                     effect.DiagnosticProjectRoot, effect.DiagnosticLaunch, executionToken));
+                                            }
                                         }
                                     }
                                     var sourceOrigin = media is null ? null : await ObserveOriginAsync().ConfigureAwait(false);
