@@ -69,8 +69,44 @@ internal static class ProbeChecks
             Probe.Require(adapter.ExitCode == 0, "The headless adapter did not observe the required request sequence.");
         }
         Console.WriteLine("DAP initialize/initialized, launch before configurationDone, reversed replies, and startup EOF observed on real pipes.");
-        if (OperatingSystem.IsWindows()) await CheckWindowsJobAsync(deadline.Token);
+        if (OperatingSystem.IsWindows())
+        {
+            await CheckWindowsJobAsync(deadline.Token);
+            await CheckStockFirstAsync();
+        }
         return 0;
+    }
+
+    private static async Task CheckStockFirstAsync()
+    {
+        var scratch = Directory.CreateTempSubdirectory("ncd051-stock-first-");
+        try
+        {
+            var media = scratch.CreateSubdirectory("media");
+            foreach (var (folder, file) in new[] { ("stock", Payload.StockName), ("fixture", Payload.FixtureName) })
+                File.WriteAllText(Path.Combine(media.CreateSubdirectory(folder).FullName, file), "not an executable");
+            var archive = Path.Combine(media.FullName, "candidate.zip");
+            using (var zip = System.IO.Compression.ZipFile.Open(archive, System.IO.Compression.ZipArchiveMode.Create))
+                foreach (var file in new[] { Payload.HostName, "coreclr.dll", "bridge/FlaUIBridge.exe" })
+                    using (var entry = zip.CreateEntry(file).Open()) entry.WriteByte(1);
+            File.WriteAllText(Path.Combine(media.FullName, "candidate.sha256"),
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(archive))).ToLowerInvariant() + "\n");
+
+            foreach (var stockFirst in new[] { true, false })
+            {
+                var arm = scratch.CreateSubdirectory(stockFirst ? "direct" : "ordinary");
+                var evidence = Path.Combine(arm.FullName, "evidence");
+                string[] args = [media.FullName, Path.Combine(arm.FullName, "workspace"), evidence];
+                var exit = await Probe.Main(stockFirst ? [.. args, "--stock-first"] : args);
+                var error = File.ReadAllText(Path.Combine(evidence, "failure.json"));
+                Probe.Require(exit == 1 && error.Contains(stockFirst ? Payload.StockName : Payload.HostName, StringComparison.Ordinal),
+                    "The selected route did not try its own executable first.");
+                Probe.Require(File.Exists(Path.Combine(evidence, "direct-dap-to-stock.bin")) == stockFirst &&
+                    !File.Exists(Path.Combine(evidence, "peer-process.json")), "The stock-first choice did not enter direct stdio first.");
+            }
+        }
+        finally { scratch.Delete(recursive: true); }
+        Console.WriteLine("Stock-first and ordinary select different first executable launches. Neither invalid image produced a peer.");
     }
 
     private static async Task CheckWindowsJobAsync(CancellationToken token)

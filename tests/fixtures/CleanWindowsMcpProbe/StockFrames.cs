@@ -16,6 +16,11 @@ internal sealed class StockFrames : IDisposable
     internal bool ConfigurationWritten => _written >= 3;
     internal Task Completion { get; }
 
+    internal Dictionary<string, bool?> ReplySuccesses() => Commands.Select((command, index) => (command, index))
+        .ToDictionary(entry => entry.command, entry => _replies[entry.index].Task is { IsCompletedSuccessfully: true } reply &&
+            reply.Result.TryGetProperty("success", out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? (bool?)value.GetBoolean() : null);
+
     internal StockFrames(Stream requests, Stream responses, CancellationToken token)
     {
         _requests = requests;

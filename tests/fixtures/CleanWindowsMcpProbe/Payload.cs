@@ -5,7 +5,14 @@ namespace CleanWindowsMcpProbe;
 
 internal sealed record StagedFile(string RelativePath, string Sha256);
 internal sealed record StagedPayload(string Host, string Bridge, string Stock, string Fixture, string Oracle,
-    StagedFile[] StockFiles, StagedFile[] FixtureFiles);
+    StagedFile[] StockFiles, StagedFile[] FixtureFiles)
+{
+    internal Dictionary<string, string> AdapterEnvironment() => new()
+    {
+        ["NETCOREDBG_PATH"] = Stock,
+        ["FLAUI_BRIDGE_PATH"] = Bridge,
+    };
+}
 
 internal static class Payload
 {
@@ -76,7 +83,7 @@ internal static class Payload
     internal static void RequireUnchanged(StagedPayload staged) => Probe.Require(
         DescribeTree(Path.GetDirectoryName(staged.Stock)!).SequenceEqual(staged.StockFiles) &&
         DescribeTree(Path.GetDirectoryName(staged.Fixture)!).SequenceEqual(staged.FixtureFiles),
-        "The ordinary attempt changed the staged stock or fixture bytes. The direct launch is not comparable.");
+        "The staged stock or fixture bytes changed. The direct launch is not comparable.");
 
     private static StagedFile[] DescribeTree(string root) =>
         Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)

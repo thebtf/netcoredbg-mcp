@@ -138,6 +138,13 @@ try
     $result.phase = 'interactive-task'
     $powershell = Join-Path $PSHOME 'powershell.exe'
     $arguments = "-NoProfile -NonInteractive -File `"$PSScriptRoot\Invoke-GuestProbe.ps1`" $Account"
+    $stockFirst = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'stock-first') -PathType Leaf
+    $completed = 'completed'
+    if ($stockFirst)
+    {
+        $completed = 'stock-first-observed'
+        $arguments += ' -StockFirst'
+    }
     $principal = New-ScheduledTaskPrincipal -UserId $user.Sid.Value -LogonType Interactive -RunLevel Limited
     $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 6)
@@ -159,7 +166,7 @@ try
         do
         {
             Start-Sleep -Seconds 1
-            if (-not $retirement)
+            if (-not $stockFirst -and -not $retirement)
             {
                 $ordinary = Read-LaunchReceipt (Join-Path $clientEvidence 'ordinary-launch-refusal.json')
                 if ($ordinary -and $ordinary.tool -ceq 'start_debug')
@@ -172,7 +179,10 @@ try
                             $launchStarts = @(Get-ProcessAudit $firstRecord $mark)
                             $launchExits = @(Get-ProcessAudit $firstRecord $mark 4689)
                             $retirement = Get-OrdinaryRetirement $ordinary $launchStarts $launchExits $user.Sid.Value
-                        } catch { $exitAuditAvailable = $false }
+                        } catch
+                        {
+                            $exitAuditAvailable = $false
+                        }
                     }
                     if (-not $exitAuditAvailable)
                     { $retirement = [ordered]@{ status = 'unobserved'; reason = 'exit-audit-unavailable'; clientPid = $ordinary.client.pid }
@@ -203,7 +213,16 @@ try
                 clientImageSha256 = (Get-FileHash -LiteralPath $installedClient -Algorithm SHA256).Hash.ToLowerInvariant()
                 powershellImagePath = $powershell
             })
-        if ($ordinary -and $ordinary.tool -ceq 'start_debug')
+        if ($stockFirst)
+        {
+            $direct = Read-LaunchReceipt (Join-Path $clientEvidence 'direct-comparison.json')
+            if ($direct.adapter)
+            {
+                $events = Get-OwnedApplicationObservation $direct $direct.adapter $direct.client.pid $starts $user.Sid.Value
+                Write-Evidence (Join-Path $clientEvidence 'launch-application-events.json') @{ direct = $events }
+            }
+        }
+        elseif ($ordinary -and $ordinary.tool -ceq 'start_debug')
         {
             if (-not $retirement)
             {
@@ -228,11 +247,11 @@ try
     $taskResult = (Get-ScheduledTaskInfo -TaskName $task.TaskName).LastTaskResult
     $result.lastTaskResult = $taskResult
     $consumer = Get-Content -LiteralPath $userResult -Raw | ConvertFrom-Json
-    if ($taskResult -ne 0 -or $consumer.status -ne 'completed' -or $consumer.sessionId -ne $console)
+    if ($taskResult -ne 0 -or $consumer.status -ne $completed -or $consumer.sessionId -ne $console)
     {
         throw 'The standard-user task did not complete on the admitted console session'
     }
-    $result.status = 'completed'
+    $result.status = $completed
 } catch
 {
     $result.error = $_.Exception.Message
@@ -241,6 +260,6 @@ try
     Write-Evidence (Join-Path $evidence 'guest-completion.json') $result
     & (Join-Path $env:SystemRoot 'System32\shutdown.exe') /s /t 0
 }
-if ($result.status -ne 'completed')
+if ($result.status -eq 'incomplete')
 { exit 1
 }

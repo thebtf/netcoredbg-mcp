@@ -787,6 +787,87 @@ class GuestRouteTests(unittest.TestCase):
             boot.require_guest_completion(media, output, evidence)
             self.assertEqual(evidence["desktop_experience"], "observed-in-standard-user-console-session")
 
+    def test_stock_first_observes_failure_without_qualifying_for_acceptance(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            output = Path(root)
+            media, evidence, receipts, _, _ = completed_receipts(output)
+            client = boot.read_observation(receipts / "client/client-process.json")
+            inputs = boot.read_observation(receipts / "client/inputs.json")
+            adapter = dict(pid=17, sessionId=1, imagePath=inputs["stock"]["path"],
+                           startTicks="639324576070000000")
+            oracle = PureWindowsPath(adapter["imagePath"]).parents[1] / "direct-oracle"
+            direct = dict(
+                client=client, adapter=adapter, target=None, stock=adapter["imagePath"],
+                fixture=inputs["fixture"]["path"], oracle=str(oracle),
+                outcome="launch-configuration-eof", phase="launch-configuration",
+                startedUtc="2026-12-10T00:00:06Z", endedUtc="2026-12-10T00:00:09Z",
+                configurationWritten=True, timedOut=False, stdoutEof=True,
+                stdoutEofBeforeCleanup=True, adapterExitedBeforeCleanup=True,
+                adapterExitCode=1, targetExitCode=None, retired=True, forced=False,
+                cleanupFailure=None,
+                replies=dict(initialize=True, launch=None, configurationDone=None, disconnect=None),
+            )
+            evidence["guest_completion"]["status"] = "stock-first-observed"
+            consumer = boot.read_observation(receipts / "user-completion.json")
+            consumer["status"] = "stock-first-observed"
+            write_receipt(receipts, "user-completion.json", consumer)
+            starts = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8"))
+            setup, peer = starts[4:6]
+            del starts[4:6]
+            starts[4].update(parentPid=client["pid"], parentImage=client["imagePath"])
+            starts.pop()  # Diagnostic does not start the bridge.
+            audit = boot.read_observation(receipts / "process-audit.json")
+            write_receipt(receipts, "process-audit.json", {**audit, "eventCount": len(starts)})
+            write_receipt(receipts, "process-starts.json", starts)
+            write_receipt(receipts, "client/direct-comparison.json", direct)
+            names = ("Application Error", ".NET Runtime", "Windows Error Reporting")
+            providers = {name: {"status": "unobserved", "reason": "no-attributable-record"}
+                         for name in names}
+            write_receipt(receipts, "client/launch-application-events.json",
+                          {"direct": {"status": "unobserved", "providers": providers}})
+            ordinary = ("setup", "stdio", "peer", "fixture", "receiver", "terminal")
+            for original in (receipts / "client").iterdir():
+                if original.name.startswith(ordinary):
+                    original.unlink()
+            def dap_frames(records):
+                frames = [json.dumps(record).encode() for record in records]
+                return b"".join(
+                    f"Content-Length: {len(frame)}\r\n\r\n".encode() + frame for frame in frames
+                )
+
+            directory = receipts / "client"
+            (directory / "direct-dap-to-stock.bin").write_bytes(dap_frames([
+                dict(type="request", seq=seq, command=command)
+                for seq, command in enumerate(("initialize", "launch", "configurationDone"), 1)]))
+            (directory / "direct-dap-from-stock.bin").write_bytes(dap_frames([
+                dict(type="response", request_seq=1, command="initialize", success=True)]))
+            (directory / "direct-stock.stderr.log").touch()
+
+            observed = boot.require_guest_completion(media, output, evidence, stock_first=True)
+            self.assertEqual(observed, direct)
+            with self.assertRaisesRegex(RuntimeError, "did not complete the admitted journey"):
+                boot.require_guest_completion(media, output, evidence)
+            for mutation in ({"retired": False}, {"cleanupFailure": "IOError"},
+                             {"phase": "receiver-identity"}):
+                write_receipt(receipts, "client/direct-comparison.json", {**direct, **mutation})
+                with self.assertRaisesRegex(RuntimeError, "terminal"):
+                    boot.require_guest_completion(media, output, evidence, stock_first=True)
+            timeout = dict(timedOut=True, forced=True, stdoutEofBeforeCleanup=False,
+                           adapterExitedBeforeCleanup=False)
+            refusal = dict(replies={**direct["replies"], "configurationDone": False})
+            for variation in (timeout, refusal):
+                result = {**direct, "outcome": "inconclusive", **variation}
+                write_receipt(receipts, "client/direct-comparison.json", result)
+                observed = boot.require_guest_completion(media, output, evidence, stock_first=True)
+                self.assertEqual(observed, result)
+            write_receipt(receipts, "client/direct-comparison.json", direct)
+            for prior in (setup, peer):
+                audit["eventCount"] = len(starts) + 1
+                write_receipt(receipts, "process-audit.json", audit)
+                write_receipt(receipts, "process-starts.json", [*starts[:4], prior, *starts[4:]])
+                with self.assertRaisesRegex(RuntimeError, "ordinary MCP"):
+                    boot.require_guest_completion(media, output, evidence, stock_first=True)
+
     def test_late_journey_failure_preserves_desktop_observation(self):
         with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
             output = Path(root)
@@ -817,6 +898,16 @@ class GuestRouteTests(unittest.TestCase):
             "GITHUB_WORKFLOW_REF": "thebtf/netcoredbg-mcp/.github/workflows/native-replacement.yml@refs/heads/task/NCD-051",
         }
         boot.host_admission(env, "Linux", "x86_64", True)
+        stock_first = {**env, "BOOT_SCOPE": "stock-first", "BOOT_MODE": "diagnostic"}
+        boot.host_admission(stock_first, "Linux", "x86_64", True)
+        for wrong in ({**stock_first, "BOOT_MODE": "preflight"},
+                      {**stock_first, "GITHUB_RUN_ATTEMPT": "2"}):
+            with self.assertRaises(SystemExit):
+                boot.host_admission(wrong, "Linux", "x86_64", True)
+        with self.assertRaises(SystemExit):
+            boot.host_admission(
+                {**stock_first, "GITHUB_JOB": "clean-windows-boot"}, "Linux", "x86_64", False,
+            )
         for key, value in (
             ("GITHUB_RUN_ATTEMPT", "2"),
             ("GITHUB_JOB", "clean-windows-boot"),
@@ -924,6 +1015,25 @@ class GuestRouteTests(unittest.TestCase):
                 evidence["media"]["answer_sha256"], hashlib.sha256(media.answer).hexdigest()
             )
             self.assertEqual(evidence["media"]["answer_location"], boot.overlay_answer.LOCATION)
+
+    def test_stock_first_marker_is_on_read_only_guest_input_media(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
+            scratch = Path(root)
+            source = prepared_payload(scratch / "source")
+
+            def capture_iso(_log, argv, _timeout):
+                if argv[0] == "xorriso":
+                    self.assertTrue((Path(argv[-1]) / "guest/stock-first").is_file())
+                    Path(argv[argv.index("-o") + 1]).write_bytes(b"recording ISO command fixture")
+
+            candidate = boot.file_sha256(source / "candidate.zip")
+            apphost = hashlib.sha256(b"fixture apphost").hexdigest()
+            with (
+                patch.object(boot, "command", side_effect=capture_iso),
+                patch.object(boot, "CANDIDATE_SHA256", candidate),
+                patch.object(boot, "ORIGINAL_APPHOST_SHA256", apphost),
+            ):
+                boot.prepare_guest_media(source, scratch, scratch, {}, stock_first=True)
 
     def test_mismatched_trusted_sidecar_stops_before_media_creation(self):
         with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:

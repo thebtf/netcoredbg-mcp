@@ -5,15 +5,15 @@ namespace CleanWindowsMcpProbe;
 
 internal static class Probe
 {
-    private static async Task<int> Main(string[] args)
+    internal static async Task<int> Main(string[] args)
     {
         if (args is ["--self-test"]) return await ProbeChecks.RunAsync();
         if (args is ["--self-test-child", var role]) return await ProbeChecks.ChildAsync(role);
-        if (args is not ([_, _, _] or [_, _, _, "--digest-control", _]) ||
+        if (args is not ([_, _, _] or [_, _, _, "--stock-first"] or [_, _, _, "--digest-control", _]) ||
             !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[2]) ||
             (args.Length == 5 && !Path.IsPathFullyQualified(args[4])))
         {
-            Console.Error.WriteLine("Usage: CleanWindowsMcpProbe.exe <payload-root> <local-owned-workspace> <evidence-dir> [--digest-control <alternate-sidecar>]");
+            Console.Error.WriteLine("Usage: CleanWindowsMcpProbe.exe <payload-root> <local-owned-workspace> <evidence-dir> [--stock-first | --digest-control <alternate-sidecar>]");
             return 2;
         }
 
@@ -40,6 +40,9 @@ internal static class Probe
             evidence.Json("client-process.json", client);
             Require(OperatingSystem.IsWindows() && Environment.UserInteractive && client.SessionId > 0,
                 "The probe requires an interactive Windows session.");
+            if (args.Length == 4)
+                return await DirectStock.ObserveAsync(staged, workspace, evidence, client) ? 0 : 1;
+
             var settings = await InstalledSession.SetupAsync(staged, workspace, evidence);
             try { await new InstalledSession(settings, staged, workspace, evidence, client).RunAsync(); }
             catch (LegacyRefusal refusal) when (refusal.Tool == "start_debug")

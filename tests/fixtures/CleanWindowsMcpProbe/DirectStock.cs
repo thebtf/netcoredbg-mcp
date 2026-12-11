@@ -28,6 +28,11 @@ internal static class DirectStock
             return;
         }
 
+        await ObserveAsync(staged, workspace, evidence, client);
+    }
+
+    internal static async Task<bool> ObserveAsync(StagedPayload staged, string workspace, Evidence evidence, ProcessIdentity client)
+    {
         Payload.RequireUnchanged(staged);
         var oracle = Path.Combine(workspace, "direct-oracle");
         Probe.Require(!Directory.Exists(oracle), "Direct receiver directory must be new.");
@@ -39,7 +44,7 @@ internal static class DirectStock
         await using var errorLog = evidence.Create("direct-stock.stderr.log");
         using var io = new CancellationTokenSource();
         using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        var start = new ClientSettings(staged.Stock, ["--interpreter=vscode"], new()).StartInfo(workspace);
+        var start = new ClientSettings(staged.Stock, ["--interpreter=vscode"], staged.AdapterEnvironment()).StartInfo(workspace);
         var startedUtc = DateTime.UtcNow;
         using var adapter = Process.Start(start) ?? throw new InvalidOperationException("Direct stock did not start.");
         var requests = new RecordedPipe(adapter.StandardInput.BaseStream, outbound);
@@ -49,7 +54,7 @@ internal static class DirectStock
         ProcessIdentity? adapterIdentity = null, targetIdentity = null;
         Process? target = null;
         bool assigned = false, receiverReady = false, receiverExited = false, forced = false, retired = false;
-        bool stdoutEofBeforeCleanup = false;
+        bool timedOut = false;
         string phase = "adapter-identity", outcome = "inconclusive";
         string? failure = null, cleanupFailure = null;
         try
@@ -65,6 +70,7 @@ internal static class DirectStock
             await dap.LaunchAsync(staged.Fixture, oracle, startup.Token);
             phase = "receiver-ready";
             var ready = await receiver.WaitAsync("direct-receiver-ready.json", startup.Token);
+            phase = "receiver-identity";
             target = Process.GetProcessById(ready.Pid);
             targetIdentity = ProcessIdentity.Read(target);
             ready.RequireIdentity(targetIdentity);
@@ -88,13 +94,15 @@ internal static class DirectStock
         }
         catch (Exception error)
         {
-            stdoutEofBeforeCleanup = responses.Eof.IsCompletedSuccessfully;
-            if (phase == "launch-configuration" && dap.ConfigurationWritten && error is EndOfStreamException && stdoutEofBeforeCleanup)
+            timedOut = error is OperationCanceledException && startup.IsCancellationRequested;
+            if (phase == "launch-configuration" && dap.ConfigurationWritten && error is EndOfStreamException && responses.Eof.IsCompletedSuccessfully)
                 outcome = "launch-configuration-eof";
             failure = $"{error.GetType().Name}: {error.Message}";
         }
         finally
         {
+            var adapterExitedBeforeCleanup = adapter.HasExited;
+            var stdoutEofBeforeCleanup = responses.Eof.IsCompletedSuccessfully;
             try
             {
                 try { adapter.StandardInput.Close(); }
@@ -120,8 +128,9 @@ internal static class DirectStock
                 evidence.Json("direct-comparison.json", new
                 {
                     outcome, phase, failure, cleanupFailure, startedUtc, endedUtc = DateTime.UtcNow,
-                    adapter = adapterIdentity, target = targetIdentity, staged.Stock, staged.Fixture, oracle,
-                    dap.ConfigurationWritten, receiverReady, receiverExited,
+                    client, adapter = adapterIdentity, target = targetIdentity, staged.Stock, staged.Fixture, oracle,
+                    dap.ConfigurationWritten, replies = dap.ReplySuccesses(), timedOut, receiverReady, receiverExited,
+                    adapterExitedBeforeCleanup,
                     stdoutEofBeforeCleanup, stdoutEof = responses.Eof.IsCompletedSuccessfully,
                     adapterExitCode = adapter.HasExited ? adapter.ExitCode : (int?)null,
                     targetExitCode = target?.HasExited == true ? target.ExitCode : (int?)null,
@@ -130,6 +139,8 @@ internal static class DirectStock
                 target?.Dispose();
             }
         }
+        return retired && cleanupFailure is null && responses.Eof.IsCompletedSuccessfully &&
+            phase is not ("adapter-identity" or "receiver-identity");
     }
 
     internal static bool Admitted(JsonElement witness, int clientPid) =>

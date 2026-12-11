@@ -40,11 +40,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
 
     internal static async Task<ClientSettings> SetupAsync(StagedPayload staged, string workspace, Evidence evidence)
     {
-        var setup = new ClientSettings(staged.Host, ["--legacy-compat", "--setup"], new()
-        {
-            ["NETCOREDBG_PATH"] = staged.Stock,
-            ["FLAUI_BRIDGE_PATH"] = staged.Bridge,
-        });
+        var setup = new ClientSettings(staged.Host, ["--legacy-compat", "--setup"], staged.AdapterEnvironment());
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         using var process = Launch(setup, workspace);
         int? code = null;

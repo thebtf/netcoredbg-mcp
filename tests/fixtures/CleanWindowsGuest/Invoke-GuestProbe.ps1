@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][ValidatePattern('^ncd051[a-f0-9]{10}$')][string]$Account)
+param([Parameter(Mandatory)][ValidatePattern('^ncd051[a-f0-9]{10}$')][string]$Account, [switch]$StockFirst)
 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\GuestEvidence.ps1"
@@ -96,10 +96,11 @@ try
     { throw 'The separate digest control did not record rejection of the altered sidecar for the stock candidate.zip'
     }
 
-    $receipt.phase = 'ordinary-mcp-client'
+    $receipt.phase = if ($StockFirst) { 'stock-first' } else { 'ordinary-mcp-client' }
     $workspace = (New-Item -Path (Join-Path $scratch 'client') -ItemType Directory).FullName
     $clientEvidence = (New-Item -Path (Join-Path $evidence 'client') -ItemType Directory).FullName
     $arguments = "`"$payload`" `"$workspace`" `"$clientEvidence`""
+    if ($StockFirst) { $arguments += ' --stock-first' }
     $process = Invoke-GuestProcess $client $arguments $workspace (Join-Path $evidence 'client') 300000
     $receipt.clientPid = $process.pid
     $receipt.clientStatus = $process.status
@@ -110,7 +111,7 @@ try
     if ($process.exitCode -ne 0)
     { throw 'The consumer returned a failure'
     }
-    $receipt.status = 'completed'
+    $receipt.status = if ($StockFirst) { 'stock-first-observed' } else { 'completed' }
 } catch
 {
     $receipt.error = $_.Exception.Message
@@ -118,6 +119,6 @@ try
 {
     Write-Evidence (Join-Path $evidence 'user-completion.json') $receipt
 }
-if ($receipt.status -ne 'completed')
+if ($receipt.status -eq 'incomplete')
 { exit 1
 }

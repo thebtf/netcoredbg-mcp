@@ -3,6 +3,7 @@ name: Native replacement
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest boot diagnostic / NCD-051' ||
       github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'preflight' && inputs.install_platform == 'windows-x64' && 'Clean Windows MCP transport / NCD-051' ||
+      github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'stock-first' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest stock-first diagnostic / NCD-051' ||
       inputs.card == 'NCD-050' && 'Clean Linux MCP transport / NCD-050' ||
       inputs.card == 'NCD-044' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope != 'smoke-plan-files' && format('Native diagnostic / NCD-044 / {0}', inputs.scope || 'preflight') ||
@@ -164,6 +165,7 @@ on:
             console-qualification,
             console-qualification-continue,
             console-stock-guardian,
+            stock-first,
             literal-prompt-grid,
             literal-prompt-open,
             winforms-modal,
@@ -445,7 +447,7 @@ jobs:
 
   clean-windows-probe-inputs:
     name: Build independent Windows guest inputs
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'preflight' && inputs.install_platform == 'windows-x64'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.install_platform == 'windows-x64' && ((inputs.scope == 'preflight' && inputs.mode == 'preflight') || (inputs.scope == 'stock-first' && inputs.mode == 'diagnostic'))
     runs-on: windows-2025
     timeout-minutes: 15
     permissions:
@@ -463,14 +465,18 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
-      - name: Publish the standalone SDK client and WPF receiver
+      - name: Publish the standalone SDK client and ordinary WPF receiver
+        env:
+          STOCK_FIRST: ${{ inputs.scope == 'stock-first' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $root = Join-Path $env:RUNNER_TEMP 'ncd-051-build'
           dotnet publish tests/fixtures/CleanWindowsMcpProbe/CleanWindowsMcpProbe.csproj -c Release -r win-x64 --self-contained true -o (Join-Path $root 'client')
-          dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o (Join-Path $root 'fixture')
+          if ($env:STOCK_FIRST -ne 'true') {
+            dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o (Join-Path $root 'fixture')
+          }
       - uses: actions/upload-artifact@v7
         id: upload
         with:
@@ -480,7 +486,7 @@ jobs:
           retention-days: 7
 
   clean-windows-interactive:
-    name: NCD-051 / windows-x64
+    name: NCD-051 / windows-x64${{ inputs.scope == 'stock-first' && ' stock-first diagnostic' || '' }}
     needs: clean-windows-probe-inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -497,6 +503,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_ARTIFACT_ID: ${{ needs.clean-windows-probe-inputs.outputs.archive-id }}
           BUILD_ARTIFACT_DIGEST: ${{ needs.clean-windows-probe-inputs.outputs.archive-digest }}
+          STOCK_FIRST: ${{ inputs.scope == 'stock-first' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -507,14 +514,24 @@ jobs:
           [[ "$BUILD_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
           build_sha="${BUILD_ARTIFACT_DIGEST#sha256:}"
           [[ "$build_sha" =~ ^[0-9a-f]{64}$ ]]
-          build_api="repos/$GITHUB_REPOSITORY/actions/artifacts/$BUILD_ARTIFACT_ID"
-          gh api "$build_api" > "$proof/observer-upload.json"
-          jq -e --arg sha "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" --arg digest "sha256:$build_sha" \
-            '.workflow_run.head_sha == $sha and .workflow_run.id == $run and .digest == $digest and .expired == false' \
-            "$proof/observer-upload.json"
-          gh api "$build_api/zip" > "$RUNNER_TEMP/ncd051-observers.zip"
-          printf '%s  %s\n' "$build_sha" "$RUNNER_TEMP/ncd051-observers.zip" | sha256sum --check
-          unzip -q "$RUNNER_TEMP/ncd051-observers.zip" -d "$payload"
+          download_observers() {
+            local api="repos/$GITHUB_REPOSITORY/actions/artifacts/$1" sha="$2" run="$3" digest="$4" label="$5"
+            local archive="$RUNNER_TEMP/ncd051-$label.zip"
+            gh api "$api" > "$proof/$label-upload.json"
+            jq -e --argjson id "$1" --arg sha "$sha" --argjson run "$run" --arg digest "sha256:$digest" \
+              '.id == $id and .workflow_run.head_sha == $sha and .workflow_run.id == $run and .digest == $digest and .expired == false' \
+              "$proof/$label-upload.json"
+            gh api "$api/zip" > "$archive"
+            printf '%s  %s\n' "$digest" "$archive" | sha256sum --check
+          }
+          download_observers "$BUILD_ARTIFACT_ID" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$build_sha" observer
+          unzip -q "$RUNNER_TEMP/ncd051-observer.zip" -d "$payload"
+          if [[ "$STOCK_FIRST" == true ]]; then
+            [[ ! -e "$payload/fixture" ]]
+            download_observers 16539332850 e48e2b7fb63b16c1f3d9f0b2e1d62b8c0094b1d4 48818844610 \
+              b1b34c1229cb8c06112cc670e81fbbb238127270fb640958419ac6b050945460 prior-fixture
+            unzip -q "$RUNNER_TEMP/ncd051-prior-fixture.zip" 'fixture/*' -d "$payload"
+          fi
           package_api="repos/$GITHUB_REPOSITORY/actions/artifacts/15860226205"
           gh api "$package_api" > "$proof/source-package.json"
           jq -e '
@@ -534,7 +551,7 @@ jobs:
           [[ "${#stock_entries[@]}" == 1 ]]
           mv "$(dirname "${stock_entries[0]}")" "$payload/stock"
           (cd "$payload" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$proof/payload-members.sha256"
-      - name: Run the ordinary Windows guest MCP journey
+      - name: Run the selected Windows guest observation
         env:
           BOOT_CARD: ${{ inputs.card }}
           BOOT_SCOPE: ${{ inputs.scope }}
@@ -546,7 +563,7 @@ jobs:
         if: always() && !cancelled()
         uses: actions/upload-artifact@v7
         with:
-          name: NCD-051-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: NCD-051-${{ inputs.scope == 'stock-first' && 'stock-first-' || '' }}windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/ncd-051-host-inputs/
             ${{ runner.temp }}/ncd-051-interactive-evidence/
