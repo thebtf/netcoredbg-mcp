@@ -13,7 +13,7 @@ from . import native_ui_qualification_receipt as evidence
 from .installed_python_reference import WHEEL, fetch_wheel, install_reference, run
 from .native_replacement_verify import frozen, load, require, save, sha256
 from .native_ui_qualification_pair import (
-    COMPOSED, CONTRACT_GAPS, DOWNSTREAM, admitted_run, attachment_identity, prepared_pair, staged_file,
+    COMPOSED, CONTRACT_GAPS, DOWNSTREAM, KEYBOARD_SELECTORS, admitted_run, attachment_identity, prepared_pair, staged_file,
 )
 from .native_window_discovery_runner import fixture_runtime
 
@@ -232,17 +232,18 @@ def capture_composed_diagnostic(prepared, debugger: Path, output: Path) -> None:
     diagnostic_replay(case_root, capture_composed(prepared, debugger, case_root, fallback_only=True))
 
 
-def capture_contract_gaps(prepared, debugger: Path, output: Path) -> None:
+def capture_contract_gaps(prepared, debugger: Path, output: Path, *, keyboard_only=False) -> None:
     from . import native_keyboard_qualification as keyboard
     from . import native_window_life_qualification as window
 
     diagnostic_input(output)
-    root = output / "window-life"
-    rows = window.capture_prepared_window_life(
-        prepared, debugger, root,
-        maintained_requirements=prepared.scratch / "lock/dependencies.txt", framework_only=True,
-    )
-    save(root / "diagnostic-replay.json", rows)
+    if not keyboard_only:
+        root = output / "window-life"
+        rows = window.capture_prepared_window_life(
+            prepared, debugger, root,
+            maintained_requirements=prepared.scratch / "lock/dependencies.txt", framework_only=True,
+        )
+        save(root / "diagnostic-replay.json", rows)
     root = output / "keyboard"
     rows = keyboard.capture_prepared_keyboard(prepared, debugger, root, selectors_only=True)
     save(root / "diagnostic-replay.json", rows)
@@ -263,7 +264,9 @@ def capture(boundary: dict) -> None:
     debugger = staged_file(Path(os.environ["PARITY_DEBUGGER"]), scratch, "stock adapter")
     wheel, bridge = scratch / WHEEL, scratch / "reference-bridge/FlaUIBridge.exe"
     names = FIXTURES if formal else ("wpf", "winforms", "avalonia")
-    if purpose in (DOWNSTREAM, COMPOSED):
+    if purpose == KEYBOARD_SELECTORS:
+        names = ("wpf",)
+    elif purpose in (DOWNSTREAM, COMPOSED):
         names = (*names, "calibration")
     fixtures = {name: scratch / FIXTURES[name] for name in names}
     if formal or purpose == DOWNSTREAM:
@@ -280,8 +283,8 @@ def capture(boundary: dict) -> None:
             capture_composed_diagnostic(prepared, debugger, output)
         elif purpose == DOWNSTREAM:
             capture_downstream(prepared, debugger, output)
-        elif purpose == CONTRACT_GAPS:
-            capture_contract_gaps(prepared, debugger, output)
+        elif purpose in (CONTRACT_GAPS, KEYBOARD_SELECTORS):
+            capture_contract_gaps(prepared, debugger, output, keyboard_only=purpose == KEYBOARD_SELECTORS)
         else:
             groups = capture_families(prepared, debugger, output)
     attest(package, prepared)

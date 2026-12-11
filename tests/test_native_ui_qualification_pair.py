@@ -355,8 +355,15 @@ CONTRACT_GAPS = {
 }
 
 
-@pytest.mark.parametrize("mode", [{}, DOWNSTREAM, COMPOSED, CONTRACT_GAPS],
-                         ids=["qualification", "downstream", "composed", "contract-gaps"])
+KEYBOARD_SELECTORS = {
+    "PARITY_MODE": "ui-keyboard-selectors",
+    "PARITY_DISPATCH_MODE": "diagnostic",
+    "PARITY_RUN_TITLE": "Native diagnostic / NCD-006 / ui-keyboard-selectors",
+}
+
+
+@pytest.mark.parametrize("mode", [{}, DOWNSTREAM, COMPOSED, CONTRACT_GAPS, KEYBOARD_SELECTORS],
+                         ids=["qualification", "downstream", "composed", "contract-gaps", "keyboard-selectors"])
 def test_admitted_run_records_the_observed_hosted_image(monkeypatch, tmp_path, mode):
     boundary = hosted_run(monkeypatch, tmp_path, **mode)
     assert boundary["runnerImage"] == "win25-vs2026:20261207.335.1"
@@ -365,8 +372,8 @@ def test_admitted_run_records_the_observed_hosted_image(monkeypatch, tmp_path, m
     )
 
 
-@pytest.mark.parametrize("diagnostic", [DOWNSTREAM, COMPOSED, CONTRACT_GAPS],
-                         ids=["downstream", "composed", "contract-gaps"])
+@pytest.mark.parametrize("diagnostic", [DOWNSTREAM, COMPOSED, CONTRACT_GAPS, KEYBOARD_SELECTORS],
+                         ids=["downstream", "composed", "contract-gaps", "keyboard-selectors"])
 @pytest.mark.parametrize("override", [
     {"PARITY_MODE": "qualification"},
     {"PARITY_DISPATCH_MODE": "qualification"},
@@ -392,6 +399,7 @@ def test_downstream_refuses_relabels_and_foreign_hosted_cells(monkeypatch, tmp_p
     ("ui-composed", DOWNSTREAM["PARITY_RUN_TITLE"]),
     ("ui-contract-gaps", COMPOSED["PARITY_RUN_TITLE"]),
     ("ui-composed", CONTRACT_GAPS["PARITY_RUN_TITLE"]),
+    ("ui-keyboard-selectors", CONTRACT_GAPS["PARITY_RUN_TITLE"]),
 ])
 def test_each_diagnostic_refuses_the_other_registered_title(monkeypatch, tmp_path, mode, title):
     with pytest.raises(ValueError, match="not the integrated Windows qualification"):

@@ -34,6 +34,7 @@ from .test_native_ui_qualification_pair import COMPOSED, DOWNSTREAM, qualificati
             "NCD-006", "ui-contract-gaps", "",
             ["ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp"],
         ),
+        ("NCD-006", "ui-keyboard-selectors", "", ["ProviderAttachFixture"]),
         (
             "NCD-028", "qualification", "",
             ["ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp"],
@@ -143,6 +144,8 @@ def test_receipt_cannot_publish_evidence_from_a_different_attempt():
     ("ui-contract-gaps", "qualification"),
     ("ui-contract-gaps", "ui-contract-gaps"),
     ("qualification", "ui-contract-gaps"),
+    ("ui-keyboard-selectors", "qualification"),
+    ("qualification", "ui-keyboard-selectors"),
 ])
 def test_diagnostic_cannot_emit_a_formally_named_artifact_receipt(admitted, pending):
     stamp = dict(card="NCD-006", platform="windows-x64", sourceSha="a" * 40, runId=2, attempt=1, jobId=7)
@@ -358,7 +361,7 @@ def test_composed_diagnostic_runs_only_the_composed_fallback_cells(monkeypatch, 
         job.emit(boundary)
 
 
-@pytest.mark.parametrize("purpose", ("ui-composed", "ui-contract-gaps"))
+@pytest.mark.parametrize("purpose", ("ui-composed", "ui-contract-gaps", "ui-keyboard-selectors"))
 def test_diagnostic_staging_skips_unrelated_families_and_references(monkeypatch, tmp_path, purpose):
     monkeypatch.setattr(job, "catalog_owners", lambda: pytest.fail("composed must not claim catalog owners"))
     monkeypatch.setattr(job, "fetch_wheel", lambda scratch: scratch.mkdir())
