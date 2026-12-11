@@ -20,6 +20,68 @@ def test_denial_cannot_be_attested_by_a_replacement_or_missing_original_owner():
         guard_samples(rows)
 
 
+@pytest.mark.parametrize('operation,args', [
+    ('ui_minimize_window', {'window_title': 'Discovery Main'}),
+    ('ui_move_window', {'window_title': 'Discovery Main', 'x': 330, 'y': 155}),
+])
+def test_bridge_less_framework_refusal_cannot_hide_a_window_effect(operation, args):
+    from .native_window_state_consumer import framework_effect
+
+    before = {'state': 'Normal', 'bounds': [240, 240, 760, 560], 'dpi': 96}
+    reason = ('FlaUI bridge required for WindowPattern' if operation == 'ui_minimize_window'
+              else 'FlaUI bridge required for TransformPattern')
+    answer = life.Call(operation, args, {}, {'result': {'structuredContent': {'error': reason}}})
+    assert framework_effect(answer, before, before, 'fallback') == {'error': reason}
+    with pytest.raises(ValueError, match='changed'):
+        framework_effect(answer, before, {**before, 'state': 'Minimized'}, 'fallback')
+
+
+def test_framework_move_requires_physical_receiver_effect_beyond_acknowledgment():
+    from .native_window_state_consumer import framework_effect
+
+    args = {'window_title': 'Discovery Main', 'x': 330, 'y': 155}
+    answer = life.Call('ui_move_window', args, {}, {'result': {'structuredContent': {'moved': True, **args}}})
+    before = {'state': 'Normal', 'bounds': [240, 240, 760, 560], 'dpi': 96}
+    after = {**before, 'bounds': [330, 155, 850, 475]}
+    assert framework_effect(answer, before, after, 'primary') == {'moved': True, **args}
+    with pytest.raises(ValueError, match='physical'):
+        framework_effect(answer, before, before, 'primary')
+
+
+def test_modal_reply_without_original_hwnd_retirement_cannot_qualify():
+    from .native_window_state_consumer import framework_close
+
+    root, modal = {'hwnd': '401'}, {'hwnd': '404'}
+    before = {'windows': {'main': root, 'modal': modal}, 'closed': {}}
+    after = {'windows': {'main': root}, 'closed': {'modal': '404'}, 'retired': 0}
+    args = {'window_title': 'Discovery Modal'}
+    answer = life.Call('ui_close_window', args, {}, {'result': {'structuredContent': {'closed': True, **args}}})
+    assert framework_close(answer, before, after, 'primary')['receiverRetired'] is True
+    with pytest.raises(ValueError, match='retire the original modal'):
+        framework_close(answer, before, {**after, 'closed': {'modal': '999'}}, 'primary')
+    with pytest.raises(ValueError, match='retire the original modal'):
+        framework_close(answer, before, {**after, 'retired': 800}, 'primary')
+
+
+def test_frozen_focus_assertion_refusal_requires_focused_editor_without_effect():
+    from .native_window_focus_consumer import UNSUPPORTED_REASON, framework_focus
+
+    args = {'action': 'assert', 'automation_id': 'ScopedKeysEditor', 'root_id': 'ScopedRoot', 'control_type': 'Edit'}
+    answer = life.Call('ui_focus', args, {}, {'result': {'structuredContent': {'status': 'UNSUPPORTED', 'reason': UNSUPPORTED_REASON}}})
+    editor = {'focused': True, 'text': '', 'packets': []}
+    assert framework_focus(answer, editor, editor, 'fallback')['status'] == 'UNSUPPORTED'
+    with pytest.raises(ValueError, match='original editor'):
+        framework_focus(answer, editor, {**editor, 'focused': False}, 'fallback')
+
+
+def test_window_receipt_rejects_an_unobserved_framework_profile():
+    body: dict = {'id': 'tool:ui_bring_to_front', 'observed': 'WPF only'}
+    for key in ('request', 'reference', 'actual'):
+        body[key] = {profile: [{'framework': 'wpf'}] for profile in life.BACKENDS}
+    with pytest.raises(ValueError, match='missing replayed winforms/primary/ui_bring_to_front'):
+        life.add_framework_rows(body, 'ui_bring_to_front', {'primary': {'framework-foreground/winforms': {}}})
+
+
 def exchange(value):
     request = {'id': 8, 'method': 'tools/call', 'params': {'name': 'ui_move_window', 'arguments': {'x': 99, 'y': 1}}}
     reply = {'id': 8, 'result': {'content': [{'type': 'text', 'text': json.dumps({'moved': value})}]}}
@@ -90,6 +152,7 @@ def test_shared_window_pair_requires_originals_and_drained_peers(monkeypatch, tm
         monkeypatch.setattr(life, 'DIGEST', prepared.wheel['sha256'])
         monkeypatch.setattr(life, 'maintained_install', stage_delta)
         monkeypatch.setattr(life, 'capture_side', observe)
+        monkeypatch.setattr(life, 'capture_frameworks', lambda *_: {})
         monkeypatch.setattr(life, 'compare_pair', lambda *_: {})
         monkeypatch.setattr(life, 'compare_foreground', lambda *_: {})
         monkeypatch.setenv('PARITY_STATE_CASE', 'wrong-stage')
@@ -108,6 +171,37 @@ def test_shared_window_pair_requires_originals_and_drained_peers(monkeypatch, tm
             assert summary['card'] == 'NCD-006' and summary['comparedProfiles'] == list(pair.PROFILES)
             assert ('activeReference' in summary) == stage.startswith('foreground')
         assert (output / 'raw' / 'foreground-denial' / 'summary.json').exists() is not leaked_denial
+
+
+def test_failed_framework_cell_retains_occupied_gap_instead_of_a_comparison(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    fixture_paths = {}
+    for framework, fixture_name in life.FRAMEWORK_FIXTURES.items():
+        dll = tmp_path / fixture_name
+        dll.write_bytes(framework.encode())
+        exe = dll.with_suffix('.exe')
+        exe.write_bytes(b'host')
+        fixture_paths[framework] = {'dll': str(dll), 'exe': str(exe), 'dllSha256': sha256(dll), 'exeSha256': sha256(exe)}
+    entry, bridge = tmp_path / 'entry.exe', tmp_path / 'FlaUIBridge.exe'
+    prepared = SimpleNamespace(scratch=tmp_path, fixtures=fixture_paths,
+                               primary=SimpleNamespace(host=entry, bridge=bridge),
+                               fallback=SimpleNamespace(host=entry, bridge=None))
+
+    async def absent_original(side, framework, profile, _paths, _workspace, output, _tools, *, front):
+        assert (side, framework, profile, front) == ('reference', 'winforms', 'primary', False)
+        save(output / 'winforms-reference-wire.json', exchange(False))
+        raise ValueError('missing close postcondition')
+
+    monkeypatch.setattr(life, 'capture_framework_cell', absent_original)
+    output = tmp_path / 'evidence'
+    with pytest.raises(ValueError, match='missing close postcondition'):
+        life.capture_frameworks(prepared, entry, entry, tmp_path / 'work', output, {}, {}, (entry, bridge), (entry, bridge))
+    stage = output / 'raw/framework-controls/winforms'
+    gap = load(stage / 'primary-gap.json')
+    assert gap['phase'] == 'reference' and gap['error'] == 'ValueError: missing close postcondition'
+    assert 'ui_close_window' in gap['operations'] and 'winforms-reference-wire.json' in gap['raw']
+    assert not (stage / 'primary-comparison.json').exists()
 
 
 @pytest.mark.parametrize('denied', [False, True])
@@ -197,7 +291,22 @@ def test_replayed_window_groups_include_every_argument_and_both_foreground_outco
             pool.append(row('controls', key, 'ui_set_focus', {'xpath': 'supplied'}))
         pool.append(row('foreground-denial', 'ui_bring_to_front', 'ui_bring_to_front', {}))
     monkeypatch.setattr(life, 'collect', lambda *_args, **_kwargs: pools)
-    groups = life._prepared_groups(tmp_path, {}, {})
+    cells = {}
+    for profile in life.BACKENDS:
+        cells[profile] = {}
+        for framework in life.FRAMEWORK_FIXTURES:
+            for stage, tools in life.FRAMEWORK_JOURNEYS.items():
+                cells[profile][f'{stage}/{framework}'] = {}
+                for tool in tools:
+                    key = f'tool:{tool}'
+                    args = {'window_title': 'Discovery Main'} if tool == 'ui_move_window' else {}
+                    base = row(stage, key, tool, args)[2]
+                    paired = {side: {**base[side], 'receiver': {'wire': f'raw/{stage}/{framework}/{side}.json'}}
+                              for side in ('actual', 'reference')}
+                    cells[profile][f'{stage}/{framework}'][key] = [
+                        {**base, **paired, 'framework': framework, 'expectation': 'replayed'},
+                    ]
+    groups = life._prepared_groups(tmp_path, {}, {}, framework_cells=cells)
     assert set(groups) == options.keys()
     for tool, fields in options.items():
         assert {record['id'] for record in groups[tool]} == {f'tool:{tool}', *(f'tool:{tool}/{field}' for field in fields)}
@@ -206,4 +315,9 @@ def test_replayed_window_groups_include_every_argument_and_both_foreground_outco
         assert [row['receiver']['wire'] for row in foreground['actual'][profile]] == [
             f'raw/foreground/{prefix}wpf-candidate-wire.json',
             f'raw/foreground-denial/{prefix}wpf-candidate-wire.json',
+            'raw/framework-foreground/winforms/actual.json',
+            'raw/framework-foreground/avalonia/actual.json',
         ]
+        anchors = {entry['id']: entry for entry in groups['ui_move_window']}
+        assert [entry['framework'] for entry in anchors['tool:ui_move_window/window_title']['actual'][profile][1:]] == ['winforms', 'avalonia']
+        assert len(anchors['tool:ui_move_window/x']['actual'][profile]) == 1

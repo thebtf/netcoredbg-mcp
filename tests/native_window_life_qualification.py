@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+from collections import deque
 from functools import partial
 from pathlib import Path
 
@@ -19,20 +20,54 @@ from .native_foreground_consumer import (
 )
 from .native_replacement_verify import check_equal, frozen, identity, load, require, save, sha256
 from .native_target_binding_consumer import require_runner
-from .native_window_discovery_consumer import Call, Recorder, require_fresh_pair
+from .native_window_discovery_consumer import Call, DecoyOracle, Oracle, Recorder, call, read_observation, require_fresh_pair, state, witness_log
 from .native_window_discovery_runner import capture_side
+from .native_window_focus_consumer import framework_focus, framework_focus_arguments
 from .native_window_focus_consumer import journey as reads
 from .native_window_read_pair import compare_pair, drained, run
+from .native_window_state_consumer import FRAMEWORK_GEOMETRY, FRAMEWORK_STATES, framework_close, framework_effect
 from .native_window_state_consumer import TOOLS as STATES
 from .native_window_state_consumer import journey as states
 from .native_window_state_consumer import snapshot
 
 READS = ('ui_focus', 'ui_get_focused_element')
-CONTROLS = (*STATES, 'ui_set_focus', 'ui_move_window', 'ui_resize_window', 'ui_close_window')
+CONTROLS = (*STATES, 'ui_set_focus', *FRAMEWORK_GEOMETRY, 'ui_close_window')
 FRONT = ('ui_bring_to_front',)
 TOOLS = (*READS, *CONTROLS, *FRONT)
 STAGES = ('reads', 'controls', 'foreground', 'foreground-denial')
 CASES = ('AC-029-1', 'AC-029-2')
+
+FRAMEWORK_FIXTURES = {'winforms': 'SmokeTestApp.dll', 'avalonia': 'AvaloniaSmokeApp.dll'}
+BACKENDS = ('primary', 'fallback')
+FRAMEWORK_JOURNEYS = {'framework-controls': (*READS, *CONTROLS), 'framework-foreground': FRONT}
+FRAMEWORK_CASES = {
+    (framework, profile, journey, operation): (
+        'maintained-foreground' if operation in FRONT else
+        'released-refusal' if profile == 'fallback' and operation not in ('ui_set_focus', 'ui_get_focused_element') else
+        'released-supported'
+    )
+    for framework in FRAMEWORK_FIXTURES for profile in BACKENDS
+    for journey, operations in FRAMEWORK_JOURNEYS.items() for operation in operations
+}
+FRAMEWORK_EXCLUSIONS = {
+    ('framework-foreground-denial', 'ui_bring_to_front'): {
+        'appliesTo': 'OS denial, once per backend',
+        'basis': 'The maintained foreground request uses the same process-owned HWND and Win32 SetForegroundWindow '
+                 'on each framework. The WPF held-lock scenario proves the framework-independent negative branch; '
+                 'the WinForms and Avalonia cells still require their own positive interaction.',
+        'source': f'{MAINTAINED}:src/netcoredbg_mcp/ui/foreground.py',
+        'originals': 'raw/foreground-denial',
+    },
+    ('framework-controls', 'positive WindowPattern/TransformPattern and focus assertion on fallback'): {
+        'appliesTo': 'bridge-less refusal only',
+        'basis': 'The released pywinauto backend provides no WindowPattern or TransformPattern operations, and '
+                 'ui_focus cannot safely prove containment on that backend. Each refusal still requires a reply '
+                 'and unchanged original receiver.',
+        'source': [f'{RELEASE}:src/netcoredbg_mcp/ui/pywinauto_backend.py',
+                   f'{RELEASE}:src/netcoredbg_mcp/tools/ui.py'],
+        'originals': 'raw/framework-controls',
+    },
+}
 
 
 def _stage_journey(stage):
@@ -51,11 +86,200 @@ def capture():
             maintained_foreground=tools == FRONT, qualification_stage=stage)
 
 
-def capture_prepared_window_life(prepared, debugger: Path, output: Path, *, maintained_requirements: Path):
+class FrameworkOracle(Oracle):
+    commands = ('snapshot-sample', 'open-modal')
+
+
+class FrameworkLive:
+    def __init__(self, wire, directory, decoy, desktop):
+        from ctypes import c_int, wintypes
+
+        self.wire, self.desktop = wire, desktop
+        self.oracle, self.decoy = FrameworkOracle(directory), DecoyOracle(decoy)
+        for name in ('IsIconic', 'IsZoomed'):
+            function = getattr(desktop.user, name)
+            function.argtypes, function.restype = (wintypes.HWND,), wintypes.BOOL
+        self.minimize = desktop.user.ShowWindow
+        self.minimize.argtypes, self.minimize.restype = (wintypes.HWND, c_int), wintypes.BOOL
+
+    async def call(self, operation, args=None):
+        return await call(self.wire, operation, args)
+
+    def window(self, hwnd, pid):
+        hwnd = int(hwnd)
+        require(self.desktop.owner(hwnd) == pid, 'physical window belongs to a different process')
+        display = self.desktop.display_sample(hwnd)
+        require(display.dpi > 0, 'original window has no DPI')
+        visual = 'Minimized' if self.desktop.user.IsIconic(hwnd) else 'Maximized' if self.desktop.user.IsZoomed(hwnd) else 'Normal'
+        return {'hwnd': str(hwnd), 'pid': pid, 'state': visual, 'bounds': list(display.bounds), 'dpi': display.dpi}
+
+    async def sample(self, label, roles, action, retired, owner):
+        if label == 'before-foreground':
+            pid, _, hwnd = owner
+            require(self.desktop.owner(int(hwnd)) == pid, 'cannot seed a different window')
+            self.minimize(int(hwnd), 6)  # SW_MINIMIZE, initial fixture state only
+        seq = self.oracle.send(action)
+        async with asyncio.timeout(25):
+            while True:
+                raw = read_observation(self.oracle.directory)
+                if raw and raw['seq'] == seq:
+                    require(not any(row['seq'] == seq for row in raw['rejections']), f'fixture rejected {action}')
+                    if {item['role'] for item in raw['windows']} == set(roles):
+                        break
+                await asyncio.sleep(.06)
+        own = state(raw, required=roles)
+        windows = {role: self.window(row['hwnd'], own['pid']) for role, row in own['windows'].items()}
+        foreground = self.desktop.foreground()
+        witness = {'fixture': raw, 'windows': windows, 'foreground': [foreground, self.desktop.owner(foreground)],
+                   'retired': None if retired is None else self.desktop.owner(int(retired))}
+        _, other = await self.decoy.bracket()
+        foreign = {'fixture': other, 'window': self.window(other['handle'], other['pid'])}
+        for directory, side in ((self.oracle.directory, witness), (self.decoy.directory, foreign)):
+            witness_log(directory, label, side, next_request=self.wire.next_id)
+        return witness, foreign
+
+
+
+class FrameworkReplay:
+    def __init__(self, originals, samples, decoys):
+        self.calls = deque(originals.values())
+        self.samples, self.decoys = deque(samples), deque(decoys)
+
+    async def call(self, operation, args=None):
+        row = self.calls.popleft()
+        check_equal(row['request']['params'], {'name': operation, 'arguments': args or {}}, 'wrong original framework request')
+        return Call(operation, args or {}, row['request'], row['response'])
+
+    async def sample(self, label, _roles, _action, _retired, _owner):
+        result = []
+        for journal in (self.samples, self.decoys):
+            require(len(journal) > 0, f'missing original {label} witness')
+            row = journal.popleft()
+            check_equal((row['label'], row['nextRequest']), (label, self.calls[0]['request']['id']), 'wrong framework receiver bracket')
+            result.append(row['observation'])
+        return result
+
+    async def finish(self):
+        stopped = await self.call('stop_debug')
+        require(stopped.error is None and stopped.envelope.get('state') == 'idle' and
+                not (self.calls or self.samples or self.decoys), 'original framework session did not retire at the captured boundary')
+
+
+async def framework_journey(channel, fixture, directory, framework, side, profile, *, front):
+    from .native_window_discovery_consumer import TITLES
+
+    recorder = Recorder(framework, side, profile)
+    started = await channel.call('start_debug', {
+        'program': str(fixture), 'cwd': str(fixture.parent), 'pre_build': False, 'stop_at_entry': False,
+        'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_COMPOSED_CAPTURE': '1'},
+        'stealth_mode': False,
+    })
+    require(started.error is None and started.body.get('success') is True, 'framework fixture launch refused')
+    sequence = 0
+    lifetimes = []
+
+    async def sample(label, roles=('main',), *, action='snapshot-sample', retired=None):
+        nonlocal sequence
+        target, decoy = await channel.sample(label, roles, action, retired, lifetimes[0][0] if lifetimes else None)
+        own, other = state(target['fixture'], required=roles), decoy['fixture']
+        sequence += 1
+        identity = own['pid'], own['started'], own['windows']['main']['hwnd']
+        foreign_identity = other['pid'], other['processStartTicks'], other['handle']
+        require(all(birth.isdigit() for birth in (identity[1], foreign_identity[1]))
+                and identity[0] != foreign_identity[0] and foreign_identity[2] not in {v['hwnd'] for v in own['windows'].values()},
+                'original fixture and decoy lifetimes were not distinct')
+        require(set(target['windows']) == set(roles) and all((target['windows'][r]['pid'], target['windows'][r]['hwnd']) == (identity[0], own['windows'][r]['hwnd']) for r in roles)
+                and (decoy['window']['pid'], decoy['window']['hwnd']) == (foreign_identity[0], foreign_identity[2]) and other['role'] == 'decoy' and other['visible'] is True,
+                'physical observation did not belong to the independently bound HWNDs')
+        require(own['seq'] == other['seq'] == other['sampledSeq'] == sequence and not target['fixture']['rejections']
+                and (action == 'open-modal' or target['fixture']['appliedActions'][-1:] == [action]),
+                'stale or refused framework receiver sample')
+        if not lifetimes:
+            lifetimes.append((identity, decoy))
+        owner, foreign = lifetimes[0]
+        start = foreign['fixture']
+        require(identity == owner and all(other[key] == start[key] for key in ('pid', 'processStartTicks', 'handle', 'title', 'visible', 'root', 'marker'))
+                and foreign['window'] == decoy['window']
+                and all(other['events'][key] == start['events'][key] for key in ('key', 'mouse', 'invoke'))
+                and other['childEvents']['mouse'] == start['childEvents']['mouse'], 'decoy changed lifetime, geometry or received input')
+        editor = target['fixture']['composedCapture']
+        require(editor['hwnd'] == identity[2] and not editor['packets'] and editor['text'] == '',
+                'editor witness named a different original root or received input')
+        return {**target, 'closed': own['closed'], 'editor': editor}
+
+    before = await sample('initial')
+    owner, foreign = lifetimes[0]
+    require(before['windows']['main']['state'] == 'Normal', 'missing original normal window')
+    bound = await channel.call('get_debug_state')
+    require(bound.error is None and bound.body.get('debuggeePid') == owner[0], 'the installed session does not own the original fixture')
+
+    if front:
+        prior = await sample('before-foreground')
+        require(prior['windows']['main']['state'] == 'Minimized' and prior['foreground'][0] != int(owner[2]),
+                'the minimized fixture did not relinquish foreground before the public request')
+        answer = await channel.call(FRONT[0])
+        after = await sample('after-foreground')
+        require(answer.error is None and after['windows']['main'] == before['windows']['main'],
+                'the request did not restore the original receiver and geometry')
+        handles = {owner[2]: 'main'}
+
+        def focus(row):
+            hwnd, pid = row['foreground']
+            return {'foregroundRole': handles.get(str(hwnd)) if pid == owner[0] else None,
+                    'observedForegroundHwnd': hwnd, 'observedForegroundPid': pid}
+
+        facts = classify(answer.body, owner[0], handles, focus(prior), focus(after))
+        require(facts['receiverTransition'], 'no actual foreground transition to the original framework HWND')
+        calls = [answer]
+        if profile == 'primary':
+            tree = await channel.call('ui_get_window_tree', {'max_depth': 1, 'max_children': 2})
+            require(tree.error is None and tree.body['count'] == len(tree.body['windows']) == 1
+                    and tree.body['windows'][0]['name'] == tree.body['primary'] == TITLES['main'],
+                    'foreground provider lost the original framework root')
+            facts['providerRoot'] = tree.body['primary']
+            calls.append(tree)
+        recorder.record('tool:' + FRONT[0], 'maintained foreground request restored and activated the original owned HWND', facts, calls)
+        return recorder, owner, foreign['fixture']
+
+    for name in ('ui_set_focus', 'ui_get_focused_element', 'ui_focus'):
+        answer = await channel.call(name, framework_focus_arguments(name, profile))
+        after = await sample(name)
+        require(after['windows'] == before['windows'] and after['foreground'] == [int(owner[2]), owner[0]],
+                'focus used a different foreground owner or moved the original window')
+        facts = framework_focus(answer, before['editor'], after['editor'], profile)
+        recorder.record('tool:' + name, 'original editor focus and foreground were independently witnessed', facts, [answer])
+        before = after
+
+    for name, wanted, args in (
+        *((name, wanted, {}) for name, wanted in FRAMEWORK_STATES),
+        ('ui_move_window', None, {'x': 330, 'y': 155}),
+        ('ui_resize_window', None, {'width': 420, 'height': 300}),
+    ):
+        answer = await channel.call(name, {'window_title': TITLES['main'], **args})
+        key = 'tool:' + name
+        if key in recorder.rows:
+            key += '/after-minimize'
+        after = await sample(key)
+        facts = framework_effect(answer, before['windows']['main'], after['windows']['main'], profile, wanted=wanted)
+        recorder.record(key, 'original physical HWND, state and geometry were witnessed before and after the request', facts, [answer])
+        before = after
+
+    modal = await sample('original-modal', ('main', 'modal'), action='open-modal')
+    answer = await channel.call('ui_close_window', {'window_title': TITLES['modal']})
+    roles = ('main',) if profile == 'primary' else ('main', 'modal')
+    after = await sample('closed-modal', roles, retired=modal['windows']['modal']['hwnd'])
+    facts = framework_close(answer, modal, after, profile)
+    recorder.record('tool:ui_close_window', 'original modal was independently distinguished from its retained parent', facts, [answer])
+    return recorder, owner, foreign['fixture']
+
+
+def capture_prepared_window_life(prepared, debugger: Path, output: Path, *, maintained_requirements: Path,
+                                 framework_only=False):
     """Return replayed NCD-006 tool groups with raw locators relative to output.
 
     The foreground-only reference is built once using the prepared pair's frozen
-    dependency export. Both ordinary stages use the original installed wheel.
+    dependency export. Ordinary stages use the original installed wheel. The narrow
+    diagnostic skips WPF and returns only checked WinForms/Avalonia pairs.
     """
     from .native_ui_qualification_pair import (
         CARD,
@@ -108,7 +332,7 @@ def capture_prepared_window_life(prepared, debugger: Path, output: Path, *, main
             and delta['sourceSha'] == MAINTAINED and delta['wheelSha256'] != DIGEST,
             'wrong maintained foreground inputs')
 
-    for stage in STAGES:
+    for stage in (() if framework_only else STAGES):
         tools, handler = _stage_journey(stage)
         front = tools == FRONT
         output_stage = output / 'raw' / stage
@@ -138,7 +362,142 @@ def capture_prepared_window_life(prepared, debugger: Path, output: Path, *, main
                           else compare_pair(left_result, right_result, tools))
             save(output_stage / f'{profile}-comparison.json', comparison)
         save(output_stage / 'summary.json', {**stage_stamp, 'errors': {}, 'comparedProfiles': list(PROFILES)})
-    return _prepared_groups(output, stamp, delta)
+    cells = capture_frameworks(prepared, debugger, runtime, root, output, stamp, delta,
+                               (entry, bridge), (maintained_entry, maintained_bridge))
+    if framework_only:
+        return {'frameworks': cells, 'applicability': 'framework-applicability.json'}
+    return _prepared_groups(output, stamp, delta, framework_cells=cells)
+
+
+def capture_frameworks(prepared, debugger, runtime, root, output, stamp, delta, frozen_pair, maintained_pair):
+    from .native_ui_qualification_pair import staged_file
+
+    output.mkdir(parents=True, exist_ok=True)
+    save(output / 'framework-applicability.json', {
+        'cases': [dict(framework=framework, profile=profile, journey=journey, operation=tool, expectation=expected)
+                  for (framework, profile, journey, tool), expected in FRAMEWORK_CASES.items()],
+        'nonApplicablePermutations': [dict(journey=journey, operation=tool, **basis)
+                                      for (journey, tool), basis in FRAMEWORK_EXCLUSIONS.items()],
+    })
+    cells = {profile: {} for profile in BACKENDS}
+    fixtures = {}
+    for framework, fixture_name in FRAMEWORK_FIXTURES.items():
+        identity = prepared.fixtures[framework]
+        fixture = staged_file(Path(identity['dll']), prepared.scratch, f'{framework} fixture')
+        apphost = staged_file(Path(identity['exe']), prepared.scratch, f'{framework} apphost')
+        require(fixture.name == fixture_name and apphost == fixture.with_suffix('.exe') and
+                sha256(fixture) == identity['dllSha256'] and sha256(apphost) == identity['exeSha256'],
+                f'{framework}: wrong prepared framework receiver')
+        fixtures[framework] = fixture, identity
+    for stage, tools in FRAMEWORK_JOURNEYS.items():
+        for framework, (fixture, identity) in fixtures.items():
+            raw = output / 'raw' / stage / framework
+            raw.mkdir(parents=True)
+            front = tools == FRONT
+            reference = maintained_pair if front else frozen_pair
+            save(raw / 'identity.json', {**stamp, 'framework': framework, 'journey': stage, 'fixture': identity,
+                                        'fixtureSha256': identity['dllSha256'],
+                                        **({'activeReference': delta} if front else {})})
+            for profile in BACKENDS:
+                native = getattr(prepared, profile)
+                left = (reference[0], reference[1] if profile == 'primary' else None)
+                actual = (native.host, native.bridge)
+                observed = {}
+                phase = 'reference'
+                try:
+                    for side, peer in (('reference', left), ('candidate', actual)):
+                        phase = side
+                        label = _cell_label(profile, side, framework)
+                        workspace = root / stage / label
+                        paths = fixture, *peer, debugger, runtime
+                        observed[side] = asyncio.run(capture_framework_cell(
+                            side, framework, profile, paths, workspace, raw, tools, front=front,
+                        ))
+                    phase = 'paired-comparison'
+                    a, b = observed['reference'], observed['candidate']
+                    if front:
+                        comparison = compare_foreground(a, b)
+                        paired = {side: {'calls': comparison[column]['raw'], 'facts': comparison[column]['facts']}
+                                  for side, column in (('reference', 'maintained'), ('actual', 'candidate'))}
+                        rows = {'tool:' + FRONT[0]: [{'framework': framework,
+                                'observed': 'maintained foreground restored and activated the independently observed original HWND', **paired}]}
+                    else:
+                        rows = compare_pair(a, b, tools)
+                except Exception as error:
+                    save(raw / f'{profile}-gap.json', {'framework': framework, 'profile': profile, 'journey': stage,
+                         'phase': phase, 'operations': list(tools), 'error': f'{type(error).__name__}: {error}',
+                         'raw': sorted(path.name for path in raw.iterdir())})
+                    raise
+                for key, records in rows.items():
+                    operation = key.removeprefix('tool:').partition('/')[0]
+                    for row in records:
+                        row['expectation'] = FRAMEWORK_CASES[(framework, profile, stage, operation)]
+                        for column, side in (('reference', 'reference'), ('actual', 'candidate')):
+                            prefix = f'raw/{stage}/{framework}/{_cell_label(profile, side, framework)}'
+                            row[column]['receiver'] = {name: f'{prefix}-{suffix}' for name, suffix in (
+                                ('wire', 'wire.json'), ('fixture', 'fixture-witnesses.jsonl'),
+                                ('decoy', 'decoy-witnesses.jsonl'), ('processes', 'processes.json'),
+                                ('retirement', 'retirement.json'),
+                                *((('dispatch', 'foreground-execution.json'),) if front and side == 'candidate' else ()),
+                            )}
+                save(raw / f'{profile}-comparison.json', rows)
+                cells[profile][f'{stage}/{framework}'] = rows
+    return cells
+
+
+async def capture_framework_cell(side, framework, profile, paths, workspace, output, tools, *, front):
+    from .native_grid_qualification import require_process
+    from .native_physical_click_consumer import DesktopWitness
+
+    async def observe(wire, fixture, directory, decoy, active_framework, active_side):
+        require((active_framework, active_side) == (framework, side), 'runner substituted a framework or installed side')
+        with DesktopWitness() as desktop:
+            channel = FrameworkLive(wire, directory, decoy, desktop)
+            result, _, _ = await framework_journey(channel, fixture, directory, framework, side, profile, front=front)
+        return result
+
+    label = _cell_label(profile, side, framework)
+
+    def file(suffix):
+        return output / f'{label}-{suffix}'
+
+    processes = file('processes.json')
+    try:
+        captured = await capture_side(side, framework, paths, workspace, output, {}, profile,
+                                      journey=observe, tools=tools, window_stage='foreground' if front else 'reads')
+    finally:
+        if processes.is_file():
+            require(drained(load(processes)), f'{label}: cleanup unconfirmed; no further fixture may start')
+    proof = load(processes)
+    frames = load(file('wire.json'))
+    originals = wire_pairs(frames)
+    replay = FrameworkReplay(originals, witness_rows(file('fixture-witnesses.jsonl')), witness_rows(file('decoy-witnesses.jsonl')))
+    fixture, entry, _, debugger, runtime = paths
+    rebuilt, (pid, birth, hwnd), decoy = await framework_journey(replay, fixture, workspace / 'fixture', framework, side, profile, front=front)
+    await replay.finish()
+    check_equal({key: (row['raw'], row['facts']) for key, row in captured.rows.items()},
+                {key: (row['raw'], row['facts']) for key, row in rebuilt.rows.items()}, 'captured framework rows vs raw replay')
+    peer, foreign = proof['peer'], proof['decoy']
+    require_process(peer, peer['pid'], entry)
+    debugger_pids = {item['pid'] for item in peer['inventory'] if Path(item['imagePath']) == debugger}
+    receivers = [item for item in peer['inventory'] if item['pid'] == pid]
+    require(len(receivers) == 1 and Path(receivers[0]['imagePath']) in (fixture.with_suffix('.exe'), runtime)
+            and foreign['pid'] == decoy['pid'] != pid, 'process cleanup did not cover the original receiver and independent decoy')
+    require_process(peer, pid, receivers[0]['imagePath'], birth_ticks=birth, parents=debugger_pids)
+    require_process(foreign, decoy['pid'], fixture.with_suffix('.exe'), birth_ticks=decoy['processStartTicks'])
+    with DesktopWitness() as desktop:
+        retirement = {'receiverOwner': desktop.owner(int(hwnd)), 'decoyOwner': desktop.owner(int(decoy['handle']))}
+    save(file('retirement.json'), retirement)
+    require(retirement == {'receiverOwner': 0, 'decoyOwner': 0}, 'original fixture or decoy HWND survived cleanup')
+    if front and side == 'candidate':
+        facts = rebuilt.rows['tool:' + FRONT[0]]['facts']
+        receipt = native_receipt(frames, file('peer.stderr').read_text(encoding='utf-8', errors='replace'), facts)
+        check_equal(receipt, load(file('foreground-execution.json')), 'original framework foreground dispatch receipt')
+    return rebuilt
+
+
+def witness_rows(file):
+    return [json.loads(line) for line in file.read_text(encoding='utf-8').splitlines()]
 
 
 def wire_pairs(frames):
@@ -162,8 +521,8 @@ def bind_pairs(samples, originals):
         check_equal(pair, originals.get(pair['request']['id']), 'archived row vs original MCP frames')
 
 
-def _cell_label(profile, side):
-    return ('fallback-' if profile == 'fallback' else '') + 'wpf-' + side
+def _cell_label(profile, side, framework='wpf'):
+    return ('fallback-' if profile == 'fallback' else '') + framework + '-' + side
 
 
 def load_cell(raw, stage, profile, side):
@@ -315,7 +674,42 @@ def _record(key, rows):
     return record
 
 
-def _prepared_groups(output, stamp, maintained_reference):
+def add_framework_rows(record, tool, cells):
+    stage = 'framework-foreground' if tool in FRONT else 'framework-controls'
+    _, _, argument = record['id'].partition('/')
+    observed = []
+    for framework in FRAMEWORK_FIXTURES:
+        for profile in BACKENDS:
+            rows = cells.get(profile, {}).get(f'{stage}/{framework}', {})
+            canonical = 'tool:' + tool
+            require(bool(rows.get(canonical)), f'missing replayed {framework}/{profile}/{tool}')
+            variants = [row for key, records in rows.items() if key == canonical or key.startswith(canonical + '/')
+                        for row in records]
+            for row in variants:
+                left, right = row['reference'], row['actual']
+                calls = [pair['request'] for pair in right['calls']]
+                require(row['framework'] == framework and
+                        [call['params'] for call in calls] == [pair['request']['params'] for pair in left['calls']],
+                        f'wrong framework or paired arguments for {framework}/{profile}/{tool}')
+                requests = [call for call in calls if call['params']['name'] == tool]
+                require(bool(requests), f'{framework}/{profile}: no original {tool} call')
+                matches = not argument or any(call['params']['arguments'].get(argument) is not None for call in requests)
+                if not matches:
+                    continue
+                expectation = row['expectation']
+                entry = {'framework': framework, 'journey': stage, 'expectation': expectation}
+                record['request'][profile].append({**entry, 'calls': calls})
+                record['reference'][profile].append({**entry, **left})
+                record['actual'][profile].append({**entry, **right})
+                item = f'{framework}/{profile}: {expectation}'
+                if item not in observed:
+                    observed.append(item)
+    if observed:
+        record['observed'] += '; ' + ', '.join(observed)
+        record['applicability'] = 'framework-applicability.json'
+
+
+def _prepared_groups(output, stamp, maintained_reference, *, framework_cells):
     pools = collect(output, stamp, maintained_reference=maintained_reference)
     groups = {}
     for key, rows in _tool_rows(pools, include_denial=True):
@@ -332,6 +726,7 @@ def _prepared_groups(output, stamp, maintained_reference):
                     )}
                     record[column][profile][i] = {**record[column][profile][i], 'receiver': receiver}
         tool = key.removeprefix('tool:').partition('/')[0]
+        add_framework_rows(record, tool, framework_cells)
         groups.setdefault(tool, []).append({**record, 'status': 'PRODUCT_WORKS'})
     return groups
 

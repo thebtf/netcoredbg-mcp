@@ -24,6 +24,119 @@ def test_prepared_keyboard_reaches_package_input_validation_without_digest_in_ad
         qualification.capture_prepared_keyboard(admitted, tmp_path / 'netcoredbg.exe', tmp_path / 'evidence')
 
 
+def test_keyboard_field_with_only_a_tool_level_wheel_call_cannot_pass(tmp_path, monkeypatch):
+    tool = 'ui_send_keys'
+    descriptor = qualification.frozen_profiles()[1][tool]
+    baseline = {'files': {}, 'sha256': {}, 'receiverSamples': [], 'decoySamples': [],
+                'descriptors': {tool: descriptor}, 'calls': {'tool:' + tool: [3]}}
+    stages = {
+        'editor-primary': baseline | {
+            'descriptors': {tool: descriptor | {'description': qualification.DESCRIPTIONS[tool]}},
+            'requests': {3: frame_pair(3, tool, {'name': 'editor', 'keys': '{F7}'}, {})['request']},
+        },
+        'editor-wheel-primary': baseline | {'requests': {3: frame_pair(3, tool, {'automation_id': 'editor', 'keys': '{F7}'}, {})['request']}},
+    }
+    stamp = {'releasedEntry': 'wheel-entry', 'releasedEntrySha256': 'entry-sha',
+             'releasedBridge': 'wheel-bridge', 'releasedBridgeSha256': 'bridge-sha'}
+    reference = tmp_path / 'reference'
+    reference.mkdir()
+    (reference / 'installed-wheel.json').write_text(json.dumps({
+        'wheelSha256': qualification.DIGEST, 'commit': qualification.RELEASE,
+        'entry': 'wheel-entry', 'entrySha256': 'entry-sha', 'bridge': 'wheel-bridge', 'bridgeSha256': 'bridge-sha',
+    }), encoding='utf-8')
+    monkeypatch.setattr(qualification, 'PAIRED_STAGES', tuple(stages))
+    monkeypatch.setattr(qualification, 'frozen_profiles', lambda: ({tool: {'name': {}}}, {tool: descriptor}))
+    monkeypatch.setattr(qualification, 'stage_origin', lambda *args, **kwargs: stages[args[2]])
+
+    with pytest.raises(ValueError, match='no current released request exercised ui_send_keys/name'):
+        qualification.paired_groups(tmp_path, stamp, relative_to=tmp_path)
+
+
+@pytest.mark.parametrize(('side', 'recipient'), [('candidate', 'ScopedKeysEditor'), ('reference', 'ScopedKeysNext')])
+@pytest.mark.parametrize('changed', [None, 'field', 'recipient', 'decoy', 'missing-packets'])
+def test_targeted_name_replay_requires_real_arguments_and_the_side_specific_recipient(monkeypatch, side, recipient, changed):
+    case = next(case for case in editor.SELECTOR_CASES if case.label == 'targeted-name')
+    monkeypatch.setattr(editor, 'SELECTOR_CASES', (case,))
+    owned, decoy = neutral_receivers()
+    initial = owned['keyboard'] | {'foreground': '510', 'focus': 'ScopedKeysEditor'}
+    before = initial | {'focus': 'ScopedKeysNext'}
+    actual_recipient = recipient
+    if changed == 'recipient':
+        actual_recipient = 'ScopedKeysNext' if recipient == 'ScopedKeysEditor' else 'ScopedKeysEditor'
+    packets = [dict(hwnd='510', foreground='510', focus=actual_recipient, vk=118, scan=65, extended=False,
+                    down=down, signature=SIGNATURE) for down in (True, False)]
+    after = before | {'focus': actual_recipient, 'packets': [] if changed == 'missing-packets' else packets}
+    arguments = {'name': 'Owned keyboard editor', 'keys': '{F7}'} if changed != 'field' else {'keys': '{F7}'}
+    calls = [frame_pair(11, 'ui_set_focus', {'automation_id': 'ScopedKeysNext'}, {'focused': True}),
+             frame_pair(12, 'ui_send_keys', arguments, {'sent': True, 'keys': '{F7}', 'method': 'bridge'}),
+             frame_pair(13, 'stop_debug', {}, {'success': True})]
+    journal = [bracket(label, ident, owned | {'seq': ident, 'appliedActions': ['snapshot-sample'], 'rejections': [], 'keyboard': keyboard})
+               for label, ident, keyboard in [('targeted-name-before', 12, before), ('targeted-name-after', 13, after)]]
+    final_decoy = deepcopy(decoy)
+    if changed == 'decoy':
+        final_decoy['events']['key'] += 1
+    decoys = [bracket('targeted-name-before', 12, decoy), bracket('targeted-name-after', 13, final_decoy)]
+    proof = replay_proof(calls, journal, decoys)
+
+    if changed is None:
+        assert qualification.replay_selectors(proof, initial, side, 'primary') == after
+        assert proof.groups == {'selector:targeted-name': [12]}
+    else:
+        with pytest.raises(ValueError, match='wrong original ui_send_keys dispatch|wrong packet count|independent decoy received input'):
+            qualification.replay_selectors(proof, initial, side, 'primary')
+
+
+@pytest.mark.parametrize('changed', [None, 'untyped-error', 'packet', 'escaped-bracket'])
+def test_scoped_xpath_refusal_requires_typed_zero_delivery_and_brackets(changed):
+    case = next(case for case in editor.SELECTOR_CASES if case.label == 'scoped-xpath')
+    owned, _ = neutral_receivers()
+    before = owned['keyboard'] | {'foreground': '510', 'focus': 'ScopedKeysNext'}
+    after = deepcopy(before)
+    if changed == 'packet':
+        after['packets'].append({'vk': 118, 'down': True})
+    if changed == 'escaped-bracket':
+        after['hwnd'] = '511'
+    reason = 'The scoped key XPath did not identify the requested control.'
+    body = {'error': reason} if changed == 'untyped-error' else {
+        'status': 'FAIL', 'reason': reason, 'sent_count': 0, 'final_held_modifiers': [],
+    }
+    args = {'automation_id': 'ScopedKeysEditor', 'xpath': "//*[@AutomationId='ScopedKeysNext']", 'keys': ['F7'], 'modifiers': []}
+    frames = frame_pair(12, 'ui_key_sequence', args, body)
+    reply = qualification.Call('ui_key_sequence', args, frames['request'], frames['response'])
+    if changed is None:
+        editor.check_selector_effect(case, 'candidate', reply, before, after)
+    else:
+        with pytest.raises(ValueError, match='wrong scoped key reply|selector did not refuse before dispatch'):
+            editor.check_selector_effect(case, 'candidate', reply, before, after)
+
+
+@pytest.mark.parametrize('changed', [None, 'wrong-title', 'wrong-key', 'wrong-window'])
+def test_wheel_fallback_name_replays_current_document_title_and_real_end(monkeypatch, changed):
+    case = next(case for case in editor.SELECTOR_CASES if case.label == 'fallback-document-name')
+    monkeypatch.setattr(editor, 'SELECTOR_CASES', (case,))
+    owned, decoy = neutral_receivers()
+    initial = owned['keyboard'] | {'foreground': '510', 'focus': 'ScopedKeysEditor', 'text': 'written r'}
+    before = initial | {'focus': 'ScopedKeysNext'}
+    name = 'Owned keyboard editor' if changed == 'wrong-title' else 'written r'
+    calls = [frame_pair(11, 'ui_set_focus', {'automation_id': 'ScopedKeysNext'}, {'focused': True}),
+             frame_pair(12, 'ui_send_keys', {'name': name, 'control_type': 'Edit', 'keys': '{END}'},
+                        {'sent': '{END}', 'method': 'element_search'}),
+             frame_pair(13, 'stop_debug', {}, {'success': True})]
+    packets = [dict(hwnd='511' if changed == 'wrong-window' else '510', foreground='510', focus='ScopedKeysEditor',
+                    vk=118 if changed == 'wrong-key' else 35, down=down, signature=0) for down in (True, False)]
+    after = initial | {'packets': packets}
+    journal = [bracket(label, ident, owned | {'seq': ident, 'appliedActions': ['snapshot-sample'], 'rejections': [], 'keyboard': keyboard})
+               for label, ident, keyboard in [('fallback-document-name-before', 12, before), ('fallback-document-name-after', 13, after)]]
+    decoys = [bracket('fallback-document-name-before', 12, decoy), bracket('fallback-document-name-after', 13, decoy)]
+    proof = replay_proof(calls, journal, decoys)
+
+    if changed is None:
+        assert qualification.replay_selectors(proof, initial, 'reference', 'fallback') == after
+    else:
+        with pytest.raises(ValueError, match='wrong original ui_send_keys dispatch|released typing missed its original recipient'):
+            qualification.replay_selectors(proof, initial, 'reference', 'fallback')
+
+
 def scope_observations():
     hwnd, sibling, pid, birth = '510', '511', 42, '638000000000000000'
     packets = [dict(zip(('vk', 'scan', 'extended', 'down'), edge, strict=True), signature=SIGNATURE,
@@ -436,7 +549,7 @@ def test_scope_loss_replay_requires_the_original_debt_and_empty_argument_recover
     _, foreign = neutral_receivers()
     proof = replay_proof(pairs, journal, [bracket('scope-loss-before', 10, foreign), bracket('scope-loss-after', 12, foreign)])
     if changed is None:
-        assert qualification.replay_scope_loss(proof) == before['keyboard']
+        assert qualification.replay_scope_loss(proof) == (before['keyboard'], recovered['keyboard'])
         assert proof.groups['scope-loss'] == [10, 11]
     else:
         with pytest.raises(ValueError, match='owed-release reply|acknowledge exact recovery|wrong original ui_bring_to_front'):

@@ -31,6 +31,10 @@ from .test_native_ui_qualification_pair import COMPOSED, DOWNSTREAM, qualificati
             ["ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp", "WpfSmokeApp"],
         ),
         (
+            "NCD-006", "ui-contract-gaps", "",
+            ["ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp"],
+        ),
+        (
             "NCD-028", "qualification", "",
             ["ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp"],
         ),
@@ -136,6 +140,9 @@ def test_receipt_cannot_publish_evidence_from_a_different_attempt():
     ("ui-composed", "ui-composed"),
     ("qualification", "ui-downstream"),
     ("qualification", "ui-composed"),
+    ("ui-contract-gaps", "qualification"),
+    ("ui-contract-gaps", "ui-contract-gaps"),
+    ("qualification", "ui-contract-gaps"),
 ])
 def test_diagnostic_cannot_emit_a_formally_named_artifact_receipt(admitted, pending):
     stamp = dict(card="NCD-006", platform="windows-x64", sourceSha="a" * 40, runId=2, attempt=1, jobId=7)
@@ -351,13 +358,14 @@ def test_composed_diagnostic_runs_only_the_composed_fallback_cells(monkeypatch, 
         job.emit(boundary)
 
 
-def test_composed_staging_skips_the_families_and_the_extra_references(monkeypatch, tmp_path):
+@pytest.mark.parametrize("purpose", ("ui-composed", "ui-contract-gaps"))
+def test_diagnostic_staging_skips_unrelated_families_and_references(monkeypatch, tmp_path, purpose):
     monkeypatch.setattr(job, "catalog_owners", lambda: pytest.fail("composed must not claim catalog owners"))
     monkeypatch.setattr(job, "fetch_wheel", lambda scratch: scratch.mkdir())
     monkeypatch.setattr(job.pair, "dotnet_host", lambda: pytest.fail("composed needs no .NET 10 runtime"))
     monkeypatch.setattr(job, "stage_text_reference", lambda *args: pytest.fail("composed needs no text reference"))
     scratch = tmp_path / "run"
-    job.stage(tmp_path, {"purpose": "ui-composed", "scratch": scratch})
+    job.stage(tmp_path, {"purpose": purpose, "scratch": scratch})
     assert scratch.is_dir() and not any(scratch.iterdir())
 
 

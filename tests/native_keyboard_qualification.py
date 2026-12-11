@@ -51,8 +51,8 @@ ORIGINALS = {
                             48240368803, 148085667295, 'ed89644abf3da51b3121bfeaa28fbcac18106c2c'),
 }
 STAGES = ('editor-primary', 'editor-fallback', 'editor-released', 'held-primary', 'theme-primary', 'theme-fallback')
-PAIRED_STAGES = ('editor-primary', 'editor-fallback', 'editor-wheel-primary', 'editor-wheel-fallback',
-                 'editor-shortcut-fallback', 'editor-long-primary', 'editor-long-fallback',
+SELECTOR_STAGES = ('editor-primary', 'editor-fallback', 'editor-wheel-primary', 'editor-wheel-fallback')
+PAIRED_STAGES = (*SELECTOR_STAGES, 'editor-shortcut-fallback', 'editor-long-primary', 'editor-long-fallback',
                  'held-primary', 'held-wheel-primary', 'theme-primary', 'theme-fallback',
                  'theme-wheel-primary', 'theme-wheel-fallback')
 
@@ -190,8 +190,9 @@ def stage_origin(root, stamp, stage, *, relative_to=None):
             keyboard = original['keyboard']
             require(keyboard['hwnd'] == final['keyboard']['hwnd'] and not (keyboard.get('sibling') or {}).get('packets'),
                     f'{stage}: substituted keyboard HWND or input reached the sibling')
-    call_ids = replay_stage(stage, StageProof(operations, res, cancelled, fixture, decoy), final)
-    _check_final_effects(stage, fixture, final)
+    selectors = stamp.get('card') == PAIRED_CARD and stage in SELECTOR_STAGES
+    call_ids = replay_stage(stage, StageProof(operations, res, cancelled, fixture, decoy), final, selectors=selectors)
+    _check_final_effects(stage, fixture, final, selectors=selectors)
     indexed = {name: [pair['request']['id'] for pair in row['calls']] for name, row in observed.items()}
     expected = {name: [ident for ident in ids if ident not in cancelled] for name, ids in call_ids.items()}
     require(indexed == expected, f'{stage}: evidence index does not name the replayed original calls')
@@ -219,7 +220,7 @@ def _same_key_history(before, after):
     ))
 
 
-def _check_final_effects(stage, journal, final):
+def _check_final_effects(stage, journal, final, *, selectors=False):
     last_fallback_tool = keys.FALLBACK_CALLS[-1][0]
     label = {
         'editor-primary': 'scope-loss-settled-receiver',
@@ -232,6 +233,8 @@ def _check_final_effects(stage, journal, final):
         'theme-primary': 'theme-restored', 'theme-wheel-primary': 'theme-restored',
         'theme-fallback': 'theme-refused-settled', 'theme-wheel-fallback': 'theme-refused-settled',
     }[stage]
+    if selectors and stage in ('editor-primary', 'editor-fallback'):
+        label = 'selectors-settled'
     settled = sample(journal, label)
     if stage.startswith('held-'):
         settled = settled['fixture']
@@ -389,7 +392,7 @@ def replay_scope_loss(proof):
     require(proof.physical('scope-loss-settled') == recovered, 'original replay shows keyboard input after recovery')
     text.unchanged_decoy(decoy, proof.observe('scope-loss-after', foreign=True))
     proof.record('scope-loss', reply, restore)
-    return before['keyboard']
+    return before['keyboard'], recovered['keyboard']
 
 
 def replay_scoped(proof, text_settled):
@@ -445,8 +448,9 @@ def replay_scoped(proof, text_settled):
     scoped.check_physical_clear(proof.physical('cancel-physical-clear'), settled)
     text.unchanged_decoy(decoy, proof.observe('after', foreign=True))
     proof.record('tool:' + scoped.TOOL, keypad, miss, disabled, change, closed, ordinary, child, invoke, cancel)
-    loss_start = replay_scope_loss(proof)
+    loss_start, recovered = replay_scope_loss(proof)
     require(loss_start == settled, 'receiver changed between scoped cancellation and scope-loss setup')
+    return recovered
 
 
 def replay_fallback(proof, before, side, *, decoy_brackets=True):
@@ -463,7 +467,24 @@ def replay_fallback(proof, before, side, *, decoy_brackets=True):
         text.unchanged_decoy(decoy, proof.observe(label + '-after', foreign=True))
 
 
-def replay_wheel_editor(proof, before, *, primary):
+def replay_selectors(proof, current, side, profile):
+    for case in keys.SELECTOR_CASES:
+        if case.profile != profile:
+            continue
+        focus = proof.take('ui_set_focus', {'automation_id': case.prior_focus})
+        before = proof.keyboard(case.before, fresh=True)
+        keys.check_selector_focus(case, focus, current, before)
+        decoy = proof.observe(case.before, foreign=True)
+        reply = proof.take(case.tool, case.arguments(before))
+        after = proof.keyboard(case.after, fresh=True)
+        keys.check_selector_effect(case, side, reply, before, after)
+        text.unchanged_decoy(decoy, proof.observe(case.after, foreign=True))
+        proof.record(case.group, reply)
+        current = after
+    return current
+
+
+def replay_wheel_editor(proof, before, *, primary, selectors=False):
     decoy = proof.observe('reference-before', foreign=True)
     require(before['foreground'] == before['hwnd'] and not before['packets'], 'released editor did not start clean in foreground')
     grouped = {}
@@ -477,6 +498,8 @@ def replay_wheel_editor(proof, before, *, primary):
         proof.record('tool:' + tool, *calls)
     if not primary:
         replay_fallback(proof, before, 'reference', decoy_brackets=False)
+    if selectors:
+        before = replay_selectors(proof, before, 'reference', 'primary' if primary else 'fallback')
     require(proof.keyboard('wheel-editor-settled', fresh=True) == before, 'released editor received input after the final call')
     text.unchanged_decoy(decoy, proof.observe('reference-after', foreign=True))
 
@@ -585,7 +608,7 @@ def replay_theme(proof, *, fallback):
     proof.record('tool:' + THEME, *calls)
 
 
-def replay_stage(stage, proof, final):
+def replay_stage(stage, proof, final, *, selectors=False):
     start = proof.take('start_debug')
     require(not start.error and start.body.get('success') is True, 'the installed receiver did not start')
     side, profile, _ = stage_route(stage)
@@ -604,16 +627,19 @@ def replay_stage(stage, proof, final):
     if stage == 'editor-released':
         replay_fallback(proof, opened['keyboard'], 'reference')
     elif stage.startswith('editor-wheel-'):
-        replay_wheel_editor(proof, opened['keyboard'], primary=profile == 'primary')
+        replay_wheel_editor(proof, opened['keyboard'], primary=profile == 'primary', selectors=selectors)
     elif stage.startswith(('editor-long-', 'editor-shortcut-')):
         replay_editor_variant(proof, primary=profile == 'primary', shortcut=stage == 'editor-shortcut-fallback')
     elif stage.startswith('editor-'):
         primary = profile == 'primary'
         before = replay_text(proof, opened['keyboard'], primary=primary)
         if primary:
-            replay_scoped(proof, before)
+            before = replay_scoped(proof, before)
         else:
             replay_fallback(proof, before, 'candidate')
+        if selectors:
+            before = replay_selectors(proof, before, side, profile)
+            require(proof.keyboard('selectors-settled', fresh=True) == before, 'original editor received input after the final selector call')
     elif stage.startswith('held-'):
         replay_held(proof, opened, ownership=side == 'candidate')
     else:
@@ -928,7 +954,7 @@ async def capture_stages(output, work, stamp, inputs, profiles, parked, stages):
         elif stage == 'editor-shortcut-fallback':
             journey = partial(text.journey, profile=profile, shortcut_only=True)
         else:
-            journey = partial(keys.editor, profile=profile)
+            journey = partial(keys.editor, profile=profile, selectors=stamp['card'] == PAIRED_CARD)
         print(f'Capturing installed keyboard {stage}', flush=True)
         proof = {}
         args = side, 'wpf', (fixture, host, bridge, debugger, runtime), work / stage, folder, proof, profile
@@ -958,16 +984,17 @@ def paired_calls(item, stage, tool):
     if stage == 'editor-primary':
         related = {text.FOCUSED: ('focused-refusal',), scoped.TOOL: ('scope-loss', 'sibling-refusal')}
         calls = [*calls, *(ident for label in related.get(tool, ()) for ident in item['calls'][label])]
-    return calls
+    return [*calls, *(ident for case in keys.SELECTOR_CASES if case.tool == tool for ident in item['calls'].get(case.group, ()))]
 
 
-def paired_groups(root, stamp, *, relative_to):
+def paired_groups(root, stamp, *, relative_to, selectors_only=False):
     wheel = load(root / 'reference/installed-wheel.json')
     require((wheel['wheelSha256'], wheel['commit'], wheel['entry'], wheel['entrySha256'], wheel['bridge'], wheel['bridgeSha256']) ==
             (DIGEST, RELEASE, stamp['releasedEntry'], stamp['releasedEntrySha256'], stamp['releasedBridge'], stamp['releasedBridgeSha256']),
             'current keyboard wheel provenance does not match the prepared pair')
     profiles, expected = frozen_profiles()
-    stages = {stage: stage_origin(root, stamp, stage, relative_to=relative_to) for stage in PAIRED_STAGES}
+    stage_names = SELECTOR_STAGES if selectors_only else PAIRED_STAGES
+    stages = {stage: stage_origin(root, stamp, stage, relative_to=relative_to) for stage in stage_names}
     for stage, item in stages.items():
         compare_catalog(item['descriptors'], expected, candidate=stage_route(stage)[0] == 'candidate')
 
@@ -977,6 +1004,9 @@ def paired_groups(root, stamp, *, relative_to):
 
     groups = {}
     for tool, fields in profiles.items():
+        tool_cases = [case for case in keys.SELECTOR_CASES if case.tool == tool]
+        if selectors_only and not tool_cases:
+            continue
         candidates, references = {}, {}
         for stage, item in stages.items():
             ids = paired_calls(item, stage, tool)
@@ -984,32 +1014,49 @@ def paired_groups(root, stamp, *, relative_to):
                 (candidates if stage_route(stage)[0] == 'candidate' else references)[stage] = ids
         require(candidates and references, f'keyboard tool {tool} has no current installed pair')
         rows = []
-        for field in (None, *fields):
-            actual, requests = {}, {}
-            for stage, ids in candidates.items():
+        for field in (fields if selectors_only else (None, *fields)):
+            cases = [case for case in tool_cases if case.field == field]
+            if selectors_only and not cases:
+                continue
+            actual, requests, wheel = {}, {}, {}
+            for stage, ids in (*candidates.items(), *references.items()):
                 item = stages[stage]
                 matched = [ident for ident in ids if item['requests'][ident]['params']['name'] == tool and
-                           (field is None or field in item['requests'][ident]['params']['arguments'])]
-                if matched:
-                    actual[stage] = {**locate(item, matched, tool), 'relatedRequestIds': [ident for ident in ids if ident not in matched]}
+                           (field is None or item['requests'][ident]['params']['arguments'].get(field) is not None)]
+                if not matched:
+                    continue
+                locator = {**locate(item, matched, tool), 'relatedRequestIds': [ident for ident in ids if ident not in matched]}
+                if stage in candidates:
                     if stage.startswith('held-'):
-                        actual[stage]['relatedRequestIds'] += [ident for ident in item['calls']['held-modifier-sequence'] if ident not in ids]
+                        locator['relatedRequestIds'] += [ident for ident in item['calls']['held-modifier-sequence'] if ident not in ids]
+                    actual[stage] = locator
                     requests[stage] = [item['requests'][ident] for ident in matched]
+                else:
+                    wheel[stage] = {**locator, 'suppliedFieldRequestIds': matched}
             require(requests, f'no current public request exercised {tool}/{field}')
-            wheel = {stage: {**locate(stages[stage], ids, tool), 'suppliedFieldRequestIds': [
-                ident for ident in ids if stages[stage]['requests'][ident]['params']['name'] == tool and
-                (field is None or field in stages[stage]['requests'][ident]['params']['arguments'])]}
-                for stage, ids in references.items()}
+            require(wheel, f'no current released request exercised {tool}/{field}')
+            comparisons = []
+            for case in cases:
+                candidate, released = f'editor-{case.profile}', f'editor-wheel-{case.profile}'
+                links = {}
+                for stage in (candidate, released):
+                    ids = stages[stage]['calls'].get(case.group, [])
+                    locators = actual if stage == candidate else wheel
+                    matched = locators.get(stage, {}).get('requestIds', ())
+                    require(len(ids) == 1 and ids[0] in matched, f'{case.label}: missing exact replayed selector in {stage}')
+                    brackets = {'before': case.before, 'after': case.after}
+                    links[stage] = {'requestId': ids[0], 'receiver': brackets, 'decoy': brackets}
+                comparisons.append({'label': case.label, 'comparison': case.comparison, 'cells': links})
             reference = {'wheelSha256': DIGEST, 'commit': RELEASE, 'cells': wheel}
-            if field is not None and not any(cell['suppliedFieldRequestIds'] for cell in wheel.values()):
-                reference['fieldCoverage'] = 'Tool-level wheel observation only; the field was exercised on the native candidate.'
             rows.append({'id': f'tool:{tool}' if field is None else f'tool:{tool}/{field}', 'status': 'PRODUCT_WORKS',
-                         'observed': MAINTAINED_DELTAS[tool], 'request': requests, 'actual': actual, 'reference': reference})
+                         'observed': ' '.join(case.comparison for case in cases) if cases else MAINTAINED_DELTAS[tool],
+                         'request': requests, 'actual': actual, 'reference': reference,
+                         **({'selectorCases': comparisons} if comparisons else {})})
         groups[tool] = rows
     return groups
 
 
-def capture_prepared_keyboard(prepared: PreparedPair, debugger: Path, output: Path) -> dict:
+def capture_prepared_keyboard(prepared: PreparedPair, debugger: Path, output: Path, *, selectors_only=False) -> dict:
     """Capture and replay the current WPF keyboard/theme pair under the integrated admission."""
     stamp = {key: prepared.boundary[key] for key in HEADER if key != 'packageSha256'}
     require((stamp['card'], stamp['platform']) == (PAIRED_CARD, PLATFORM), 'wrong prepared keyboard qualification')
@@ -1052,9 +1099,10 @@ def capture_prepared_keyboard(prepared: PreparedPair, debugger: Path, output: Pa
     save(root / 'reference/installed-wheel.json', {'file': wheel.name, 'wheelSha256': DIGEST, 'commit': RELEASE,
                                                  'entry': str(entry), 'entrySha256': sha256(entry),
                                                  'bridge': str(bridge), 'bridgeSha256': stamp['releasedBridgeSha256']})
+    stages = SELECTOR_STAGES if selectors_only else PAIRED_STAGES
     asyncio.run(capture_stages(root, prepared.work / 'keyboard', stamp, (fixture, debugger, runtime), native,
-                               prepared.fallback.parked, PAIRED_STAGES))
-    return paired_groups(root, stamp, relative_to=output)
+                               prepared.fallback.parked, stages))
+    return paired_groups(root, stamp, relative_to=output, selectors_only=selectors_only)
 
 
 def main():

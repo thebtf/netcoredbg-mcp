@@ -13,7 +13,7 @@ from . import native_ui_qualification_receipt as evidence
 from .installed_python_reference import WHEEL, fetch_wheel, install_reference, run
 from .native_replacement_verify import frozen, load, require, save, sha256
 from .native_ui_qualification_pair import (
-    COMPOSED, DOWNSTREAM, admitted_run, attachment_identity, prepared_pair, staged_file,
+    COMPOSED, CONTRACT_GAPS, DOWNSTREAM, admitted_run, attachment_identity, prepared_pair, staged_file,
 )
 from .native_window_discovery_runner import fixture_runtime
 
@@ -91,12 +91,12 @@ def catalog_owners() -> dict:
 
 
 def stage(checkout: Path, boundary: dict) -> None:
-    downstream = boundary["purpose"] == DOWNSTREAM
-    if boundary["purpose"] == "qualification":
+    formal = boundary["purpose"] == "qualification"
+    if formal:
         catalog_owners()
     scratch = boundary["scratch"]
     fetch_wheel(scratch)
-    if downstream or boundary["purpose"] == COMPOSED:
+    if not formal:
         return
     installed = pair.dotnet_host()
     require(installed is not None, "The selection-removal fixture needs the hosted .NET 10 runtime")
@@ -232,6 +232,22 @@ def capture_composed_diagnostic(prepared, debugger: Path, output: Path) -> None:
     diagnostic_replay(case_root, capture_composed(prepared, debugger, case_root, fallback_only=True))
 
 
+def capture_contract_gaps(prepared, debugger: Path, output: Path) -> None:
+    from . import native_keyboard_qualification as keyboard
+    from . import native_window_life_qualification as window
+
+    diagnostic_input(output)
+    root = output / "window-life"
+    rows = window.capture_prepared_window_life(
+        prepared, debugger, root,
+        maintained_requirements=prepared.scratch / "lock/dependencies.txt", framework_only=True,
+    )
+    save(root / "diagnostic-replay.json", rows)
+    root = output / "keyboard"
+    rows = keyboard.capture_prepared_keyboard(prepared, debugger, root, selectors_only=True)
+    save(root / "diagnostic-replay.json", rows)
+
+
 def attest(package: Path, prepared) -> None:
     """Re-verify both installed profiles and the exact candidate ZIP after the capture."""
     for profile in (prepared.primary, prepared.fallback):
@@ -243,18 +259,19 @@ def capture(boundary: dict) -> None:
     scratch = boundary["scratch"]
     purpose = boundary["purpose"]
     formal = purpose == "qualification"
-    diagnostic = purpose in (DOWNSTREAM, COMPOSED)
     package = staged_file(Path(os.environ["PARITY_PACKAGE"]), scratch, "candidate package")
     debugger = staged_file(Path(os.environ["PARITY_DEBUGGER"]), scratch, "stock adapter")
     wheel, bridge = scratch / WHEEL, scratch / "reference-bridge/FlaUIBridge.exe"
-    names = ("wpf", "winforms", "avalonia", "calibration") if diagnostic else FIXTURES
+    names = FIXTURES if formal else ("wpf", "winforms", "avalonia")
+    if purpose in (DOWNSTREAM, COMPOSED):
+        names = (*names, "calibration")
     fixtures = {name: scratch / FIXTURES[name] for name in names}
-    if purpose != COMPOSED:
+    if formal or purpose == DOWNSTREAM:
         staged_file(scratch / CONTROLLED, scratch, CONTROLLED)
     if formal:
         for relative in (RUNTIME10, TEXT_REFERENCE, "clipboard-host-admission.json"):
             staged_file(scratch / relative, scratch, relative)
-    output = scratch / (purpose if diagnostic else "evidence")
+    output = scratch / ("evidence" if formal else purpose)
     output.mkdir()
     groups = None
     with prepared_pair(boundary["sourceSha"], package, wheel, bridge, fixtures) as prepared:
@@ -263,6 +280,8 @@ def capture(boundary: dict) -> None:
             capture_composed_diagnostic(prepared, debugger, output)
         elif purpose == DOWNSTREAM:
             capture_downstream(prepared, debugger, output)
+        elif purpose == CONTRACT_GAPS:
+            capture_contract_gaps(prepared, debugger, output)
         else:
             groups = capture_families(prepared, debugger, output)
     attest(package, prepared)

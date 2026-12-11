@@ -65,6 +65,7 @@ __all__ = [
     "BRIDGE",
     "CARD",
     "COMPOSED",
+    "CONTRACT_GAPS",
     "CORECLR",
     "DOWNSTREAM",
     "HOST",
@@ -91,10 +92,12 @@ CARD = "NCD-006"
 PLATFORM = "windows-x64"
 DOWNSTREAM = "ui-downstream"
 COMPOSED = "ui-composed"
+CONTRACT_GAPS = "ui-contract-gaps"
 _RUN_TITLES = {
     ("qualification", "qualification"): "Native replacement / NCD-006",
     (DOWNSTREAM, "diagnostic"): "Native diagnostic / NCD-006 / ui-downstream",
     (COMPOSED, "diagnostic"): "Native diagnostic / NCD-006 / ui-composed",
+    (CONTRACT_GAPS, "diagnostic"): "Native diagnostic / NCD-006 / ui-contract-gaps",
 }
 HOST = "NetCoreDbg.Mcp.Stateless.exe"
 ASSEMBLY = "NetCoreDbg.Mcp.Stateless.dll"

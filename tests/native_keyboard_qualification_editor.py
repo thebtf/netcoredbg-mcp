@@ -1,6 +1,8 @@
 """Exercise and replay the installed editor's original-window keyboard boundary."""
 
+import asyncio
 import re
+from dataclasses import dataclass
 
 from . import native_held_modifier_consumer as held
 from . import native_scoped_keys_consumer as scoped
@@ -37,6 +39,150 @@ def backend_refusal(reply, side):
 
 SIBLING_ARGS = scoped.arguments({'xpath': "//*[@AutomationId='ScopedKeysSiblingOnly']"}, ['F8'])
 LOSS_ARGS = scoped.arguments({'automation_id': text.NEXT}, ['F8', 'F9'], MODIFIERS)
+
+
+@dataclass(frozen=True)
+class SelectorDelivery:
+    recipient: str
+    appended_text: str = ''
+
+
+@dataclass(frozen=True)
+class SelectorRefusal:
+    reason: str
+
+
+@dataclass(frozen=True)
+class SelectorCase:
+    label: str
+    tool: str
+    field: str
+    selector: dict[str, str]
+    prior_focus: str
+    native: SelectorDelivery | SelectorRefusal
+    wheel: SelectorDelivery | SelectorRefusal
+    comparison: str
+    profile: str = 'primary'
+    keystroke: str = '{F7}'
+
+    def arguments(self, before):
+        if self.tool == text.TARGETED:
+            selector = self.selector if self.field in self.selector else {**self.selector, 'name': text.fallback_document_title(before)}
+            return {**selector, 'keys': self.keystroke}
+        return scoped.arguments(self.selector, ['F7'])
+
+    @property
+    def before(self):
+        return self.label + '-before'
+
+    @property
+    def after(self):
+        return self.label + '-after'
+
+    @property
+    def group(self):
+        return 'selector:' + self.label
+
+
+_EDITOR_PACKET = SelectorDelivery(scoped.EDITOR)
+_NEXT_PACKET = SelectorDelivery(text.NEXT)
+_TEXT_REFUSAL = SelectorRefusal('The requested control is not a verified keyboard recipient in the selected window.')
+_WRONG_XPATH = {'automation_id': scoped.EDITOR, 'xpath': f"//*[@AutomationId='{text.NEXT}']"}
+SELECTOR_CASES = (
+    SelectorCase('targeted-name', text.TARGETED, 'name', {'name': text.EDITOR_LABEL}, text.NEXT,
+                 _EDITOR_PACKET, _NEXT_PACKET,
+                 'Native selects the named editor. The wheel bridge ignores name and sends to the prior focus.'),
+    SelectorCase('targeted-root', text.TARGETED, 'root_id', {'automation_id': scoped.EDITOR, 'root_id': text.NEXT}, text.NEXT,
+                 _TEXT_REFUSAL, _EDITOR_PACKET,
+                 'Native refuses an editor outside the requested subtree. The wheel bridge ignores root_id and follows the exact ID.'),
+    SelectorCase('targeted-xpath', text.TARGETED, 'xpath', _WRONG_XPATH, text.NEXT, _TEXT_REFUSAL, _EDITOR_PACKET,
+                 'Native refuses disagreeing ID and XPath. The wheel bridge ignores XPath and follows the exact ID.'),
+    SelectorCase('scoped-name', scoped.TOOL, 'name', {'name': text.EDITOR_LABEL}, text.NEXT,
+                 _EDITOR_PACKET, _EDITOR_PACKET, 'Both peers move focus to the named editor and deliver F7 there.'),
+    SelectorCase('scoped-root', scoped.TOOL, 'root_id', {'root_id': text.NEXT}, scoped.EDITOR,
+                 _NEXT_PACKET, _NEXT_PACKET, 'Both peers select the second editor by root_id alone and deliver F7 there.'),
+    SelectorCase('scoped-xpath', scoped.TOOL, 'xpath', _WRONG_XPATH, text.NEXT,
+                 SelectorRefusal('The scoped key XPath did not identify the requested control.'), _EDITOR_PACKET,
+                 'Native refuses disagreeing ID and XPath. The wheel scoped bridge ignores XPath and follows the exact ID.'),
+    SelectorCase('fallback-linked-root-miss', text.TARGETED, 'root_id', {'automation_id': scoped.EDITOR, 'root_id': text.NEXT}, text.NEXT,
+                 _TEXT_REFUSAL, SelectorRefusal('timed out'),
+                 'Both bridge-less peers refuse the editor in a different subtree before key delivery.', profile='fallback'),
+    SelectorCase('fallback-linked-root', text.TARGETED, 'root_id', {'automation_id': scoped.EDITOR, 'root_id': 'ScopedRoot'}, text.NEXT,
+                 SelectorDelivery(scoped.EDITOR, 'r'), SelectorDelivery(scoped.EDITOR, 'r'),
+                 'Both bridge-less peers type r under the verified content root. The other existing root is refused.',
+                 profile='fallback', keystroke='r'),
+    SelectorCase('fallback-document-name', text.TARGETED, 'name', {'control_type': 'Edit'}, text.NEXT,
+                 _EDITOR_PACKET, _EDITOR_PACKET,
+                 'Both bridge-less peers target the editor by its current document title and send End there, not to the prior focus.',
+                 profile='fallback', keystroke='{END}'),
+)
+
+
+def check_selector_focus(case, reply, previous, before):
+    require(not reply.error and reply.body.get('focused') is True and previous['foreground'] == previous['hwnd'] and
+            before == {**previous, 'focus': case.prior_focus}, f'{case.label}: failed to establish contrasting focus without input')
+
+
+def check_selector_effect(case, side, reply, before, after):
+    effect = case.native if side == 'candidate' else case.wheel
+    if isinstance(effect, SelectorRefusal):
+        if case.tool == text.TARGETED:
+            text.check_refusal(reply, before, after, error=effect.reason)
+        else:
+            scoped.check_scoped_reply(reply, 'FAIL', [])
+            require(reply.body.get('reason') == effect.reason and reply.body.get('final_held_modifiers') == [] and
+                    'focused' not in reply.body and after == before, f'{case.label}: selector did not refuse before dispatch')
+        return
+    if case.tool == text.TARGETED:
+        expected = ({'sent': True, 'keys': case.keystroke, 'method': 'bridge'} if case.profile == 'primary' else
+                    {'sent': case.keystroke, 'method': 'element_search'})
+        require(not reply.error and reply.body == expected, f'{case.label}: wrong targeted reply: {reply.envelope}')
+    else:
+        scoped.check_scoped_reply(reply, 'PASS', ['F7'])
+        focus = reply.body.get('focused', {})
+        require(focus.get('automationId') == effect.recipient and focus.get('foreground_verified') is True and
+                focus.get('target_focus_verified') is True and reply.body.get('final_held_modifiers') == [] and
+                reply.body.get('release_result', {}).get('released') is True, f'{case.label}: unconfirmed scoped recipient or release')
+    if case.profile == 'fallback' and side == 'reference':
+        packets = scoped.suffix(before['packets'], after['packets'])
+        vk = 0xE7 if effect.appended_text else 0x23
+        require([(row['vk'], row['down']) for row in packets] == [(vk, True), (vk, False)] and
+                all(packet['hwnd'] == before['hwnd'] and packet['focus'] == effect.recipient for packet in packets),
+                f'{case.label}: released typing missed its original recipient')
+    else:
+        edges = (text.unicode_pairs(effect.appended_text) if effect.appended_text else
+                 scoped.pair(0x23, 0x4F, True) if case.keystroke == '{END}' else scoped.pair(0x76, 0x41))
+        packets = text.received(before, after, effect.recipient, edges)
+    require(all(packet['foreground'] == before['hwnd'] for packet in packets) and
+            after == {**before, 'focus': effect.recipient, 'packets': after['packets'], 'text': before['text'] + effect.appended_text},
+            f'{case.label}: input changed unexpected state or left the original HWND')
+
+
+async def capture_selectors(wire, record, directory, observe, foreign, side, profile, current):
+    for case in SELECTOR_CASES:
+        if case.profile != profile:
+            continue
+        focus = await call(wire, 'ui_set_focus', {'automation_id': case.prior_focus})
+        before = await observe(case.before)
+        check_selector_focus(case, focus, current, before)
+        decoy = await foreign(case.before)
+        reply = await call(wire, case.tool, case.arguments(before))
+        effect = case.native if side == 'candidate' else case.wheel
+        acknowledged = not reply.error and (case.tool == text.TARGETED or reply.body.get('status') == 'PASS')
+        if acknowledged and isinstance(effect, SelectorDelivery):
+            async with asyncio.timeout(8):
+                while True:
+                    keyboard = (read_observation(directory) or {}).get('keyboard', {})
+                    if (len(keyboard.get('packets', ())) >= len(before['packets']) + 2 and
+                            keyboard.get('text') == before['text'] + effect.appended_text):
+                        break
+                    await asyncio.sleep(.025)
+        after = await observe(case.after)
+        check_selector_effect(case, side, reply, before, after)
+        text.unchanged_decoy(decoy, await foreign(case.after))
+        record.record(case.group, 'Exact selector reply and original receiver and decoy effects', {}, [reply])
+        current = after
+    return current
 
 
 def check_selection(reply):
@@ -134,8 +280,15 @@ def scope_loss(before, failure, pending, recovered):
             'no original signed F8-up transition into the pre-created sibling before release')
 
 
-async def editor(wire, fixture, directory, decoy_directory, framework, side, *, profile):
+async def editor(wire, fixture, directory, decoy_directory, framework, side, *, profile, selectors=False):
     async def complete(record, observe, foreign, birth, hwnd, before):
+        async def run_selectors(current):
+            async def fresh(label):
+                return await observe(label, fresh=True)
+
+            current = await capture_selectors(wire, record, directory, fresh, foreign, side, profile, current)
+            require(await fresh('selectors-settled') == current, 'original editor received input after the final selector call')
+
         if profile == 'fallback':
             decoy = await foreign('backend-before')
             for tool, args in FALLBACK_CALLS:
@@ -143,6 +296,8 @@ async def editor(wire, fixture, directory, decoy_directory, framework, side, *, 
                 check_fallback_effect(reply, side, before, await observe('backend-' + tool, fresh=True))
                 record.record('tool:' + tool, 'Bridge-less limitation observed without a receiver effect', {}, [reply])
             text.unchanged_decoy(decoy, await foreign('backend-after'))
+            if selectors:
+                await run_selectors(before)
             return
 
         selected = await call(wire, 'ui_switch_window', {'name': TITLES['main']})
@@ -190,6 +345,8 @@ async def editor(wire, fixture, directory, decoy_directory, framework, side, *, 
             require(await sample('scope-loss-settled') == recovered, 'settled input replayed after recovery')
             text.unchanged_decoy(decoy, await foreign('scope-loss-after'))
             record.record('scope-loss', 'Original signed prefix, real sibling foreground, and same-owner reverse release', {}, [reply, restore])
+        if selectors:
+            await run_selectors(recovered['keyboard'])
     return await text.journey(wire, fixture, directory, decoy_directory, framework, side, profile=profile, qualification=complete)
 
 
@@ -301,7 +458,6 @@ async def released_editor(wire, fixture, directory, decoy_directory, framework, 
 
     async def sample(label):
         nonlocal identity
-        import asyncio
 
         number = oracle.send('snapshot-sample')
         async with asyncio.timeout(8):
@@ -341,6 +497,15 @@ async def released_editor(wire, fixture, directory, decoy_directory, framework, 
             check_fallback_effect(reply, side, current, after['keyboard'])
             record.record('tool:' + tool, 'Released backend limitation without receiver input', {}, [reply])
     if paired:
+        async def fresh(label):
+            return (await sample(label))['keyboard']
+
+        async def foreign(label):
+            _, row = await decoy.bracket()
+            witness_log(decoy_directory, label, row, next_request=wire.next_id)
+            return row
+
+        current = await capture_selectors(wire, record, directory, fresh, foreign, side, profile, current)
         settled = await sample('wheel-editor-settled')
         require(settled['keyboard'] == current, 'released editor received input after the final call')
     _, last = await decoy.bracket()

@@ -249,6 +249,63 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     return recorder
 
 
+# This scene uses the existing WinForms/Avalonia discovery main and its own modal.
+FRAMEWORK_GEOMETRY = ('ui_move_window', 'ui_resize_window')
+FRAMEWORK_STATES = (
+    ('ui_maximize_window', 'Maximized'), ('ui_restore_window', 'Normal'),
+    ('ui_minimize_window', 'Minimized'), ('ui_restore_window', 'Normal'),
+)
+
+
+def framework_effect(answer, before, after, profile, *, wanted=None):
+    name, args = answer.name, answer.arguments
+    if profile == 'fallback':
+        reason = ('FlaUI bridge required for TransformPattern' if name in FRAMEWORK_GEOMETRY else UNSUPPORTED)
+        require(answer.error == reason and before == after, f'{name}: wrong fallback refusal or owned window changed')
+        return {'error': reason}
+    require(answer.error is None, f'{name}: {answer.envelope}')
+    require(before['dpi'] == after['dpi'], f'{name}: original window DPI changed')
+    body = answer.body
+    title = args['window_title']
+    if wanted is not None:
+        require(body == {FLAGS[name]: True, 'window_title': title} and before['state'] != wanted
+                and after['state'] == wanted, f'{name}: no witnessed {wanted} state or wrong window reply')
+        return {**body, 'before': before['state'], 'after': wanted}
+    require(before['state'] == after['state'] == 'Normal', f'{name}: changed the window state')
+    left, top, right, bottom = before['bounds']
+    x, y, edge_x, edge_y = after['bounds']
+    if name == 'ui_move_window':
+        require(body == {'moved': True, **args} and (x, y) == (args['x'], args['y']) != (left, top)
+                and (edge_x - x, edge_y - y) == (right - left, bottom - top),
+                f'{name}: no exact physical move of the original window')
+        return body
+
+    width, height = args['width'], args['height']
+    size = (edge_x - x, edge_y - y)
+    geometry = body['geometry']
+    require(body['resized'] is True and body['window_title'] == title and (body['width'], body['height']) == (width, height)
+            and (left, top) == (x, y) and size == (width, height) != (right - left, bottom - top)
+            and geometry['status'] == 'available' and geometry['dpi']['value'] == after['dpi']
+            and str(geometry['hwnd']) == after['hwnd']
+            and geometry['window_bounds']['physical_px'] == dict(left=x, top=y, right=edge_x, bottom=edge_y),
+            f'{name}: wrong report or no matching physical resize of the original window')
+    return {'resized': True, **args, 'physicalSize': list(size)}
+
+
+def framework_close(answer, before, after, profile):
+    modal = before['windows']['modal']
+    require(after['windows']['main'] == before['windows']['main'], 'close changed or replaced the original main window')
+    if profile == 'fallback':
+        require(answer.error == UNSUPPORTED and after['windows']['modal'] == modal and not after['closed']
+                and after['retired'] == modal['pid'],
+                'bridge-less close changed an owned window or lost its refusal')
+        return {'error': UNSUPPORTED}
+    require(answer.error is None and answer.body == {'closed': True, 'window_title': 'Discovery Modal'}
+            and set(after['windows']) == {'main'} and after['closed'] == {'modal': modal['hwnd']}
+            and type(after['retired']) is int and after['retired'] == 0, 'close did not retire the original modal HWND')
+    return {'closed': True, 'window_title': 'Discovery Modal', 'receiverRetired': True}
+
+
 def run_case(case):
     from .native_window_read_pair import run
     initial_only = case == 'initial-default'
