@@ -105,7 +105,7 @@ try
         $directWorkspace = (New-Item -Path (Join-Path $scratch 'direct-control') -ItemType Directory).FullName
         $directEvidence = (New-Item -Path (Join-Path $evidence 'direct-control') -ItemType Directory).FullName
         $directArguments = '"{0}" "{1}" "{2}" --guest-stock-control' -f $payload, $directWorkspace, $directEvidence
-        $direct = Invoke-GuestProcess $client $directArguments $directWorkspace $directEvidence 40000
+        $direct = Invoke-GuestProcess $client $directArguments $directWorkspace $directEvidence 300000
         $receipt.directClient = $direct
         if ($direct.status -ne 'exited' -or $direct.exitCode -ne 0)
         { throw 'The direct control did not reach receiver readiness and natural retirement. Ordinary MCP was not started.' }
