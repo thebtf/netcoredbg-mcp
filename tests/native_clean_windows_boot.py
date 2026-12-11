@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from zipfile import BadZipFile, ZipFile
 
+from tests import native_clean_windows_overlay as overlay_answer
 from tests.native_clean_windows_payload import CANDIDATE_SHA256
 
 PUBLISHER = "https://www.microsoft.com/en-us/evalcenter/download-windows-server-2025"
@@ -46,11 +47,11 @@ FRAME_TIMES = (0, 15, 45, 120, 210)
 FIRMWARE = Path("/usr/share/OVMF")
 KVM = Path("/dev/kvm")
 PACKAGES = ("acl", "ovmf", "qemu-system-x86", "qemu-utils", "swtpm")
-INTERACTIVE_PACKAGES = ("dosfstools", "mtools", "xorriso")
+INTERACTIVE_PACKAGES = ("dosfstools", "guestfish", "mtools", "python3-guestfs", "xorriso")
 PUBLISHED_VHDX_SHA256 = "2d175924c8e647969a82e36f931b22397108bd94a030e0e947b7e66e47e0be9a"
 ORIGINAL_APPHOST_SHA256 = "73f7f989fae34e185cbd7f83d74a44b9582f1c026e2fda80365efd1337efd86d"
 INTERACTIVE_OVERLAY_LIMIT = 8 * GIB
-INTERACTIVE_SECONDS = 14 * 60
+INTERACTIVE_SECONDS = 20 * 60
 RESULT_BYTES = 128 * 1024**2
 PAYLOAD_LIMIT = GIB
 GUEST_FILES = Path(__file__).resolve().parent / "fixtures" / "CleanWindowsGuest"
@@ -75,6 +76,7 @@ class GuestMedia:
     input_iso: Path
     results_disk: Path
     account: str
+    answer: bytes = b""
 
 
 def utc_now():
@@ -399,6 +401,20 @@ def installed_executable_hashes(archive):
     return hashes
 
 
+def retain_failed_boot_markers(scratch, output, evidence, media):
+    """Retain sanitized setup markers without altering the failure disposition."""
+    overlay = Path(scratch) / "writes.qcow2"
+    exit_code = evidence.get("cleanup", {}).get("qemu", {}).get("exit_code")
+    try:
+        if not isinstance(exit_code, int) or not overlay.exists():
+            raise overlay_answer.OverlayError("No stopped owned QEMU with a readable overlay")
+        evidence["setup_markers"] = overlay_answer.retain_setup_markers(
+            overlay, output, media.answer, scratch
+        )
+    except Exception as error:  # noqa: BLE001 - extraction must not replace the failure
+        evidence["setup_markers_failure"] = f"{type(error).__name__}: {error}"[:300]
+
+
 def prepare_guest_media(payload, scratch, output, evidence):
     input_tree = scratch / "input"
     account = "ncd051" + secrets.token_hex(5)
@@ -410,8 +426,9 @@ def prepare_guest_media(payload, scratch, output, evidence):
     scripts.mkdir()
     for name in GUEST_SCRIPTS:
         shutil.copyfile(GUEST_FILES / name, scripts / name)
-    answer = render_answer(account, "N1!" + secrets.token_hex(24), "N1!" + secrets.token_hex(24))
-    (input_tree / "Autounattend.xml").write_text(answer, encoding="utf-8")
+    answer = render_answer(
+        account, "N1!" + secrets.token_hex(24), "N1!" + secrets.token_hex(24)
+    ).encode("utf-8")
     input_iso = scratch / "input.iso"
     command(
         output / "input-media.log",
@@ -426,17 +443,24 @@ def prepare_guest_media(payload, scratch, output, evidence):
     command(output / "results-format.log", ["mkfs.fat", "-F", "32", "-n", "NCD051OUT", str(results_disk)], 10)
     command(output / "results-init.log", ["mmd", "-i", str(results_disk), "::/evidence"], 10)
     evidence["media"] = {
-        "setup": "implicit removable read-only Autounattend.xml (specialize, oobeSystem)",
+        "setup": (
+            "generated answer staged at implicit search order 2 "
+            "(%WINDIR%\\Panther\\Unattend\\Unattend.xml) inside the private overlay; "
+            "payload delivered on a read-only optical ISO"
+        ),
         "account": account,
         "input_volume": "NCD051IN",
         "input_iso_sha256": file_sha256(input_iso),
         "answer_template_sha256": file_sha256(GUEST_FILES / "Autounattend.xml"),
+        "answer_location": overlay_answer.LOCATION,
+        "answer_bytes": len(answer),
+        "answer_sha256": hashlib.sha256(answer).hexdigest(),
         "results_volume": "NCD051OUT",
         "payload_files": files,
         "installed_executables": executables,
         "guest_script_sha256": {name: file_sha256(GUEST_FILES / name) for name in GUEST_SCRIPTS},
     }
-    return GuestMedia(input_iso, results_disk, account)
+    return GuestMedia(input_iso, results_disk, account, answer)
 
 
 def read_observation(path):
@@ -836,6 +860,11 @@ def boot(stack, scratch, output, evidence, cleanup, media=None):
         ["qemu-img", "create", "-f", "qcow2", "-F", "vhdx", "-b", str(base), str(overlay)],
         20,
     )
+    if media is not None:
+        evidence["answer_overlay"] = overlay_answer.stage_overlay_answer(
+            overlay, media.answer, scratch / "overlay-staging"
+        )
+    evidence["overlay_sha256_before_boot"] = file_sha256(overlay)
     variables = scratch / "ovmf-vars.fd"
     shutil.copyfile(FIRMWARE / "OVMF_VARS_4M.ms.fd", variables)
     tpm = scratch / "tpm"
@@ -1105,16 +1134,20 @@ def main():
                 boot(stack, scratch, output, evidence, evidence["cleanup"])
             else:
                 try:
-                    with ExitStack() as guest_stack:
-                        boot(guest_stack, scratch, output, evidence, evidence["cleanup"], media)
-                finally:
-                    if "qemu" in evidence["cleanup"]:
-                        try:
-                            export_guest_results(media, output, evidence)
-                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                            evidence["results_export_failure"] = str(error)
-                stage = "guest-evidence"
-                require_guest_completion(media, output, evidence)
+                    try:
+                        with ExitStack() as guest_stack:
+                            boot(guest_stack, scratch, output, evidence, evidence["cleanup"], media)
+                    finally:
+                        if "qemu" in evidence["cleanup"]:
+                            try:
+                                export_guest_results(media, output, evidence)
+                            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                                evidence["results_export_failure"] = str(error)
+                    stage = "guest-evidence"
+                    require_guest_completion(media, output, evidence)
+                except (OSError, EOFError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    retain_failed_boot_markers(scratch, output, evidence, media)
+                    raise
             stage = "cleanup"
         evidence["outcome"] = "interactive-transport-observed" if interactive else "observation-window-ended"
         return 0

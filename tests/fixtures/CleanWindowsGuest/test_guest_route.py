@@ -149,6 +149,263 @@ def completed_receipts(output):
     return boot.GuestMedia(Path("input.iso"), Path("result.img"), ACCOUNT), evidence, receipts, requests, replies
 
 
+ANSWER = boot.render_answer(ACCOUNT, "UserPass1!", "AdminPass1!").encode("utf-8")
+
+
+class FakeHandle:
+    """Minimal libguestfs stand-in: only the calls the overlay module makes."""
+
+    def __init__(self, pointer=None, competing=()):
+        self.files = {"/Windows/System32/config/SYSTEM": b"hive", "/Windows/Panther/Unattend.xml": b"cached"}
+        self.directories = {"/": True, "/Windows": True, "/Windows/System32": True,
+                            "/Windows/System32/config": True, "/Windows/Panther": True}
+        self.pointer = pointer
+        self.competing = list(competing)
+        self.files.update(
+            {f"{boot.overlay_answer.ANSWER_DIR}/{name}": b"existing answer" for name in competing}
+        )
+        self.writes = []
+        self.mounted = []
+        self.hive_open = False
+
+    def set_network(self, _value):
+        return None
+
+    def set_backend(self, _value):
+        return None
+
+    def set_autosync(self, _value):
+        return None
+
+    def add_drive_opts(self, path, **_kwargs):
+        self.drive = path
+
+    def launch(self):
+        return None
+
+    def shutdown(self):
+        return None
+
+    def close(self):
+        return None
+
+    def list_filesystems(self):
+        return {"/dev/sda1": "fat32", "/dev/sda2": "ntfs"}
+
+    def mount_ro(self, device, mountpoint):
+        if device == "/dev/sda2":
+            self.mounted.append(("ro", device, mountpoint))
+
+    def mount(self, device, mountpoint):
+        self.mounted.append(("rw", device, mountpoint))
+
+    def umount(self, _mountpoint):
+        return None
+
+    def is_file(self, path):
+        return path in self.files
+
+    def is_dir(self, path):
+        return self.directories.get(path, path == boot.overlay_answer.ANSWER_DIR)
+
+    def exists(self, path):
+        return self.is_file(path) or self.is_dir(path)
+
+    def filesize(self, path):
+        return len(self.files[path])
+
+    def checksum(self, _kind, path):
+        return hashlib.sha256(self.files[path]).hexdigest().encode()
+
+    def mkdir_p(self, path):
+        self.directories[path] = True
+
+    def write(self, path, data):
+        self.writes.append(path)
+        self.files[path] = data
+
+    def download(self, path, local):
+        Path(local).write_bytes(self.files[path])
+
+    def hivex_open(self, path):
+        assert path == boot.overlay_answer.SYSTEM_HIVE
+        self.hive_open = True
+
+    def hivex_close(self):
+        self.hive_open = False
+
+    def hivex_root(self):
+        return 1
+
+    def hivex_node_name(self, node):
+        return {1: "SYSTEM", 2: "Setup", 3: "Other"}[node].encode()
+
+    def hivex_node_children(self, node):
+        return [{"hivex_node_h": child} for child in ([2, 3] if node == 1 else [])]
+
+    def hivex_node_values(self, node):
+        return [{"hivex_value_h": 4}] if node == 2 and self.pointer else []
+
+    def hivex_value_key(self, _value):
+        return b"UnattendFile"
+
+    def hivex_value_type(self, _value):
+        return 1
+
+    def hivex_node_get_child(self, *_args):
+        raise AssertionError("Staging must enumerate keys, not probe absent names")
+
+    def hivex_node_get_value(self, *_args):
+        raise AssertionError("Staging must enumerate values, not probe absent names")
+
+
+class OverlayStagingTests(unittest.TestCase):
+    def stage(self, handle, answer=ANSWER):
+        with tempfile.TemporaryDirectory(prefix="ncd051-overlay-", dir=Path.cwd()) as scratch:
+            with patch.object(boot.overlay_answer, "guestfs_session", return_value=handle):
+                overlay = Path(scratch, "writes.qcow2")
+                overlay.write_bytes(b"qcow2")
+                return boot.overlay_answer.stage_overlay_answer(overlay, answer, scratch)
+
+    def test_stages_exact_answer_at_the_higher_precedence_location(self):
+        handle = FakeHandle()
+        record = self.stage(handle)
+        self.assertEqual(record["location"], r"%WINDIR%\Panther\Unattend\Unattend.xml")
+        self.assertEqual(record["implicit_search_order"], 2)
+        self.assertEqual(record["bytes"], len(ANSWER))
+        self.assertEqual(record["sha256"], hashlib.sha256(ANSWER).hexdigest())
+        self.assertEqual(record["readback"], "byte-identical")
+        self.assertEqual(record["cached_panther_answer_present"], True)
+        self.assertEqual(handle.writes, ["/Windows/Panther/Unattend/Unattend.xml"])
+        self.assertEqual(handle.files[handle.writes[0]], ANSWER)
+        self.assertEqual(handle.mounted, [("ro", "/dev/sda2", "/"), ("rw", "/dev/sda2", "/")])
+        self.assertFalse(handle.hive_open)
+
+    def test_refuses_a_higher_precedence_registry_pointer(self):
+        handle = FakeHandle(pointer=True)
+        with self.assertRaisesRegex(boot.overlay_answer.OverlayError, "HKLM.SYSTEM.Setup.UnattendFile"):
+            self.stage(handle)
+        self.assertEqual(handle.writes, [])
+
+    def test_refuses_a_preexisting_higher_precedence_answer(self):
+        for name in ("Unattend.xml", "Autounattend.xml"):
+            with self.subTest(name=name):
+                handle = FakeHandle(competing=[name])
+                with self.assertRaisesRegex(boot.overlay_answer.OverlayError, name):
+                    self.stage(handle)
+                self.assertEqual(handle.writes, [])
+
+    def test_refuses_empty_or_oversized_answer_bytes(self):
+        for answer in (b"", b"x" * (boot.overlay_answer.ANSWER_LIMIT + 1), "not bytes"):  # type: ignore[var-annotated]
+            with self.subTest(kind=type(answer).__name__), self.assertRaises(
+                boot.overlay_answer.OverlayError
+            ):
+                self.stage(FakeHandle(), answer)  # type: ignore[arg-type]
+
+    def test_refuses_anything_but_the_private_overlay(self):
+        with tempfile.TemporaryDirectory(prefix="ncd051-overlay-", dir=Path.cwd()) as scratch:
+            for name in ("writes.vhdx", "writes.img", "evaluation.vhdx"):
+                path = Path(scratch, name)
+                path.write_bytes(b"not the overlay")
+                with self.subTest(name=name), self.assertRaises(boot.overlay_answer.OverlayError):
+                    boot.overlay_answer.stage_overlay_answer(path, ANSWER, scratch)
+
+    def test_failed_marker_extraction_leaves_the_failure_disposition(self):
+        evidence = {"cleanup": {"qemu": {"exit_code": 1}}}
+        media = boot.GuestMedia(Path("in.iso"), Path("out.img"), ACCOUNT, ANSWER)
+        with tempfile.TemporaryDirectory(prefix="ncd051-markers-", dir=Path.cwd()) as scratch:
+            (Path(scratch) / "writes.qcow2").write_bytes(b"qcow2")
+            with patch.object(boot.overlay_answer, "guestfs_session", side_effect=OSError("no appliance")):
+                boot.retain_failed_boot_markers(scratch, scratch, evidence, media)
+            self.assertIn("setup_markers_failure", evidence)
+            self.assertNotIn("setup_markers", evidence)
+            self.assertEqual(evidence["cleanup"]["qemu"]["exit_code"], 1)
+            self.assertFalse((Path(scratch) / "setup-markers.json").exists())
+
+    def test_failed_boot_without_a_stopped_owned_qemu_skips_extraction(self):
+        evidence = {"cleanup": {}}
+        media = boot.GuestMedia(Path("in.iso"), Path("out.img"), ACCOUNT, ANSWER)
+        with tempfile.TemporaryDirectory(prefix="ncd051-markers-", dir=Path.cwd()) as scratch:
+            (Path(scratch) / "writes.qcow2").write_bytes(b"qcow2")
+            with patch.object(boot.overlay_answer, "guestfs_session") as session:
+                boot.retain_failed_boot_markers(scratch, scratch, evidence, media)
+            session.assert_not_called()
+            self.assertIn("setup_markers_failure", evidence)
+
+    def test_setup_markers_keep_only_allowlisted_sanitized_lines(self):
+        log = "\n".join([
+            "2026-12-10 05:00:00, Info    [0x0600b8] Windows Setup searched for answer files",
+            "2026-12-10 05:00:01, Error   [0x0601a4] Setup could not use the answer file",
+            "2026-12-10 05:00:02, Info    Running specialize pass",
+            "2026-12-10 05:00:03, Info    Register-GuestObserver.ps1 launched",
+            "2026-12-10 05:00:04, Info    unrelated chatter about telemetry",
+            "<Password><Value>UserPass1!</Value></Password>",
+            "2026-12-10 05:00:05, Info    answer file held UserPass1! \x07 bell",
+        ]) + "\n"
+        with tempfile.TemporaryDirectory(prefix="ncd051-logs-", dir=Path.cwd()) as scratch:
+            path = Path(scratch, "setupact.log")
+            path.write_bytes(log.encode())
+            markers = boot.overlay_answer.scan_markers(
+                path, boot.overlay_answer.answer_secrets(ANSWER)
+            )
+            export = json.dumps(markers)
+            self.assertNotIn("UserPass1!", export)
+            self.assertNotIn("<Value>", export)
+            self.assertNotIn("unrelated chatter", export)
+            self.assertNotIn("\x07", export)
+            self.assertEqual([item["topics"] for item in markers], [
+                ["answer-source"],
+                ["answer-source", "selection-error"],
+                ["pass"],
+                ["observer"],
+            ])
+            self.assertTrue(all(len(item["text"]) <= boot.overlay_answer.MAX_MARKER_CHARS for item in markers))
+
+    def test_setup_markers_are_bounded_by_count_and_line_length(self):
+        log = "".join(
+            f"Info answer file line {index} " + "x" * 500 + "\n" for index in range(1000)
+        )
+        with tempfile.TemporaryDirectory(prefix="ncd051-logs-", dir=Path.cwd()) as scratch:
+            path = Path(scratch, "setupact.log")
+            path.write_text(log, encoding="utf-8")
+            markers = boot.overlay_answer.scan_markers(path, ())
+            self.assertEqual(len(markers), boot.overlay_answer.MAX_MARKERS)
+            self.assertTrue(
+                all(len(item["text"]) == boot.overlay_answer.MAX_MARKER_CHARS for item in markers)
+            )
+
+    def test_marker_export_retains_only_digests_not_answer_content(self):
+        handle = FakeHandle()
+        handle.files["/Windows/Panther/setupact.log"] = (
+            b"Info Windows Setup searched for answer files\n"
+            b"Error Setup could not use the answer file\n"
+        )
+        handle.files["/Windows/Panther/setuperr.log"] = b"Error specialize RunSynchronous command failed\n"
+        handle.files["/Windows/Panther/Unattend/Unattend.xml"] = ANSWER
+        with tempfile.TemporaryDirectory(prefix="ncd051-markers-", dir=Path.cwd()) as scratch:
+            output = Path(scratch, "output")
+            output.mkdir()
+            overlay = Path(scratch, "writes.qcow2")
+            overlay.write_bytes(b"qcow2")
+            with patch.object(boot.overlay_answer, "guestfs_session", return_value=handle):
+                record = boot.overlay_answer.retain_setup_markers(overlay, output, ANSWER, scratch)
+            written = (output / "setup-markers.json").read_text(encoding="utf-8")
+            self.assertNotIn("UserPass1!", written)
+            self.assertNotIn("AdminPass1!", written)
+            self.assertNotIn("<Value>", written)
+            self.assertEqual(
+                record["answers"]["staged"],
+                {"location": r"%WINDIR%\Panther\Unattend\Unattend.xml", "present": True,
+                 "bytes": len(ANSWER), "sha256": hashlib.sha256(ANSWER).hexdigest()},
+            )
+            self.assertEqual(record["answers"]["cached"]["present"], True)
+            self.assertEqual([source["file"] for source in record["sources"]], [
+                r"%WINDIR%\Panther\setupact.log", r"%WINDIR%\Panther\setuperr.log",
+            ])
+            self.assertEqual(len(record["markers"]), 3)
+            self.assertEqual(record["support_limit"], boot.overlay_answer.SUPPORT_LIMIT)
+
+
 class GuestRouteTests(unittest.TestCase):
     def audited_launch(self, output, image):
         media, evidence, receipts, _, _ = completed_receipts(output)
@@ -316,14 +573,36 @@ class GuestRouteTests(unittest.TestCase):
         self.assertEqual(oobe.findtext(".//u:AutoLogon/u:Username", namespaces=NS), ACCOUNT)
         self.assertEqual(oobe.findtext(".//u:AutoLogon/u:Password/u:Value", namespaces=NS), "UserPass1!")
         self.assertEqual(oobe.findtext(".//u:AdministratorPassword/u:Value", namespaces=NS), "AdminPass1!")
-        for name in ("HideEULAPage", "SkipMachineOOBE", "SkipUserOOBE", "FirstLogonCommands", "AcceptEula"):
+        for name in ("SkipMachineOOBE", "SkipUserOOBE", "FirstLogonCommands", "AcceptEula"):
             self.assertIsNone(answer.find(f".//u:{name}", NS))
+        documented = {
+            "HideEULAPage": "true",
+            "HideOEMRegistrationScreen": "true",
+            "HideOnlineAccountScreens": "true",
+            "HideWirelessSetupInOOBE": "true",
+            "HideLocalAccountScreen": "true",
+            "ProtectYourPC": "1",
+        }
+        for name, expected in documented.items():
+            self.assertEqual(oobe.findtext(f".//u:OOBE/u:{name}", namespaces=NS), expected, name)
+        for pass_name in ("specialize", "oobeSystem"):
+            self.assertIsNotNone(answer.find(f"./u:settings[@pass='{pass_name}']", NS))
+            self.assertIsNone(
+                answer.find(f"./u:settings[@pass='windowsPE']", NS),
+                "WinPE passes would search answers from Windows PE instead of the installed system",
+            )
         command = answer.findtext("./u:settings[@pass='specialize']//u:Path", namespaces=NS) or ""
         self.assertLessEqual(len(command), 259)
         self.assertIn(
             f"\\guest\\Register-GuestObserver.ps1') '{ACCOUNT}'", command
         )
         self.assertNotIn("-ExecutionPolicy", command)
+
+    def test_answer_contains_no_unsubstituted_placeholders(self):
+        rendered = boot.render_answer(ACCOUNT, "UserPass1!", "AdminPass1!")
+        for token in ("@ACCOUNT@", "@USER_PASSWORD@", "@ADMIN_PASSWORD@"):
+            self.assertNotIn(token, rendered)
+        self.assertIn(f"<Name>{ACCOUNT}</Name>", rendered)
 
     def test_media_preparation_keeps_setup_credentials_out_of_diagnostics(self):
         with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
@@ -337,7 +616,10 @@ class GuestRouteTests(unittest.TestCase):
                 if argv[0] == "xorriso":
                     tree = Path(argv[-1])
                     self.assertEqual(argv[argv.index("-V") + 1], "NCD051IN")
-                    self.assertTrue((tree / "Autounattend.xml").is_file())
+                    self.assertFalse(
+                        (tree / "Autounattend.xml").exists(),
+                        "The answer must not ride on the read-only optical media",
+                    )
                     for name in boot.GUEST_SCRIPTS:
                         self.assertTrue((tree / "guest" / name).is_file())
                     for name in boot.PAYLOAD_FILES:
@@ -358,10 +640,21 @@ class GuestRouteTests(unittest.TestCase):
             serialized = json.dumps(evidence)
             self.assertNotIn("ab" * 24, serialized)
             self.assertNotIn("cd" * 24, serialized)
+            self.assertNotIn("UserPass", serialized)
+            self.assertNotIn("<Value>", serialized)
             self.assertEqual(media.account, ACCOUNT)
             self.assertEqual(builder.call_count, 3)
             self.assertFalse((scratch / "input").exists())
             self.assertEqual(media.results_disk.stat().st_size, boot.RESULT_BYTES)
+            self.assertEqual(
+                media.answer,
+                boot.render_answer(ACCOUNT, "N1!" + "ab" * 24, "N1!" + "cd" * 24).encode("utf-8"),
+            )
+            self.assertEqual(evidence["media"]["answer_bytes"], len(media.answer))
+            self.assertEqual(
+                evidence["media"]["answer_sha256"], hashlib.sha256(media.answer).hexdigest()
+            )
+            self.assertEqual(evidence["media"]["answer_location"], boot.overlay_answer.LOCATION)
 
     def test_mismatched_trusted_sidecar_stops_before_media_creation(self):
         with tempfile.TemporaryDirectory(prefix="ncd051-test-", dir=Path.cwd()) as root:
