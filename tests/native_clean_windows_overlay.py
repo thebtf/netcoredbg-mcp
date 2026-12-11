@@ -2,9 +2,9 @@
 
 Windows Setup finds answer files by implicit search order, and the file with the
 highest precedence wins (Windows Setup automation overview, "Implicit Answer File
-Search Order").  The pinned evaluation VHDX already carries a cached
-``%WINDIR%\\Panther\\Unattend.xml`` at order 3, which Windows Setup annotates and
-documents as not reusable.  This module writes the generated answer to the
+Search Order"). An answer cached by Windows Setup at order 3 is annotated and
+must not be reused. This module detects that file without overwriting it and
+writes the generated answer to the
 ordinary higher-precedence location ``%WINDIR%\\Panther\\Unattend`` (order 2)
 inside the private QCOW2 overlay, and never writes the Microsoft VHDX or the
 cached Panther answer.
@@ -20,9 +20,13 @@ The overlay is opened through libguestfs only: one explicitly typed qcow2
 drive, the direct backend, and no network.  This needs the Ubuntu Linux runner
 with the guestfs appliance; it is not executed on the operator workstation.
 
-Only fixed locations, digests and allowlisted sanitized setup markers are
+Only fixed locations, digests and fixed setup identifiers with counts are
 retained.  The generated answer, with its passwords, never reaches the evidence
-directory, and no raw registry or log export is kept.
+directory, and no raw registry, raw log or log text is kept.
+
+Libguestfs mounts NTFS with Linux path semantics, so every directory and file
+name here is resolved by unique case-fold: a differently cased name is the same
+file to Windows Setup, and an ambiguous alias aborts instead of guessing.
 """
 
 from __future__ import annotations
@@ -34,7 +38,6 @@ import tempfile
 from pathlib import Path
 
 WINDOWS = "/Windows"
-CONFIG_DIR = "/Windows/System32/config"
 SYSTEM_HIVE = "/Windows/System32/config/SYSTEM"
 PANTHER = "/Windows/Panther"
 ANSWER_DIR = "/Windows/Panther/Unattend"
@@ -48,16 +51,20 @@ LOCATION = r"%WINDIR%\Panther\Unattend\Unattend.xml"
 SEARCH_ORDER = 2
 ANSWER_LIMIT = 64 * 1024
 LOG_LIMIT = 64 * 1024**2
-MAX_MARKERS = 60
-MAX_MARKER_CHARS = 300
 MAX_CHILD_NODES = 4096
+DIRECTORY_LIMIT = 100_000
 LOG_FILES = ("setupact.log", "setuperr.log")
 SUPPORT_LIMIT = (
     "libguestfs overlay preparation requires the Ubuntu Linux runner appliance; "
     "it is not executed on the operator workstation"
 )
-ANSWER_VALUE = re.compile(rb"<Value>\s*([^<]{8,512}?)\s*</Value>", re.IGNORECASE)
-SECRET_TAG = re.compile(r"<(?:Administrator)?Password>|<Value>\s*[^<]{8,512}?\s*</Value>", re.IGNORECASE)
+ANSWER_COMPONENTS = ("Windows", "Panther", "Unattend")
+HIVE_COMPONENTS = ("Windows", "System32", "config")
+PANTHER_COMPONENTS = ("Windows", "Panther")
+MAX_LOG_LINES = 200_000
+PASS_IDS = ("windowsPE", "offlineServicing", "specialize", "auditSystem", "auditUser", "oobeSystem")
+PASS_CANONICAL = {name.casefold(): name for name in PASS_IDS}
+PASS_ANY = re.compile(r"\b(?:" + "|".join(map(re.escape, PASS_IDS)) + r")\b", re.IGNORECASE)
 MARKER_TOPICS = {
     "answer-source": re.compile(
         r"unattend|answer file|answers? (?:were|was) found|searches for", re.IGNORECASE
@@ -65,11 +72,6 @@ MARKER_TOPICS = {
     "selection-error": re.compile(
         r"\b(?:error|fail(?:ed|ure|s)?|invalid|could not|cannot|not found|reject(?:ed)?|"
         r"mismatch|violat\w*)\b",
-        re.IGNORECASE,
-    ),
-    "pass": re.compile(
-        r"\b(?:windowsPE|offlineServicing|specialize|auditSystem|auditUser|oobeSystem|oobe|"
-        r"RunSynchronous)\b",
         re.IGNORECASE,
     ),
     "observer": re.compile(r"Register-GuestObserver|NCD051IN|powershell", re.IGNORECASE),
@@ -81,51 +83,70 @@ class OverlayError(RuntimeError):
 
 
 def windows_path(guest_path):
-    """Render a libguestfs path the way the guest records it."""
-    if guest_path.startswith(WINDOWS + "/"):
+    """Render a libguestfs path the way the guest records it, whatever its casing."""
+    if guest_path[: len(WINDOWS) + 1].casefold() == (WINDOWS + "/").casefold():
         return "%WINDIR%\\" + guest_path[len(WINDOWS) + 1 :].replace("/", "\\")
     return guest_path
 
 
-def answer_secrets(answer):
-    """Return the generated secret values that must never be retained."""
-    if not answer:
-        return ()
-    found = set()
-    for match in ANSWER_VALUE.finditer(answer):
-        value = match.group(1)
-        found.add(value.decode("utf-8", "replace"))
-        if b"\x00" in value and len(value) % 2 == 0:
-            found.add(value.decode("utf-16-le", "replace"))
-    return tuple(sorted(item for item in found if item))
+def entry_names(handle, guest_path):
+    """List one guest directory by name only, refusing an implausible count."""
+    entries = handle.ls(guest_path)
+    if not isinstance(entries, (list, tuple)) or len(entries) > DIRECTORY_LIMIT:
+        raise OverlayError("Unexpected guest directory listing shape")
+    return [text(entry) for entry in entries]
 
 
-def sanitize_marker(line, secrets):
-    """Reduce one log line to a bounded, printable, secret-free marker."""
-    text = " ".join(re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", line).split())
-    if not text or SECRET_TAG.search(text) or any(secret in text for secret in secrets):
-        return ""
-    return text[:MAX_MARKER_CHARS]
+def resolve_name(handle, parent, name):
+    """Resolve one entry by unique case-fold, or report it absent."""
+    matches = [
+        entry for entry in entry_names(handle, parent)
+        if entry.casefold() == name.casefold()
+    ]
+    if len(matches) > 1:
+        raise OverlayError(f"Ambiguous case-aliased entries named {name} in {windows_path(parent)}")
+    return matches[0] if matches else None
 
 
-def scan_markers(path, secrets, limit=MAX_MARKERS):
-    """Keep only allowlisted markers from one bounded setup log."""
-    markers = []
-    seen = set()
+def resolve_directory(handle, components):
+    """Resolve a directory under / by unique case-fold, or report it absent."""
+    current = ""
+    for component in components:
+        parent = current or "/"
+        found = resolve_name(handle, parent, component)
+        if found is None:
+            return None
+        current = f"{current}/{found}"
+        if not handle.is_dir(current):
+            raise OverlayError(f"Expected {windows_path(current)} to be a directory in the overlay")
+    return current
+
+
+def log_facts(path):
+    """Count fixed topic and pass identifiers in one bounded setup log."""
+    sources = {"staged": 0, "cached": 0}
+    facts = {"lines": 0, "bounded": False, "topics": dict.fromkeys(MARKER_TOPICS, 0),
+             "passes": {}, "answerPathMentions": sources}
     with Path(path).open("rb") as stream:
-        for raw in stream:
-            if len(markers) >= limit:
+        bom = stream.read(2)
+    encoding = "utf-16" if bom in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    with Path(path).open(encoding=encoding, errors="replace") as stream:
+        for line in stream:
+            if facts["lines"] >= MAX_LOG_LINES:
+                facts["bounded"] = True
                 break
-            line = raw.decode("utf-8", "replace")
-            topics = [name for name, pattern in MARKER_TOPICS.items() if pattern.search(line)]
-            if not topics:
-                continue
-            text = sanitize_marker(line, secrets)
-            if not text or text in seen:
-                continue
-            seen.add(text)
-            markers.append({"topics": topics, "text": text})
-    return markers
+            facts["lines"] += 1
+            if MARKER_TOPICS["answer-source"].search(line):
+                location = line.replace("\\", "/").casefold()
+                sources["staged"] += "/panther/unattend/unattend.xml" in location
+                sources["cached"] += "/panther/unattend.xml" in location
+            for name, pattern in MARKER_TOPICS.items():
+                if pattern.search(line):
+                    facts["topics"][name] += 1
+            for match in PASS_ANY.finditer(line):
+                name = PASS_CANONICAL[match.group(0).casefold()]
+                facts["passes"][name] = facts["passes"].get(name, 0) + 1
+    return facts
 
 
 def require_private_overlay(path):
@@ -185,22 +206,34 @@ def mount_windows(handle, writable):
             continue
         handle.mount_ro(device, "/")
         try:
-            if handle.is_file(SYSTEM_HIVE):
-                candidates.append(device)
+            hive = resolve_file(handle, resolve_directory(handle, HIVE_COMPONENTS), "SYSTEM")
+            if hive is not None:
+                candidates.append((device, hive))
         finally:
             handle.umount("/")
     if len(candidates) != 1:
         raise OverlayError(
             f"Expected exactly one Windows NTFS filesystem in the overlay, found {len(candidates)}"
         )
-    root = candidates[0]
+    root, hive = candidates[0]
     if writable:
         handle.mount(root, "/")
     else:
         handle.mount_ro(root, "/")
-    if not (handle.is_dir(WINDOWS) and handle.is_dir(CONFIG_DIR) and handle.is_file(SYSTEM_HIVE)):
+    if resolve_file(handle, resolve_directory(handle, HIVE_COMPONENTS), "SYSTEM") is None:
         raise OverlayError("Overlay does not hold the expected Windows system layout")
-    return root
+    return root, hive
+
+
+def resolve_file(handle, directory, name):
+    """Resolve one regular file inside a resolved directory by unique case-fold."""
+    if directory is None:
+        return None
+    found = resolve_name(handle, directory, name)
+    if found is None:
+        return None
+    path = f"{directory}/{found}"
+    return path if handle.is_file(path) else None
 
 
 def matching_child(handle, node, name):
@@ -211,7 +244,9 @@ def matching_child(handle, node, name):
     found = [
         handle_field(child, "hivex_node_h")
         for child in children
-        if text(handle.hivex_node_name(handle_field(child, "hivex_node_h"))).casefold() == name.casefold()
+        if text(
+            handle.hivex_node_name(handle_field(child, "hivex_node_h"))
+        ).casefold() == name.casefold()
     ]
     if len(found) > 1:
         raise OverlayError(f"Registry node holds more than one {name} child key")
@@ -226,16 +261,18 @@ def matching_value(handle, node, name):
     found = [
         handle_field(value, "hivex_value_h")
         for value in values
-        if text(handle.hivex_value_key(handle_field(value, "hivex_value_h"))).casefold() == name.casefold()
+        if text(
+            handle.hivex_value_key(handle_field(value, "hivex_value_h"))
+        ).casefold() == name.casefold()
     ]
     if len(found) > 1:
         raise OverlayError(f"Registry node holds more than one {name} value")
     return found[0] if found else 0
 
 
-def registry_pointer(handle):
+def registry_pointer(handle, hive_path=SYSTEM_HIVE):
     """Report only whether the higher-precedence registry pointer is present."""
-    handle.hivex_open(SYSTEM_HIVE)
+    handle.hivex_open(hive_path)
     try:
         node = int(handle.hivex_root())
         if not node:
@@ -261,39 +298,80 @@ def answer_fact(handle, guest_path):
     return fact
 
 
-def stage_answer(handle, answer):
+def answer_dir(handle):
+    """Resolve the order-2 directory, or report it absent."""
+    return resolve_directory(handle, ANSWER_COMPONENTS)
+
+
+def staging_dir(handle):
+    """Resolve or create the order-2 directory, refusing an unresolvable parent."""
+    directory = answer_dir(handle)
+    if directory is not None:
+        return directory
+    panther = resolve_directory(handle, PANTHER_COMPONENTS)
+    if panther is None:
+        raise OverlayError("Overlay has no Panther directory to stage an answer in")
+    created = f"{panther}/{ANSWER_COMPONENTS[-1]}"
+    handle.mkdir_p(created)
+    return created
+
+
+def competing_answers(handle):
+    """List every case-equivalent competing answer already at order 2."""
+    directory = answer_dir(handle)
+    if directory is None:
+        return []
+    wanted = {name.casefold() for name in COMPETING_NAMES}
+    return [name for name in entry_names(handle, directory) if name.casefold() in wanted]
+
+
+def stage_answer(handle, answer, hive_path=SYSTEM_HIVE):
     """Install the generated answer at implicit search order 2, or refuse."""
     if type(answer) is not bytes or not answer or len(answer) > ANSWER_LIMIT:
         raise OverlayError("Refusing to stage an empty or oversized guest answer")
-    pointer = registry_pointer(handle)
+    pointer = registry_pointer(handle, hive_path)
     if pointer is not None:
         raise OverlayError(
             f"A higher-precedence setup answer pointer already exists at {POINTER_LOCATION}"
         )
-    competing = [name for name in COMPETING_NAMES if handle.exists(f"{ANSWER_DIR}/{name}")]
+    competing = competing_answers(handle)
     if competing:
         raise OverlayError(
             "A higher-precedence answer file already exists in the overlay: " + ", ".join(competing)
         )
-    handle.mkdir_p(ANSWER_DIR)
-    target = f"{ANSWER_DIR}/{ANSWER_NAME}"
+    target = staging_dir(handle) + f"/{ANSWER_NAME}"
     handle.write(target, answer)
     expected = hashlib.sha256(answer).hexdigest()
-    if int(handle.filesize(target)) != len(answer) or text(handle.checksum("sha256", target)) != expected:
+    if int(handle.filesize(target)) != len(answer) or text(
+        handle.checksum("sha256", target)
+    ) != expected:
         raise OverlayError("Staged guest answer does not read back as the generated input")
     return {
-        "location": LOCATION,
+        "location": windows_path(target),
         "implicit_search_order": SEARCH_ORDER,
         "bytes": len(answer),
         "sha256": expected,
         "registry_pointer_present": False,
-        "cached_panther_answer_present": bool(handle.exists(CACHED_ANSWER)),
+        "cached_panther_answer_present": bool(
+            resolve_file(handle, resolve_directory(handle, PANTHER_COMPONENTS), ANSWER_NAME)
+        ),
         "competing_answers": [],
     }
 
 
+def flush(handle):
+    """Persist guest writes and stop the appliance; any failure here aborts before QEMU."""
+    umount = getattr(handle, "umount_all", None)
+    if umount is not None:
+        umount()
+    handle.sync()
+    shutdown = getattr(handle, "shutdown", None)
+    if shutdown is not None:
+        shutdown()
+
+
 def finish(handle):
-    """Flush and release the appliance; teardown never masks an earlier error."""
+    """Release the appliance; teardown never masks an earlier error."""
     for step in (getattr(handle, "shutdown", None), getattr(handle, "close", None)):
         if step is None:
             continue
@@ -308,13 +386,23 @@ def stage_overlay_answer(overlay, answer, scratch):
     require_private_overlay(overlay)
     handle = guestfs_session(overlay, writable=True)
     try:
-        mount_windows(handle, writable=True)
-        record = stage_answer(handle, answer)
+        _, hive = mount_windows(handle, writable=True)
+        record = stage_answer(handle, answer, hive)
+        directory = answer_dir(handle)
+        if directory is None:
+            raise OverlayError("Staged answer directory disappeared before readback")
+        names = [
+            name for name in entry_names(handle, directory)
+            if name.casefold() == ANSWER_NAME.casefold()
+        ]
+        if names != [ANSWER_NAME]:
+            raise OverlayError("Staged answer does not resolve to exactly one Windows name")
         with tempfile.TemporaryDirectory(prefix="ncd051-answer-", dir=scratch) as local:
             readback = Path(local) / "readback.xml"
-            handle.download(f"{ANSWER_DIR}/{ANSWER_NAME}", str(readback))
+            handle.download(f"{directory}/{names[0]}", str(readback))
             if readback.read_bytes() != answer:
                 raise OverlayError("Staged guest answer does not read back byte for byte")
+        flush(handle)
         record["readback"] = "byte-identical"
         record["support_limit"] = SUPPORT_LIMIT
         return record
@@ -322,38 +410,45 @@ def stage_overlay_answer(overlay, answer, scratch):
         finish(handle)
 
 
-def retain_setup_markers(overlay, output, answer, scratch):
-    """Retain allowlisted sanitized Panther markers from a failed boot."""
+def retain_setup_markers(overlay, output, scratch):
+    """Retain fixed Panther setup identifiers from a failed boot, never log text."""
     require_private_overlay(overlay)
-    secrets = answer_secrets(answer)
-    record = {"support_limit": SUPPORT_LIMIT, "sources": [], "markers": [], "answers": {}}
+    record = {"support_limit": SUPPORT_LIMIT, "sources": [], "answers": {}}
     handle = guestfs_session(overlay, writable=False)
     try:
-        mount_windows(handle, writable=False)
-        record["registry_pointer"] = registry_pointer(handle)
-        record["answers"]["staged"] = answer_fact(handle, f"{ANSWER_DIR}/{ANSWER_NAME}")
-        record["answers"]["cached"] = answer_fact(handle, CACHED_ANSWER)
+        _, hive = mount_windows(handle, writable=False)
+        record["registry_pointer"] = registry_pointer(handle, hive)
+        panther = resolve_directory(handle, PANTHER_COMPONENTS)
+        staged = resolve_file(handle, answer_dir(handle), ANSWER_NAME)
+        cached = resolve_file(handle, panther, ANSWER_NAME)
+        record["answers"]["staged"] = answer_fact(handle, staged) if staged is not None else {
+            "location": LOCATION, "present": False,
+        }
+        record["answers"]["cached"] = answer_fact(handle, cached) if cached is not None else {
+            "location": windows_path(CACHED_ANSWER), "present": False,
+        }
         with tempfile.TemporaryDirectory(prefix="ncd051-markers-", dir=scratch) as local:
             for name in LOG_FILES:
-                guest_path = f"{PANTHER}/{name}"
-                if not handle.is_file(guest_path):
-                    record["sources"].append({"file": windows_path(guest_path), "present": False})
+                guest_path = resolve_file(handle, panther, name)
+                if guest_path is None:
+                    record["sources"].append(
+                        {"file": windows_path(f"{PANTHER}/{name}"), "present": False}
+                    )
                     continue
                 size = int(handle.filesize(guest_path))
                 if size > LOG_LIMIT:
                     record["sources"].append(
                         {"file": windows_path(guest_path), "present": True, "bytes": size,
-                         "retained": "exceeds-bound"}
+                         "status": "exceeds-bound"}
                     )
                     continue
                 copy = Path(local) / name
                 handle.download(guest_path, str(copy))
-                found = scan_markers(copy, secrets, MAX_MARKERS - len(record["markers"]))
+                facts = log_facts(copy)
                 record["sources"].append(
                     {"file": windows_path(guest_path), "present": True, "bytes": size,
-                     "markers": len(found)}
+                     "status": "counted", **facts}
                 )
-                record["markers"].extend(found)
     finally:
         finish(handle)
     Path(output, "setup-markers.json").write_text(

@@ -401,18 +401,18 @@ def installed_executable_hashes(archive):
     return hashes
 
 
-def retain_failed_boot_markers(scratch, output, evidence, media):
-    """Retain sanitized setup markers without altering the failure disposition."""
+def retain_failed_boot_markers(scratch, output, evidence):
+    """Retain fixed setup identifiers without altering the failure disposition."""
     overlay = Path(scratch) / "writes.qcow2"
     exit_code = evidence.get("cleanup", {}).get("qemu", {}).get("exit_code")
     try:
         if not isinstance(exit_code, int) or not overlay.exists():
             raise overlay_answer.OverlayError("No stopped owned QEMU with a readable overlay")
         evidence["setup_markers"] = overlay_answer.retain_setup_markers(
-            overlay, output, media.answer, scratch
+            overlay, output, scratch
         )
     except Exception as error:  # noqa: BLE001 - extraction must not replace the failure
-        evidence["setup_markers_failure"] = f"{type(error).__name__}: {error}"[:300]
+        evidence["setup_markers_failure"] = {"type": type(error).__name__, "status": "not-retained"}
 
 
 def prepare_guest_media(payload, scratch, output, evidence):
@@ -1114,6 +1114,20 @@ def main():
             )
             command(output / "host-packages.log", ["dpkg-query", "-W", *packages], 10)
             allow_kvm(stack, output)
+            if interactive:
+                stage = "guestfs-appliance"
+                probe = scratch / "appliance-probe.qcow2"
+                command(output / "guestfs-disk.log", ["qemu-img", "create", "-f", "qcow2", str(probe), "1M"], 10)
+                command(
+                    output / "guestfs-appliance.log",
+                    ["/usr/bin/python3", "-c",
+                     "import guestfs,sys; from pathlib import Path; "
+                     "from tests.native_clean_windows_overlay import guestfs_session; "
+                     "print(guestfs.__file__, flush=True); "
+                     "handle=guestfs_session(Path(sys.argv[1]), writable=False); handle.shutdown(); handle.close()",
+                     str(probe)],
+                    90,
+                )
             free = shutil.disk_usage(scratch).free
             evidence["host"]["free_bytes_before_transfer"] = free
             needed = IMAGE_BYTES + RESERVE
@@ -1148,7 +1162,7 @@ def main():
                     stage = "guest-evidence"
                     require_guest_completion(media, output, evidence)
                 except (OSError, EOFError, ValueError, RuntimeError, subprocess.SubprocessError):
-                    retain_failed_boot_markers(scratch, output, evidence, media)
+                    retain_failed_boot_markers(scratch, output, evidence)
                     raise
             stage = "cleanup"
         evidence["outcome"] = "interactive-transport-observed" if interactive else "observation-window-ended"

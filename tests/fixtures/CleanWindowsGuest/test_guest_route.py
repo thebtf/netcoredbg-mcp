@@ -155,17 +155,20 @@ ANSWER = boot.render_answer(ACCOUNT, "UserPass1!", "AdminPass1!").encode("utf-8"
 class FakeHandle:
     """Minimal libguestfs stand-in: only the calls the overlay module makes."""
 
-    def __init__(self, pointer=None, competing=()):
+    def __init__(self, pointer=None, competing=(), directories=(), sync_error=None):
         self.files = {"/Windows/System32/config/SYSTEM": b"hive", "/Windows/Panther/Unattend.xml": b"cached"}
         self.directories = {"/": True, "/Windows": True, "/Windows/System32": True,
                             "/Windows/System32/config": True, "/Windows/Panther": True}
+        self.directories.update({path: True for path in directories})
         self.pointer = pointer
         self.competing = list(competing)
+        self.sync_error = sync_error
         self.files.update(
             {f"{boot.overlay_answer.ANSWER_DIR}/{name}": b"existing answer" for name in competing}
         )
         self.writes = []
         self.mounted = []
+        self.flushes = 0
         self.hive_open = False
 
     def set_network(self, _value):
@@ -188,6 +191,31 @@ class FakeHandle:
 
     def close(self):
         return None
+
+    def sync(self):
+        self.flushes += 1
+        if self.sync_error is not None:
+            raise self.sync_error
+
+    def umount_all(self):
+        return None
+
+    def ls(self, path):
+        prefix = path.rstrip("/") + "/"
+        names = {
+            entry[len(prefix):].split("/", 1)[0]
+            for entry in (*self.files, *self.directories)
+            if entry.startswith(prefix) and entry != path.rstrip("/")
+        }
+        return sorted(name for name in names if name not in ("", ".", ".."))
+
+    def lowercased(self):
+        """Rebuild this overlay the way an all-lowercase NTFS directory tree looks."""
+        rewritten = type(self)(pointer=self.pointer, sync_error=self.sync_error)
+        rewritten.competing = list(self.competing)
+        rewritten.files = {path.casefold(): data for path, data in self.files.items()}
+        rewritten.directories = {path.casefold(): present for path, present in self.directories.items()}
+        return rewritten
 
     def list_filesystems(self) -> dict[str, str] | list[tuple[str, str]]:
         return {"/dev/sda1": "fat32", "/dev/sda2": "ntfs"}
@@ -228,7 +256,7 @@ class FakeHandle:
         Path(local).write_bytes(self.files[path])
 
     def hivex_open(self, path):
-        assert path == boot.overlay_answer.SYSTEM_HIVE
+        assert path.casefold() == boot.overlay_answer.SYSTEM_HIVE.casefold(), path
         self.hive_open = True
 
     def hivex_close(self):
@@ -296,6 +324,50 @@ class OverlayStagingTests(unittest.TestCase):
                     self.stage(handle)
                 self.assertEqual(handle.writes, [])
 
+    def test_refuses_a_case_equivalent_answer_already_in_the_directory(self):
+        for name in ("unattend.xml", "UNATTEND.XML", "autounattend.xml"):
+            with self.subTest(name=name):
+                handle = FakeHandle(competing=[name])
+                with self.assertRaises(boot.overlay_answer.OverlayError):
+                    self.stage(handle)
+                self.assertEqual(handle.writes, [])
+                self.assertNotIn("/Windows/Panther/Unattend/Unattend.xml", handle.files)
+
+    def test_stages_into_the_case_folded_directory_the_guest_already_has(self):
+        handle = FakeHandle().lowercased()
+        record = self.stage(handle)
+        self.assertEqual(handle.writes, ["/windows/panther/Unattend/Unattend.xml"])
+        self.assertEqual(record["location"], r"%WINDIR%\panther\Unattend\Unattend.xml")
+        self.assertEqual(record["sha256"], hashlib.sha256(ANSWER).hexdigest())
+        self.assertIs(record["cached_panther_answer_present"], True)
+
+    def test_reuses_an_existing_case_folded_answer_directory(self):
+        handle = FakeHandle().lowercased()
+        handle.directories["/windows/panther/unattend"] = True
+        record = self.stage(handle)
+        self.assertEqual(handle.writes, ["/windows/panther/unattend/Unattend.xml"])
+        self.assertEqual(record["location"], r"%WINDIR%\panther\unattend\Unattend.xml")
+
+    def test_refuses_ambiguous_case_aliases_in_the_answer_directory(self):
+        handle = FakeHandle()
+        handle.directories["/Windows/Panther/Unattend"] = True
+        handle.directories["/Windows/Panther/unattend"] = True
+        with self.assertRaisesRegex(boot.overlay_answer.OverlayError, "case-aliased"):
+            self.stage(handle)
+        self.assertEqual(handle.writes, [])
+
+    def test_refuses_when_the_answer_cannot_be_flushed(self):
+        handle = FakeHandle(sync_error=OSError("appliance sync failed"))
+        with self.assertRaisesRegex(OSError, "appliance sync failed"):
+            self.stage(handle)
+        self.assertGreaterEqual(handle.flushes, 1)
+
+    def test_flushes_before_reporting_staging_as_committed(self):
+        handle = FakeHandle()
+        record = self.stage(handle)
+        self.assertEqual(record["readback"], "byte-identical")
+        self.assertGreaterEqual(handle.flushes, 1)
+
     def test_refuses_empty_or_oversized_answer_bytes(self):
         for answer in (b"", b"x" * (boot.overlay_answer.ANSWER_LIMIT + 1), "not bytes"):  # type: ignore[var-annotated]
             with self.subTest(kind=type(answer).__name__), self.assertRaises(
@@ -320,84 +392,68 @@ class OverlayStagingTests(unittest.TestCase):
 
     def test_failed_marker_extraction_leaves_the_failure_disposition(self):
         evidence = {"cleanup": {"qemu": {"exit_code": 1}}}
-        media = boot.GuestMedia(Path("in.iso"), Path("out.img"), ACCOUNT, ANSWER)
         with tempfile.TemporaryDirectory(prefix="ncd051-markers-", dir=Path.cwd()) as scratch:
             (Path(scratch) / "writes.qcow2").write_bytes(b"qcow2")
             with patch.object(boot.overlay_answer, "guestfs_session", side_effect=OSError("no appliance")):
-                boot.retain_failed_boot_markers(scratch, scratch, evidence, media)
-            self.assertIn("setup_markers_failure", evidence)
+                boot.retain_failed_boot_markers(scratch, scratch, evidence)
+            self.assertEqual(
+                evidence["setup_markers_failure"], {"type": "OSError", "status": "not-retained"}
+            )
+            self.assertNotIn("no appliance", json.dumps(evidence))
             self.assertNotIn("setup_markers", evidence)
             self.assertEqual(evidence["cleanup"]["qemu"]["exit_code"], 1)
             self.assertFalse((Path(scratch) / "setup-markers.json").exists())
 
     def test_failed_boot_without_a_stopped_owned_qemu_skips_extraction(self):
         evidence = {"cleanup": {}}
-        media = boot.GuestMedia(Path("in.iso"), Path("out.img"), ACCOUNT, ANSWER)
         with tempfile.TemporaryDirectory(prefix="ncd051-markers-", dir=Path.cwd()) as scratch:
             (Path(scratch) / "writes.qcow2").write_bytes(b"qcow2")
             with patch.object(boot.overlay_answer, "guestfs_session") as session:
-                boot.retain_failed_boot_markers(scratch, scratch, evidence, media)
+                boot.retain_failed_boot_markers(scratch, scratch, evidence)
             session.assert_not_called()
-            self.assertIn("setup_markers_failure", evidence)
+            self.assertEqual(
+                evidence["setup_markers_failure"],
+                {"type": "OverlayError", "status": "not-retained"},
+            )
 
-    def test_setup_markers_keep_only_allowlisted_sanitized_lines(self):
+    def test_setup_marker_scan_reports_fixed_identifiers_and_counts_only(self):
         log = "\n".join([
             "2026-12-10 05:00:00, Info    [0x0600b8] Windows Setup searched for answer files",
             "2026-12-10 05:00:01, Error   [0x0601a4] Setup could not use the answer file",
             "2026-12-10 05:00:02, Info    Running specialize pass",
             "2026-12-10 05:00:03, Info    Register-GuestObserver.ps1 launched",
             "2026-12-10 05:00:04, Info    unrelated chatter about telemetry",
+            r"2026-12-10 05:00:05, Info    Selected answer file C:\Windows\Panther\Unattend\Unattend.xml",
+            r"2026-12-10 05:00:06, Info    Cached answer file C:\Windows\Panther\Unattend.xml",
             "<Password><Value>UserPass1!</Value></Password>",
             "2026-12-10 05:00:05, Info    answer file held UserPass1! \x07 bell",
         ]) + "\n"
         with tempfile.TemporaryDirectory(prefix="ncd051-logs-", dir=Path.cwd()) as scratch:
             path = Path(scratch, "setupact.log")
-            path.write_bytes(log.encode())
-            markers = boot.overlay_answer.scan_markers(
-                path, boot.overlay_answer.answer_secrets(ANSWER)
-            )
-            export = json.dumps(markers)
-            self.assertNotIn("UserPass1!", export)
-            self.assertNotIn("<Value>", export)
-            self.assertNotIn("unrelated chatter", export)
-            self.assertNotIn("\x07", export)
-            self.assertEqual([item["topics"] for item in markers], [
-                ["answer-source"],
-                ["answer-source", "selection-error"],
-                ["pass"],
-                ["observer"],
-            ])
-            self.assertTrue(all(len(item["text"]) <= boot.overlay_answer.MAX_MARKER_CHARS for item in markers))
+            path.write_bytes(log.encode("utf-16"))
+            facts = boot.overlay_answer.log_facts(path)
+        export = json.dumps(facts)
+        self.assertNotIn("UserPass1!", export)
+        self.assertNotIn("<Value>", export)
+        self.assertNotIn("unrelated chatter", export)
+        self.assertNotIn("\\u0007", export)
+        self.assertEqual(facts, {
+            "lines": 9, "bounded": False,
+            "topics": {"answer-source": 5, "selection-error": 1, "observer": 1},
+            "passes": {"specialize": 1},
+            "answerPathMentions": {"staged": 1, "cached": 1},
+        })
 
-    def test_utf16_credentials_cannot_escape_into_markers(self):
-        secret = "S3cretPassw0rd!"
-        utf16 = f"<Value>{secret}</Value>".encode("utf-16-le")
-        answer = f"<Password><Value>{secret}</Value></Password>".encode()
-        secrets = boot.overlay_answer.answer_secrets(answer + utf16)
-        self.assertIn(secret, secrets)
-        self.assertEqual(
-            boot.overlay_answer.sanitize_marker(f"Info answer file kept {secret}", secrets), ""
-        )
-        self.assertEqual(
-            boot.overlay_answer.sanitize_marker(f"Info value {utf16.decode('utf-16-le', 'replace')}", secrets),
-            "",
-        )
-        self.assertNotEqual(
-            boot.overlay_answer.sanitize_marker("Info architecture amd64 differs", secrets), ""
-        )
-
-    def test_setup_markers_are_bounded_by_count_and_line_length(self):
-        log = "".join(
-            f"Info answer file line {index} " + "x" * 500 + "\n" for index in range(1000)
-        )
+    def test_log_facts_bound_the_scan_without_retaining_text(self):
+        log = "".join(f"Info answer file line {index}\n" for index in range(10))
         with tempfile.TemporaryDirectory(prefix="ncd051-logs-", dir=Path.cwd()) as scratch:
             path = Path(scratch, "setupact.log")
             path.write_text(log, encoding="utf-8")
-            markers = boot.overlay_answer.scan_markers(path, ())
-            self.assertEqual(len(markers), boot.overlay_answer.MAX_MARKERS)
-            self.assertTrue(
-                all(len(item["text"]) == boot.overlay_answer.MAX_MARKER_CHARS for item in markers)
-            )
+            with patch.object(boot.overlay_answer, "MAX_LOG_LINES", 3):
+                facts = boot.overlay_answer.log_facts(path)
+        self.assertEqual(facts["lines"], 3)
+        self.assertIs(facts["bounded"], True)
+        self.assertEqual(facts["topics"]["answer-source"], 3)
 
     def test_marker_export_retains_only_digests_not_answer_content(self):
         handle = FakeHandle()
@@ -413,11 +469,13 @@ class OverlayStagingTests(unittest.TestCase):
             overlay = Path(scratch, "writes.qcow2")
             overlay.write_bytes(b"qcow2")
             with patch.object(boot.overlay_answer, "guestfs_session", return_value=handle):
-                record = boot.overlay_answer.retain_setup_markers(overlay, output, ANSWER, scratch)
+                record = boot.overlay_answer.retain_setup_markers(overlay, output, scratch)
             written = (output / "setup-markers.json").read_text(encoding="utf-8")
             self.assertNotIn("UserPass1!", written)
             self.assertNotIn("AdminPass1!", written)
             self.assertNotIn("<Value>", written)
+            self.assertNotIn("could not use the answer file", written)
+            self.assertNotIn("RunSynchronous", written)
             self.assertEqual(
                 record["answers"]["staged"],
                 {"location": r"%WINDIR%\Panther\Unattend\Unattend.xml", "present": True,
@@ -428,7 +486,11 @@ class OverlayStagingTests(unittest.TestCase):
             self.assertEqual([source["file"] for source in record["sources"]], [
                 r"%WINDIR%\Panther\setupact.log", r"%WINDIR%\Panther\setuperr.log",
             ])
-            self.assertEqual(len(record["markers"]), 3)
+            self.assertEqual(record["sources"][0]["topics"], {
+                "answer-source": 2, "selection-error": 1, "observer": 0,
+            })
+            self.assertEqual(record["sources"][1]["passes"], {"specialize": 1})
+            self.assertNotIn("markers", record)
             self.assertEqual(record["support_limit"], boot.overlay_answer.SUPPORT_LIMIT)
 
 
@@ -614,7 +676,7 @@ class GuestRouteTests(unittest.TestCase):
         for pass_name in ("specialize", "oobeSystem"):
             self.assertIsNotNone(answer.find(f"./u:settings[@pass='{pass_name}']", NS))
             self.assertIsNone(
-                answer.find(f"./u:settings[@pass='windowsPE']", NS),
+                answer.find("./u:settings[@pass='windowsPE']", NS),
                 "WinPE passes would search answers from Windows PE instead of the installed system",
             )
         command = answer.findtext("./u:settings[@pass='specialize']//u:Path", namespaces=NS) or ""

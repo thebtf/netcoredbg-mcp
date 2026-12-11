@@ -541,7 +541,7 @@ jobs:
           BOOT_MODE: ${{ inputs.mode }}
           BOOT_PLATFORM: ${{ inputs.install_platform }}
         shell: bash
-        run: python3 -m tests.native_clean_windows_boot --interactive "$RUNNER_TEMP/ncd-051-payload"
+        run: /usr/bin/python3 -m tests.native_clean_windows_boot --interactive "$RUNNER_TEMP/ncd-051-payload"
       - name: Retain original input and guest observations
         if: always() && !cancelled()
         uses: actions/upload-artifact@v7
