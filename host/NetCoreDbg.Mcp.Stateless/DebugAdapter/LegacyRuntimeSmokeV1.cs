@@ -857,13 +857,15 @@ internal static class LegacyRuntimeSmokeV1
             else if (observation.RemainingCheckpoints is { Length: > 0 })
                 ResetFailure("output_checkpoints", "runtime smoke reset left output checkpoints");
         }
-        return new()
+        var cleanup = new JsonObject
         {
             ["status"] = failures.Count == 0 ? "PASS" : "FAIL", ["attempted"] = attempted, ["failures"] = failures,
-            ["restored_files"] = restoredFiles, ["debug_stop"] = debugStop, ["ui_disconnect"] = observation.UiDisconnect,
+            ["restored_files"] = restoredFiles, ["debug_stop"] = debugStop,
             ["reset_failures"] = resetFailures,
             ["remaining_runtime_smoke_state"] = remaining,
         };
+        if (observation.UiDisconnect is { } observedDisconnect) cleanup["ui_disconnect"] = observedDisconnect;
+        return cleanup;
 
         void ResetFailure(string name, string error)
         {
