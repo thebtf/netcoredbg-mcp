@@ -227,7 +227,7 @@ async def observe_side(side, entry, bridge, stock, fixture, decoy, scratch, evid
     project = scratch / "project"
     project.mkdir(parents=True)
     evidence.mkdir()
-    env = install.environment(scratch, entry, stock)
+    env = install.hosted_windows_fixture_environment(install.environment(scratch, entry, stock))
     env.update(
         FLAUI_BRIDGE_PATH=str(bridge), NETCOREDBG_MCP_ARTIFACT_ROOT=str(scratch / "artifacts")
     )

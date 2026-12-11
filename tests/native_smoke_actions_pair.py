@@ -2122,6 +2122,7 @@ async def observe_actions(
         if environment is not None
         else install.environment(scratch, candidate, stock)
     )
+    env = install.hosted_windows_fixture_environment(env)
     bridge = candidate.parent / "bridge" / "FlaUIBridge.exe"
     require(bridge.is_file(), "the exact Windows package does not contain its owned UI provider")
     env["FLAUI_BRIDGE_PATH"] = str(bridge)

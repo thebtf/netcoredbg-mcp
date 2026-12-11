@@ -331,7 +331,7 @@ async def observe_frozen(reference: dict, reference_bridge: Path, stock: Path, p
     project = scratch / "project"
     project.mkdir(parents=True)
     evidence.mkdir()
-    env = install.environment(scratch, entry, stock)
+    env = install.hosted_windows_fixture_environment(install.environment(scratch, entry, stock))
     if environment is not None:
         for key in ("DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_MULTILEVEL_LOOKUP"):
             if key in environment:
