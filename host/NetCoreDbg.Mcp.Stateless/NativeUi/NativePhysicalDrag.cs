@@ -22,6 +22,7 @@ internal static partial class NativePhysicalClick
     internal const string DragRefused = "The physical drag was not dispatched.";
     private const int DefaultDragMs = 200;
     private const int MinimumDragMs = 20;
+    private const int ReleasedShapedDragTransportMaxMs = 60_000;
     private enum Modifier : ushort
     {
         Ctrl = 0xa2, Shift = 0xa0, Alt = 0xa4, Win = 0x5b,
@@ -55,7 +56,7 @@ internal static partial class NativePhysicalClick
     internal static JsonObject? PrepareShapedDragArguments(ShapedDragEndpoint from, ShapedDragEndpoint to,
         IReadOnlyList<ShapedDragWaypoint> waypoints, IReadOnlyList<string> modifiers, bool escape, int finalDelayMs = 0)
     {
-        if (waypoints.Count is < 2 or > 256 ||
+        if (waypoints.Count < 2 ||
             from.Element?.RuntimeId.IsDefault == true || to.Element?.RuntimeId.IsDefault == true) return null;
         var input = new JsonObject
         {
@@ -111,27 +112,27 @@ internal static partial class NativePhysicalClick
     {
         if (input.Count != 1 || input["shape"] is not JsonObject { Count: 6 } shape ||
             ReadShapedEndpoint(shape["from"]) is not { } from || ReadShapedEndpoint(shape["to"]) is not { } to ||
-            from.Point == to.Point || shape["points"] is not JsonArray { Count: >= 2 and <= 256 } waypoints ||
+            shape["points"] is not JsonArray { Count: >= 2 } waypoints ||
             shape["escape"] is not JsonValue abort || !abort.TryGetValue<bool>(out var escape) ||
             !ReadInt(shape, "final_delay_ms", out var finalDelay) || finalDelay < 0 ||
             shape["modifiers"] is not JsonArray keys || ReadModifiers(keys) is not { } modifiers) return null;
         var points = ImmutableArray.CreateBuilder<ShapedDragWaypoint>(waypoints.Count);
         var prior = -1;
-        long pixels = 0;
+        var moved = false;
         foreach (var node in waypoints)
         {
             if (node is not JsonObject { Count: 4 } waypoint || ReadPosition(waypoint) is not { } point ||
                 !ReadInt(waypoint, "elapsed_ms", out var elapsed) || elapsed <= prior ||
                 !ReadInt(waypoint, "hold_ms", out var hold) || hold < 0) return null;
-            if (points.Count > 0) pixels += Distance(points[^1].Point, point);
+            moved |= point != from.Point;
             points.Add(new(point, elapsed, hold));
             prior = elapsed;
         }
-        if (points[0].Point != from.Point || points[0].ElapsedMs != 0 || points[^1].Point != to.Point || pixels > 131_072)
+        if (!moved || points[0].Point != from.Point || points[0].ElapsedMs != 0 || points[^1].Point != to.Point)
             return null;
         var gesture = new ShapedGesture(from, to, points.MoveToImmutable(), escape, finalDelay);
-        return gesture.WaitMs <= 30_000
-            ? new(new(from.Point), new(to.Point), (int)gesture.WaitMs, modifiers, input.DeepClone().AsObject(), gesture) : null;
+        return gesture.WaitMs <= ReleasedShapedDragTransportMaxMs
+            ? new(new(from.Point), new(to.Point), (int)gesture.WaitMs, modifiers, input, gesture) : null;
     }
 
     internal static int DragDuration(JsonObject args) => (int?)args["speed_ms"] ?? DefaultDragMs;
@@ -481,7 +482,7 @@ internal static partial class NativePhysicalClick
         int Fail(string reason = DragRefused) { send(Failed(reason)); return 0; }
         var shape = drag.Shape;
         var route = shape is null ? DragRoute(drag) : shape.Points.Select(p => p.Point).ToArray();
-        if (!(shape is null ? Distance(route[0], route[^1]) >= 5 : route.Any(p => Distance(route[0], p) >= 5)))
+        if (shape is null && Distance(route[0], route[^1]) < 5)
             return Fail("Drag distance is below the WPF drag threshold; use ui_click for a short action.");
         PinnedElement? Pin(DragEndpoint endpoint) => endpoint.Observation is { } observed
             ? pinElement(observed.Id, observed.Cache) : null;

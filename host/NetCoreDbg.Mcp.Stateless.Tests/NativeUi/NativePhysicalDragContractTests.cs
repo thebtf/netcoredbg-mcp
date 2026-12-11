@@ -181,6 +181,22 @@ public sealed class NativePhysicalDragContractTests
     }
 
     [Theory]
+    [InlineData(-16, 31_000, true)]
+    [InlineData(-20, 31_000, false)]
+    [InlineData(-16, 60_000, false)]
+    public void ShapedRouteAcceptsReturningToTheOriginWithinTheReleasedBudget(int intermediateX, int duration, bool admitted)
+    {
+        var request = ShapedRequest()["dragRequest"]!.AsObject();
+        var shape = request["shape"]!;
+        shape["to"]!["x"] = -20;
+        shape["points"]![1]!["x"] = intermediateX;
+        shape["points"]![1]!["y"] = 31;
+        shape["points"]![2]!["x"] = -20;
+        shape["points"]![2]!["elapsed_ms"] = duration;
+        Assert.Equal(admitted, Invoke("ReadIntent", "ui_drag", request) is not null);
+    }
+
+    [Theory]
     [InlineData("unchanged", true)]
     [InlineData("forged-drop", false)]
     [InlineData("missing-abort", false)]

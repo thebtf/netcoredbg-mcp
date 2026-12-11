@@ -205,8 +205,9 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         var tool = NativeUiDiscoveryContract.Text(request, "tool");
         var physical = NativePhysicalClick.IsTool(tool);
         var textKeys = NativeTextKeys.IsTool(tool);
-        var operationTimeout = tool == NativePhysicalClick.DragTool && request["dragRequest"]?["arguments"] is JsonObject drag
-            ? OperationTimeout + TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag))
+        var operationTimeout = tool == NativePhysicalClick.DragTool && request["dragRequest"] is JsonObject dragRequest
+            ? OperationTimeout + (dragRequest["arguments"] is JsonObject drag
+                ? TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag)) : NativePhysicalClick.ShapedDragWait(dragRequest))
             : tool == NativePhysicalClick.HoverTool && request["hoverSelector"] is JsonObject hoverInput && NativePhysicalClick.ReadHover(hoverInput) is { } hover
                 ? OperationTimeout + TimeSpan.FromMilliseconds(hover.TimeoutMs) : OperationTimeout + scheduledWait;
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
