@@ -1,0 +1,866 @@
+"""Replay NCD-009 originals from one admitted Windows install and bind both uploads."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+from zipfile import ZipFile
+
+from . import installed_python_reference as frozen
+from . import native_installed_pair as pair
+from . import native_smoke_cursor_qualification as cursors
+from . import native_smoke_media_pair as media
+from . import native_smoke_qualification_capture as capture
+from . import native_smoke_qualification_receipt as replay
+from .native_expression_receipt import transactions
+from .native_smoke_plan_replay import replay_plan_files
+from .native_window_discovery_runner import exited_cleanly
+
+CARD = "NCD-009"
+PLATFORM = "windows-x64"
+HOST = pair.HOSTS[PLATFORM]
+PACKAGE = f"netcoredbg-mcp-native-{PLATFORM}.zip"
+CRITERIA = ("AC-009-1", "AC-009-2")
+MEDIA_CASES = ("plain", "positive", "stale", "missing", "conflict", "ordinary-fail", "held", "recovery", "fresh")
+PLAN_GRAMMAR = tuple(dict.fromkeys(name for criterion in replay.CRITERIA
+                                  for name in replay.criterion_scenarios(PLATFORM, criterion)))
+ACTIONS = frozenset({
+    "noop", "ui.noop", "wait", "ui.invoke", "ui.click", "ui.input.ensure_target", "ui.click_verified",
+    "ui.right_click_verified", "ui.double_click_verified", "ui.hover", "ui.drag", "ui.key_sequence",
+    "ui.text.type_replace_selection", "ui.grid.assert_range", "ui.grid.get_state", "ui.grid.ensure_visible",
+    "ui.grid.select_row", "ui.grid.select", "ui.grid.click_row", "ui.grid.right_click_row", "ui.grid.double_click_row",
+})
+UI_PROBES = frozenset({"ui.property", "ui.text", "ui.grid", "ui.grid.viewport", "oracle_pack"})
+REQUIRED_UI = frozenset({"baseline-owned-invoke", "drag-held-grid-reveal", "drag-escape-no-reorder",
+                         "v1-mixed-invoke-assert"})
+FRAMEWORKS = frozenset({"winforms-invoke", "avalonia-invoke"})
+UI_TEMPLATES = frozenset({"radio-group-set", "toggle-setting-ab", "setting-ab-row-effect", "novascript-action-oracle"})
+CLEANUP_CASES = frozenset({"cleanup-profile-teardown", "cleanup-profile-teardown-default",
+                           "cleanup-profile-teardown-explicit", "cleanup-profile-teardown-following-noop"})
+MEDIA_DELTA = {"approvedMainDelta": 498, "sourceSha": "b922a4d02efeff40662fc3c3d1db9f1a2cb6fb49",
+               "runId": 46826848990, "jobId": 143273929206,
+               "scope": "Opt-in media lineage and private versus public identity; the frozen wheel does not implement this option."}
+
+load = capture.load
+require = replay.require
+
+
+def reservation_identity(reservation, package, candidate):
+    stamp = replay.binding(reservation)
+    require(stamp["card"] == CARD and stamp["platform"] == PLATFORM
+            and pair.SHA_PATTERN.fullmatch(stamp["sourceSha"])
+            and all(type(stamp[key]) is int and stamp[key] > 0 for key in ("runId", "attempt", "jobId")),
+            "invalid exact Windows reservation")
+    require(package.name == PACKAGE and candidate.name == HOST
+            and not package.is_symlink() and not candidate.is_symlink()
+            and pair.sha256(package) == stamp["packageSha256"]
+            and pair.sha256(candidate) == pair.packaged_host_sha(package, HOST) == stamp["hostSha256"],
+            "candidate ZIP and installed executable do not match the reservation")
+    members = pair.qualification_package_members(package, candidate.parent, PLATFORM)
+    bridge = "bridge/FlaUIBridge.exe"
+    installed_bridge = candidate.parent / bridge
+    bridge_hash = pair.sha256(installed_bridge)
+    require(not installed_bridge.is_symlink() and bridge_hash == pair.packaged_host_sha(package, bridge),
+            "installed UI bridge is not the package member")
+    members[bridge] = bridge_hash
+    return stamp, members
+
+
+def source_member(evidence, path):
+    return replay.member(evidence, path.relative_to(evidence).as_posix())
+
+
+def profile_ids():
+    catalog = load(frozen.REFERENCE / "catalog.json")["catalog"]["tools"]
+    return {f"tool:{name}{'/' + operand if operand else ''}"
+            for name, schema in catalog.items() if name == "run_runtime_smoke" or name.startswith("runtime_smoke_")
+            for operand in ("", *schema["inputSchema"]["properties"])}
+
+
+def profile_rows(profile_root, identity, scenarios):
+    evidence = profile_root / "evidence"
+    cells = {}
+    wrappers = {}
+    errors = {}
+    mapping = replay.profile_inputs()
+    for scenario in PLAN_GRAMMAR:
+        cells[scenario] = {}
+        for side, cell in scenarios.get(scenario, {}).get("sides", {}).items():
+            if cell.get("status") == capture.PENDING_HISTORICAL_COMPARISON:
+                continue
+            try:
+                folder, observation, provenance = replay.peer_cell(evidence, identity, scenarios, scenario, side)
+                replay.require_subrows(scenario, side, observation, scenarios[scenario].get("rowComparison", {}))
+                if scenario == "cancel":
+                    provenance["replay"] = replay.replay_cancel(folder, observation, PLATFORM, side)
+                elif scenario == "plan-files":
+                    replay_plan_files(folder, PLATFORM)
+                    if side == "candidate":
+                        replay.installed_process(identity, observation, replay.live_image)
+                elif scenario == "plan-file-supplement":
+                    replay.replay_extra_files(folder, PLATFORM)
+                elif scenario in (capture.WINDOWS_MONITOR, capture.state.named_monitor.REFUSAL_JOURNEY):
+                    replay.named_monitor(folder, observation, side, scenario != capture.WINDOWS_MONITOR, identity)
+                elif scenario == capture.memory.ATTACH_CASE_MEMORY:
+                    provenance["replay"] = capture.memory.require_observation(
+                        folder, side, PLATFORM, identity["sourceSha"], scenario, qualification=True,
+                        expected_adapter=(identity["stockAdapter"], identity["stockAdapterSha256"]))
+                    if side == "candidate":
+                        provenance["comparatorInputs"] = replay.attach_baseline(folder, observation, PLATFORM)
+                elif scenario == "plan-file-grammar":
+                    provenance["replay"] = replay.replay_plan_grammar(folder, PLATFORM)
+                elif scenario == "declared-diagnostics":
+                    provenance["replay"] = replay.replay_declared_diagnostics(folder, PLATFORM)
+                elif scenario in ("fixture-restore", "fixture-restore-v2"):
+                    replay.replay_restore(folder, PLATFORM, version=2 if scenario.endswith("-v2") else 1)
+                elif scenario in capture.EVIDENCE_GUIDANCE_SCENARIOS:
+                    wrappers[scenario, side] = replay.replay_current_wrapper(
+                        evidence, provenance, folder, observation, identity, scenario, side)
+                elif "rows" in observation:
+                    replay.replay_state(folder, observation, PLATFORM, scenario, side)
+                elif inputs := replay.replay_inspection(folder, observation, scenario, side):
+                    provenance["comparatorInputs"] = inputs
+                cells[scenario][side] = (folder, observation, provenance)
+            except (OSError, ValueError, LookupError, TypeError, StopIteration) as exc:
+                errors[f"{scenario}/{side}"] = capture.error_text(exc)
+    historical = {}
+    for scenario in capture.HISTORICAL_SCENARIOS:
+        try:
+            comparison = replay.prepare_frozen_reference(evidence, identity, scenarios, scenario, cells[scenario]["candidate"][2])
+            archive = evidence / replay.frozen_archive_name(comparison.artifactId)
+            historical[scenario] = {**asdict(comparison), "original": source_member(evidence, archive)}
+        except (OSError, ValueError, LookupError, TypeError) as exc:
+            errors[f"{scenario}/reference"] = capture.error_text(exc)
+    rows = []
+    for ident, (tool, operand, scenario, label) in mapping.items():
+        sides = {}
+        try:
+            for side in capture.SIDES:
+                if scenario == "debug-preflight" and side == "reference":
+                    sides[side] = {**historical[scenario], "call": {"id": replay.FROZEN_PREFLIGHT_CALLS[label]}}
+                    continue
+                folder, observation, provenance = cells[scenario][side]
+                calls = wrappers.get((scenario, side))
+                original = (calls[label] if calls is not None else
+                            replay.exact_profile(folder, observation, scenario, label, tool))
+                require(not operand or operand in original["arguments"], f"missing literal operand {operand}")
+                sides[side] = {**original, "originals": provenance}
+        except (OSError, ValueError, LookupError, TypeError, StopIteration) as exc:
+            errors[ident] = capture.error_text(exc)
+        else:
+            rows.append({"id": ident, "observed": f"Replayed the paired {scenario}/{label} exchanges and their witnesses.",
+                         "request": {"tool": tool, "profile": operand, "case": scenario, "call": label},
+                         "reference": sides["reference"], "actual": sides["candidate"]})
+    grammar = {name: {side: cell[2] for side, cell in sides.items()} for name, sides in cells.items()}
+    for scenario, original in historical.items():
+        grammar[scenario]["reference"] = original
+    return rows, grammar, errors
+
+
+async def observe_profiles(reservation, package, candidate, stock, root, evidence, *, reference):
+    """Run the established profile consumers using these candidate bytes, without rebuilding them."""
+    stamp, members = reservation_identity(reservation, package, candidate)
+    run, attempt, job = (int(os.environ[name]) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "NCD009_JOB_ID"))
+    admitted = pair.admission(CARD, PLATFORM, frozen.TESTS.parent, os.environ["GITHUB_SHA"], run_id=run, attempt=attempt, owned_children=0)
+    require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and job == stamp["jobId"]
+            and all(reservation[key] == admitted[key] for key in admitted)
+            and root == pair.owned_scratch("009", PLATFORM, run, attempt)
+            and evidence == pair.owned_evidence("009", PLATFORM, run, attempt)
+            and reservation == load(evidence / "reservation.json") and pair.sha256(stock) == reservation["stockSha256"],
+            "profile consumers received another reservation's inputs")
+    scratch = root / "profile-capture"
+    scratch.mkdir()
+    private = scratch / "evidence"
+    private.mkdir()
+    try:
+        await capture_profiles(stamp, members, reservation, package, candidate, stock, scratch, reference)
+    finally:
+        shutil.copytree(private, evidence / "installed-profiles")
+
+
+async def capture_profiles(stamp, members, reservation, package, candidate, stock, scratch, reference):
+    private = scratch / "evidence"
+    wheel, reference_entry = (Path(reference[key]) for key in ("path", "entry"))
+    require(pair.sha256(wheel) == reference["sha256"] == frozen.DIGEST
+            and pair.sha256(reference_entry) == reference["entrySha256"], "the shared frozen install changed")
+    sdk = pair.dotnet_host()
+    require(sdk is not None, "the paired profile observer requires the installed .NET SDK")
+    identity = {**stamp, "captureMode": "qualification", "host": str(candidate), "package": str(package),
+                "buildSdk": str(sdk), "server": str(candidate.parent / "NetCoreDbg.Mcp.Stateless.dll"),
+                "serverSha256": members["NetCoreDbg.Mcp.Stateless.dll"], "runtimeSha256": members["coreclr.dll"],
+                "runtimeLibrary": "coreclr.dll", "packageMembers": members, "reference": str(reference_entry),
+                "referenceEntrySha256": reference["entrySha256"], "referenceReleaseCommit": frozen.RELEASE,
+                "wheel": str(wheel), "wheelSha256": frozen.DIGEST, "stockAdapter": str(stock),
+                "stockRelease": pair.STOCK_RELEASE, "stockArchiveMemberSha256": reservation["stockSha256"],
+                "stockAdapterSha256": reservation["stockSha256"]}
+    identity.update(capture.prepare_fixtures(scratch, identity, PLAN_GRAMMAR))
+    launcher = scratch / "fixtures" / "NativeStockGuardLauncher"
+    shutil.copytree(frozen.TESTS / "fixtures" / launcher.name, launcher, ignore=shutil.ignore_patterns("bin", "obj"))
+    pair.command([str(sdk), "build", str(launcher / f"{launcher.name}.csproj"), "-c", "Release",
+                  "--disable-build-servers"], launcher, 120)
+    identity["guardStockLauncher"] = str(launcher / "bin/Release/net8.0" / f"{launcher.name}.exe")
+    identity["guardStockLauncherSha256"] = pair.sha256(Path(identity["guardStockLauncher"]))
+    clock = scratch / "fixtures" / "HostedFileOpenClock"
+    shutil.copytree(frozen.TESTS / "fixtures" / clock.name, clock, ignore=shutil.ignore_patterns("bin", "obj"))
+    binary = clock / "published"
+    pair.command([str(sdk), "publish", str(clock / f"{clock.name}.csproj"), "-c", "Release", "-o", str(binary),
+                  "--disable-build-servers"], clock, 120)
+    witness = binary / f"{clock.name}.exe"
+    identity.update(windowsFileOpenClock=str(witness), windowsFileOpenClockSha256=pair.sha256(witness))
+    pair.save(private / "identity.json", identity)
+    scenarios = {}
+    for scenario in PLAN_GRAMMAR:
+        sides = scenarios[scenario] = {"sides": {}}
+        observed_rows = {}
+        case = capture._ASSEMBLED_CASES.get(scenario)
+        for side in replay.criterion_sides(scenario):
+            _, _, folder, worker = capture._cell_locations(scratch, scenario, side)
+            cell: dict[str, Any] = {"evidence": folder.relative_to(private).as_posix()}
+            sides["sides"][side] = cell
+            pin = capture.historical_reference(PLATFORM, scenario) if side == "reference" else None
+            if pin:
+                cell.update(status=capture.PENDING_HISTORICAL_COMPARISON, historicalReference=pin)
+                pair.save(folder / "historical-reference.json", pin)
+                continue
+            worker.parent.mkdir(parents=True, exist_ok=True)
+            worker_file = worker.with_suffix(".json")
+            script = ("import sys; from pathlib import Path; from tests.native_smoke_qualification_capture "
+                      "import load, observe_worker; root = Path(sys.argv[1]); "
+                      "raise SystemExit(observe_worker(root, load(root / 'evidence/identity.json'), *sys.argv[2:]))")
+            with worker.with_suffix(".log").open("xb") as log:
+                child = subprocess.run([sys.executable, "-B", "-c", script, str(scratch), scenario, side],
+                                       cwd=frozen.TESTS.parent, stdout=log, stderr=subprocess.STDOUT,
+                                       check=False, timeout=180)
+            record = load(worker_file)
+            require(capture.family_empty(PLATFORM, record["processFamily"]),
+                    f"{scenario}/{side}: owned process family did not retire; refusing another installed peer")
+            singular = (scenario in ("debug-preflight", "named-v1") or (case is not None and
+                        case.observer in ("output", "values", "instrumentation", "attached-memory")))
+            original_path = folder / ("observation.json" if singular else "observations.json")
+            if not original_path.is_file():
+                cell.update(worker=worker_file.relative_to(private).as_posix(), workerExit=child.returncode,
+                            issues=[record["error"] or "missing original installed observation"], rowErrors={})
+                continue
+            original = load(original_path)
+            observed_rows[side] = original.get("rows", {})
+            cell.update(worker=worker_file.relative_to(private).as_posix(), workerExit=child.returncode,
+                        issues=[item for item in (*original.get("issues", []), original.get("error"),
+                                                 original.get("failure")) if item],
+                        rowErrors=capture.file_row_errors(observed_rows[side]))
+        if case is not None and case.rows:
+            sides["rowComparison"] = {key: capture.assembled_row_status(case, key, observed_rows) for key in case.rows}
+    pair.save(private / "scenario-index.json", {**stamp, "scenarios": scenarios})
+    rows, grammar, gaps = profile_rows(scratch, identity, scenarios)
+    parity = cursors.parity
+    program = Path(identity["outputFixture"]["program"])
+    for directory, journey in (("sources", parity.cursors.JOURNEY), ("ownership", parity.custody.JOURNEY)):
+        failures = await parity.observe_cells(scratch / "cursor-work" / directory, private / directory, identity,
+                                              (program, stock, reservation["stockSha256"]), journey,
+                                              discover_tools=directory == "sources")
+        if failures:
+            gaps[journey] = failures
+    durable = []
+    if not any(journey in gaps for journey in (parity.cursors.JOURNEY, parity.custody.JOURNEY)):
+        actual = cursors.InstalledExchange(private, "sources/candidate")
+        legacy = cursors.InstalledExchange(private, "sources/reference")
+        owner = cursors.InstalledExchange(private, "ownership/candidate")
+        for original in (actual, owner):
+            record = original.observation
+            replay.candidate_connections(private / original.directory, record, identity,
+                                         record["connection"]["observerPid"], "durable-smoke", replay.live_image)
+        rows.extend(cursors.profile_records(actual, legacy))
+        durable = cursors.cases(private, actual, legacy, owner)
+    pair.save(private / "replayed.json", {**stamp, "rows": rows, "grammar": grammar, "durable": durable, "gaps": gaps})
+
+
+def exact_peer(report, candidate, project):
+    require(report["status"] == "OBSERVED" and report["issues"] == [] and bool(report["pythonFreePath"]),
+            "installed observer did not complete")
+    host, cleanup = report["host"], report["cleanup"]
+    require(report["command"] == [str(candidate), "--legacy-compat", "--project", str(project)]
+            and Path(host["executable"]) == candidate and host["role"] == "server"
+            and (host["pid"], host["create_time"]) in {
+                (entry["pid"], entry["create_time"]) for entry in cleanup["observed"] if entry["role"] == "server"}
+            and cleanup["exitCode"] == 0 and cleanup.get("stdoutTail", "") == ""
+            and cleanup["lookalike_scan"]["performed"] is True and not any(
+                cleanup[key] != 0 for key in ("remaining", "forced_terminations", "unowned_suspects")),
+            "installed observer lost its original host or exact natural cleanup")
+    return host["pid"], host["create_time"]
+
+
+def action_originals(evidence, candidate, reservation):
+    from .native_smoke_actions_pair import CLEANUP_CONTROL, CLEANUP_PROFILE_CASE, CLEANUP_PROFILE_ROWS, check_cue_effect, check_profile_refusal
+
+    root = evidence / "actions"
+    report = load(root / "actions-observations.json")
+    project = candidate.parent.parent / "actions/project"
+    birth = exact_peer(report, candidate, project)
+    require(exited_cleanly(report["decoyCleanup"]), "unrelated action fixture did not retire naturally")
+    require(report["inputs"][HOST] == reservation["hostSha256"]
+            and report["inputs"]["ProviderAttachFixture.dll"] == reservation["actionFixtureSha256"]
+            and report["inputs"]["netcoredbg.exe"] == reservation["stockSha256"]
+            and report["inputs"]["WpfSmokeApp.dll"] == reservation["fixtureSha256"],
+            "action observer used foreign inputs")
+    frames = load(root / "actions-frames.json")
+    transactions(frames, single_session=True)
+    wire = replay.Connection(frames)
+    records = {}
+    seen = set()
+    terminal_runs = {}
+    cleanup_details = dict(CLEANUP_PROFILE_ROWS)
+    for name, row in report["rows"].items():
+        if name in cleanup_details:
+            continue
+        require(re.fullmatch(r"[a-z0-9-]+", name) and row["observed"] is True, "invalid action observation label")
+        plan = root / f"{name}.json"
+        payload = load(plan)
+        require(payload["name"] == name and row["plan"] == plan.name, f"{name}: mislabeled retained action plan")
+        paths = {"plan_path": str(project / plan.name)}
+        validation = row.get("validationRequest")
+        if validation is None:
+            validation, execution = row["requestIds"]
+            route, arguments = capture.plans.RUN, paths
+        else:
+            execution, route = row["runRequest"], row["route"]
+            require(route in (capture.plans.RUN, "runtime_smoke_start", "run_runtime_smoke"),
+                    f"{name}: unrecognized smoke plan entry")
+            arguments = paths if route == capture.plans.RUN else {"plan": payload}
+        _, admitted, _, checked = wire.take(validation, capture.plans.VALIDATE, arguments)
+        _, result, _, acted = wire.take(execution, route, arguments)
+        require(checked["received"] < acted["sent"] and not seen.intersection((validation, execution)),
+                f"{name}: the action does not follow its own validation")
+        seen.update((validation, execution))
+        locators = [checked, acted]
+        if "requestIds" in row:
+            require(admitted["can_run"] is result["can_run"] is False
+                    and admitted["status"] == result["status"] == row["status"]
+                    and not capture.plans.run_id_of(result),
+                    f"{name}: refusal admitted a run")
+        elif name == CLEANUP_CONTROL and row["runId"] is None:
+            require(admitted["can_run"] is True and result["status"] == row["status"] == "BLOCKED"
+                    and result["contaminated"] is True and result["run_created"] is False
+                    and not capture.plans.run_id_of(result) and not row.get("resultRequestIds"), "plan after cleanup refusal did not retain the no-run contamination gate")
+        else:
+            run_id = row["runId"]
+            require(admitted["can_run"] is True and result.get("run_id") == run_id, f"{name}: different admitted run")
+            if route != "run_runtime_smoke":
+                require(bool(run_id) and result.get("status") == "RUNNING" and result.get("final") is False,
+                        f"{name}: no original running admission")
+                _, waited, _, waiting = wire.take(row["waitRequest"], media.WAIT, {"run_id": run_id, "timeout_ms": 30_000})
+                _, result, _, where = wire.take(row["resultRequest"], capture.plans.RESULT, {"run_id": run_id})
+                require(acted["received"] < waiting["sent"] < waiting["received"] < where["sent"]
+                        and waited.get("run_id") == result.get("run_id") == run_id
+                        and waited.get("final") is result.get("final") is True
+                        and waited["result"]["status"] == result.get("status"),
+                        f"{name}: original durable wait and readback do not bind to the run")
+                locators.extend((waiting, where))
+            require(result.get("status") == row["status"], f"{name}: no matching original terminal")
+            if run_id is not None:
+                require(run_id not in terminal_runs.values(), f"{name}: aliased durable run ID")
+                terminal_runs[name] = run_id
+            if name == CLEANUP_PROFILE_CASE:
+                check_profile_refusal(result, run_id)
+        witnesses = [source_member(evidence, path) for suffix in ("before", "after", "before-decoy", "after-decoy")
+                     if (path := root / f"{name}-{suffix}.json").is_file()]
+        if name in REQUIRED_UI:
+            require(len(witnesses) == 4 and row["status"] == "PASS", f"{name}: missing original successful receiver samples")
+        if name in {"drag-held-grid-reveal", "drag-escape-no-reorder", "held-grid-select-source"}:
+            before, after = (load(root / f"{name}-{phase}.json") for phase in ("before", "after"))
+            require(before["receiver"] == after["receiver"] and before["birth"] == after["birth"]
+                    and after["released"] is True, f"{name}: foreign receiver or pointer not released")
+            case, = result["cases"]
+            transition, = case["transitions"]
+            action, = transition["actions"]
+            check_cue_effect(name, action, transition["probes"], before["file"], after["file"], after["heldSamplesNs"])
+        transitions = [item for case in payload.get("cases", ()) for item in case.get("transitions", ())]
+        kinds = {item["action"]["kind"] for item in transitions if item.get("action")}
+        probes = {probe["kind"] for item in transitions for probe in item.get("probes", ())}
+        records[name] = {"plan": source_member(evidence, plan), "requests": locators,
+                         "status": row["status"], "witnesses": witnesses,
+                         "effects": sorted(kinds) if row["status"] == "PASS" else [], "probes": sorted(probes)}
+    if CLEANUP_PROFILE_CASE in records:
+        parent = records[CLEANUP_PROFILE_CASE]
+        for attempt, (name, profile) in enumerate(CLEANUP_PROFILE_ROWS):
+            row = report["rows"][name]
+            require(row["observed"] is True and row["status"] == "BLOCKED" and row["parent"] == CLEANUP_PROFILE_CASE
+                    and row["runId"] == terminal_runs[CLEANUP_PROFILE_CASE]
+                    and row["attemptIndex"] == attempt and row["profile"] == profile,
+                    f"{name}: refusal subrow does not bind to its original cleanup attempt")
+            records[name] = {**parent, "status": "BLOCKED", "attemptIndex": attempt, "profile": profile}
+    return birth, {"report": source_member(evidence, root / "actions-observations.json"),
+                   "wire": source_member(evidence, root / "actions-frames.json"), "cases": records}
+
+
+def media_originals(evidence, private, candidate, reservation):
+    root = evidence / "media"
+    report = load(root / "media-observations.json")
+    project = private.parent / "project"
+    birth = exact_peer(report, candidate, project)
+    for name, key in (("candidate", "hostSha256"), ("stock", "stockSha256"),
+                      ("program", "fixtureSha256"), ("source", "fixtureSourceSha256")):
+        path = Path(report["inputs"][name]["path"])
+        require(pair.sha256(path) == report["inputs"][name]["sha256"] == reservation[key],
+                f"media observer used foreign {name}")
+    require(report["cases"].keys() == set(MEDIA_CASES), "missing or foreign media cases")
+    frames = load(private / "frames.json")
+    calls = {int(key): item for key, item in load(private / "requests.json").items()}
+    transactions(frames, single_session=True)
+    wire = replay.Connection(frames)
+    tokens = set()
+    identities = {}
+    for name, record in report["cases"].items():
+        if name == "recovery":
+            continue
+        changed = {}
+        for phase in ("before", "after"):
+            for label, sample in record[phase].items():
+                path = private / f"{name}-{phase}-{label}.json"
+                require(path.name == sample["file"] and pair.sha256(path) == sample["sha256"],
+                        f"{name}: independent diagnostic original changed")
+                identity = media.media_identity(load(path)["correlation"])
+                tokens.update(identity)
+                if phase == "after":
+                    changed[label] = identity
+        require(record["afterSequence"] == record["beforeSequence"] + 1
+                and record["after"]["live"]["mtimeNs"] > record["before"]["live"]["mtimeNs"]
+                and record["after"]["baseline"] | {"file": record["before"]["baseline"]["file"]} == record["before"]["baseline"],
+                f"{name}: no independent original receiver advance or freshness")
+        identities[name] = changed
+    replies = media.public_replies(frames, calls, tokens)
+    require(replies == load(root / "public-replies.json"), "published media replies differ from the private originals")
+    requests = []
+    records = {}
+    for index, (direction, request) in enumerate(wire.frames):
+        ident = request.get("id")
+        if direction == "sent" and ident in calls and calls[ident]["tool"] in media.PUBLIC:
+            media.check_public_text(frames[index]["text"], tokens)
+            requests.append({"frameIndex": index, "requestId": ident, **frames[index]})
+    def matched(case, phase, tool):
+        return [wire.take(key, tool) for key, row in calls.items() if row["case"] == case and row["phase"] == phase]
+
+    def foreign_refusal(case, phase, tool, run):
+        (reply,) = [row for row in replies if row["case"] == case and row["phase"] == phase]
+        ident = reply["requestId"]
+        (sent,) = [(index, msg) for index, (direction, msg) in enumerate(wire.frames)
+                   if direction == "sent" and msg.get("id") == ident]
+        params = sent[1]["params"]
+        envelope = media.tool_body(wire.frames[reply["frameIndex"]][1])
+        require(sent[0] < reply["frameIndex"] and reply["runId"] == run
+                and params["name"] == tool and params["_meta"] == {"muxSessionId": media.FOREIGN}
+                and envelope.get("error") == "Debug session is owned by another agent." and "data" not in envelope,
+                f"{case}: a foreign logical owner was not refused on its original request")
+        return {"id": ident, "sent": sent[0], "received": reply["frameIndex"]}
+
+    for name, record in report["cases"].items():
+        run = record["runId"]
+        rows = {phase: [key for key, row in calls.items() if row["case"] == name and row["phase"] == phase]
+                for phase in ("validate", "admit", "full-final", "mark-retained")}
+        (validation,), (admission,), (terminal,) = (rows[phase] for phase in ("validate", "admit", "full-final"))
+        path = private / f"{name}.plan.json"
+        args = {"plan_path": str(project / f"{name}.json")}
+        src = capture.plans.plan_source(project / f"{name}.json", "json")
+        require(path.read_bytes() == (project / f"{name}.json").read_bytes(), f"{name}: private plan changed")
+        _, prepared, _, checked = wire.take(validation, capture.plans.VALIDATE, args)
+        _, started, _, admitted = wire.take(admission, capture.plans.RUN, args)
+        _, result, _, finished = wire.take(terminal, capture.plans.RESULT, {"run_id": run})
+        require(checked["received"] < admitted["sent"] < finished["sent"]
+                and capture.plans.validation_error(prepared, src) is None
+                and capture.plans.validation_error(started["validation"], src) is None
+                and capture.plans.run_id_of(started) == result["run_id"] == run
+                and result["status"] == record["verdict"] and result["final"] is True,
+                f"{name}: mismatched retained plan, admission or terminal read")
+        plan_text = path.read_text(encoding="utf-8")
+        media.check_public_text(plan_text, tokens)
+        pair.save(root / f"{name}-plan.json", json.loads(plan_text))
+        lifecycle = {}
+        independent_proof = {}
+        if name == "held":
+            (stopped,), (repeated,) = (matched(name, phase, media.STOP) for phase in ("stop-once", "stop-repeat"))
+            (zero_wait,) = matched(name, "zero-time-live-wait", media.WAIT)
+            require(stopped[1] == repeated[1] == result and result["status"] == "IMPASSE"
+                    and result["stopped"] is True and result["lifecycle_status"] == "STOPPED"
+                    and zero_wait[1]["final"] is False and zero_wait[0] == {"run_id": run, "timeout_ms": 0},
+                    "held media run did not stop exactly once after a read-only wait")
+            media.trace_cleanup(result, name)
+            lifecycle = {"zeroWait": zero_wait[3], "stop": stopped[3], "repeat": repeated[3],
+                         "foreign": foreign_refusal(name, "foreign-live-cursor", media.DELTA, run)}
+        elif name == "recovery":
+            (stale,) = matched(name, "original-cursor-after-replacement", media.DELTA)
+            (cleared,) = matched(name, "original-owner-recovery", media.RECOVER)
+            (preserved,) = matched(name, "failure-retained-after-recovery", capture.plans.RESULT)
+            require(stale[1]["run_id"] == record["previousRunId"] == report["cases"]["held"]["runId"]
+                    and all(stale[1]["source_deltas"][key]["stale_cursor"] is True
+                            and stale[1]["source_deltas"][key]["entries"] == [] for key in ("debug_output", "trace_source"))
+                    and result["status"] == preserved[1]["status"] == "FAIL" and result["contaminated"] is True
+                    and cleared[1]["status"] == "PASS" and cleared[1]["contaminated"] is False
+                    and result["cleanup"] == preserved[1]["cleanup"]
+                    and any(item["kind"] == "process.registry.assert_empty" and item["result"]["count"] > 0
+                            for item in result["cleanup"]["failures"]), "original failure or fresh recovery lineage was lost")
+            lifecycle = {"stale": stale[3], "recover": cleared[3], "preserved": preserved[3],
+                         "foreign": foreign_refusal(name, "foreign-recovery", media.RECOVER, run)}
+        else:
+            session = ""
+            thread = 0
+            if name != "plain":
+                (mark,) = rows["mark-retained"]
+                _, marked, _, _ = wire.take(mark, media.MARK, {"run_id": run, "agent_mode": True})
+                session = marked["cursor"]["sources"]["trace_source"]["session"]["session_id"]
+                label = "replacement-worker" if name == "fresh" else "worker"
+                (sample,) = (key for key, row in calls.items() if row["case"] == label and row["phase"] == "worker-resume")
+                arguments, _, _, _ = wire.take(sample, "continue_execution")
+                thread = arguments["thread_id"]
+                (worker,) = matched(label, "worker-private-pair", "evaluate_expression")
+                (trace_hit,) = matched(name, "private-handler-trace", "get_trace_delta")
+                (original_hit,) = trace_hit[1]["entries"]
+                independent = "|".join(identities[name]["live"])
+                require(media.media._decode_string_scalar(str(media.media._result_value(worker[1]))) == independent
+                        and media.media._decode_string_scalar(original_hit["value"]) == independent
+                        and original_hit["tracepoint_id"] == record["tracepointId"],
+                        f"{name}: private stopped-frame or handler hit differs from the original receiver")
+                independent_proof.update(
+                    dap={"call": worker[3], "frameId": worker[0]["frame_id"], "threadId": thread},
+                    trace={"call": trace_hit[3], "file": original_hit["file"], "line": original_hit["line"],
+                           "tracepointId": original_hit["tracepoint_id"]},
+                )
+            observed = identities[name]
+            media.assert_comparison(result, media.MediaCase(name, run, record["process"][0], observed["live"],
+                                                            thread, session, observed["conflict"] if name == "conflict" else None))
+        if name != "recovery":
+            before_label = "receiver-before" if name == "held" else "receiver-before-validation"
+            (receiver_before,) = matched(name, before_label, "ui_text")
+            receiver_after = matched(name, "receiver-after", "ui_text")[-1]
+            first, last = (json.loads(item[1]["text"]) for item in (receiver_before, receiver_after))
+            require((first["sequence"], last["sequence"]) == (record["beforeSequence"], record["afterSequence"])
+                    and first["state"] != last["state"]
+                    and media.media_identity(first) == media.media_identity(last) == identities[name]["live"],
+                    f"{name}: original UI receipt and diagnostic producer disagree")
+            independent_proof["receiver"] = {"process": record["process"], "hwnd": record["hwnd"],
+                                             "before": {"call": receiver_before[3], "sequence": first["sequence"], "state": first["state"]},
+                                             "after": {"call": receiver_after[3], "sequence": last["sequence"], "state": last["state"]}}
+            independent_proof["diagnostics"] = {phase: record[phase] for phase in ("before", "after")}
+        records[name] = {"plan": source_member(evidence, root / f"{name}-plan.json"), "runId": run,
+                         "lifecycle": lifecycle, "independent": independent_proof,
+                         "requests": [checked, admitted, finished], "terminal": record["verdict"],
+                         "independentIdentity": media.identity_digests(identities[name]["live"]) if name in identities else {}}
+    require(len({row["runId"] for row in records.values()}) == len(records), "media cases share one substituted run")
+    original = report["cases"]["held"]
+    replacement = report["cases"]["fresh"]
+    require(original["process"] != replacement["process"]
+            and original["process"] in original["retiredProcesses"]
+            and replacement["process"] in replacement["retiredProcesses"]
+            and report["cases"]["recovery"]["process"] == replacement["process"],
+            "original and replacement media owner retirement was not observed")
+    for path in root.glob("*.json"):
+        media.check_public_text(path.read_text(encoding="utf-8"), tokens)
+    pair.save(root / "public-requests.json", requests)
+    return birth, {"report": source_member(evidence, root / "media-observations.json"),
+                   "requests": source_member(evidence, root / "public-requests.json"),
+                   "replies": source_member(evidence, root / "public-replies.json"), "cases": records,
+                   "privateMemberSha256": replay.members(private)}
+
+
+def verify_profile_records(root, records, expected):
+    """Require literal frozen profile labels to resolve to both original MCP exchanges."""
+    ids = {row["id"] for row in records}
+    require(len(ids) == len(records) and ids <= expected, "duplicate or foreign profile rows")
+    wires = {}
+    digests = {}
+    for row in records:
+        tool, _, operand = row["id"].removeprefix("tool:").partition("/")
+        require(row["request"]["tool"] == tool and row["request"].get("profile", row["request"].get("operand", "")) == operand,
+                f"mislabeled profile {row['id']}")
+        for side in ("actual", "reference"):
+            original = row[side]
+            arm = "candidate" if side == "actual" else "reference"
+            claimed_arguments = original.get("arguments")
+            if "wire" in original:
+                path = original["wire"]
+                require(path == f"sources/{arm}/frames.json", "foreign durable wire locator")
+                observed_digest = original["wireSha256"]
+                ident = original["requestId"]
+            elif "originals" in original:
+                provenance = original["originals"]
+                path = f"{provenance['directory']}/frames.json"
+                case = row["request"]["case"]
+                _, _, folder, _ = capture._cell_locations(root.parent, case, arm)
+                require(path == folder.relative_to(root.parent / "evidence").as_posix() + "/frames.json", "foreign profile wire locator")
+                observed_digest = provenance["members"]["frames.json"]
+                ident = original["call"]["id"]
+            else:
+                pin = capture.historical_reference(PLATFORM, row["request"]["case"])
+                if side != "reference" or pin is None:
+                    raise ValueError(f"{row['id']}: no original reference wire")
+                original_ref = original["original"]
+                path = original_ref["member"]
+                require(path == replay.frozen_archive_name(pin["artifactId"]) and original_ref["sha256"] == pin["artifactSha256"],
+                        "foreign frozen reference archive locator")
+                observed_digest = pin["artifactSha256"]
+                ident = original["call"]["id"]
+                if path not in wires:
+                    with ZipFile(root / path) as archive:
+                        wires[path] = replay.Connection(json.loads(archive.read(pin["member"])))
+            if path not in digests:
+                digests[path] = replay.member(root, path)["sha256"]
+            require(digests[path] == observed_digest, "original profile wire or archive bytes changed")
+            if path not in wires:
+                wires[path] = replay.Connection(load(root / path))
+            arguments, _, _, _ = wires[path].take(ident, tool, claimed_arguments)
+            require(not operand or operand in arguments, f"{row['id']}: named operand not on the original wire")
+    return ids
+
+
+def ordinary_originals(evidence, reservation, profile_identity, candidate):
+    from .native_smoke_frozen_windows import compare_ordinary
+
+    root = evidence / "actions-reference"
+    reference = load(root / "reference-identity.json")
+    require(reference["referenceReleaseCommit"] == frozen.RELEASE and reference["referenceVersion"] == "0.23.17",
+            "ordinary comparison used a different frozen release")
+    for component, expected in (("wheel", frozen.DIGEST), ("entry", profile_identity["referenceEntrySha256"]),
+                                ("stock", reservation["stockSha256"]), ("bridge", reservation["referenceBridgeSha256"])):
+        entry = reference[component]
+        require(pair.sha256(Path(entry["path"])) == entry["sha256"] == expected,
+                f"ordinary comparison {component} does not match the reservation")
+    require(reference["entry"]["path"] == profile_identity["reference"]
+            and reference["wheel"]["path"] == profile_identity["wheel"]
+            and reference["bridge"]["sha256"] != pair.sha256(candidate.parent / "bridge/FlaUIBridge.exe")
+            and reference["fixtures"]["provider"]["sha256"] == reservation["actionFixtureSha256"]
+            and reference["fixtures"]["wpf"]["sha256"] == reservation["fixtureSha256"],
+            "ordinary comparison was not made with the shared wheel, frozen bridge and original fixtures")
+    comparison = compare_ordinary(evidence / "actions", root)
+    require(json.loads(json.dumps(comparison)) == load(evidence / "ordinary-comparison.json"),
+            "ordinary replay differs from staged comparison")
+    return comparison, {"identity": source_member(evidence, root / "reference-identity.json"),
+                        "wire": source_member(evidence, root / "reference-frames.json"),
+                        "report": source_member(evidence, root / "reference-observations.json"),
+                        "comparison": source_member(evidence, evidence / "ordinary-comparison.json")}
+
+
+def framework_originals(evidence, candidate, reservation, profile_identity):
+    from .native_smoke_framework_pair import replay_frameworks
+
+    root = evidence / "frameworks"
+    identity = load(root / "identity.json")
+    ordinary = load(evidence / "actions-reference/reference-identity.json")
+    require(Path(identity["candidate"]["path"]) == candidate and identity["candidate"]["sha256"] == reservation["hostSha256"]
+            and identity["stock"]["sha256"] == reservation["stockSha256"]
+            and identity["wheel"]["sha256"] == frozen.DIGEST
+            and identity["wheel"]["path"] == profile_identity["wheel"]
+            and identity["entry"]["path"] == profile_identity["reference"]
+            and identity["entry"]["sha256"] == profile_identity["referenceEntrySha256"]
+            and identity["bridge"] == ordinary["bridge"]
+            and Path(identity["nativeBridge"]["path"]) == candidate.parent / "bridge/FlaUIBridge.exe"
+            and identity["nativeBridge"]["sha256"] == pair.sha256(candidate.parent / "bridge/FlaUIBridge.exe"),
+            "sibling frameworks did not use this reserved package and shared frozen installation")
+    for framework, reservation_key in (("winforms", "winformsFixtureSha256"), ("avalonia", "avaloniaFixtureSha256")):
+        fixture = identity["fixtures"][framework]
+        require(pair.sha256(Path(fixture["path"])) == fixture["sha256"] == reservation[reservation_key],
+                f"{framework} did not use its reservation's fixture bytes")
+    rows = replay_frameworks(root)
+    require(rows.keys() <= FRAMEWORKS, "unexpected sibling framework in installed evidence")
+    for name, sides in rows.items():
+        require(sides.keys() == set(capture.SIDES) and all(original["status"] == "PASS" and original["invokeDelta"] == 1
+                and type(original["runRequest"]) is type(original["resultRequest"]) is int
+                and original["runRequest"] < original["resultRequest"] for original in sides.values()),
+                f"{name}: missing paired retained Invoke and original effect")
+    return rows
+
+
+def generated_originals(evidence, candidate, reservation, profile_identity, bridge_digest):
+    from .native_smoke_generated_pair import compare_generated
+
+    root = evidence / "generated"
+    identity = load(root / "identity.json")
+    require(identity["referenceReleaseCommit"] == frozen.RELEASE and Path(identity["candidate"]["path"]) == candidate
+            and identity["referenceEntry"]["path"] == profile_identity["reference"]
+            and identity["referenceWheel"]["path"] == profile_identity["wheel"],
+            "generated templates used a different reservation or frozen installation")
+    for key, expected in (("candidate", reservation["hostSha256"]), ("candidateBridge", bridge_digest),
+                          ("stock", reservation["stockSha256"]), ("wpfFixture", reservation["fixtureSha256"]),
+                          ("providerFixture", reservation["actionFixtureSha256"]),
+                          ("referenceBridge", reservation["referenceBridgeSha256"]),
+                          ("referenceEntry", profile_identity["referenceEntrySha256"]), ("referenceWheel", frozen.DIGEST)):
+        entry = identity[key]
+        require(pair.sha256(Path(entry["path"])) == entry["sha256"] == expected,
+                f"generated templates used another {key}")
+    comparison = compare_generated(root)
+    rows = comparison["rows"]
+    require(rows.keys() <= UI_TEMPLATES and comparison["status"] in {"OBSERVED", "UNPROVEN"},
+            "unexpected generated template result")
+    calls = set()
+    for template, sides in rows.items():
+        require(sides.keys() == set(capture.SIDES), f"{template}: unpaired generated template")
+        for side, original in sides.items():
+            ids = [original["validationRequest"], original["runRequest"], *original["resultRequestIds"]]
+            require(len(ids) == 4 and all(type(ident) is int for ident in ids) and sorted(set(ids)) == ids
+                    and isinstance(original["runId"], str) and bool(original["runId"]) and bool(original["witnesses"])
+                    and (original["wire"], ids[1]) not in calls, f"{template}/{side}: missing or aliased generated observations")
+            calls.add((original["wire"], ids[1]))
+            wire = root / original["wire"]
+            plan = root / original["plan"]
+            require(wire.is_relative_to(root / side) and plan.is_relative_to(root / side)
+                    and load(plan)["generate"]["template"] == template, f"{template}/{side}: foreign generated plan or wire")
+            files = [plan, wire, *(root / witness for witness in original["witnesses"])]
+            require(all(item.is_relative_to(root / side) for item in files), f"{template}/{side}: foreign generated witness")
+            original["originals"] = [source_member(evidence, item) for item in files]
+    return comparison
+
+
+def criterion_rows(actions, composed, frameworks, generated, comparison, reference, profiles, expected_profiles):
+    from .native_smoke_actions_pair import grid_cells, held_cells, keyboard_cells, pointer_cells
+    from .native_smoke_frozen_windows import DRAG, WAIT_ROWS
+
+    cases = actions["cases"]
+    action_cases = (REQUIRED_UI | set(DRAG) | {name for name, _, _ in WAIT_ROWS}
+                    | {cell.name for group in (pointer_cells(), keyboard_cells(), grid_cells(), held_cells()) for cell in group})
+    paired = {name: row for name, row in comparison["rows"].items() if row["status"] == "MATCH"
+              or (name == "click-noninvoke-inherited" and row["status"] == "REFERENCE_LIMIT"
+                  and row.get("approvedMainDelta") == 472)}
+    require(not paired.keys() - cases.keys(), "reference comparison names a foreign action case")
+    action_kinds = {kind for row in cases.values() for kind in row["effects"]}
+    probe_kinds = {kind for row in cases.values() for kind in row["probes"]}
+    grammar = profiles["grammar"]
+    grammar_gaps = sorted(name for name in PLAN_GRAMMAR if set(grammar.get(name, ())) != set(replay.criterion_sides(name)))
+    templates = generated["rows"]
+    first_gaps = {"actions": sorted(ACTIONS - action_kinds), "uiProbes": sorted(UI_PROBES - probe_kinds),
+                  "generatedTemplates": sorted(UI_TEMPLATES - templates.keys()), "generatedErrors": generated["errors"],
+                  "generatedStatus": [] if generated["status"] == "OBSERVED" else [generated["status"]],
+                  "integratedCases": sorted(action_cases - cases.keys()), "planGrammar": grammar_gaps,
+                  "siblingFrameworks": sorted(FRAMEWORKS - frameworks.keys()),
+                  "mediaCases": sorted(set(MEDIA_CASES) - composed["cases"].keys())}
+    first_gaps = {name: value for name, value in first_gaps.items() if value}
+    second_gaps = {"unpairedCases": sorted((cases.keys() | CLEANUP_CASES) - paired.keys()),
+                   "comparisonIssues": comparison["issues"], "missingProfiles": sorted(expected_profiles),
+                   "durableJourneys": [] if {row["id"] for row in profiles["durable"]} == {"AC-045-1", "AC-045-2"}
+                   else ["smoke-live-cursors", "smoke-cursor-ownership"]}
+    second_gaps = {name: value for name, value in second_gaps.items() if value}
+    rows = []
+    if not first_gaps:
+        rows.append({"id": CRITERIA[0], "observed": "The installed Windows host replayed retained smoke grammar, original WPF effects and redacted four-origin media evidence.",
+                     "request": {"planGrammar": list(PLAN_GRAMMAR), "actionCases": sorted(cases), "mediaCases": list(MEDIA_CASES),
+                                 "siblingFrameworks": sorted(FRAMEWORKS), "generatedTemplates": sorted({"state-only-file-json", *templates})},
+                     "reference": {"mediaDelta": MEDIA_DELTA, "siblingFrameworks": {key: value["reference"] for key, value in frameworks.items()},
+                                   "generatedTemplates": {key: value["reference"] for key, value in templates.items()},
+                                   "planGrammar": {name: value["reference"] for name, value in grammar.items() if "reference" in value}},
+                     "actual": {"actions": actions, "media": composed, "siblingFrameworks": {key: value["candidate"] for key, value in frameworks.items()},
+                                "generatedTemplates": {key: value["candidate"] for key, value in templates.items()},
+                                "planGrammar": {name: value["candidate"] for name, value in grammar.items()}}})
+    if not first_gaps and not second_gaps and not profiles["gaps"]:
+        rows.append({"id": CRITERIA[1], "observed": "Paired original installed requests and witnesses confirmed ordinary behavior, exact-owner stop and recovery, and preserved negative media evidence.",
+                     "request": {"actionCases": sorted(paired), "runtimeProfiles": sorted(profile_ids()),
+                                 "siblingFrameworks": sorted(FRAMEWORKS), "generatedTemplates": sorted(templates),
+                                 "mediaCases": ["stale", "missing", "conflict", "ordinary-fail", "held", "recovery", "fresh"]},
+                     "reference": {"ordinary": reference, "mediaDelta": MEDIA_DELTA,
+                                   "siblingFrameworks": {key: value["reference"] for key, value in frameworks.items()},
+                                   "generatedTemplates": {key: value["reference"] for key, value in templates.items()},
+                                   "durable": {row["id"]: row["reference"] for row in profiles["durable"]}},
+                     "actual": {"actions": actions, "media": composed,
+                                "siblingFrameworks": {key: value["candidate"] for key, value in frameworks.items()},
+                                "generatedTemplates": {key: value["candidate"] for key, value in templates.items()},
+                                "durable": {row["id"]: row["actual"] for row in profiles["durable"]}}})
+    return rows, {key: value for key, value in zip(CRITERIA, (first_gaps, second_gaps), strict=True) if value}
+
+
+def index(evidence, stamp, group, rows):
+    source = f"traces/{group}.json"
+    path = evidence / source
+    pair.save(path, {**stamp, "records": rows})
+    require(path.stat().st_size <= 4 * 1024 * 1024, f"{source} exceeds the independent judge's trace limit")
+    return [{"id": row["id"], "observed": row["observed"], "status": "PRODUCT_WORKS", "source": source} for row in rows]
+
+
+def assemble(reservation, package, candidate, evidence, *, media_private, job_id):
+    """Revalidate joined originals; preserve partial evidence without emitting an acceptance receipt."""
+    stamp, members = reservation_identity(reservation, package, candidate)
+    require(stamp["jobId"] == job_id and reservation == load(evidence / "reservation.json")
+            and media_private == candidate.parent.parent / "media/private", "observer was outside this reservation")
+    actions_birth, actions = action_originals(evidence, candidate, reservation)
+    media_birth, composed = media_originals(evidence, media_private, candidate, reservation)
+    require(actions_birth != media_birth, "media and actions reused the same installed process lifetime")
+    profile_root = evidence / "installed-profiles"
+    profiles = load(profile_root / "replayed.json")
+    require(replay.binding(profiles) == stamp, "original profiles belong to another job")
+    identity = load(profile_root / "identity.json")
+    require(replay.binding(identity) == stamp and identity["host"] == str(candidate)
+            and identity["package"] == str(package), "original profile inputs are not the reserved installation")
+    expected = profile_ids()
+    missing = expected - verify_profile_records(profile_root, profiles["rows"], expected)
+    comparison, reference = ordinary_originals(evidence, reservation, identity, candidate)
+    frameworks = framework_originals(evidence, candidate, reservation, identity)
+    generated = generated_originals(evidence, candidate, reservation, identity, members["bridge/FlaUIBridge.exe"])
+    cases, gaps = criterion_rows(actions, composed, frameworks, generated, comparison, reference, profiles, missing)
+    gaps.update(profiles["gaps"])
+    pair.save(evidence / "joined-observations.json", {**stamp, "actions": actions, "media": composed, "ordinary": reference,
+                                                       "frameworks": frameworks, "generated": generated, "gaps": gaps})
+    pair.save(evidence / "profiles.json", {**stamp, "rows": index(evidence, stamp, "profiles", profiles["rows"])})
+    pair.save(evidence / "qualification.json", {**stamp, "cases": index(evidence, stamp, "criteria", cases),
+              "ownedCleanup": True, "packageMembers": members, "gaps": gaps,
+              "coverage": {"tools": [], "prompts": [], "resources": []}, "originalMembers": replay.members(evidence)})
+    pair.save(candidate.parent.parent / "qualification-seal.json",
+              {**stamp, "sha256": pair.sha256(evidence / "qualification.json")})
+
+
+def emit(reservation, package, candidate, evidence, *, archive_digest, package_digest, private_media_digest):
+    stamp, members = reservation_identity(reservation, package, candidate)
+    seal = load(candidate.parent.parent / "qualification-seal.json")
+    require(replay.binding(seal) == stamp and seal["sha256"] == pair.sha256(evidence / "qualification.json"),
+            "staged qualification does not match the pre-upload reservation seal")
+    receipt = load(evidence / "qualification.json")
+    require(replay.binding(receipt) == stamp and receipt["packageMembers"] == members
+            and receipt["ownedCleanup"] is True, "staged qualification is foreign or changed")
+    require(not receipt["gaps"], f"NCD-009 qualification remains open: {json.dumps(receipt['gaps'], sort_keys=True)}")
+    originals = receipt.pop("originalMembers")
+    public = replay.members(evidence)
+    public.pop("qualification.json")
+    require(originals == public, "original observation members changed after staging")
+    joined = load(evidence / "joined-observations.json")
+    require(joined["media"]["privateMemberSha256"] == replay.members(candidate.parent.parent / "media/private"),
+            "private media originals changed before sealing")
+    index_stamp = load(evidence / "profiles.json")
+    require(replay.binding(index_stamp) == stamp, "profile index belongs to another reservation")
+    for group, rows, expected in (("criteria", receipt["cases"], CRITERIA),
+                                  ("profiles", index_stamp["rows"], profile_ids())):
+        source = f"traces/{group}.json"
+        trace = load(evidence / source)
+        require(replay.binding(trace) == stamp, "trace belongs to another reservation")
+        replay.row_sets(trace["records"], expected)
+        require(rows == [{"id": row["id"], "observed": row["observed"], "status": "PRODUCT_WORKS", "source": source}
+                         for row in trace["records"]], "staged index does not match the original trace")
+    artifact = f"{CARD}-{PLATFORM}-{stamp['runId']}-{stamp['attempt']}"
+    receipt.pop("gaps")
+    receipt.update(artifact=artifact, archiveSha256=replay.digest(archive_digest.removeprefix("sha256:")),
+                   packageArtifact=f"package-{artifact}", packageFile=PACKAGE,
+                   packageArchiveSha256=replay.digest(package_digest.removeprefix("sha256:")),
+                   privateMediaArtifact=f"{CARD}-private-media-{stamp['runId']}-{stamp['attempt']}",
+                   privateMediaArchiveSha256=replay.digest(private_media_digest.removeprefix("sha256:")))
+    print("NATIVE_REPLACEMENT_EVIDENCE", json.dumps(receipt, separators=(",", ":")))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--receipt", action="store_true", required=True)
+    parser.parse_args()
+    run, attempt, job_id = (int(os.environ[name]) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "NCD009_JOB_ID"))
+    stamp = pair.admission(CARD, PLATFORM, Path.cwd(), os.environ["GITHUB_SHA"],
+                           run_id=run, attempt=attempt, owned_children=0)
+    require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "a formal hosted dispatch is required")
+    root = pair.owned_scratch("009", PLATFORM, run, attempt)
+    evidence = pair.owned_evidence("009", PLATFORM, run, attempt)
+    reservation = load(evidence / "reservation.json")
+    require(all(reservation[key] == stamp[key] for key in stamp) and reservation["jobId"] == job_id,
+            "staged reservation does not belong to the running job")
+    emit(reservation, root / PACKAGE, root / "install" / HOST, evidence,
+         archive_digest=os.environ["NCD009_EVIDENCE_DIGEST"], package_digest=os.environ["NCD009_PACKAGE_DIGEST"],
+         private_media_digest=os.environ["NCD009_PRIVATE_MEDIA_DIGEST"])
+
+
+if __name__ == "__main__":
+    main()
