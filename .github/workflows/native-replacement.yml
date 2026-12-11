@@ -1991,11 +1991,19 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: 8.0.428
-        env:
-          DOTNET_INSTALL_DIR: ${{ runner.temp }}/ncd010-intel-dotnet
+      - name: Install only the pinned Intel SDK and runtime
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/ncd010-intel-dotnet"
+          archive="$RUNNER_TEMP/ncd010-intel-dotnet-sdk-8.0.428.tar.gz"
+          curl --fail --silent --show-error --location --max-time 120 \
+            'https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.428/dotnet-sdk-8.0.428-osx-x64.tar.gz' \
+            --output "$archive"
+          printf '%s  %s\n' '273bfca1f5b5019d4dbec47dce3543ebe825510934e2fb86f5433ca32e0690a824261d1e561a9d3140b8f806048dc1a280c979058de0a966c1acc672abf7c0bb' "$archive" | shasum -a 512 --check
+          mkdir -m 700 "$sdk"
+          tar -xzf "$archive" -C "$sdk"
+          printf '%s\n' "$sdk" >> "$GITHUB_PATH"
+          printf 'DOTNET_ROOT=%s\n' "$sdk" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
