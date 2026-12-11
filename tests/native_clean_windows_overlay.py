@@ -35,6 +35,7 @@ import hashlib
 import json
 import re
 import tempfile
+import time
 from pathlib import Path
 
 WINDOWS = "/Windows"
@@ -50,10 +51,11 @@ POINTER_LOCATION = r"HKLM\SYSTEM\Setup\UnattendFile"
 LOCATION = r"%WINDIR%\Panther\Unattend\Unattend.xml"
 SEARCH_ORDER = 2
 ANSWER_LIMIT = 64 * 1024
-LOG_LIMIT = 64 * 1024**2
+LOG_LIMIT = 4 * 1024**2
 MAX_CHILD_NODES = 4096
 DIRECTORY_LIMIT = 100_000
 LOG_FILES = ("setupact.log", "setuperr.log")
+POSTMORTEM_FILE = "setup-markers.json"
 SUPPORT_LIMIT = (
     "libguestfs overlay preparation requires the Ubuntu Linux runner appliance; "
     "it is not executed on the operator workstation"
@@ -61,7 +63,17 @@ SUPPORT_LIMIT = (
 ANSWER_COMPONENTS = ("Windows", "Panther", "Unattend")
 HIVE_COMPONENTS = ("Windows", "System32", "config")
 PANTHER_COMPONENTS = ("Windows", "Panther")
+POSTMORTEM_LOGS = (
+    (PANTHER_COMPONENTS, LOG_FILES),
+    ((*PANTHER_COMPONENTS, "UnattendGC"), LOG_FILES),
+    (("Windows", "Logs", "CBS"), ("CBS.log",)),
+)
+STARTUP_TASKS = {"observer_task": "NCD051GuestObserver", "interactive_task": "NCD051InteractiveProbe"}
 MAX_LOG_LINES = 200_000
+MAX_ERROR_CODES = 16
+LOG_HEADER = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}), +([A-Za-z]+) +")
+SETUP_MESSAGE = re.compile(r"\[0x([0-9a-f]{6})\]", re.IGNORECASE)
+HRESULT = re.compile(r"\[HRESULT = 0x([89a-f][0-9a-f]{7})(?=[ \]])", re.IGNORECASE)
 PASS_IDS = ("windowsPE", "offlineServicing", "specialize", "auditSystem", "auditUser", "oobeSystem")
 PASS_CANONICAL = {name.casefold(): name for name in PASS_IDS}
 PASS_ANY = re.compile(r"\b(?:" + "|".join(map(re.escape, PASS_IDS)) + r")\b", re.IGNORECASE)
@@ -122,20 +134,35 @@ def resolve_directory(handle, components):
     return current
 
 
-def log_facts(path):
-    """Count fixed topic and pass identifiers in one bounded setup log."""
+def log_facts(path, *, tail_bom=None):
+    """Count fixed topic and pass identifiers and report structured log fields only."""
     sources = {"staged": 0, "cached": 0}
-    facts = {"lines": 0, "bounded": False, "topics": dict.fromkeys(MARKER_TOPICS, 0),
-             "passes": {}, "answerPathMentions": sources}
+    codes = {}
+    facts = {"lines": 0, "bounded": tail_bom is not None, "topics": dict.fromkeys(MARKER_TOPICS, 0),
+             "passes": {}, "answerPathMentions": sources, "error_codes": codes}
     with Path(path).open("rb") as stream:
-        bom = stream.read(2)
-    encoding = "utf-16" if bom in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+        bom = stream.read(2) if tail_bom is None else tail_bom
+    encoding = {b"\xff\xfe": "utf-16-le", b"\xfe\xff": "utf-16-be"}.get(bom, "utf-8-sig")
+    if tail_bom is None and encoding.startswith("utf-16"):
+        encoding = "utf-16"
     with Path(path).open(encoding=encoding, errors="replace") as stream:
+        if tail_bom is not None:
+            next(stream, None)  # Ignore the first partial record in a sliced log.
         for line in stream:
             if facts["lines"] >= MAX_LOG_LINES:
                 facts["bounded"] = True
                 break
             facts["lines"] += 1
+            head = LOG_HEADER.match(line)
+            if head is not None:
+                facts["last_log_time"] = head[1]
+                facts.setdefault("first_log_time", head[1])
+                if head[2].casefold() == "error":
+                    for kind, pattern in (("setup-message", SETUP_MESSAGE), ("hresult", HRESULT)):
+                        if match := pattern.search(line, head.end()):
+                            key = f"{kind}:0x{match[1].lower()}"
+                            if key in codes or len(codes) < MAX_ERROR_CODES:
+                                codes[key] = codes.get(key, 0) + 1
             if MARKER_TOPICS["answer-source"].search(line):
                 location = line.replace("\\", "/").casefold()
                 sources["staged"] += "/panther/unattend/unattend.xml" in location
@@ -389,8 +416,9 @@ def stage_overlay_answer(overlay, answer, scratch):
     require_private_overlay(overlay)
     handle = guestfs_session(overlay, writable=True)
     try:
-        _, hive = mount_windows(handle, writable=True)
+        partition, hive = mount_windows(handle, writable=True)
         record = stage_answer(handle, answer, hive)
+        record["windows_partition"] = partition
         directory = answer_dir(handle)
         if directory is None:
             raise OverlayError("Staged answer directory disappeared before readback")
@@ -413,48 +441,77 @@ def stage_overlay_answer(overlay, answer, scratch):
         finish(handle)
 
 
-def retain_setup_markers(overlay, output, scratch):
-    """Retain fixed Panther setup identifiers from a failed boot, never log text."""
-    require_private_overlay(overlay)
-    record = {"support_limit": SUPPORT_LIMIT, "sources": [], "answers": {}}
-    handle = guestfs_session(overlay, writable=False)
+def log_source(handle, components, name, local):
+    record = {"file": windows_path("/" + "/".join((*components, name)))}
     try:
-        _, hive = mount_windows(handle, writable=False)
-        record["registry_pointer"] = registry_pointer(handle, hive)
-        panther = resolve_directory(handle, PANTHER_COMPONENTS)
-        staged = resolve_file(handle, answer_dir(handle), ANSWER_NAME)
-        cached = resolve_file(handle, panther, ANSWER_NAME)
-        record["answers"]["staged"] = answer_fact(handle, staged) if staged is not None else {
-            "location": LOCATION, "present": False,
-        }
-        record["answers"]["cached"] = answer_fact(handle, cached) if cached is not None else {
-            "location": windows_path(CACHED_ANSWER), "present": False,
-        }
+        guest_path = resolve_file(handle, resolve_directory(handle, components), name)
+        if guest_path is None:
+            return {**record, "present": False}
+        size = int(handle.filesize(guest_path))
+        if size <= LOG_LIMIT:
+            handle.download(guest_path, str(local))
+            facts = log_facts(local)
+        else:
+            handle.download_offset(guest_path, str(local), 0, 2)
+            bom = local.read_bytes()
+            offset = (size - LOG_LIMIT + 1) & ~1
+            handle.download_offset(guest_path, str(local), offset, size - offset)
+            facts = log_facts(local, tail_bom=bom)
+        return {**record, "present": True, "bytes": size, "status": "counted", **facts}
+    except (OSError, RuntimeError):
+        return {**record, "status": "unreadable"}
+
+
+def retain_setup_markers(overlay, output, scratch, partition):
+    """Read the same Windows volume after QEMU exits, without keeping raw guest data."""
+    started = time.monotonic()
+    record = {"support_limit": SUPPORT_LIMIT, "sources": [], "answers": {}}
+    handle = None
+    stage = "appliance"
+    try:
+        require_private_overlay(overlay)
+        handle = guestfs_session(overlay, writable=False)
+        stage = "windows-volume"
+        handle.mount_ro(partition, "/")
+        hive = resolve_file(handle, resolve_directory(handle, HIVE_COMPONENTS), "SYSTEM")
+        if hive is None:
+            raise OverlayError("The staged Windows partition no longer holds the SYSTEM hive")
+
+        stage = "log-collection"
         with tempfile.TemporaryDirectory(prefix="ncd051-markers-", dir=scratch) as local:
-            for name in LOG_FILES:
-                guest_path = resolve_file(handle, panther, name)
-                if guest_path is None:
-                    record["sources"].append(
-                        {"file": windows_path(f"{PANTHER}/{name}"), "present": False}
-                    )
-                    continue
-                size = int(handle.filesize(guest_path))
-                if size > LOG_LIMIT:
-                    record["sources"].append(
-                        {"file": windows_path(guest_path), "present": True, "bytes": size,
-                         "status": "exceeds-bound"}
-                    )
-                    continue
-                copy = Path(local) / name
-                handle.download(guest_path, str(copy))
-                facts = log_facts(copy)
-                record["sources"].append(
-                    {"file": windows_path(guest_path), "present": True, "bytes": size,
-                     "status": "counted", **facts}
-                )
+            for components, names in POSTMORTEM_LOGS:
+                for name in names:
+                    record["sources"].append(log_source(handle, components, name, Path(local) / "log"))
+        stage = "startup"
+        tasks = resolve_directory(handle, ("Windows", "System32", "Tasks"))
+        record["startup"] = {
+            label: resolve_file(handle, tasks, name) is not None for label, name in STARTUP_TASKS.items()
+        }
+        stage = "answer-files"
+        for kind, location, components in (
+            ("staged", LOCATION, ANSWER_COMPONENTS),
+            ("cached", windows_path(CACHED_ANSWER), PANTHER_COMPONENTS),
+        ):
+            path = resolve_file(handle, resolve_directory(handle, components), ANSWER_NAME)
+            record["answers"][kind] = answer_fact(handle, path) if path is not None else {
+                "location": location, "present": False,
+            }
+        try:
+            record["registry_pointer"] = registry_pointer(handle, hive)
+        except RuntimeError:
+            record["registry_pointer"] = {"status": "unreadable"}
+    except (OSError, RuntimeError) as error:
+        record["failure"] = {"stage": stage, "type": type(error).__name__}
     finally:
-        finish(handle)
-    Path(output, "setup-markers.json").write_text(
-        json.dumps(record, indent=2) + "\n", encoding="utf-8"
-    )
+        if handle is not None:
+            finish(handle)
+    record["elapsed_seconds"] = round(time.monotonic() - started, 2)
+    Path(output, POSTMORTEM_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return record
+
+
+if __name__ == "__main__":
+    import sys
+
+    overlay, output, scratch, partition = sys.argv[1:]
+    retain_setup_markers(Path(overlay), Path(output), Path(scratch), partition)

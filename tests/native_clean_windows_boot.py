@@ -435,13 +435,18 @@ def retain_failed_boot_markers(scratch, output, evidence):
     """Retain fixed setup identifiers without altering the failure disposition."""
     overlay = Path(scratch) / "writes.qcow2"
     exit_code = evidence.get("cleanup", {}).get("qemu", {}).get("exit_code")
+    partition = evidence.get("answer_overlay", {}).get("windows_partition")
     try:
-        if not isinstance(exit_code, int) or not overlay.exists():
-            raise overlay_answer.OverlayError("No stopped owned QEMU with a readable overlay")
-        evidence["setup_markers"] = overlay_answer.retain_setup_markers(
-            overlay, output, scratch
+        if type(exit_code) is not int or not overlay.is_file() or not partition:
+            raise overlay_answer.OverlayError("No stopped owned QEMU with a staged Windows volume")
+        subprocess.run(
+            ["timeout", "--kill-after=5s", "100s", "/usr/bin/python3", overlay_answer.__file__,
+             str(overlay), str(output), str(scratch), partition],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True, timeout=110,
         )
-    except Exception as error:  # noqa: BLE001 - extraction must not replace the failure
+        evidence["setup_markers"] = json.loads((Path(output) / overlay_answer.POSTMORTEM_FILE).read_bytes())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         evidence["setup_markers_failure"] = {"type": type(error).__name__, "status": "not-retained"}
 
 

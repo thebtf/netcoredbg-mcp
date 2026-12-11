@@ -278,6 +278,9 @@ class FakeHandle:
     def download(self, path, local):
         Path(local).write_bytes(self.files[path])
 
+    def download_offset(self, path, local, offset, length):
+        Path(local).write_bytes(self.files[path][offset:offset + length])
+
     def hivex_open(self, path):
         assert path.casefold() == boot.overlay_answer.SYSTEM_HIVE.casefold(), path
         self.hive_open = True
@@ -440,11 +443,15 @@ class OverlayStagingTests(unittest.TestCase):
                     boot.overlay_answer.stage_overlay_answer(path, ANSWER, scratch)
 
     def test_failed_marker_extraction_leaves_the_failure_disposition(self):
-        evidence = {"cleanup": {"qemu": {"exit_code": 1}}}
+        evidence = {"cleanup": {"qemu": {"exit_code": 1}}, "answer_overlay": {"windows_partition": "/dev/sda2"}}
         with tempfile.TemporaryDirectory(prefix="ncd051-markers-", dir=Path.cwd()) as scratch:
             (Path(scratch) / "writes.qcow2").write_bytes(b"qcow2")
-            with patch.object(boot.overlay_answer, "guestfs_session", side_effect=OSError("no appliance")):
+            with patch.object(boot.subprocess, "run", side_effect=OSError("no appliance")) as collect:
                 boot.retain_failed_boot_markers(scratch, scratch, evidence)
+            argv, = collect.call_args.args
+            self.assertEqual(argv[-1], "/dev/sda2")
+            self.assertEqual(collect.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            self.assertEqual(collect.call_args.kwargs["timeout"], 110)
             self.assertEqual(
                 evidence["setup_markers_failure"], {"type": "OSError", "status": "not-retained"}
             )
@@ -454,12 +461,12 @@ class OverlayStagingTests(unittest.TestCase):
             self.assertFalse((Path(scratch) / "setup-markers.json").exists())
 
     def test_failed_boot_without_a_stopped_owned_qemu_skips_extraction(self):
-        evidence = {"cleanup": {}}
+        evidence = {"cleanup": {}, "answer_overlay": {"windows_partition": "/dev/sda2"}}
         with tempfile.TemporaryDirectory(prefix="ncd051-markers-", dir=Path.cwd()) as scratch:
             (Path(scratch) / "writes.qcow2").write_bytes(b"qcow2")
-            with patch.object(boot.overlay_answer, "guestfs_session") as session:
+            with patch.object(boot.subprocess, "run") as collect:
                 boot.retain_failed_boot_markers(scratch, scratch, evidence)
-            session.assert_not_called()
+            collect.assert_not_called()
             self.assertEqual(
                 evidence["setup_markers_failure"],
                 {"type": "OverlayError", "status": "not-retained"},
@@ -491,6 +498,9 @@ class OverlayStagingTests(unittest.TestCase):
             "topics": {"answer-source": 5, "selection-error": 1, "observer": 1},
             "passes": {"specialize": 1},
             "answerPathMentions": {"staged": 1, "cached": 1},
+            "error_codes": {"setup-message:0x0601a4": 1},
+            "first_log_time": "2026-12-10 05:00:00",
+            "last_log_time": "2026-12-10 05:00:05",
         })
 
     def test_log_facts_bound_the_scan_without_retaining_text(self):
@@ -503,6 +513,56 @@ class OverlayStagingTests(unittest.TestCase):
         self.assertEqual(facts["lines"], 3)
         self.assertIs(facts["bounded"], True)
         self.assertEqual(facts["topics"]["answer-source"], 3)
+
+    def test_large_utf16_log_keeps_recent_setup_phase_without_retaining_text(self):
+        handle = FakeHandle()
+        path = "/Windows/Panther/setupact.log"
+        handle.files[path] = (("2026-12-11 20:01:00, Info specialize " + "old " * 160 + "\n")
+                              + "2026-12-11 22:12:34, Info oobeSystem Password=DoNotRetain!\n").encode("utf-16")
+        with tempfile.TemporaryDirectory(prefix="ncd051-tail-") as temp:
+            with patch.object(boot.overlay_answer, "LOG_LIMIT", 200):
+                row = boot.overlay_answer.log_source(handle, ("Windows", "Panther"), "setupact.log", Path(temp) / "log")
+        self.assertIs(row["bounded"], True)
+        self.assertEqual(row["passes"], {"oobeSystem": 1})
+        self.assertEqual(row["last_log_time"], "2026-12-11 22:12:34")
+        self.assertNotIn("DoNotRetain!", json.dumps(row))
+
+    def test_postmortem_keeps_other_phases_when_an_optional_source_fails(self):
+        handle = FakeHandle()
+        secret = "commandLine=PrivatePassword! 0xfeedface"
+        setup = "/Windows/Panther/UnattendGC"
+        servicing = "/Windows/Logs/CBS"
+        tasks = "/Windows/System32/Tasks"
+        for path in (setup, servicing, tasks):
+            handle.mkdir_p(path)
+        handle.files[f"{setup}/setupact.log"] = (
+            f"2026-12-11 22:12:34, Info specialize RunSynchronous {secret}\n"
+        ).encode()
+        handle.files[f"{servicing}/CBS.log"] = (
+            f"2026-12-11 22:18:00, Error CBS Failed to execute [HRESULT = 0x800f081f - CBS_E_SOURCE_MISSING] {secret}\n"
+        ).encode()
+        handle.files[f"{tasks}/NCD051GuestObserver"] = secret.encode()
+        handle.hivex_open = Mock(side_effect=RuntimeError(secret))
+        with tempfile.TemporaryDirectory(prefix="ncd051-postmortem-") as temp:
+            scratch = Path(temp)
+            overlay = scratch / "writes.qcow2"
+            overlay.write_bytes(b"qcow2")
+            with patch.object(boot.overlay_answer, "guestfs_session", return_value=handle) as session:
+                boot.overlay_answer.retain_setup_markers(overlay, scratch, scratch, "/dev/sda2")
+            written = (scratch / "setup-markers.json").read_text(encoding="utf-8")
+            session.assert_called_once_with(overlay, writable=False)
+        record = json.loads(written)
+        self.assertNotIn("PrivatePassword", written)
+        self.assertNotIn("feedface", written)
+        self.assertEqual(record["registry_pointer"], {"status": "unreadable"})
+        self.assertEqual(record["startup"], {"observer_task": True, "interactive_task": False})
+        sources = {source["file"]: source for source in record["sources"]}
+        panther = sources[r"%WINDIR%\Panther\UnattendGC\setupact.log"]
+        self.assertEqual(panther["passes"], {"specialize": 1})
+        self.assertEqual(panther["last_log_time"], "2026-12-11 22:12:34")
+        cbs = sources[r"%WINDIR%\Logs\CBS\CBS.log"]
+        self.assertEqual(cbs["error_codes"], {"hresult:0x800f081f": 1})
+        self.assertEqual(cbs["last_log_time"], "2026-12-11 22:18:00")
 
     def test_marker_export_retains_only_digests_not_answer_content(self):
         handle = FakeHandle()
@@ -518,7 +578,7 @@ class OverlayStagingTests(unittest.TestCase):
             overlay = Path(scratch, "writes.qcow2")
             overlay.write_bytes(b"qcow2")
             with patch.object(boot.overlay_answer, "guestfs_session", return_value=handle):
-                record = boot.overlay_answer.retain_setup_markers(overlay, output, scratch)
+                record = boot.overlay_answer.retain_setup_markers(overlay, output, scratch, "/dev/sda2")
             written = (output / "setup-markers.json").read_text(encoding="utf-8")
             self.assertNotIn("UserPass1!", written)
             self.assertNotIn("AdminPass1!", written)
@@ -532,9 +592,11 @@ class OverlayStagingTests(unittest.TestCase):
             )
             self.assertEqual(record["answers"]["cached"]["present"], True)
             self.assertIsNone(record["registry_pointer"])
-            self.assertEqual([source["file"] for source in record["sources"]], [
+            self.assertEqual([source["file"] for source in record["sources"] if source["present"]], [
                 r"%WINDIR%\Panther\setupact.log", r"%WINDIR%\Panther\setuperr.log",
             ])
+            cbs, = [source for source in record["sources"] if source["file"].endswith("CBS.log")]
+            self.assertIs(cbs["present"], False)
             self.assertEqual(record["sources"][0]["topics"], {
                 "answer-source": 2, "selection-error": 1, "observer": 0,
             })
