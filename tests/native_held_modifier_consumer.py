@@ -203,7 +203,6 @@ def check_setup(lookup):
 
 
 async def journey(wire, fixture, directory, decoy_directory, framework, side, *, qualification=False, prompt_linked=False):
-    stages = PROMPT_STAGES if prompt_linked else STAGES
     if prompt_linked:
         from .native_protocol_qualification_desktop import modifier_literals, locate
         from .native_protocol_qualification_job import hosted as qualification_job
@@ -214,6 +213,14 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
             locate(render, literal, after_heading="### Ctrl+click multi-select workflow")
     else:
         hosted('qualification' if qualification else SCOPE)
+    return await capture_owned(wire, fixture, directory, decoy_directory, framework, side,
+                               ownership=qualification, tool_rows=qualification, prompt_linked=prompt_linked)
+
+
+async def capture_owned(wire, fixture, directory, decoy_directory, framework, side, *, ownership, tool_rows,
+                        prompt_linked=False):
+    require(not ownership or side == 'candidate', 'foreign-key challenge is native-only')
+    stages = PROMPT_STAGES if prompt_linked else STAGES
     require(framework == 'wpf' and side in ('reference', 'candidate') and directory != decoy_directory,
             'wrong installed held-modifier cell')
     oracle, decoy = SelectionOracle(directory), DecoyOracle(decoy_directory)
@@ -269,13 +276,13 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
         settled = await sample('settled')
         check_step(stages[-1], before, settled, identity, len(stages) + 2, prompt_linked=prompt_linked)
         extra = []
-        if qualification:
+        if ownership:
             extra = await ownership_edges(wire, desktop, sample, settled, identity)
             check_decoy(after_clicks, await foreign('ownership-after'), settled['fixture'])
     record = Recorder(framework, side, 'primary')
     record.record('held-modifier-sequence', 'Signed Ctrl persisted across original list row clicks, then cleared',
                   {'selected': before['fixture']['heldSelection']['selected']}, replies + extra)
-    if qualification:
+    if tool_rows:
         for tool in (HOLD, GET, RELEASE):
             record.record(f'tool:{tool}', 'Owned list selection, signed modifier transitions and independent physical state',
                           {'identity': identity}, [reply for reply in replies + extra if reply.name == tool])

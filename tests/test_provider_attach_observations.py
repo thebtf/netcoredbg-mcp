@@ -120,6 +120,18 @@ class ProviderTransitionTests(unittest.TestCase):
             with self.subTest(response=response), self.assertRaises(ValueError):
                 check_stop(response, launched=False, published=published)
 
+    def test_native_staged_adapter_stop_is_not_confirmation_of_detach(self):
+        from .native_provider_fields import check_stop
+
+        stopped = {"state": "idle", "next_actions": ["start_debug", "attach_debug", "get_progress"],
+                   "message": "Debugger adapter stopped; CLR detach is unconfirmed.", "data": {"success": True}}
+        check_stop(stopped, launched=False, published=False, native=True)
+        for changed in ({"message": "detach observed"}, {"data": {"success": False}}, {"error": "unsafe"}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                check_stop({**stopped, **changed}, launched=False, published=False, native=True)
+        with self.assertRaises(ValueError):
+            check_stop(stopped, launched=False, published=False)
+
     def test_stale_changed_or_incomplete_receiver_is_not_evidence(self):
         for key, value in (("pid", 42), ("processStartTicks", "6822"), ("hwnd", "401"),
                            ("sequence", 7), ("sequence", 6), ("target", "other"),

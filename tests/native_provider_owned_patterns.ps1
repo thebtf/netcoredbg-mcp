@@ -10,6 +10,17 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$traceReadMatches = $ReadMatches -and -not $SelectorFault
+function Write-ReadMatchesPhase([string]$Status, [string]$Phase)
+{
+    [Console]::Error.WriteLine("ReadMatches phase $Status $Phase $($readMatchesClock.ElapsedMilliseconds)ms")
+    [Console]::Error.Flush()
+}
+if ($traceReadMatches)
+{
+    $readMatchesClock = [Diagnostics.Stopwatch]::StartNew()
+    Write-ReadMatchesPhase entered startup
+}
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:RUNNER_OS -cne 'Windows' -or -not $env:RUNNER_TEMP)
 {
@@ -22,10 +33,19 @@ if ($process.StartTime.ToUniversalTime().Ticks -ne $ExpectedStartTicks)
 {
     throw 'The target process no longer owns this fixture lifetime.'
 }
+if ($traceReadMatches)
+{
+    Write-ReadMatchesPhase completed startup
+    Write-ReadMatchesPhase entered window-bind
+}
 $window = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$WindowHandle)
 if ($window.Current.ProcessId -ne $TargetPid -or $window.Current.Name -cne 'Discovery Main')
 {
     throw 'The supplied handle is not the bound fixture main window.'
+}
+if ($traceReadMatches)
+{
+    Write-ReadMatchesPhase completed window-bind
 }
 
 function Get-NamedReceiver([string]$Id, [string]$Name, [Windows.Automation.AutomationPattern]$Pattern)
@@ -113,13 +133,20 @@ if ($SelectorFault)
 {
     $id = [Windows.Automation.AutomationElement]::AutomationIdProperty
     $scope = [Windows.Automation.TreeScope]::Descendants
-    $roots = $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($id, 'AmbiguousReadScope'))
+    $rootCondition = [Windows.Automation.PropertyCondition]::new($id, 'AmbiguousReadScope')
+    Write-ReadMatchesPhase entered scope-lookup
+    $roots = $window.FindAll($scope, $rootCondition)
+    Write-ReadMatchesPhase completed scope-lookup
     if ($roots.Count -ne 1 -or $roots[0].Current.ProcessId -ne $TargetPid)
     {
         throw 'The read probes do not share one owned root.'
     }
+    $markerCondition = [Windows.Automation.PropertyCondition]::new($id, 'AmbiguousReadMarker')
+    Write-ReadMatchesPhase entered scoped-lookup
+    $scopedMatches = $roots[0].FindAll($scope, $markerCondition)
+    Write-ReadMatchesPhase completed scoped-lookup
     $names = @(
-        foreach ($match in $roots[0].FindAll($scope, [Windows.Automation.PropertyCondition]::new($id, 'AmbiguousReadMarker')))
+        foreach ($match in $scopedMatches)
         {
             if ($match.Current.ProcessId -ne $TargetPid)
             {
@@ -128,8 +155,11 @@ if ($SelectorFault)
             $match.Current.Name
         }
     )
+    Write-ReadMatchesPhase entered window-lookup
+    $windowMatches = $window.FindAll($scope, $markerCondition)
+    Write-ReadMatchesPhase completed window-lookup
     $all = @(
-        foreach ($match in $window.FindAll($scope, [Windows.Automation.PropertyCondition]::new($id, 'AmbiguousReadMarker')))
+        foreach ($match in $windowMatches)
         {
             if ($match.Current.ProcessId -ne $TargetPid)
             {

@@ -32,6 +32,8 @@ internal sealed class DiscoveryScene
         Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PROMPT_GRID") == "1";
     private PromptGridScene? _promptGrid;
     private readonly KeyboardScene? _keyboard;
+    private ComposedCapture? _capture;
+    private Border? _captureMarker;
     private readonly HeldModifierSelection? _heldSelection;
     private readonly DiscoveryObservationWriter? _pointerWriter;
     private PatternScene? _patterns, _otherPatterns;
@@ -57,6 +59,8 @@ internal sealed class DiscoveryScene
     private SnapshotScene? _snapshotScene;
     private readonly bool _virtualGridEnabled;
     private VirtualGridScene? _virtualGrid;
+    private DataGrid? _selectedGrid;
+    private object? _originalSelectedGridRow;
     private readonly FocusSceneState? _focus;
     private readonly ThemeScene? _theme;
 
@@ -165,6 +169,17 @@ internal sealed class DiscoveryScene
             else if (_pointerWriter is not null) _pointer.AddControls(content);
         }
         if (role == "main" && _heldSelection is null) _keyboard?.AddControls(content);
+        if (role == "main" && ComposedCapture.Enabled)
+        {
+            _capture = new ComposedCapture();
+            _captureMarker = new Border
+            {
+                Width = 112, Height = 44, Margin = new Thickness(0, 16, 0, 0),
+                Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(
+                    ComposedCapture.Red, ComposedCapture.Green, ComposedCapture.Blue)),
+            };
+            content.Children.Add(_captureMarker);
+        }
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
         {
             var heldInvoke = Guid.TryParseExact(Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_HELD_INVOKE"), "N", out var token)
@@ -192,7 +207,9 @@ internal sealed class DiscoveryScene
             // NCD-028: the released ui_query(fields=["selection"]) route reads a
             // DataGrid's own selected rows, so the opt-in main window owns one grid
             // whose row is selected when the scene is built and one that never is.
-            content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
+            _selectedGrid = CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0);
+            _originalSelectedGridRow = _selectedGrid.Items[0];
+            content.Children.Add(_selectedGrid);
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
             _theme?.Add(content);
         }
@@ -604,6 +621,9 @@ internal sealed class DiscoveryScene
                     || Refuse("no original virtual grid scope");
             case DiscoveryContract.KeyboardSiblingForeground:
                 return _keyboard?.FocusSibling() == true || Refuse("the keyboard qualification sibling could not take foreground");
+            case ComposedCapture.Protect:
+                return _captureMarker is not null && _main is { IsVisible: true } captureWindow &&
+                    ComposedCapture.ProtectWindow(new WindowInteropHelper(captureWindow).Handle) || Refuse("capture protection failed");
             case DiscoveryContract.SnapshotSample:
                 return _snapshotScene is not null || _keyboard is not null || _theme is not null || Refuse("snapshot scene not enabled");
             case DiscoveryContract.SnapshotChange:
@@ -908,6 +928,19 @@ internal sealed class DiscoveryScene
         if (_virtualGrid is not null)
         {
             observation["virtualGrid"] = _virtualGrid.Observe();
+            if (_selectedGrid is { } selectedGrid)
+            {
+                var row = selectedGrid.SelectedItem as DiscoveryGridRow;
+                observation["selectedGrid"] = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["automationId"] = AutomationProperties.GetAutomationId(selectedGrid),
+                    ["rowCount"] = selectedGrid.Items.Count,
+                    ["selectedIndex"] = selectedGrid.SelectedIndex,
+                    ["selectedCount"] = selectedGrid.SelectedItems.Count,
+                    ["selectedLabel"] = row?.Label,
+                    ["selectedOriginalItem"] = row is not null && ReferenceEquals(row, _originalSelectedGridRow),
+                };
+            }
             if (_virtualGrid.Replacement is { } replacement)
                 observation["virtualGridReplacement"] = replacement.DeepClone();
             if (_virtualGrid.LaterRowReplacement is { } laterRow)
@@ -957,6 +990,12 @@ internal sealed class DiscoveryScene
             var pointer = _pointer.Snapshot();
             pointer["seq"] = _sequence;
             observation["pointer"] = pointer;
+        }
+        if (_capture is not null && _captureMarker is { IsLoaded: true } raster && _main is { IsVisible: true } captureWindow)
+        {
+            var center = raster.PointToScreen(new Point(raster.ActualWidth / 2, raster.ActualHeight / 2));
+            observation["composedCapture"] = _capture.Snapshot(new WindowInteropHelper(captureWindow).Handle,
+                (int)center.X, (int)center.Y, focused: false, text: string.Empty);
         }
         if (_theme is not null) observation["theme"] = _theme.Observation();
         if (_keyboard is not null) observation["keyboard"] = _keyboard.Snapshot();

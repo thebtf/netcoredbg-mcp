@@ -13,6 +13,26 @@ from .test_native_scoped_keys_consumer import packets
 from .test_native_window_fallback_consumer import FakeWire
 
 
+@pytest.mark.parametrize('actual_ms,precise,expected', [(70, True, True), (62, True, False), (70, False, False)])
+def test_current_batch_cadence_uses_fine_receiver_time(actual_ms, precise, expected):
+    from .native_text_keys_consumer import check_batch, FOCUSED_TEXT, TARGET_TEXT
+
+    before = dict(hwnd='100', foreground='100', focus=EDITOR, text=TARGET_TEXT, nextText=FOCUSED_TEXT, packets=[])
+    events = pair(0x23, 0x4F, True) + unicode_pairs('a') + pair(13, 0x1C) + pair(13, 0x1C, True) + unicode_pairs('b')
+    rows = observed(events, focus=EDITOR)
+    for index, row in enumerate(rows):
+        entry = max(index // 2 - 1, 0)
+        row.update(observedMs=1000 + entry * 62, foreground='100')
+        if precise:
+            row['receivedTicks'] = (1000 + entry * actual_ms) * 10_000
+    after = dict(before, text=TARGET_TEXT + 'a\n\nb', packets=rows)
+    if expected:
+        assert check_batch(before, after, 70) == rows
+    else:
+        with pytest.raises(ObservationError, match='batch delay|precise keyboard time'):
+            check_batch(before, after, 70, fresh_timing=True)
+
+
 def observed(events, *, focus='editor', hwnd='100'):
     return [dict(packet, focus=focus) for packet in packets(events, hwnd)]
 

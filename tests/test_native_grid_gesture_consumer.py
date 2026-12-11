@@ -291,6 +291,38 @@ def test_receiver_replay_rejects_signed_input_outside_the_intended_brackets():
         require_no_extra_input(receiver, NONCE, intended)
 
 
+@pytest.mark.parametrize("changed", [None, "missing", "wrong-point"])
+def test_released_row_only_hit_still_needs_matching_nested_coordinates(changed):
+    from .native_grid_qualification import released_gestures
+
+    action = "click_row"
+    before, after = sample(1), sample(2)
+    observed_row = before["virtualGrid"]["gestures"]["rows"][1]
+    after["virtualGrid"]["gestures"]["events"].append(down(observed_row, None, 1, "Left"))
+    after["pointer"].update(lastSequence=2, packets=packets("left-down", "left-up"))
+    x, y = POINT
+    body = {"status": "PASS", "requested_action": action, "canonical_action": action,
+            "clicked": True, "x": x, "y": y, "click_result": {"clicked": True, "x": x, "y": y}}
+    if changed == "missing":
+        del body["click_result"]
+    elif changed == "wrong-point":
+        body["click_result"]["x"] += 1
+    frames = [
+        frame("sent", id=5, method="tools/call",
+              params={"name": "ui_grid", "arguments": {"action": action, "row_index": 2}}),
+        frame("received", id=5, result={"structuredContent": body}),
+    ]
+    receiver = [{"label": f"{action}/{label}", "nextRequest": ident, "observation": sample}
+                for label, ident, sample in (("before", 5, before), ("after", 6, after))]
+    trace = {"nonce": NONCE, "public": {action: {"requestId": 5, "delivery": None,
+                                               "reportedSuccess": True, "resultIssue": None}}}
+    if changed:
+        with pytest.raises(ValueError, match="nested gesture flags"):
+            released_gestures("leading", frames, receiver, trace)
+    else:
+        assert released_gestures("leading", frames, receiver, trace) == {action: "row-only-hit-without-selection"}
+
+
 def test_left_click_requires_an_actual_selectable_cell_with_row_details():
     before, after = sample(1), sample(2)
     for raw in (before, after):

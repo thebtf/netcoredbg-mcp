@@ -34,9 +34,16 @@ def require_reference_site(path):
     run, attempt = (int(env[key]) for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
     require(run > 0 and attempt > 0, "invalid hosted run identity")
     scratch = Path(env["RUNNER_TEMP"]).resolve(strict=True) / f"native-replacement-{run}-{attempt}"
+    match env.get("PARITY_CARD"):
+        case "NCD-030":
+            install = "installed-read"
+        case "NCD-006" if env.get("PARITY_MODE") == env.get("PARITY_DISPATCH_MODE") == "qualification":
+            install = "installed-ui-qualification"
+        case _:
+            raise ValueError("not an admitted provider witness route")
     site = Path(path).resolve(strict=True)
     require(Path(env["PARITY_SCRATCH"]).resolve(strict=True) == scratch and
-            site == scratch / "installed-read/released/env/Lib/site-packages" and site.is_dir(),
+            site == scratch / install / "released/env/Lib/site-packages" and site.is_dir(),
             "not the hash-locked reference installation of this run")
     return site
 

@@ -406,6 +406,47 @@ def test_stale_cache_refresh_requires_a_certain_refusal_and_no_delivery():
 
 
 @pytest.mark.parametrize(
+    ('change', 'diagnostic'),
+    [('moved', 'did not move onto'), ('no-button-point', 'missed original control point'),
+     ('foreign-signature', 'foreign signed move'), ('wrong-dpi', 'wrong screen point')],
+)
+def test_released_hover_replay_requires_the_archived_endpoint_evidence(change, diagnostic):
+    from .native_pointer_qualification_replay import hover_move
+
+    before = {**pointer(1, 11, 2), 'dpi': 96, 'cursor': {'x': 570, 'y': 341},
+              'buttonPoint': {'x': 480, 'y': 341}, 'clientOrigin': {'x': 228, 'y': 251},
+              'mouseOverTarget': False, 'foregroundHwnd': '11', 'focus': 'PointerHoverFocus',
+              'focusChanges': 3}
+    packet = {'seq': 1, 'kind': 'move', 'mapped': True, 'clientX': 252, 'clientY': 90,
+              'screenX': 480, 'screenY': 341, 'dpi': 96, 'left': False, 'right': False,
+              'signature': 0, 'control': False}
+    after = {**before, 'seq': 3, 'lastSequence': 1, 'packets': [packet],
+             'cursor': {'x': 480, 'y': 341}, 'mouseOverTarget': True}
+    body = {
+        'status': 'PASS', 'pointerMutationState': 'moved', 'targetRootHwnd': 11, 'targetProcessId': 1,
+        'click': False, 'timeoutMs': 4000, 'requestedPoint': {'x': 480, 'y': 341},
+        'actualPointer': {'x': 480, 'y': 341},
+    }
+    pair = {'request': {'params': {'name': 'ui_hover',
+                                   'arguments': {'xpath': '//Button', 'root_id': 'Root', 'timeout_ms': 4000}}},
+            'response': {'result': {'structuredContent': body}}}
+    reply = as_call(pair)
+    assert hover_move(reply, before, after, reference=True) == 'released-observed-hover-without-click'
+    with pytest.raises(ValueError, match='exactly one signed move'):
+        hover_move(reply, before, after)
+    if change == 'moved':
+        before['cursor'] = {'x': 480, 'y': 341}
+    elif change == 'no-button-point':
+        before['buttonPoint'] = {'x': 500, 'y': 341}
+    elif change == 'foreign-signature':
+        packet['signature'] = 0x4E434458
+    else:
+        packet['dpi'] = 144
+    with pytest.raises(ValueError, match=diagnostic):
+        hover_move(reply, before, after, reference=True)
+
+
+@pytest.mark.parametrize(
     ('phase', 'elapsed', 'required'), [('move_pointer', 3, 50), ('resolve_target', 33, 0)],
 )
 def test_hover_deadline_requires_original_budget_and_stationary_receiver(phase, elapsed, required):

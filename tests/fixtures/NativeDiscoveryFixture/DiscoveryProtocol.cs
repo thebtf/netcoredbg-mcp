@@ -615,6 +615,7 @@ public static class DiscoveryCommands
         DiscoveryContract.HidePatternRoot,
         DiscoveryContract.ShowPatternSibling,
         DiscoveryContract.SnapshotSample,
+        ComposedCapture.Protect,
         DiscoveryContract.KeyboardSiblingForeground,
         DiscoveryContract.SnapshotChange,
         DiscoveryContract.SnapshotRestore,

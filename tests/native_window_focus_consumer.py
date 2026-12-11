@@ -358,6 +358,44 @@ def refusal_facts(call_: Call) -> dict:
     return {"status": body["status"], "reason": body.get("reason"), "reply": call_.envelope}
 
 
+COMPOSED_EDITOR = 'ScopedKeysEditor'
+COMPOSED_NAME = 'Owned keyboard editor'
+
+
+def framework_focus_arguments(tool, profile):
+    if tool == 'ui_get_focused_element':
+        return {}
+    exact = {'automation_id': COMPOSED_EDITOR, 'control_type': 'Edit', 'root_id': MAIN_ROOT_ID}
+    if tool == 'ui_focus':
+        return {'action': 'assert', **exact}
+    return {'name': COMPOSED_NAME, 'control_type': 'Edit'} if profile == 'primary' else exact
+
+
+def framework_focus(answer, before, after, profile):
+    require(after['focused'] is True and before['text'] == after['text'] and before['packets'] == after['packets'],
+            'the original editor did not hold focus without input')
+    expected = {'automationId': COMPOSED_EDITOR, 'name': COMPOSED_NAME, 'controlType': 'Edit'}
+    if answer.name == 'ui_set_focus':
+        require(answer.error is None and answer.body.get('focused') is True and before['focused'] is False,
+                'focus was not transferred to the original editor by the public request')
+        return {'focused': True, 'receiver': COMPOSED_EDITOR}
+    require(before == after, 'a read changed the original editor witness')
+    if answer.name == 'ui_get_focused_element':
+        facts = focused_element_facts(answer, profile=profile)
+        require(all(facts[k] == value for k, value in expected.items()) and facts['value'] in ('', None),
+                f'focused element did not identify the original empty editor: {facts}')
+        return {**expected, 'empty': True}
+    if profile == 'fallback':
+        facts = refusal_facts(answer)
+        require(facts['status'] == 'UNSUPPORTED' and facts['reason'] == UNSUPPORTED_REASON,
+                'bridge-less focus assertion did not return the released refusal')
+        return {'status': 'UNSUPPORTED', 'reason': UNSUPPORTED_REASON}
+    facts = assert_facts(answer)
+    require(facts['status'] == 'PASS' and facts['focused'] is True and facts['reason'] == FOCUS_MATCHED
+            and facts['expected'] == facts['actual'] == expected, 'focus assertion named a different original editor')
+    return facts
+
+
 async def journey(
     wire: Any,
     fixture_dll: Path,

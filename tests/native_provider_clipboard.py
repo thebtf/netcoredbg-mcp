@@ -41,9 +41,9 @@ async def publish_observation(directory, index):
             await asyncio.sleep(.025)
 
 
-def observation(fallback):
+def observation(fallback, *, stamp=None):
     async def exercise(call, sample, directory, pid, first, record, facts):
-        key = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+        key = f"{stamp['runId']}-{stamp['attempt']}" if stamp else f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
         seed, expected = f"provider-seed-{key}", f"測試 😀 e\u0301 {key}"
         index = 0
         previous = first
@@ -59,7 +59,10 @@ def observation(fallback):
             provider_transition(previous, row, first["target"])
             witness = row["clipboard"]
             require(witness["sequence"] == index, "clipboard witness skipped an observation")
-            record({"clipboard_witness": witness, "pid": row["pid"], "birth": row["processStartTicks"], "sequence": row["sequence"]})
+            observed = {"clipboard_witness": witness, "pid": row["pid"], "birth": row["processStartTicks"], "sequence": row["sequence"]}
+            if stamp is not None:
+                observed["receiver"] = row
+            record(observed)
             previous = row
             return row
 

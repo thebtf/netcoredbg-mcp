@@ -20,6 +20,8 @@ from .native_pointer_qualification import MEMBERS, file_members, persist
 from .native_replacement_bootstrap import unpack
 from .native_replacement_verify import frozen, identity, load, require, save, sha256
 from .native_target_binding_consumer import require_runner
+from .native_ui_qualification_pair import CARD as PAIRED_CARD
+from .native_ui_qualification_pair import PLATFORM, PreparedPair, attachment_identity, staged_file
 from .native_window_discovery_consumer import TITLES, Call
 from .native_window_discovery_runner import capture_side, fixture_runtime
 from .native_window_read_pair import drained
@@ -49,6 +51,17 @@ ORIGINALS = {
                             48240368803, 148085667295, 'ed89644abf3da51b3121bfeaa28fbcac18106c2c'),
 }
 STAGES = ('editor-primary', 'editor-fallback', 'editor-released', 'held-primary', 'theme-primary', 'theme-fallback')
+SELECTOR_STAGES = ('editor-primary', 'editor-fallback', 'editor-wheel-primary', 'editor-wheel-fallback')
+PAIRED_STAGES = (*SELECTOR_STAGES, 'editor-shortcut-fallback', 'editor-long-primary', 'editor-long-fallback',
+                 'held-primary', 'held-wheel-primary', 'theme-primary', 'theme-fallback',
+                 'theme-wheel-primary', 'theme-wheel-fallback')
+
+
+def stage_route(stage):
+    side = 'reference' if stage == 'editor-released' or '-wheel-' in stage else 'candidate'
+    profile = 'primary' if stage.endswith('-primary') else 'fallback'
+    prefix = ('fallback-' if profile == 'fallback' else '') + 'wpf-' + side
+    return side, profile, prefix
 
 
 def exchanges(frames, *, sequential=False):
@@ -108,13 +121,12 @@ def compare_catalog(actual, expected, *, candidate):
         require(actual[name] == {**released, 'description': known_description}, f'keyboard descriptor drift: {name}')
 
 
-def stage_origin(root, stamp, stage):
+def stage_origin(root, stamp, stage, *, relative_to=None):
     folder = root / 'raw' / stage
     observed = load(folder / 'observations.json')
     require(load(folder / 'identity.json') == stamp, f'{stage}: evidence belongs to another qualification')
-    side = 'reference' if stage == 'editor-released' else 'candidate'
-    fallback = stage.endswith(('-fallback', '-released'))
-    prefix = ('fallback-' if fallback else '') + 'wpf-' + side
+    side, profile, prefix = stage_route(stage)
+    fallback = profile == 'fallback'
     originals = {kind: folder / f'{prefix}-{name}' for kind, name in (
         ('wire', 'wire.json'), ('fixture', 'fixture-witnesses.jsonl'), ('decoy', 'decoy-witnesses.jsonl'),
         ('processes', 'processes.json'), ('final', 'observation.json'), ('finalDecoy', 'decoy.json'),
@@ -143,12 +155,20 @@ def stage_origin(root, stamp, stage):
                 f'{stage}: different bridge served the session')
     else:
         originals['install'] = root / 'reference/installed-wheel.json'
-        require(not any(PureWindowsPath(p).name == 'flauibridge.exe' for p in images) and
+        expected_bridge = set() if fallback else {str(PureWindowsPath(stamp['releasedBridge'])).casefold()}
+        require({p for p in images if PureWindowsPath(p).name == 'flauibridge.exe'} == expected_bridge and
                 str(PureWindowsPath(stamp['releasedEntry'])).casefold() in images,
-                'different executable or bridge served the released fallback')
+                'different executable or bridge served the released keyboard session')
     req, res, cancelled = exchanges(load(originals['wire']), sequential=True)
     operations = {ident: msg for ident, msg in req.items() if msg['method'] == 'tools/call'}
     require(operations, f'{stage}: missing original tool calls')
+    if relative_to is not None:
+        originals['identity'] = folder / 'identity.json'
+        start = next(iter(operations.values()))['params']
+        require(start['name'] == 'start_debug' and start['arguments']['program'] == stamp['fixture'] and
+                start['arguments']['cwd'] == str(PureWindowsPath(stamp['fixture']).parent) and
+                all(start['arguments'].get(key) is False for key in ('stealth_mode', 'stop_at_entry', 'pre_build')),
+                f'{stage}: wrong staged fixture launch')
     fixture, decoy = (list(map(json.loads, originals[kind].read_text(encoding='utf-8').splitlines())) for kind in ('fixture', 'decoy'))
     require(originals['final'].is_file(), f'{stage}: missing final receiver observation')
     final, foreign = load(originals['final']), load(originals['finalDecoy'])
@@ -163,15 +183,16 @@ def stage_origin(root, stamp, stage):
     text.unchanged_decoy(decoy[-1]['observation'], foreign)
     for row in fixture:
         original = row['observation'].get('fixture', row['observation'])
-        if 'pid' in original:
-            require((original['pid'], original.get('processStartTicks', original.get('birth'))) ==
+        if stage.startswith('editor-') or 'pid' in original:
+            require((original.get('pid'), original.get('processStartTicks', original.get('birth'))) ==
                     (final['pid'], final['processStartTicks']), f'{stage}: substituted original receiver')
         if stage.startswith('editor-'):
             keyboard = original['keyboard']
             require(keyboard['hwnd'] == final['keyboard']['hwnd'] and not (keyboard.get('sibling') or {}).get('packets'),
                     f'{stage}: substituted keyboard HWND or input reached the sibling')
-    call_ids = replay_stage(stage, StageProof(operations, res, cancelled, fixture, decoy), final)
-    _check_final_effects(stage, fixture, final)
+    selectors = stamp.get('card') == PAIRED_CARD and stage in SELECTOR_STAGES
+    call_ids = replay_stage(stage, StageProof(operations, res, cancelled, fixture, decoy), final, selectors=selectors)
+    _check_final_effects(stage, fixture, final, selectors=selectors)
     indexed = {name: [pair['request']['id'] for pair in row['calls']] for name, row in observed.items()}
     expected = {name: [ident for ident in ids if ident not in cancelled] for name, ids in call_ids.items()}
     require(indexed == expected, f'{stage}: evidence index does not name the replayed original calls')
@@ -179,7 +200,7 @@ def stage_origin(root, stamp, stage):
         for pair in row['calls']:
             ident = pair['request']['id']
             require(pair['request'] == operations[ident] and pair['response'] == res[ident], 'observation does not match raw MCP exchange')
-    return {'files': {name: path.relative_to(root).as_posix() for name, path in originals.items()},
+    return {'files': {name: path.relative_to(relative_to or root).as_posix() for name, path in originals.items()},
             'sha256': {name: sha256(path) for name, path in originals.items()}, 'calls': call_ids,
             'descriptors': descriptors(req, res), 'requests': operations,
             'receiverSamples': [{'label': row['label'], 'nextRequest': row['nextRequest']} for row in fixture],
@@ -199,18 +220,23 @@ def _same_key_history(before, after):
     ))
 
 
-def _check_final_effects(stage, journal, final):
+def _check_final_effects(stage, journal, final, *, selectors=False):
     last_fallback_tool = keys.FALLBACK_CALLS[-1][0]
     label = {
         'editor-primary': 'scope-loss-settled-receiver',
         'editor-fallback': f'backend-{last_fallback_tool}',
         'editor-released': f'reference-{last_fallback_tool}',
-        'held-primary': held.GET_AFTER_EXTERNAL.label,
-        'theme-primary': 'theme-restored',
-        'theme-fallback': 'theme-refused-settled',
+        'editor-wheel-primary': 'wheel-editor-settled', 'editor-wheel-fallback': 'wheel-editor-settled',
+        'editor-long-primary': 'long-batch-settled', 'editor-long-fallback': 'long-batch-settled',
+        'editor-shortcut-fallback': 'shortcut-settled',
+        'held-primary': held.GET_AFTER_EXTERNAL.label, 'held-wheel-primary': 'settled',
+        'theme-primary': 'theme-restored', 'theme-wheel-primary': 'theme-restored',
+        'theme-fallback': 'theme-refused-settled', 'theme-wheel-fallback': 'theme-refused-settled',
     }[stage]
+    if selectors and stage in ('editor-primary', 'editor-fallback'):
+        label = 'selectors-settled'
     settled = sample(journal, label)
-    if stage == 'held-primary':
+    if stage.startswith('held-'):
         settled = settled['fixture']
     require(all(settled.get(field) == final[field] for field in ('pid', 'processStartTicks')),
             f'{stage}: final receiver lifetime does not match the last bracket')
@@ -225,7 +251,7 @@ def _check_final_effects(stage, journal, final):
                 (early_sibling is not None and late_sibling is not None and early_sibling['hwnd'] == late_sibling.get('hwnd') and
                  'packets' in late_sibling and _same_key_history(early_sibling['packets'], late_sibling['packets'])),
                 f'{stage}: final sibling effects changed or are missing')
-    elif stage == 'held-primary':
+    elif stage.startswith('held-'):
         held.check_final_effects(settled, final)
     else:
         require(final.get('theme') == settled['theme'], f'{stage}: final receiver theme changed or is missing')
@@ -366,7 +392,7 @@ def replay_scope_loss(proof):
     require(proof.physical('scope-loss-settled') == recovered, 'original replay shows keyboard input after recovery')
     text.unchanged_decoy(decoy, proof.observe('scope-loss-after', foreign=True))
     proof.record('scope-loss', reply, restore)
-    return before['keyboard']
+    return before['keyboard'], recovered['keyboard']
 
 
 def replay_scoped(proof, text_settled):
@@ -422,20 +448,88 @@ def replay_scoped(proof, text_settled):
     scoped.check_physical_clear(proof.physical('cancel-physical-clear'), settled)
     text.unchanged_decoy(decoy, proof.observe('after', foreign=True))
     proof.record('tool:' + scoped.TOOL, keypad, miss, disabled, change, closed, ordinary, child, invoke, cancel)
-    loss_start = replay_scope_loss(proof)
+    loss_start, recovered = replay_scope_loss(proof)
     require(loss_start == settled, 'receiver changed between scoped cancellation and scope-loss setup')
+    return recovered
 
 
-def replay_fallback(proof, before, side):
+def replay_fallback(proof, before, side, *, decoy_brackets=True):
     released = side == 'reference'
     label = 'reference' if released else 'backend'
-    decoy = proof.observe(label + '-before', foreign=True)
+    if decoy_brackets:
+        decoy = proof.observe(label + '-before', foreign=True)
     for tool, args in keys.FALLBACK_CALLS:
         reply = proof.take(tool, args)
         after = proof.keyboard(label + '-' + tool, fresh=True)
         keys.check_fallback_effect(reply, side, before, after)
         proof.record('tool:' + tool, reply)
-    text.unchanged_decoy(decoy, proof.observe(label + '-after', foreign=True))
+    if decoy_brackets:
+        text.unchanged_decoy(decoy, proof.observe(label + '-after', foreign=True))
+
+
+def replay_selectors(proof, current, side, profile):
+    for case in keys.SELECTOR_CASES:
+        if case.profile != profile:
+            continue
+        focus_args = case.focus_arguments(current)
+        focus = proof.take('ui_set_focus', focus_args) if focus_args is not None else None
+        before = proof.keyboard(case.before, fresh=True)
+        keys.check_selector_focus(case, focus, current, before)
+        decoy = proof.observe(case.before, foreign=True)
+        reply = proof.take(case.tool, case.arguments(before))
+        after = proof.keyboard(case.after, fresh=True)
+        keys.check_selector_effect(case, side, reply, before, after)
+        text.unchanged_decoy(decoy, proof.observe(case.after, foreign=True))
+        proof.record(case.group, reply)
+        current = after
+    return current
+
+
+def replay_wheel_editor(proof, before, *, primary, selectors=False):
+    decoy = proof.observe('reference-before', foreign=True)
+    require(before['foreground'] == before['hwnd'] and not before['packets'], 'released editor did not start clean in foreground')
+    grouped = {}
+    for label, tool, args in keys.wheel_steps(primary):
+        reply = proof.take(tool, args)
+        after = proof.keyboard(label, fresh=True)
+        keys.check_wheel_step(label, reply, before, after, primary)
+        grouped.setdefault(keys.wheel_group(label, tool), []).append(reply)
+        before = after
+    for tool, calls in grouped.items():
+        proof.record('tool:' + tool, *calls)
+    if not primary:
+        replay_fallback(proof, before, 'reference', decoy_brackets=False)
+    if selectors:
+        before = replay_selectors(proof, before, 'reference', 'primary' if primary else 'fallback')
+    require(proof.keyboard('wheel-editor-settled', fresh=True) == before, 'released editor received input after the final call')
+    text.unchanged_decoy(decoy, proof.observe('reference-after', foreign=True))
+
+
+def replay_editor_variant(proof, *, primary, shortcut):
+    decoy = proof.observe('text-before', foreign=True)
+    if not primary:
+        before = proof.keyboard('fallback-before-exact-id', fresh=True)
+        require(before['foreground'] == before['hwnd'], 'the fallback receiver was not already foreground')
+    if shortcut:
+        calls = []
+        for chord in ('^S', '^s'):
+            reply = proof.take(text.TARGETED, text.shortcut_arguments(chord))
+            after = proof.keyboard('shortcut-' + chord, fresh=True)
+            text.check_fallback_shortcut(reply, before, after)
+            calls.append(reply)
+            before = after
+        prefix, tool = 'shortcut', text.TARGETED
+    else:
+        before = proof.keyboard('long-batch-before', fresh=True)
+        refused = proof.take(text.BATCH, {**text.LONG_BATCH_ARGS, 'delay_ms': 2147483647})
+        text.check_long_refusal(refused, before, proof.keyboard('long-batch-refused', fresh=True))
+        sent = proof.take(text.BATCH, {**text.LONG_BATCH_ARGS, 'delay_ms': text.LONG_BATCH_DELAY})
+        after = proof.keyboard('long-batch-complete', fresh=True)
+        text.check_long_batch(sent, before, after, primary)
+        calls, prefix, tool = [refused, sent], 'long-batch', text.BATCH
+    require(proof.keyboard(prefix + '-settled', fresh=True) == after, 'editor input replayed after the final call')
+    text.unchanged_decoy(decoy, proof.observe(prefix + '-after', foreign=True))
+    proof.record('tool:' + tool, *calls)
 
 
 def replay_held_clicks(proof, before, identity):
@@ -454,7 +548,7 @@ def replay_held_clicks(proof, before, identity):
     return calls, settled
 
 
-def replay_held(proof, launched):
+def replay_held(proof, launched, *, ownership=True):
     from .native_owned_drag_consumer import RIGHT_CTRL
 
     held.check_setup(proof.take('ui_find_element', held.LIST))
@@ -466,7 +560,8 @@ def replay_held(proof, launched):
     after = proof.observe('after', foreign=True)
     held.check_decoy(decoy, after, settled['fixture'])
     before = settled
-    for step in (*held.OWNERSHIP_STEPS, *held.external_steps(RIGHT_CTRL), held.GET_AFTER_EXTERNAL):
+    steps = (*held.OWNERSHIP_STEPS, *held.external_steps(RIGHT_CTRL), held.GET_AFTER_EXTERNAL) if ownership else ()
+    for step in steps:
         if step.label == 'refuse-foreign-ctrl' or step is held.GET_AFTER_EXTERNAL:
             down = step.label == 'refuse-foreign-ctrl'
             edge = proof.observe('foreign-ctrl-down' if down else 'external-released-own-key')
@@ -477,7 +572,8 @@ def replay_held(proof, launched):
         held.check_ownership_step(step, reply, before, edge, identity)
         before = edge
         calls.append(reply)
-    held.check_decoy(after, proof.observe('ownership-after', foreign=True), settled['fixture'])
+    if ownership:
+        held.check_decoy(after, proof.observe('ownership-after', foreign=True), settled['fixture'])
     proof.record('held-modifier-sequence', *calls)
     for tool in (held.HOLD, held.GET, held.RELEASE):
         proof.record('tool:' + tool, *(reply for reply in calls if reply.name == tool))
@@ -513,15 +609,16 @@ def replay_theme(proof, *, fallback):
     proof.record('tool:' + THEME, *calls)
 
 
-def replay_stage(stage, proof, final):
+def replay_stage(stage, proof, final, *, selectors=False):
     start = proof.take('start_debug')
     require(not start.error and start.body.get('success') is True, 'the installed receiver did not start')
-    if stage == 'editor-released':
+    side, profile, _ = stage_route(stage)
+    if stage.startswith('editor-') and side == 'reference':
         opened = proof.observe('reference-before')
         proof.keyboard('reference-before', fresh=True)
     elif stage.startswith('editor-'):
         opened = proof.observe('text-before')
-    elif stage == 'held-primary':
+    elif stage.startswith('held-'):
         opened = proof.observe('main')
     owner = proof.take('get_debug_state', {})
     if stage.startswith('theme-'):
@@ -530,19 +627,27 @@ def replay_stage(stage, proof, final):
             opened['processStartTicks'] == final['processStartTicks'], 'the wire did not own the original receiver lifetime')
     if stage == 'editor-released':
         replay_fallback(proof, opened['keyboard'], 'reference')
+    elif stage.startswith('editor-wheel-'):
+        replay_wheel_editor(proof, opened['keyboard'], primary=profile == 'primary', selectors=selectors)
+    elif stage.startswith(('editor-long-', 'editor-shortcut-')):
+        replay_editor_variant(proof, primary=profile == 'primary', shortcut=stage == 'editor-shortcut-fallback')
     elif stage.startswith('editor-'):
-        primary = stage == 'editor-primary'
+        primary = profile == 'primary'
         before = replay_text(proof, opened['keyboard'], primary=primary)
         if primary:
-            replay_scoped(proof, before)
+            before = replay_scoped(proof, before)
         else:
             replay_fallback(proof, before, 'candidate')
-    elif stage == 'held-primary':
-        replay_held(proof, opened)
+        if selectors:
+            before = replay_selectors(proof, before, side, profile)
+            require(proof.keyboard('selectors-settled', fresh=True) == before, 'original editor received input after the final selector call')
+    elif stage.startswith('held-'):
+        replay_held(proof, opened, ownership=side == 'candidate')
     else:
-        replay_theme(proof, fallback=stage == 'theme-fallback')
+        replay_theme(proof, fallback=profile == 'fallback')
     stopped = proof.take('stop_debug', {})
-    require(not stopped.error and proof.next_id == max(proof.operations) + 1, 'receiver did not stop or original tool requests remain unchecked')
+    require(not stopped.error and stopped.body.get('success') is True and proof.next_id == max(proof.operations) + 1,
+            'receiver did not stop or original tool requests remain unchecked')
     require(tuple(len(checked) for checked in proof.sampled) == (len(proof.fixture), len(proof.decoy)),
             'unaccounted original receiver or decoy sample')
     return proof.groups
@@ -809,38 +914,196 @@ async def capture(scratch, work, package, fixture, debugger, stamp):
     for source in (fixture, fixture.with_suffix('.exe'), debugger):
         shutil.copyfile(source, output / source.name)
 
-    for stage in STAGES:
+    profiles = {'primary': (native['primary'], installed_bridge), 'fallback': (native['fallback'], None)}
+    await capture_stages(output, work, stamp, (fixture, debugger, runtime), profiles, parked, STAGES)
+    indices(output, stamp, write=True)
+
+
+async def long_batch_timeout(wire, _catalog, _side):
+    wire.response_timeout = 40
+
+
+async def capture_stages(output, work, stamp, inputs, profiles, parked, stages):
+    fixture, debugger, runtime = inputs
+    for stage in stages:
         folder = output / 'raw' / stage
         folder.mkdir(parents=True)
         save(folder / 'identity.json', stamp)
-        side = 'reference' if stage == 'editor-released' else 'candidate'
-        profile = 'primary' if stage.endswith('primary') else 'fallback'
-        bridge = installed_bridge if profile == 'primary' else None
-        host = Path(stamp['releasedEntry']) if side == 'reference' else native[profile]
-        if side == 'candidate':
+        side, profile, prefix = stage_route(stage)
+        if side == 'reference':
+            host = Path(stamp['releasedEntry'])
+            bridge = Path(stamp['releasedBridge']) if profile == 'primary' else None
+        else:
+            host, bridge = profiles[profile]
             save(folder / 'install.json', verify_install(host, bridge, parked, stamp))
         require(sha256(debugger) == stamp['stockDebuggerSha256'] and sha256(fixture) == stamp['fixtureSha256'] and
                 sha256(fixture.with_suffix('.exe')) == stamp['fixtureExeSha256'], 'staged fixture or stock debugger drifted')
         decoy = {'NATIVE_DISCOVERY_SCOPED_KEYS': '1'}
-        if stage == 'held-primary':
+        at_idle = None
+        if stage.startswith('held-'):
             decoy.update(held.PROFILE)
-            journey = partial(held.journey, qualification=True)
+            journey = partial(held.capture_owned, ownership=side == 'candidate', tool_rows=True)
         elif stage.startswith('theme-'):
             journey = partial(theme.journey, fallback=profile == 'fallback', qualification=True)
+        elif stage == 'editor-released':
+            journey = keys.released_fallback
+        elif side == 'reference':
+            journey = partial(keys.released_editor, profile=profile)
+        elif stage.startswith('editor-long-'):
+            journey = partial(text.journey, profile=profile, long_only=True)
+            at_idle = long_batch_timeout
+        elif stage == 'editor-shortcut-fallback':
+            journey = partial(text.journey, profile=profile, shortcut_only=True)
         else:
-            journey = keys.released_fallback if side == 'reference' else partial(keys.editor, profile=profile)
+            journey = partial(keys.editor, profile=profile, selectors=stamp['card'] == PAIRED_CARD)
         print(f'Capturing installed keyboard {stage}', flush=True)
         proof = {}
         args = side, 'wpf', (fixture, host, bridge, debugger, runtime), work / stage, folder, proof, profile
         if stage.startswith('theme-'):
-            prefix = 'wpf-candidate' if profile == 'primary' else 'fallback-wpf-candidate'
             with theme.theme_capture(journey, folder / f'{prefix}-processes.json') as guarded:
                 recorded = await capture_side(*args, journey=guarded, tools=TOOLS, decoy_environment=decoy)
         else:
-            recorded = await capture_side(*args, journey=journey, tools=TOOLS, decoy_environment=decoy)
+            recorded = await capture_side(*args, journey=journey, tools=TOOLS, decoy_environment=decoy, at_idle=at_idle)
         require(drained({'peer': proof[side], 'decoy': proof[side + 'Decoy']}), f'{stage}: refusing next fixture after failed cleanup')
         save(folder / 'observations.json', {name: {'facts': row['facts'], 'calls': row['raw']} for name, row in recorded.rows.items()})
-    indices(output, stamp, write=True)
+
+
+MAINTAINED_DELTAS = {
+    text.TARGETED: 'Native requires selector agreement and verifies the receiver effect. The wheel bridge tests exact ID. The bridge-less wheel focuses the editor but rejects NUMPADENTER before input. Native fallback ^S and ^s invoke different commands; both wheel bridge chords invoke plain Ctrl+S.',
+    text.FOCUSED: 'The wheel bridge delivers focused input. The bridge-less wheel acknowledges F7 without delivering it. Native tests also require wrong-window refusal and recovery.',
+    text.BATCH: 'The wheel bridge delivers the bounded batch. The bridge-less wheel refuses the keypad entry without delivering the ordinary Enter prefix. Native also rejects an unrepresentable delay and stops after an owned focus-changing prefix.',
+    scoped.TOOL: 'Both peers verify keypad Enter and real popup invocation with the bridge, and refuse without it. Cancellation and same-owner reverse release after focus loss are native observations only.',
+    held.HOLD: 'Native refuses an already-down foreign Ctrl without claiming it. The released wheel is used for ordinary owned hold and the bridge-less refusal.',
+    held.GET: 'Native reads its owned ledger through the foreign-key refusal. The wheel is observed for the ordinary owned ledger and bridge-less empty state.',
+    held.RELEASE: 'Native subset and all-release checks do not credit the separately observed wheel with foreign-key or terminal-debt handling.',
+    THEME: 'Each peer changes and restores the real account theme only with its verified bridge; each bridge-less peer must refuse without an effect.',
+}
+
+
+def paired_calls(item, stage, tool):
+    calls = item['calls'].get('tool:' + tool, [])
+    if stage == 'editor-primary':
+        related = {text.FOCUSED: ('focused-refusal',), scoped.TOOL: ('scope-loss', 'sibling-refusal')}
+        calls = [*calls, *(ident for label in related.get(tool, ()) for ident in item['calls'][label])]
+    return [*calls, *(ident for case in keys.SELECTOR_CASES if case.tool == tool for ident in item['calls'].get(case.group, ()))]
+
+
+def paired_groups(root, stamp, *, relative_to, selectors_only=False):
+    wheel = load(root / 'reference/installed-wheel.json')
+    require((wheel['wheelSha256'], wheel['commit'], wheel['entry'], wheel['entrySha256'], wheel['bridge'], wheel['bridgeSha256']) ==
+            (DIGEST, RELEASE, stamp['releasedEntry'], stamp['releasedEntrySha256'], stamp['releasedBridge'], stamp['releasedBridgeSha256']),
+            'current keyboard wheel provenance does not match the prepared pair')
+    profiles, expected = frozen_profiles()
+    stage_names = SELECTOR_STAGES if selectors_only else PAIRED_STAGES
+    stages = {stage: stage_origin(root, stamp, stage, relative_to=relative_to) for stage in stage_names}
+    for stage, item in stages.items():
+        compare_catalog(item['descriptors'], expected, candidate=stage_route(stage)[0] == 'candidate')
+
+    def locate(item, ids, tool):
+        return {'requestIds': ids, 'descriptor': item['descriptors'][tool],
+                **{field: item[field] for field in ('files', 'sha256', 'receiverSamples', 'decoySamples')}}
+
+    groups = {}
+    for tool, fields in profiles.items():
+        tool_cases = [case for case in keys.SELECTOR_CASES if case.tool == tool]
+        if selectors_only and not tool_cases:
+            continue
+        candidates, references = {}, {}
+        for stage, item in stages.items():
+            ids = paired_calls(item, stage, tool)
+            if ids:
+                (candidates if stage_route(stage)[0] == 'candidate' else references)[stage] = ids
+        require(candidates and references, f'keyboard tool {tool} has no current installed pair')
+        rows = []
+        for field in (fields if selectors_only else (None, *fields)):
+            cases = [case for case in tool_cases if case.field == field]
+            if selectors_only and not cases:
+                continue
+            actual, requests, wheel = {}, {}, {}
+            for stage, ids in (*candidates.items(), *references.items()):
+                item = stages[stage]
+                matched = [ident for ident in ids if item['requests'][ident]['params']['name'] == tool and
+                           (field is None or item['requests'][ident]['params']['arguments'].get(field) is not None)]
+                if not matched:
+                    continue
+                locator = {**locate(item, matched, tool), 'relatedRequestIds': [ident for ident in ids if ident not in matched]}
+                if stage in candidates:
+                    if stage.startswith('held-'):
+                        locator['relatedRequestIds'] += [ident for ident in item['calls']['held-modifier-sequence'] if ident not in ids]
+                    actual[stage] = locator
+                    requests[stage] = [item['requests'][ident] for ident in matched]
+                else:
+                    wheel[stage] = {**locator, 'suppliedFieldRequestIds': matched}
+            require(requests, f'no current public request exercised {tool}/{field}')
+            require(wheel, f'no current released request exercised {tool}/{field}')
+            comparisons = []
+            for case in cases:
+                candidate, released = f'editor-{case.profile}', f'editor-wheel-{case.profile}'
+                links = {}
+                for stage in (candidate, released):
+                    ids = stages[stage]['calls'].get(case.group, [])
+                    locators = actual if stage == candidate else wheel
+                    matched = locators.get(stage, {}).get('requestIds', ())
+                    require(len(ids) == 1 and ids[0] in matched, f'{case.label}: missing exact replayed selector in {stage}')
+                    brackets = {'before': case.before, 'after': case.after}
+                    links[stage] = {'requestId': ids[0], 'receiver': brackets, 'decoy': brackets}
+                comparisons.append({'label': case.label, 'comparison': case.comparison, 'cells': links})
+            reference = {'wheelSha256': DIGEST, 'commit': RELEASE, 'cells': wheel}
+            rows.append({'id': f'tool:{tool}' if field is None else f'tool:{tool}/{field}', 'status': 'PRODUCT_WORKS',
+                         'observed': ' '.join(case.comparison for case in cases) if cases else MAINTAINED_DELTAS[tool],
+                         'request': requests, 'actual': actual, 'reference': reference,
+                         **({'selectorCases': comparisons} if comparisons else {})})
+        groups[tool] = rows
+    return groups
+
+
+def capture_prepared_keyboard(prepared: PreparedPair, debugger: Path, output: Path, *, selectors_only=False) -> dict:
+    """Capture and replay the current WPF keyboard/theme pair under the integrated admission."""
+    stamp = {key: prepared.boundary[key] for key in HEADER if key != 'packageSha256'}
+    require((stamp['card'], stamp['platform']) == (PAIRED_CARD, PLATFORM), 'wrong prepared keyboard qualification')
+    require_runner(stamp['sourceSha'])
+    output = output.resolve()
+    require(output.is_relative_to(prepared.scratch) and output != prepared.scratch, 'keyboard evidence outside the run scratch')
+    members = prepared.identity['members']
+    wheel = staged_file(Path(prepared.wheel['path']), prepared.scratch, 'frozen keyboard wheel')
+    entry = staged_file(Path(prepared.wheel['entry']), prepared.scratch, 'released keyboard entry')
+    bridge = staged_file(Path(prepared.reference_bridge['path']), prepared.scratch, 'released keyboard bridge')
+    require(sha256(wheel) == prepared.wheel['sha256'] == DIGEST and sha256(entry) == prepared.wheel['entrySha256'] and
+            sha256(bridge) == prepared.reference_bridge['sha256'] != members[MEMBERS[-1]], 'released keyboard inputs changed')
+    fixture_info = prepared.fixtures['wpf']
+    fixture = staged_file(Path(fixture_info['dll']), prepared.scratch, 'WPF keyboard fixture')
+    apphost = staged_file(fixture.with_suffix('.exe'), prepared.scratch, 'WPF keyboard fixture apphost')
+    runtime = staged_file(prepared.fixture_runtime, prepared.scratch, 'fixture runtime')
+    debugger = staged_file(debugger, prepared.scratch, 'stock debugger')
+    require(fixture.name == 'ProviderAttachFixture.dll' and str(apphost) == fixture_info['exe'] and
+            sha256(fixture) == fixture_info['dllSha256'] and sha256(apphost) == fixture_info['exeSha256'] and
+            sha256(runtime) == prepared.record['fixtureRuntime']['sha256'], 'prepared keyboard receiver or runtime changed')
+    package = staged_file(prepared.package, prepared.scratch, 'candidate keyboard ZIP')
+    require(sha256(package) == prepared.identity['packageSha256'] != DIGEST, 'prepared keyboard candidate ZIP changed')
+    native = {}
+    installs = {}
+    for profile in (prepared.primary, prepared.fallback):
+        attached = attachment_identity(profile.root, members, parked_bridge=profile.parked)
+        path = str(profile.bridge) if profile.bridge is not None else None
+        require(attached['host'] == str(profile.host) and attached['bridge'] == path and
+                (path is not None) == (profile.name == 'primary'), 'wrong prepared keyboard profile')
+        native[profile.name] = (profile.host, profile.bridge)
+        installs[profile.name] = {'host': str(profile.host), 'bridge': path}
+    stamp.update(packageSha256=prepared.identity['packageSha256'], hostSha256=members[MEMBERS[0]],
+                 packageMembers={name: members[name] for name in MEMBERS[1:]}, installations=installs,
+                 releasedEntry=str(entry), releasedEntrySha256=prepared.wheel['entrySha256'],
+                 releasedBridge=str(bridge), releasedBridgeSha256=prepared.reference_bridge['sha256'],
+                 fixture=str(fixture), fixtureSha256=fixture_info['dllSha256'], fixtureExeSha256=fixture_info['exeSha256'],
+                 stockDebugger=str(debugger), stockDebuggerSha256=sha256(debugger))
+    root = output / 'keyboard'
+    (root / 'reference').mkdir(parents=True)
+    save(root / 'reference/installed-wheel.json', {'file': wheel.name, 'wheelSha256': DIGEST, 'commit': RELEASE,
+                                                 'entry': str(entry), 'entrySha256': sha256(entry),
+                                                 'bridge': str(bridge), 'bridgeSha256': stamp['releasedBridgeSha256']})
+    stages = SELECTOR_STAGES if selectors_only else PAIRED_STAGES
+    asyncio.run(capture_stages(root, prepared.work / 'keyboard', stamp, (fixture, debugger, runtime), native,
+                               prepared.fallback.parked, stages))
+    return paired_groups(root, stamp, relative_to=output, selectors_only=selectors_only)
 
 
 def main():

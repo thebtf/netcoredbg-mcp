@@ -53,8 +53,6 @@ async def test_failed_process_observer_still_checks_and_records_cleanup(tmp_path
 
     watcher = asyncio.create_task(observe())
     await asyncio.sleep(0)
-    monkeypatch.setattr(fields.psutil, "wait_procs", lambda _, timeout: ([], []))
-    monkeypatch.setattr(fields, "_confirm_windows_wait", lambda *_: ([], []))
     with pytest.raises(fields.UnsafeToContinue, match="process observation failed") as failure:
         await fields.finish_cell(watcher, SimpleNamespace(children=lambda: []), set(), {}, {}, tmp_path, "clipboard")
     assert isinstance(failure.value.__cause__, OSError)

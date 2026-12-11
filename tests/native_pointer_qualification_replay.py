@@ -108,6 +108,7 @@ class Cell:
     target: list
     decoy: list
     processes: dict
+    stamp: dict | None = None
 
     def __post_init__(self):
         require(drained(self.processes), 'peer, debugger, fixture or decoy did not retire normally')
@@ -130,6 +131,14 @@ class Cell:
                         abs(round(row['birth'] * 10_000_000) - (int(t0['processStartTicks']) - 621355968000000000))
                         <= math.ceil(2 * math.ulp(row['birth']) * 10_000_000)]
             require(matching, 'target observations are not the lifetime launched by the installed peer')
+            if self.stamp is not None:
+                debugger = PureWindowsPath(self.stamp['stockDebugger'])
+                parents = {row['pid'] for row in records if PureWindowsPath(row['imagePath']) == debugger}
+                require(len(matching) == 1 and matching[0]['parent'] in parents and
+                        PureWindowsPath(matching[0]['imagePath']) == PureWindowsPath(self.stamp['fixtureRuntime']),
+                        'pointer receiver was not the prepared runtime under the stock debugger')
+                require_process(self.processes['decoy'], foreign[0]['pid'], self.stamp['fixtureExe'],
+                                birth=foreign[0]['processStartTicks'])
             boundaries = [as_call(pair) for i, pair in self.pairs.items()
                           if pair['request']['params']['name'] in ('start_debug', 'stop_debug')]
             preceding = [call for call in boundaries if call.request['id'] < ident]
@@ -137,6 +146,12 @@ class Cell:
             require(preceding and following and preceding[-1].name == 'start_debug' and following[0].name == 'stop_debug'
                     and not preceding[-1].error and preceding[-1].body.get('success') is True and not following[0].error,
                     'request was not inside one original installed debug lifetime')
+            if self.stamp is not None:
+                launch = preceding[-1].arguments
+                fixture = PureWindowsPath(self.stamp['fixture'])
+                require(PureWindowsPath(launch['program']) == fixture and PureWindowsPath(launch['cwd']) == fixture.parent
+                        and launch['pre_build'] is False and launch['stop_at_entry'] is False,
+                        'pointer request did not use the exact staged WPF receiver')
         require(ident in self.pairs, 'no complete original MCP call at the receiver bracket')
         pair = self.pairs[ident]
         return as_call(pair), t0, t1, {'call': pair, 'target': [start, end], 'decoy': [d0, d1]}
@@ -147,13 +162,16 @@ class Cell:
         return {'scenario': mark, 'outcome': outcome, 'origin': self.origin, **raw}
 
 
-def records(cell, stage):
+def records(cell, stage, *, side='candidate', fallback_cases=None):
     def success(mark, check, **labels):
         return cell.checked(mark, check, **labels)
 
     def refused(mark, **labels):
         return cell.checked(mark, refusal, **labels)
 
+    if fallback_cases is not None:
+        facts = fallback.replay(cell.frames, cell.target, cell.decoy, fallback_cases)
+        return [success(mark, lambda *_, mark=mark: facts[mark]['outcome']) for mark, *_ in fallback_cases]
     if stage == 'click':
         def selector(mark, check, *, require_settled=False):
             after = tuple(f'{mark}/{phase}' for phase in ('after', 'pending', 'settled'))
@@ -195,7 +213,7 @@ def records(cell, stage):
             rows.append(row)
         return [*rows, retired_click(cell)]
     if stage == 'minimized':
-        proofs = minimized.replay(cell.target, cell.decoy, cell.pairs, side='candidate')
+        proofs = minimized.replay(cell.target, cell.decoy, cell.pairs, side=side)
         rows = []
         for mode in minimized.MODES:
             proof = proofs[minimized.receipt_key(mode)]
@@ -210,14 +228,20 @@ def records(cell, stage):
                                                'contradictory-selector', 'covered')]
         return delivered + rejected + [cell.checked('stale-cache', stale_cache_refusal)]
     if stage == 'hover':
+        moves = [success(mark, partial(hover_move, reference=side == 'reference'))
+                 for mark in ('hover', 'automation-id', 'name-and-type')]
+        if side == 'reference':
+            return moves
         deadline = cell.checked(hover.DEADLINE_CASE, hover_deadline)
         hover.require_no_input(*(row['observation']['pointer'] for row in deadline['decoy']))
-        return [success(mark, hover_move) for mark in ('hover', 'automation-id', 'name-and-type')] + [
-            refused('ambiguous'), refused('covered'), deadline]
+        return moves + [refused('ambiguous'), refused('covered'), deadline]
     if stage in ('drag', 'released-drag'):
         if stage == 'released-drag':
             return [success('released-cache', partial(drag_move, reference=True))]
-        rows = [success(mark, drag_move) for mark in ('absolute-default', 'cache-copy', 'absolute-to-cache', 'after-cancel')]
+        marks = ('absolute-default', 'cache-copy', 'absolute-to-cache')
+        if side == 'reference':
+            return [success(mark, partial(drag_move, reference=True)) for mark in marks]
+        rows = [success(mark, drag_move) for mark in (*marks, 'after-cancel')]
         row = success('cancel', drag_cancel)
         ident = row['call']['request']['id']
         require(row['call']['request']['params']['name'] == drag.TOOL, 'cancelled call is not the original drag request')
@@ -234,6 +258,8 @@ def records(cell, stage):
         row.update(prefix=prefix, desktop=desk)
         return rows + [row, refused('cache-not-observed'), refused('interior-foreign-cover')]
     if stage == 'scroll':
+        if side == 'reference':
+            return [success(f'scroll-{i}', partial(released_scroll, positive=i < 5)) for i in range(8)]
         return [success(f'scroll-{i}', scroll_effect) for i in range(5)] + [refused(f'scroll-{i}') for i in range(5, 8)]
     raise ValueError(f'unknown pointer stage: {stage}')
 
@@ -358,7 +384,7 @@ def element_click(reply, before, after):
     return 'signed-right-click' if right else 'signed-double-click'
 
 
-def hover_move(reply, before, after):
+def hover_move(reply, before, after, *, reference=False):
     require(reply.name == hover.TOOL and not reply.error and reply.body.get('status') == 'PASS' and
             reply.body.get('targetRootHwnd') == int(before['hwnd']) and reply.body.get('targetProcessId') == before['pid'] and
             reply.arguments.get('timeout_ms') == hover.QUALIFICATION_TIMEOUT_MS and
@@ -369,6 +395,9 @@ def hover_move(reply, before, after):
     require(point == reply.body['requestedPoint'] and all(abs(point[k] - before['buttonPoint'][k]) <= 1 for k in ('x', 'y')),
             'hover missed original control point')
     client, dpi = local(before, point)
+    if reference:
+        hover.require_released_hover(before, after, point, client=client, dpi=dpi)
+        return 'released-observed-hover-without-click'
     hover.require_hover(before, after, point, client=client, dpi=dpi)
     return 'signed-hover-without-click'
 
@@ -381,7 +410,15 @@ def hover_deadline(reply, before, after):
 def drag_move(reply, before, after, *, reference=False):
     require(reply.name == drag.TOOL and not reply.error and reply.body.get('dragged') is True,
             'drag did not report completion')
-    drag.require_drag(before, after, control=bool(reply.arguments.get('hold_modifiers')), route=reply.body['path_points'],
+    args = reply.arguments
+    for role, endpoint in (('from', 'start'), ('to', 'end')):
+        if role + '_automation_id' in args:
+            require(args[role + '_automation_id'] == drag.SELECTORS[role + '_automation_id'],
+                    'drag request selected a different original control')
+        if role + '_x' in args or role + '_y' in args:
+            require({axis: args.get(f'{role}_{axis}') for axis in ('x', 'y')} == before['drag'][endpoint],
+                    'drag request coordinates do not match the independently observed endpoint')
+    drag.require_drag(before, after, control=bool(args.get('hold_modifiers')), route=reply.body['path_points'],
                       local=lambda point: local(before, point), reference=reference)
     return 'released-observed-drag-with-drop' if reference else 'signed-drag-with-drop'
 
@@ -405,10 +442,71 @@ def scroll_effect(reply, before, after):
     return 'provider-scroll'
 
 
-def make_cell(origin, read, prefix):
+RELEASED_SCROLL_REFUSAL = "'FlaUIBackend' object has no attribute '_app'"
+
+
+def released_scroll(reply, before, after, *, positive):
+    if not reply.error:
+        require(positive, 'released scroll accepted invalid input')
+        return scroll_effect(reply, before, after)
+    require(reply.name == scroll.TOOL and reply.error == RELEASED_SCROLL_REFUSAL and
+            reply.response.get('result', {}).get('isError') is False,
+            'the current released bridge did not reproduce the documented scroll refusal')
+    scroll.require_effect(before, after)
+    no_input(before, after)
+    return 'released-refusal-without-scroll'
+
+
+def require_process(process, pid, image, *, birth=None):
+    rows = [row for row in process['inventory'] if row['pid'] == pid and
+            PureWindowsPath(row['imagePath']) == PureWindowsPath(image)]
+    require(len(rows) == 1, 'pointer process image was not observed in its owned inventory')
+    if birth is not None:
+        observed = rows[0]['birth']
+        require(abs(round(observed * 10_000_000) - (int(birth) - 621355968000000000)) <=
+                math.ceil(2 * math.ulp(observed) * 10_000_000), 'pointer process lifetime was substituted')
+
+
+def prepared_records(output, stamp, stage, replay_stage, side, profile, *, fallback_cases=None):
+    relative = f'pointer/raw/{stage}'
+    folder = output / relative
+    require(load(folder / 'identity.json') == stamp, f'{stage}: wrong prepared pointer run')
+    prefix = f'wpf-{side}-' if profile == 'primary' else f'{profile}-wpf-{side}-'
+    origin = {'stage': stage, 'path': relative, 'prefix': prefix}
+    cell = make_cell(origin, lambda name: (folder / name).read_bytes(), prefix, stamp=stamp)
+    peer, decoy = (cell.processes[key] for key in ('peer', 'decoy'))
+    selected_peer = stamp['profiles'][profile] if side == 'candidate' else stamp['released']
+    host = selected_peer['entry']
+    bridge = selected_peer['bridge'] if profile == 'primary' else None
+    require_process(peer, peer['pid'], host)
+    require_process(decoy, decoy['pid'], stamp['fixtureExe'])
+    images = {PureWindowsPath(path) for path in peer['images']}
+    require({PureWindowsPath(stamp[key]) for key in ('stockDebugger', 'fixtureRuntime')} <= images and
+            {path for path in images if path.name.lower() == 'flauibridge.exe'} ==
+            ({PureWindowsPath(bridge)} if bridge else set()), f'{stage}: wrong live debugger, fixture runtime or bridge')
+    if side == 'candidate':
+        setup = load(folder / (prefix + 'setup.json'))['mcpServers']['netcoredbg']
+        require(setup['command'] == host and setup['args'] == ['--legacy-compat', '--project-from-cwd'] and
+                setup['env'].get('FLAUI_BRIDGE_PATH') == bridge and
+                setup['env']['NETCOREDBG_PATH'] == stamp['stockDebugger'] and
+                not any(path.name.lower().startswith(('python', 'pypy')) for path in images),
+                f'{stage}: wrong native installed entry')
+    rows = records(cell, replay_stage, side=side, fallback_cases=fallback_cases)
+    return accounted_records(cell, stage, rows)
+
+
+def accounted_records(cell, stage, rows):
+    accounted = [row['call']['request']['id'] for row in rows]
+    originals = {ident for ident, pair in cell.pairs.items() if pair['request']['params']['name'] in TOOLS}
+    require(len(accounted) == len(originals) and set(accounted) == originals,
+            f'{stage}: missing or replayed original pointer call')
+    return [{**row, 'stage': stage} for row in rows]
+
+
+def make_cell(origin, read, prefix, *, stamp=None):
     return Cell(origin, json.loads(read(prefix + 'wire.json')), *(
         list(map(json.loads, read(prefix + kind + '-witnesses.jsonl').splitlines())) for kind in ('fixture', 'decoy')),
-        json.loads(read(prefix + 'processes.json')))
+        json.loads(read(prefix + 'processes.json')), stamp)
 
 
 def installed_cell(root, stamp, stage, *, side='candidate'):

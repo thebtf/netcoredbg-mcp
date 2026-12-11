@@ -104,10 +104,10 @@ def replay_selected_xpath(frames, witnesses, framework, side, profile):
     return result
 
 
-def request_coverage(directory, stamp, tools=None):
-    require(stamp.get("card") == "NCD-030" and stamp.get("platform") == "windows-x64" and
+def request_coverage(directory, stamp, tools=None, *, card="NCD-030"):
+    require(stamp.get("card") == card and stamp.get("platform") == "windows-x64" and
             re.fullmatch(r"[0-9a-f]{40}", stamp.get("sourceSha", "")) and
-            re.fullmatch(r"[0-9a-f]{64}", stamp.get("packageSha256", "")), "not one identified NCD-030 Windows capture")
+            re.fullmatch(r"[0-9a-f]{64}", stamp.get("packageSha256", "")), f"not one identified {card} Windows capture")
     tools = definitions() if tools is None else tools
     expected = {f"tool:{tool}{'/' + arg if arg else ''}" for tool, args in tools.items() for arg in ('', *args)}
     cells = {}

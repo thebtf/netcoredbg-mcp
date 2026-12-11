@@ -61,6 +61,54 @@ async def test_avalonia_fallback_toggles_by_name_and_type_inside_its_scope(tmp_p
     assert after == {**selected, "checked": True, "checkedCount": 2, "uncheckedCount": 1}
 
 
+@pytest.mark.parametrize(("card", "mode", "dispatch", "layout", "owner", "accepted"), [
+    ("NCD-006", "qualification", "qualification", "integrated", "current", True),
+    ("NCD-030", "qualification", "qualification", "standalone", "current", True),
+    ("NCD-030", "owned-reads", "", "standalone", "current", True),
+    ("NCD-006", "qualification", "qualification", "standalone", "current", False),
+    ("NCD-030", "qualification", "qualification", "integrated", "current", False),
+    ("NCD-006", "qualification", "qualification", "integrated", "other-run", False),
+    ("NCD-006", "preflight", "qualification", "integrated", "current", False),
+    ("NCD-006", "qualification", "preflight", "integrated", "current", False),
+    ("NCD-029", "qualification", "qualification", "standalone", "current", False),
+])
+def test_fallback_witness_admits_only_its_routes_frozen_site(tmp_path, card, mode, dispatch, layout, owner, accepted):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from .native_ui_qualification_pair import WORK_NAME
+
+    scratch = tmp_path / "native-replacement-17-1"
+    base = scratch if owner == "current" else tmp_path / "native-replacement-18-1"
+    site = (base / (WORK_NAME if layout == "integrated" else "installed-read")
+            / "released/env/Lib/site-packages")
+    site.mkdir(parents=True)
+    scratch.mkdir(exist_ok=True)
+    witness = Path(__file__).with_name("native_pywinauto_invoke_witness.py")
+    env = dict(os.environ, GITHUB_ACTIONS="true", GITHUB_REPOSITORY="thebtf/netcoredbg-mcp",
+               GITHUB_SHA="c" * 40, GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="1",
+               RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Windows", RUNNER_ARCH="X64",
+               RUNNER_TEMP=str(tmp_path), PARITY_SCRATCH=str(scratch), PARITY_CARD=card, PARITY_MODE=mode,
+               PARITY_DISPATCH_MODE=dispatch)
+    probe = """
+import runpy, sys
+from pathlib import Path
+check = runpy.run_path(sys.argv[1])['require_reference_site']
+sys.platform = 'win32'
+try:
+    admitted = check(sys.argv[2])
+except ValueError as exc:
+    print(exc)
+    sys.exit(3)
+assert admitted == Path(sys.argv[2]).resolve(strict=True)
+"""
+    result = subprocess.run([sys._base_executable, "-I", "-S", "-c", probe, str(witness), str(site)],
+                            env=env, capture_output=True, text=True, timeout=5)
+    assert result.returncode == (0 if accepted else 3), result.stdout + result.stderr
+
+
 def test_fallback_witness_processes_reference_site_pth_before_uia_import(tmp_path):
     import subprocess
     import sys
@@ -153,13 +201,19 @@ if sys.argv[1] == 'True':
             await child.communicate()
 
 
-@pytest.mark.asyncio
-async def test_paired_winforms_keeps_false_reference_success_distinct_from_a_real_replacement(monkeypatch):
+@pytest.mark.parametrize("integrated", [False, True])
+def test_paired_winforms_keeps_false_reference_success_distinct_from_a_real_replacement(monkeypatch, integrated):
+    import asyncio
     from types import SimpleNamespace
 
     from . import native_pattern_actions_consumer as patterns
 
-    monkeypatch.setenv("PROVIDER_SLICE", "selection-removal")
+    if integrated:
+        monkeypatch.setenv("PARITY_CARD", "NCD-006")
+        monkeypatch.setenv("PARITY_MODE", "qualification")
+        monkeypatch.delenv("PROVIDER_SLICE", raising=False)
+    else:
+        monkeypatch.setenv("PROVIDER_SLICE", "selection-removal")
     before = {**BASE, "selected": [2]}
     samples = iter((before, {**before, "selected": [0, 2], "selectionChangedCount": 1},
                     {**before, "selected": [0, 2], "selectionChangedCount": 1},
@@ -186,8 +240,9 @@ async def test_paired_winforms_keeps_false_reference_success_distinct_from_a_rea
     monkeypatch.setattr(patterns, "require_list_patterns", list_patterns)
     monkeypatch.setattr(patterns, "call", call)
     recorder = SimpleNamespace(side="reference", record=lambda _key, _message, facts, _calls: observed.append(facts))
-    await patterns.observe_winforms_list_replacement(SimpleNamespace(next_id=1), recorder,
-            SimpleNamespace(snapshot=snapshot), {}, before, lambda *_: None)
+    variant = {"winforms10": True} if integrated else {}
+    asyncio.run(patterns.observe_winforms_list_replacement(SimpleNamespace(next_id=1), recorder,
+                SimpleNamespace(snapshot=snapshot), {}, before, lambda *_: None, **variant))
     assert observed[0] == "pattern admitted"
     assert observed[1]["cases"][0] == {"before": [2], "after": [0, 2],
         "request": {"automation_id": patterns.LIST, "indices": [0]},
@@ -463,6 +518,7 @@ def test_scoped_reference_invoke_reobserves_only_the_missing_owned_root(initial_
     ({"ids": 2}, {}, 0, "unconfirmed"),
     ({"scoped": 0}, {}, 0, "unconfirmed"),
     ({"names": 2}, {}, 0, "unconfirmed"),
+    ({"roots": 0, "names": 0, "scoped": 0}, {}, 0, "unconfirmed"),
     ({}, {"hwnd": "another window"}, 1, "owned window"),
     ({}, {"button": {"ids": 0, "receiver": None}}, 1, "unconfirmed"),
 ])

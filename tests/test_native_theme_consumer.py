@@ -57,7 +57,9 @@ def test_theme_restores_only_after_completion_or_proven_drain(
             assert method == 'tools/call'
             request_id = self.next_id
             self.next_id += 1
-            if params['name'] == theme.TOOL:
+            if params['name'] == 'start_debug':
+                assert params['arguments'].get('stealth_mode') is False
+            elif params['name'] == theme.TOOL:
                 events.append('send')
             return request_id
 
