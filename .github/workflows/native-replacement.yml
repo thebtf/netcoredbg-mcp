@@ -81,7 +81,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.card == 'NCD-010' && inputs.scope == 'reference-attach' && 'Frozen POSIX reference attach / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach' && 'Installed Linux ARM64 attach / NCD-010' ||
-      inputs.card == 'NCD-010' && inputs.scope == 'darwin-stock-attach' && 'Installed Darwin stock attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'darwin-stock-attach' && (inputs.mode == 'preflight' && 'Darwin gated attach control / NCD-010' || 'Installed Darwin stock attach / NCD-010') ||
       inputs.card == 'NCD-010' && inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'posix-provision-choice' && 'POSIX debugger provisioning / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'posix-native-path' && 'Native POSIX setup PATH / NCD-010' ||
@@ -1741,7 +1741,7 @@ jobs:
           overwrite: false
 
   installed-darwin-stock-attach:
-    name: NCD-010 installed stock attach / ${{ matrix.platform }}
+    name: NCD-010 ${{ inputs.mode == 'preflight' && 'Darwin ack control' || 'installed stock attach' }} / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'darwin-stock-attach'
     runs-on: ${{ fromJSON('{"macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 20
@@ -1767,20 +1767,23 @@ jobs:
             8.0.428
             10.0.x
       - uses: actions/setup-python@v6
+        if: inputs.mode != 'preflight'
         with:
           python-version: "3.12"
       - name: Install the observer dependency
+        if: inputs.mode != 'preflight'
         id: darwin_handoff_dependencies
         run: python -m pip install psutil==7.2.2
       - name: Check Mac attach admission and CLR endpoint validation
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          -p:EnableWindowsTargeting=true --filter FullyQualifiedName~DarwinClrAttachTargetTests
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~RetirePassiveAttach_UnansweredDarwinAcknowledgementRetiresAdapterAndArtifacts' || 'FullyQualifiedName~DarwinClrAttachTargetTests' }}'
       - name: Observe the installed server refusing configuration after the original target exits
-        if: ${{ !cancelled() && steps.darwin_handoff_dependencies.outcome == 'success' }}
+        if: ${{ !cancelled() && inputs.mode != 'preflight' && steps.darwin_handoff_dependencies.outcome == 'success' }}
         run: python -m tests.native_darwin_stock_attach "$ATTACH_PLATFORM"
       - name: Retain original stock wire and lifetime evidence without a qualification receipt
-        if: always()
+        if: always() && inputs.mode != 'preflight'
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-010-darwin-stock-attach-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
