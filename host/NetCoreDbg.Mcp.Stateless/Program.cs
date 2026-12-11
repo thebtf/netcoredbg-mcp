@@ -4644,7 +4644,7 @@ internal static partial class Program
                 Tracepoints = hasTracepoints ? new((probe, guarded, after, token, media) => tracepoints!.Observe(probe, guarded, after, token, media),
                     id => tracepoints?.ReadHit(id) ?? LegacyRuntimeSmokeTraceHit.None, probes => tracepoints!.Remove(probes),
                     id => tracepoints?.RemoveExact(id) ?? Task.FromResult(new LegacyRuntimeSmokeTracepointCleanup(0, "The plan has no original debug session for tracepoint cleanup.")),
-                    () => tracepoints!.Cleanup()) : null,
+                    () => tracepoints!.Cleanup(), (media, token) => tracepoints!.MarkBeforeDispatch(media, token)) : null,
                 ProcessMetric = v1 ? null : (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token),
             };
             return (effect, v1 ? null : Observe);
