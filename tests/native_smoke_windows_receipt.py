@@ -23,7 +23,7 @@ from . import native_smoke_qualification_capture as capture
 from . import native_smoke_qualification_receipt as replay
 from .native_expression_receipt import transactions
 from .native_smoke_plan_replay import replay_plan_files
-from .native_window_discovery_runner import exited_cleanly
+from .native_window_discovery_runner import exited_cleanly, read_installed_entry
 
 CARD = "NCD-009"
 PLATFORM = "windows-x64"
@@ -289,11 +289,11 @@ async def capture_profiles(stamp, members, reservation, package, candidate, stoc
     pair.save(private / "replayed.json", {**stamp, "rows": rows, "grammar": grammar, "durable": durable, "gaps": gaps})
 
 
-def exact_peer(report, candidate, project):
+def exact_peer(report, candidate, command):
     require(report["status"] == "OBSERVED" and report["issues"] == [] and bool(report["pythonFreePath"]),
             "installed observer did not complete")
     host, cleanup = report["host"], report["cleanup"]
-    require(report["command"] == [str(candidate), "--legacy-compat", "--project", str(project)]
+    require(report["command"] == command
             and Path(host["executable"]) == candidate and host["role"] == "server"
             and (host["pid"], host["create_time"]) in {
                 (entry["pid"], entry["create_time"]) for entry in cleanup["observed"] if entry["role"] == "server"}
@@ -310,7 +310,7 @@ def action_originals(evidence, candidate, reservation):
     root = evidence / "actions"
     report = load(root / "actions-observations.json")
     project = candidate.parent.parent / "actions/project"
-    birth = exact_peer(report, candidate, project)
+    birth = exact_peer(report, candidate, [str(candidate), "--legacy-compat", "--project", str(project)])
     require(exited_cleanly(report["decoyCleanup"]), "unrelated action fixture did not retire naturally")
     require(report["inputs"][HOST] == reservation["hostSha256"]
             and report["inputs"]["ProviderAttachFixture.dll"] == reservation["actionFixtureSha256"]
@@ -413,7 +413,10 @@ def media_originals(evidence, private, candidate, reservation):
     root = evidence / "media"
     report = load(root / "media-observations.json")
     project = private.parent / "project"
-    birth = exact_peer(report, candidate, project)
+    setup = root / "media-setup.json"
+    command, _ = read_installed_entry(load(setup), candidate, Path(report["inputs"]["stock"]["path"]),
+                                      candidate.parent / "bridge" / "FlaUIBridge.exe")
+    birth = exact_peer(report, candidate, command)
     for name, key in (("candidate", "hostSha256"), ("stock", "stockSha256"),
                       ("program", "fixtureSha256"), ("source", "fixtureSourceSha256"),
                       ("publisher", "publisherSha256")):
@@ -591,7 +594,7 @@ def media_originals(evidence, private, candidate, reservation):
         media.check_public_text(path.read_text(encoding="utf-8"), tokens)
     pair.save(root / "public-requests.json", requests)
     return birth, {"report": source_member(evidence, root / "media-observations.json"),
-                   "requests": source_member(evidence, root / "public-requests.json"),
+                   "setup": source_member(evidence, setup), "requests": source_member(evidence, root / "public-requests.json"),
                    "replies": source_member(evidence, root / "public-replies.json"), "cases": records,
                    "privateMemberSha256": replay.members(private)}
 

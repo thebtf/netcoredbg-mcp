@@ -24,6 +24,7 @@ from .native_file_open_clock import creation_filetime
 from .native_inspection_runner import tool_body
 from .native_media_publication import LABELS, validate_publication, watch_publications
 from .native_smoke_qualification_capture import wire_message
+from .native_window_discovery_runner import installed_entry
 
 MARK = "runtime_smoke_mark_event_cursor"
 DELTA = "runtime_smoke_get_event_delta"
@@ -1201,12 +1202,13 @@ async def observe_media(
             )
         },
     }
-    command = [str(candidate), "--legacy-compat", "--project", str(project)]
-    record["command"] = command
+    bridge = (candidate.parent / "bridge" / "FlaUIBridge.exe").resolve(strict=True)
     owned = Owned(candidate, stock, program)
     capture = None
     fixture = None
     try:
+        command, env = installed_entry(candidate, env, program, bridge, evidence / "media-setup.json")
+        record["command"] = command
         record["pythonFreePath"] = pair.require_no_python(env)
         with (private / "stderr.txt").open("xb") as stderr:
             process = await asyncio.create_subprocess_exec(

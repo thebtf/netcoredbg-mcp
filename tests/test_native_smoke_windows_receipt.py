@@ -63,6 +63,23 @@ def test_held_plan_remains_private_and_is_bound_by_its_original_bytes(tmp_path):
         receipt.private_plan_reference(original, retained)
 
 
+@pytest.mark.parametrize("bridge_member", ["bridge/FlaUIBridge.exe", None, "other/FlaUIBridge.exe"])
+def test_media_requires_the_provider_from_ordinary_installed_setup(tmp_path, bridge_member):
+    candidate, stock = tmp_path / receipt.HOST, tmp_path / "netcoredbg.exe"
+    candidate.touch()
+    expected = tmp_path / "bridge" / "FlaUIBridge.exe"
+    args = ["--legacy-compat", "--project-from-cwd"]
+    env = {"NETCOREDBG_PATH": str(stock)}
+    if bridge_member is not None:
+        env["FLAUI_BRIDGE_PATH"] = str(tmp_path / bridge_member)
+    config = {"mcpServers": {"netcoredbg": {"command": str(candidate), "args": args, "env": env}}}
+    if bridge_member == "bridge/FlaUIBridge.exe":
+        assert receipt.read_installed_entry(config, candidate, stock, expected) == ([str(candidate), *args], env)
+    else:
+        with pytest.raises(ValueError, match="selected the wrong bridge"):
+            receipt.read_installed_entry(config, candidate, stock, expected)
+
+
 def test_reservation_rejects_a_foreign_installed_host(tmp_path):
     installed = tmp_path / "install"
     installed.mkdir()
