@@ -870,7 +870,7 @@ def test_primary_avalonia_admits_each_selector_only_with_its_original_receiver(g
         wire[:8] = wire[4:8] + wire[:4]
     inputs = ({"calls": calls}, (samples, bound), original_tool_pairs(wire), wire)
     if gap is None:
-        replay_avalonia_primary_invoke(*inputs)
+        assert replay_avalonia_primary_invoke(*inputs) == (10, 11)
     else:
         with pytest.raises(ValueError, match="primary Avalonia|owned window"):
             replay_avalonia_primary_invoke(*inputs)

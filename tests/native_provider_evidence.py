@@ -792,6 +792,7 @@ def replay_avalonia_primary_invoke(row, journal, originals, wire):
         identity = primary_invoke_receiver(lookup, selector, proof["observation"], bound)
         require(original is None or identity == original, "primary Avalonia Invoke changed the original receiver")
         original = identity
+    return ids[0], ids[1]
 
 
 def replay_pattern_rows(rows, journal, framework, profile, side, *,
@@ -1025,8 +1026,7 @@ def replay_read_rows(rows, journal, fixture, framework, profile, side, *, qualif
             end_id = reads_in_order[-1] + 1
             first_invoke = rows["tool:ui_invoke"]["calls"][0]["request"]["id"]
             adjacent = (first_invoke == end_id if boundary_interval is None else
-                        framework == "wpf" and profile == "primary" and boundary_interval == (end_id, first_invoke) and
-                        end_id < first_invoke)
+                        boundary_interval == (end_id, first_invoke) and end_id < first_invoke)
             require(reads_in_order == list(range(first_id, end_id)) and adjacent,
                     "ordinary reads are not a complete interval before provider actions")
             require_unchanged_read_receiver(samples, bound, fixture, scene, first_id, end_id, row["facts"])
@@ -1390,6 +1390,9 @@ def review_capture(output, source, *, card="NCD-030"):
                     qualifying = stamp.get("scope") == "qualification"
                     inspect_avalonia = framework == "avalonia" and (
                         qualifying or journey == "assembled-avalonia-diagnostic")
+                    if inspect_avalonia and profile == "primary" and side == "reference":
+                        boundary_interval = replay_avalonia_primary_invoke(
+                            stages["tool:ui_invoke"], journal, originals, wire)
                     replayed = (boundary_rows | named_replayed | selected.keys()
                                 | replay_pattern_rows(stages, journal, framework, profile, side,
                                                       qualifying=qualifying,
@@ -1404,9 +1407,6 @@ def review_capture(output, source, *, card="NCD-030"):
                     if cycle in stages:
                         require_provider_cycle_order(wire, originals, stages[cycle], origins[cycle], journal,
                                                      avalonia_primary=inspect_avalonia and profile == "primary")
-                    if inspect_avalonia and profile == "primary" and side == "reference":
-                        replay_avalonia_primary_invoke(
-                            stages["tool:ui_invoke"], journal, originals, wire)
                     retired = output / f"{label}-retired-reads.json"
                     if framework == "wpf" and journey == "assembled-wpf-diagnostic":
                         require(retired.is_file(), "missing WPF retired-provider exchanges")
