@@ -391,6 +391,17 @@ class WireTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "completed initialize handshake"):
             transactions(frames, single_session=True)
 
+    def test_initialized_notification_cannot_precede_the_initialize_response(self):
+        frames = [
+            frame("sent", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            frame("sent", {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+            frame("received", {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-11-25"}}),
+            frame("sent", CALL),
+            frame("received", REPLY),
+        ]
+        with self.assertRaisesRegex(ValueError, "completed initialize handshake"):
+            transactions(frames, single_session=True)
+
     def test_the_completed_handshake_admits_the_console_call(self):
         opening = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
         frames = [

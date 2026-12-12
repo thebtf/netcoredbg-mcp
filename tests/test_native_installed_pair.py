@@ -76,6 +76,20 @@ def admitted(monkeypatch, tmp_path, **overrides):
     )
 
 
+def test_fixture_child_receives_only_the_authenticated_windows_markers(monkeypatch):
+    monkeypatch.setattr(pair.sys, "platform", "win32")
+    monkeypatch.setattr(pair.os, "environ", {**HOSTED, "GITHUB_TOKEN": "must-not-cross"})
+    private = {"PATH": "private"}
+    markers = {key: HOSTED[key] for key in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "GITHUB_REPOSITORY")}
+
+    assert pair.hosted_windows_fixture_environment(private) == {**private, **markers}
+    assert private == {"PATH": "private"}
+
+    monkeypatch.setitem(pair.os.environ, "RUNNER_ENVIRONMENT", "self-hosted")
+    with pytest.raises(ValueError, match="isolated hosted Windows"):
+        pair.hosted_windows_fixture_environment({**private, **markers})
+
+
 def test_admission_accepts_the_native_arm64_runner(monkeypatch, tmp_path):
     monkeypatch.setattr(pair.os, "environ", {**HOSTED, "RUNNER_ARCH": "ARM64"})
     monkeypatch.setattr(pair.platform, "machine", lambda: "aarch64")

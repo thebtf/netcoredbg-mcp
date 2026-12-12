@@ -829,6 +829,14 @@ internal sealed class NativeShimStage
             throw new IOException("Staging object identity changed.");
     }
 
+    internal static (ulong Device, ulong Low, ulong High, ulong Size) ReadDiagnosticIdentity(SafeFileHandle handle)
+    {
+        var identity = GetStableIdentity(handle);
+        if (!GetFileInformationByHandle(handle, out var info))
+            throw new IOException("Could not read diagnostic file metadata.", new Win32Exception(Marshal.GetLastPInvokeError()));
+        return (identity.VolumeSerialNumber, identity.FileIdLow, identity.FileIdHigh, ((ulong)info.FileSizeHigh << 32) | info.FileSizeLow);
+    }
+
     private static FileIdInformation GetStableIdentity(SafeFileHandle handle)
     {
         BeforeIdentityQueryForTest?.Invoke(handle);

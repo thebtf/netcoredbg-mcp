@@ -87,7 +87,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
     private bool ConnectedTo(Process expected) => !expected.HasExited && IsExpectedPipeServer(_pipe.SafePipeHandle, expected.Id) && !expected.HasExited;
 
     internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
-        Func<JsonObject, CancellationToken, Task<bool>> authorizeWindow, Process helper, CancellationToken token)
+        Func<JsonObject, CancellationToken, Task<bool>> authorizeWindow, Process helper, CancellationToken token,
+        bool smokeControl = false, JsonNode? expectedRecipient = null, Func<CancellationToken, Task<JsonObject?>>? observeGrid = null)
     {
         var scroll = (string?)request["tool"] == NativeProviderScroll.Tool;
         var theme = (string?)request["tool"] == "ui_send_system_event";
@@ -111,7 +112,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                     : windowPreparationApproved
                         ? "Window preparation was requested; the window may already have been restored or activated. " + message : message
             };
-            if (physical || scopedKeys) reply["status"] = "failed";
+            if (smokeControl && windowPreparationApproved) reply["status"] = "unknown";
+            else if (physical || scopedKeys) reply["status"] = "failed";
             return reply;
         }
         if (Interlocked.Exchange(ref _started, 1) != 0) return Failed("This window operation was already used.");
@@ -121,7 +123,24 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             await _pipe.ConnectAsync(token).ConfigureAwait(false);
             if (!ConnectedTo(helper)) return Failed("The window state helper could not be authenticated before dispatch.");
             await WriteRequestAsync(nonce, id, request, token).ConfigureAwait(false);
-            var ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+            JsonObject? initialGrid = null, latestGrid = null;
+            async Task<JsonObject> ReadWindowReplyAsync(int readLimit, bool preparing)
+            {
+                for (int reads = 0; ; reads++)
+                {
+                    var response = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+                    if (response.Count != 1 || (string?)response["status"] != NativePhysicalClick.HeldGridObserve) return response;
+                    if (observeGrid is null || reads >= readLimit || !ConnectedTo(helper))
+                        throw new InvalidDataException("Unexpected held Grid observation request.");
+                    var read = latestGrid = await observeGrid(token).WaitAsync(token).ConfigureAwait(false);
+                    if (preparing) initialGrid = read;
+                    await WriteRequestAsync(nonce, id, new JsonObject
+                    {
+                        ["operation"] = NativePhysicalClick.HeldGridObserve, ["data"] = read,
+                    }, token).ConfigureAwait(false);
+                }
+            }
+            var ready = await ReadWindowReplyAsync(1, preparing: true).ConfigureAwait(false);
             var focus = (string?)request["tool"] == "ui_set_focus";
             if (focus && (bool?)request["primary"] == true && (string?)ready["status"] == "focus_window_required")
             {
@@ -164,8 +183,12 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 physical && !NativePhysicalClick.MatchesPrepared(request, ready) || control && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
                 !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) ||
-                clickRestoreApproved && !JsonNode.DeepEquals(request["selectedWindow"], window) ||
-                !await authorizeWindow(window, token).ConfigureAwait(false)) return Failed("The owned window changed before dispatch.");
+                clickRestoreApproved && !JsonNode.DeepEquals(request["selectedWindow"], window)) return Failed("The owned window changed before dispatch.");
+            if (observeGrid is not null && (initialGrid is null || !JsonNode.DeepEquals(initialGrid["target"], ready["physicalDrag"]?["initialTarget"])))
+                return Failed("The exact Grid observation changed before dispatch.");
+            if (expectedRecipient is not null && !JsonNode.DeepEquals(expectedRecipient, ready["elementRuntimeId"]))
+                return Failed("The focused keyboard recipient changed before dispatch.");
+            if (!await authorizeWindow(window, token).ConfigureAwait(false)) return Failed("The owned window changed before dispatch.");
             token.ThrowIfCancellationRequested();
             commitStarted = true;
             var decision = new JsonObject { ["operation"] = foreground ? NativeForeground.Commit : "commit_window_state", ["window"] = window.DeepClone() };
@@ -179,28 +202,36 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             }
             await WriteRequestAsync(nonce, id, decision, token).ConfigureAwait(false);
             var reply = keys ? await ReadKeyCompletionAsync(nonce, id, tool == NativeKeySequence.Tool, token).ConfigureAwait(false)
-                : await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+                : await ReadWindowReplyAsync(2 * NativeUiGridContract.MaximumScrolls + 6, preparing: false).ConfigureAwait(false);
             if (selectorClick && (bool?)request["stealth"] == true && (string?)ready["ownedClick"]?["route"] == "invoke" &&
                 reply.Remove(NativeSelectorClickWire.ForegroundTrace, out var trace) &&
                 NativeSelectorClickWire.MatchesForegroundTrace(trace, request, window, (string?)reply["status"]))
                 selectorForeground = trace;
             if (tool != NativeKeySequence.Tool && reply.Count == 2 && (string?)reply["status"] == "failed" &&
-                (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
+                (string?)reply["message"] is { Length: > 0 } afterError)
+                return smokeControl ? new JsonObject { ["status"] = "unknown", ["message"] = afterError } : Failed(afterError);
             if (clickRestoreApproved && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
                 (string?)reply["message"] is NativePhysicalClick.PriorForegroundUnconfirmed or NativePhysicalClick.TargetForegroundUnconfirmed) return reply;
             if (textKeys && reply.Count == 2 && (string?)reply["status"] == "unknown" && (string?)reply["message"] is { Length: > 0 })
                 return reply;
-            if ((physical || selectorClick) && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
+            var rejection = tool == NativePhysicalClick.DragTool ? NativePhysicalClick.DragRejection(reply["guard"]) : null;
+            if ((physical || selectorClick) && reply.Count == (rejection is null ? 2 : 3) && (string?)reply["status"] == "unknown" &&
                 reply["releaseAccepted"] is JsonValue release && release.TryGetValue<bool>(out var released))
-                return tool == NativePhysicalClick.DragTool ? new JsonObject
+            {
+                if (tool != NativePhysicalClick.DragTool) return WithRestoreContext(PhysicalUncertain(released));
+                var uncertain = new JsonObject
                 {
                     ["status"] = "unknown",
                     ["message"] = NativePhysicalClick.DragUnknown + (released
                         ? " No accepted button or modifier down remains owed by the helper."
-                        : " The helper could not safely finish all owed releases."),
-                } : WithRestoreContext(PhysicalUncertain(released));
+                        : " The helper could not safely finish all owed releases.") + rejection,
+                };
+                if (observeGrid is not null) uncertain["releaseAccepted"] = released;
+                return uncertain;
+            }
             if (reply.Count == (tool == NativeKeySequence.Tool ? 3 : 2) && (string?)reply["status"] == "complete" &&
                 (tool != NativeKeySequence.Tool || reply["releaseDebt"] is JsonObject) && reply["data"] is JsonObject body &&
+                (observeGrid is null || latestGrid?["target"] is JsonObject target && JsonNode.DeepEquals(target, body["execution"]?["target"])) &&
                 (selectorClick ? NativeSelectorClickWire.MatchesReport(request, ready["ownedClick"], body)
                     : tool == NativePhysicalClick.HoverTool ? NativePhysicalClick.IsHoverReport(request, ready["physicalHover"], window, body)
                     : IsCommittedWindowReply(request, window, body)))
@@ -218,6 +249,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 if (focus)
                 {
                     reply["optionalBackend"] = (bool?)request["primary"] == false;
+                    if (smokeControl) reply["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
                     if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
                         reply["focusExecution"] = new JsonObject
                         {
@@ -251,6 +283,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         if (physical && commitStarted) return tool == NativePhysicalClick.DragTool
             ? new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " Release could not be confirmed from the helper reply." }
             : WithRestoreContext(PhysicalUncertain());
+        if (smokeControl && commitStarted) return new JsonObject { ["status"] = "unknown", ["message"] = "Focus delivery could not be confirmed; do not automatically retry." };
         if (theme && commitStarted) return Failed("Theme change could not be confirmed; do not automatically retry.");
         return Failed(commitStarted ? (scroll ? NativeProviderScroll.Unconfirmed : "Window state change could not be confirmed; do not automatically retry.")
             : "The window state provider was unavailable before dispatch.");

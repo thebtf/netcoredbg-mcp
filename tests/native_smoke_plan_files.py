@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path, PurePath
 
 import psutil
@@ -522,22 +523,48 @@ async def sample(owned: Owned) -> None:
         await asyncio.sleep(interval)
 
 
-async def close_peer(process: asyncio.subprocess.Process, owned: Owned, cleanup: dict) -> None:
-    assert process.stdin is not None and process.stdout is not None
-    process.stdin.close()
-    tail = asyncio.create_task(process.stdout.read())
+class InputReleaseUnconfirmed(RuntimeError):
+    """The shared desktop may still hold a lifetime's input; no next launch is safe."""
+
+
+def cleanup_notes(error):
+    notes = []
+    if isinstance(error, TimeoutError) and isinstance(error.__cause__, asyncio.CancelledError):
+        notes.extend(getattr(error.__cause__, "__notes__", ()))
+    notes.extend(getattr(error, "__notes__", ()))
+    return notes
+
+
+@contextmanager
+def cleanup_step(stage):
+    primary = sys.exc_info()[1]
     try:
-        cleanup["exitCode"] = await asyncio.wait_for(process.wait(), 15)
-        cleanup["stdoutTail"] = (await asyncio.wait_for(tail, 5)).decode("utf-8", errors="replace")
-    finally:
-        if not tail.done():
-            tail.cancel()
-            await asyncio.gather(tail, return_exceptions=True)
-        deadline = time.monotonic() + 5
-        while any(owned.live(identity) is not None for identity in owned.rows) and time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
-        cleanup.update(owned.cleanup())
-        await asyncio.wait_for(process.wait(), 5)
+        yield
+    except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError, psutil.Error,
+            asyncio.TimeoutError) as secondary:
+        if primary is None:
+            raise
+        note = f"{stage}: {type(secondary).__name__}"
+        primary.__notes__ = [*getattr(primary, "__notes__", ()), note]
+
+
+async def close_peer(process: asyncio.subprocess.Process, owned: Owned, cleanup: dict) -> None:
+    with cleanup_step("close MCP peer"):
+        assert process.stdin is not None and process.stdout is not None
+        process.stdin.close()
+        tail = asyncio.create_task(process.stdout.read())
+        try:
+            cleanup["exitCode"] = await asyncio.wait_for(process.wait(), 15)
+            cleanup["stdoutTail"] = (await asyncio.wait_for(tail, 5)).decode("utf-8", errors="replace")
+        finally:
+            if not tail.done():
+                tail.cancel()
+                await asyncio.gather(tail, return_exceptions=True)
+            deadline = time.monotonic() + 5
+            while any(owned.live(identity) is not None for identity in owned.rows) and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            cleanup.update(owned.cleanup())
+            await asyncio.wait_for(process.wait(), 5)
 
 
 async def observe(side: str, executable: Path, adapter: Path, workspace: Path, evidence: Path,
@@ -617,6 +644,7 @@ async def observe(side: str, executable: Path, adapter: Path, workspace: Path, e
                             pass
     except (OSError, ValueError, RuntimeError, psutil.Error) as error:
         record["issues"].append(f"{type(error).__name__}: {error}")
+        record["cleanupNotes"] = cleanup_notes(error)
     finally:
         pair.save(evidence / "frames.json", frames)
         cleanup = record["cleanup"]

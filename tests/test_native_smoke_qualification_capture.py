@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,6 +15,25 @@ from tests import native_smoke_qualification_capture as capture
 
 def frame(direction, **message):
     return {"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **message})}
+
+
+def test_plan_file_worker_owns_layout_when_called_from_a_shared_install(tmp_path, monkeypatch):
+    scenario, side = "plan-files", "candidate"
+    work, archive, cell, _ = capture._cell_locations(tmp_path, scenario, side)
+    archive.mkdir(parents=True)
+    family = {"kind": "private-self-job", "observerPid": 10, "activeProcesses": 1, "totalProcesses": 2}
+    monkeypatch.setattr(capture, "consumer_family", lambda: nullcontext(lambda: family))
+
+    async def consume(identity, journey, arm, workspace, evidence, program):
+        assert (journey, arm, workspace, evidence, program) == (scenario, side, work, archive, None)
+        project = workspace / arm
+        project.mkdir()
+        (project / "plan.json").write_bytes(b"{}")
+        capture.pair.save(evidence / arm / "opened.json", {"size": (project / "plan.json").stat().st_size})
+
+    monkeypatch.setattr(capture, "observe_cell", consume)
+    assert capture.observe_worker(tmp_path, {"platform": "windows-x64"}, scenario, side) == 0
+    assert capture.load(cell / "opened.json") == {"size": 2}
 
 
 def test_profile_locator_separates_partial_and_failed_peer_exchanges(monkeypatch):

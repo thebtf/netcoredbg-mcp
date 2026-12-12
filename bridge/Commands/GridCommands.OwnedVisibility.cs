@@ -637,7 +637,7 @@ public static partial class GridCommands
             ["next_step"] = "Disambiguate the row with row_index or a unique row_key."
         };
 
-    private static string? OwnedVisibilityIdentity(JsonObject row, List<string> identity)
+    private static string? OwnedVisibilityIdentity(JsonObject row, List<string> identity, bool releasedFallback = false)
     {
         if (row["cells"] is JsonObject cells)
         {
@@ -652,8 +652,10 @@ public static partial class GridCommands
             foreach (var cell in values.OfType<JsonObject>())
                 if ((ViewportText(cell["text"]) ?? ViewportText(cell["value"])) is { } text)
                     return text;
-        return RowIdentityCandidates(row).FirstOrDefault() ??
-            (IntValue(row["row_index"]) is int index ? $"row:{index}" : null);
+        var explicitIdentity = releasedFallback
+            ? ViewportText(row["automation_id"]) ?? ViewportText(row["name"])
+            : RowIdentityCandidates(row).FirstOrDefault();
+        return explicitIdentity ?? (IntValue(row["row_index"]) is int index ? $"row:{index}" : null);
     }
 
     private static JsonObject CompactOwnedVisibilityRow(JsonObject row, List<string> identity)

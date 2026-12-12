@@ -91,7 +91,8 @@ internal sealed class PassiveStockAdapterStage : IDisposable
     internal string RootPath { get; }
     internal string ExecutablePath { get; }
 
-    internal static PassiveStockAdapterStage? TryCreate(string debuggerPath, CancellationToken cancellationToken)
+    internal static PassiveStockAdapterStage? TryCreate(string debuggerPath, CancellationToken cancellationToken,
+        Action<string>? reportFailure = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var package = NativeSetup.CurrentAsset() switch
@@ -103,7 +104,7 @@ internal sealed class PassiveStockAdapterStage : IDisposable
             "osx-arm64" => DarwinArm64Package,
             _ => null,
         };
-        return package is null ? null : TryCreatePinned(debuggerPath, package, cancellationToken);
+        return package is null ? null : TryCreatePinned(debuggerPath, package, cancellationToken, reportFailure);
     }
 
     internal static bool IsPinnedLinuxAdapter(Stream executable, string directory)
@@ -122,9 +123,11 @@ internal sealed class PassiveStockAdapterStage : IDisposable
             Convert.ToHexString(SHA256.HashData(file)).Equals(component.Sha256, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static PassiveStockAdapterStage? TryCreatePinned(string debuggerPath, Component[] package, CancellationToken cancellationToken)
+    private static PassiveStockAdapterStage? TryCreatePinned(string debuggerPath, Component[] package,
+        CancellationToken cancellationToken, Action<string>? reportFailure)
     {
         PassiveStockAdapterStage? stage = null;
+        var phase = "resolve";
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -136,6 +139,7 @@ internal sealed class PassiveStockAdapterStage : IDisposable
                 : OperatingSystem.IsMacOS() ? "/private/tmp" : "/tmp";
             if (!Path.IsPathFullyQualified(parent)) return null;
 
+            phase = "private root";
             stage = new PassiveStockAdapterStage(parent, package[0].Name);
             if (OperatingSystem.IsWindows()) stage.CreateWindowsRoot(parent);
             else if (OperatingSystem.IsMacOS()) stage.CreateDarwinRoot(parent);
@@ -147,6 +151,7 @@ internal sealed class PassiveStockAdapterStage : IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 var part = package[i];
                 var sourcePath = i == 0 ? source : Path.Combine(sourceDirectory, part.Name);
+                phase = part.Name;
                 stage.CopyVerified(sourcePath, part, i == 0, buffer, cancellationToken);
             }
 
@@ -166,7 +171,15 @@ internal sealed class PassiveStockAdapterStage : IDisposable
                 }
             }
             if (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or
-                System.Security.SecurityException or EntryPointNotFoundException or DllNotFoundException) return null;
+                System.Security.SecurityException or EntryPointNotFoundException or DllNotFoundException)
+            {
+                if (reportFailure is not null)
+                {
+                    var code = error.InnerException is Win32Exception native ? native.NativeErrorCode : error.HResult;
+                    reportFailure($"Passive adapter staging failed at {phase}: {error.GetType().Name} (0x{code:X8}).");
+                }
+                return null;
+            }
             throw;
         }
     }

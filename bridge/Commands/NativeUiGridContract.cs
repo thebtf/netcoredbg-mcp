@@ -33,6 +33,8 @@ internal static class NativeUiGridContract
     internal const int MaximumScrolls = 250;
     internal const int MaximumScrollSettleMs = 2_000;
 
+    internal const string SelectSet = "select_set";
+
     internal const int MaximumProjectedViewBytes = 1024 * 1024;
     internal const int MaximumScanEvidenceBytes = 1024 * 1024;
 
@@ -218,6 +220,7 @@ internal static class NativeUiGridContract
         kind = Text(arguments, "action") switch
         {
             "select_range" => UiActionKind.GridRange,
+            SelectSet => UiActionKind.GridSelectSet,
             "ensure_visible" => UiActionKind.GridVisibility,
             "select_row" => UiActionKind.GridSingle,
             "click_row" => UiActionKind.GridClick,
@@ -233,6 +236,8 @@ internal static class NativeUiGridContract
     {
         if (action is ("assert_range" or "select_range") && (!TryIndex(arguments["start_index"], out var start) ||
             !TryIndex(arguments["end_index"], out var end) || start < 0 || end < start)) return false;
+        var selectSet = action == SelectSet;
+        if (selectSet && !ValidSelectionSet(arguments)) return false;
         var gesture = IsGesture(action);
         var byRow = gesture || action is "ensure_visible" or "select_row";
         if (byRow && arguments["row_index"] is null && string.IsNullOrEmpty(Text(arguments, "row_key"))) return false;
@@ -242,20 +247,37 @@ internal static class NativeUiGridContract
             "automation_id" or "name" or "control_type" or "root_id" =>
                 pair.Value is JsonValue value && value.TryGetValue<string>(out var text) && text.Length != 0,
             "column" => gesture && pair.Value is JsonValue cell && cell.TryGetValue<string>(out var columnName) && !string.IsNullOrWhiteSpace(columnName),
-            "columns" => (gesture || action is "snapshot" or "selected_rows" or "get_state" or "select_range" or "ensure_visible" or "select_row") && pair.Value is JsonArray columns &&
+            "columns" => (selectSet || gesture || action is "snapshot" or "selected_rows" or "get_state" or "select_range" or "ensure_visible" or "select_row") && pair.Value is JsonArray columns &&
                 columns.All(static column => column is JsonValue item && item.TryGetValue<string>(out _)),
-            "identity" => (byRow || action is "get_state" or "viewport") && pair.Value is JsonObject,
+            "identity" => (selectSet || byRow || action is "get_state" or "viewport") && pair.Value is JsonObject,
+            "rows" => selectSet && pair.Value is JsonObject,
+            "indices" or "row_identities" => selectSet,
             "row_index" => byRow && TryIndex(pair.Value, out var row) && row >= 0,
             "row_key" => byRow && pair.Value is JsonValue key && key.TryGetValue<string>(out _),
             "max_scrolls" => byRow && TryIndex(pair.Value, out var maximum) && maximum is >= 0 and <= MaximumScrolls,
             "scroll_settle_ms" => byRow && TryIndex(pair.Value, out var settle) && settle is >= 0 and <= MaximumScrollSettleMs,
             "ensure_visible" => (gesture || action == "select_row") && pair.Value is JsonValue reveal && reveal.TryGetValue<bool>(out var revealRow) && revealRow,
             "phase" or "probe_name" => action == "viewport" && pair.Value is JsonValue textValue && textValue.TryGetValue<string>(out _),
+            "smoke_viewport" => action == "viewport" && pair.Value?.GetValueKind() == JsonValueKind.True,
             "expect" => action == "viewport" && pair.Value is JsonObject { Count: 1 } expected &&
                 expected[ViewportExpectation] is JsonValue requested && requested.TryGetValue<bool>(out var preserve) && preserve,
             "start_index" or "end_index" => action is "assert_range" or "select_range",
             _ => false,
         });
+    }
+
+    private static bool ValidSelectionSet(JsonObject arguments)
+    {
+        if (arguments.ContainsKey("indices") == arguments.ContainsKey("row_identities")) return false;
+        if (arguments["indices"] is JsonArray { Count: > 0 } indices)
+        {
+            var seen = new HashSet<int>();
+            return indices.All(node => TryIndex(node, out var index) && index >= 0 && seen.Add(index));
+        }
+        if (arguments["row_identities"] is not JsonArray { Count: > 0 } identities) return false;
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        return identities.All(node => node is JsonValue value && value.TryGetValue<string>(out var text) &&
+            text.Length != 0 && text == text.Trim() && names.Add(text));
     }
 
     internal const string RevealReady = "reveal_ready";

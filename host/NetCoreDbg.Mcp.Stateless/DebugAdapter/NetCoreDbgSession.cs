@@ -35,11 +35,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private const int MaximumContinueReasonBytes = 1024;
     private const int MaximumBreakpointCount = 256;
     private static readonly TimeSpan ContinueTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan WarmTraceEvaluationTimeout = TimeSpan.FromMilliseconds(500);
-    private static readonly TimeSpan ColdTraceEvaluationTimeout = TimeSpan.FromSeconds(2);
-    private static readonly Lazy<TimeSpan?> TraceEvaluationOverride = new(static () =>
+    private static readonly Lazy<TimeSpan> TraceEvaluationTimeout = new(static () =>
         LegacyRuntimeSmokeValidation.ReadTraceEvaluationOverrideSeconds() is { } seconds
-            ? TimeSpan.FromSeconds(Math.Clamp(seconds, 0, 5)) : null);
+            ? TimeSpan.FromSeconds(Math.Clamp(seconds, 0, 5)) : TimeSpan.FromSeconds(2));
     private static readonly Encoding HeaderEncoding = Encoding.ASCII;
     private static readonly DapSessionState LegacyLaunchRunningState = new("continued", null, null);
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -91,7 +89,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private readonly ConcurrentDictionary<int, PendingRequest> _pending = new();
     private readonly TaskCompletionSource<bool> _initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _stateGate = new();
-    private TaskCompletionSource<(int ThreadId, string Context)?>? _quickPauseStop;
+    private readonly record struct QuickPauseStop(int ThreadId, string Context, LegacyTraceExecution? Execution);
+    private TaskCompletionSource<QuickPauseStop?>? _quickPauseStop;
     private PauseRecord? _quickPauseRecord;
     private readonly Dictionary<string, (DapLoadedSource Source, int Bytes)> _loadedSources = new(StringComparer.Ordinal);
     private int _loadedSourceBytes;
@@ -131,9 +130,29 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private double? _legacyLastResumeAt;
     private long _activityContinued, _activityStopped, _activityStepStops, _activityOutput;
     private long _threadExitRevision;
+    private struct LaunchThread
+    {
+        private bool _seen;
+        private int? _live;
+
+        internal void Started(int id)
+        {
+            if (_seen || id <= 0) return;
+            _seen = true;
+            _live = id;
+        }
+
+        internal void Exited(int? id)
+        {
+            if (id is null || id == _live) _live = null;
+        }
+
+        internal readonly int? Select(int? requested, int? current) => requested ?? current ?? _live;
+    }
+
+    private LaunchThread _launchThread;
     private long _activityModuleNew, _activityModuleChanged, _activityModuleRemoved;
     private long _legacyBreakpointRevision;
-    private volatile bool _legacyTraceEvaluatorReady;
     private JsonElement? _legacyInvalidation;
     private JsonElement? _legacyMemoryEvent;
     private bool _legacyEventDetailsIncomplete;
@@ -800,7 +819,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     internal static async Task<NetCoreDbgSession> PrepareAttachAsync(
         string debuggerPath, int processId, TimeSpan initializeTimeout, TimeSpan requestTimeout,
         TimeSpan stopTimeout, CancellationToken cancellationToken, Action<string>? resourceEventObserver = null,
-        Action<object>? jobObservationForTest = null, Action<object>? beforeAttachInitializeForTest = null)
+        Action<object>? jobObservationForTest = null, Action<object>? beforeAttachInitializeForTest = null,
+        Action<string>? reportStageFailure = null)
     {
         if (!SupportsAttach) throw new PlatformNotSupportedException("Process-bound attach is unavailable on this platform.");
         ArgumentException.ThrowIfNullOrWhiteSpace(debuggerPath);
@@ -821,7 +841,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         try
         {
             if (!WindowsNativeSceneProcess.IsAlive(target)) throw new InvalidOperationException("The requested process is unavailable or access is denied.");
-            passiveStage = PassiveStockAdapterStage.TryCreate(debuggerPath, cancellationToken);
+            passiveStage = PassiveStockAdapterStage.TryCreate(debuggerPath, cancellationToken, reportStageFailure);
             using var environment = WindowsChildEnvironmentBlock.Create(null, null);
             launch = WindowsProcessTreeOwnership.Start(passiveStage?.ExecutablePath ?? debuggerPath, environment, jobObservationForTest);
             session = new NetCoreDbgSession(launch.Process, launch.Input, launch.Output, launch.Error,
@@ -1564,15 +1584,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         try
         {
-            // Initializing the stock expression evaluator can take longer than a steady-state evaluation.
-            var budget = TraceEvaluationOverride.Value ?? (_legacyTraceEvaluatorReady ? WarmTraceEvaluationTimeout : ColdTraceEvaluationTimeout);
+            var budget = TraceEvaluationTimeout.Value;
             if (budget == TimeSpan.Zero) deadline.Cancel();
             else deadline.CancelAfter(budget);
-            var result = await EvaluateExpressionCoreAsync(inspectionContextId, frameId, expression, admissionFinished,
+            return await EvaluateExpressionCoreAsync(inspectionContextId, frameId, expression, admissionFinished,
                 breakpointRevision, deadline.Token, null).ConfigureAwait(false);
-            if (result.Outcome is DapEvaluateOutcome.Success or DapEvaluateOutcome.Failed)
-                _legacyTraceEvaluatorReady = true;
-            return result;
         }
         finally { admissionFinished.TrySetResult(false); }
     }
@@ -1703,13 +1719,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     }
 
     internal Task<DapQuickEvaluationResult> QuickEvaluateForSmokeAsync(string expression, int? threadId, string? frameName,
-        CancellationToken cancellationToken, Action onEvaluationWriteStarted) =>
-        QuickEvaluateCoreAsync(expression, null, threadId, frameName, cancellationToken, onEvaluationWriteStarted);
+        CancellationToken cancellationToken, Action onEvaluationWriteStarted)
+    {
+        lock (_stateGate) threadId = _launchThread.Select(threadId, _state.CurrentThreadId);
+        return QuickEvaluateCoreAsync(expression, null, threadId, frameName, cancellationToken, onEvaluationWriteStarted);
+    }
 
     private async Task<DapQuickEvaluationResult> QuickEvaluateCoreAsync(string expression, int? frameId, int? threadId, string? frameName,
         CancellationToken cancellationToken, Action? onEvaluationWriteStarted)
     {
-        var observed = new TaskCompletionSource<(int ThreadId, string Context)?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observed = new TaskCompletionSource<QuickPauseStop?>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_stateGate)
         {
             if (_quickPauseStop is not null || _inspectionClosed || IsRetirementRequested || LegacyStateUnderLock().Event != "continued")
@@ -1724,7 +1743,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (pause.Outcome != DapPauseOutcome.Acknowledged)
                 return new(null, "Pause was not confirmed; do not retry automatically.", pause.RequiresDrain,
                     pause.Outcome is DapPauseOutcome.TimedOut or DapPauseOutcome.ProtocolError);
-            (int ThreadId, string Context)? stopped;
+            QuickPauseStop? stopped;
             try { stopped = await observed.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false); }
             catch (TimeoutException) { return new(null, "No pause stop was observed; do not retry automatically.", Uncertain: true); }
             if (stopped is not { } target || target.ThreadId != pause.ThreadId || !IsStoppedContextCurrent(target.ThreadId, target.Context))
@@ -1768,7 +1787,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 return new(null, "The stop was not owned by this pause or has changed.");
 
             cancellationToken.ThrowIfCancellationRequested();
-            var continued = await ContinueCoreAsync(target.ThreadId, cancellationToken, target.Context, null, null, acknowledgementOnly: true).ConfigureAwait(false);
+            var continued = await ContinueCoreAsync(target.ThreadId, cancellationToken, target.Context, null, null,
+                acknowledgementOnly: true, legacyExecution: target.Execution).ConfigureAwait(false);
             if (!continued.Acknowledged || continued.Outcome != DapContinueOutcome.TimedOut)
                 return new(null, "Resume was not confirmed or execution stopped again; do not retry automatically.", continued.RequiresDrain, true);
             if (value is null || value.Outcome == DapEvaluateOutcome.Failed)
@@ -4386,8 +4406,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             case "invalidated":
                 InvalidateInspectionContext();
                 break;
+            case "thread" when string.Equals(TryGetString(body, "reason"), "started", StringComparison.Ordinal):
+                if (TryGetInt32(body, "threadId") is { } startedThread)
+                    lock (_stateGate) _launchThread.Started(startedThread);
+                break;
             case "thread" when string.Equals(TryGetString(body, "reason"), "exited", StringComparison.Ordinal):
-                lock (_stateGate) _threadExitRevision++;
+                lock (_stateGate)
+                {
+                    _threadExitRevision++;
+                    _launchThread.Exited(TryGetInt32(body, "threadId"));
+                }
                 InvalidateInspectionContext();
                 break;
             case "exited":
@@ -5060,7 +5088,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     var owned = _quickPauseRecord?.Request is { Command: "pause", WriteStarted: true }
                         && reason == "pause" && threadId is { } quickThread
                         && _quickPauseRecord.ThreadId == quickThread && HasStepOverAuthority(quickThread);
-                    quick.TrySetResult(owned ? (threadId!.Value, GetOrCreateInspectionContext()) : null);
+                    quick.TrySetResult(owned ? new QuickPauseStop(threadId!.Value, GetOrCreateInspectionContext(), traceExecution) : null);
                 }
                 _activeStepOver?.ObserveStopped(message, reason, threadId, _activityStopped);
             }

@@ -19,7 +19,13 @@ public static class ListCommands
         var listElement = ResolveList(@params, automation, mainWindow);
         var itemElement = ResolveListItem(listElement, @params, automation);
         var invoke = @params?["invoke"]?.GetValue<string>() ?? "default";
-        var method = InvokeResolvedItem(itemElement, invoke);
+        return InvokeResolvedItem(itemElement, invoke);
+    }
+
+    internal static JsonObject InvokeResolvedItem(AutomationElement itemElement, string invoke, Action<AutomationElement>? sendEnter = null,
+        Action? requireCurrent = null)
+    {
+        var method = InvokeItemCore(itemElement, invoke, sendEnter, requireCurrent);
         var info = ElementCommands.BuildElementInfo(itemElement, includePatterns: false);
         info["status"] = "PASS";
         info["invoked"] = true;
@@ -38,10 +44,15 @@ public static class ListCommands
             ?? throw new ArgumentException("Missing required parameter: child");
         var childElement = ResolveChild(itemElement, child, automation);
 
+        return ToggleResolvedItem(itemElement, childElement, @params?["targetState"]?.GetValue<string>());
+    }
+
+    internal static JsonObject ToggleResolvedItem(AutomationElement itemElement, AutomationElement childElement, string? targetState,
+        Action? requireCurrent = null)
+    {
         if (!childElement.Patterns.Toggle.TryGetPattern(out var togglePattern))
             throw new InvalidOperationException("List item child does not support TogglePattern");
 
-        var targetState = @params?["targetState"]?.GetValue<string>();
         var before = togglePattern.ToggleState.ValueOrDefault.ToString();
         var after = before;
         var attempts = 0;
@@ -49,6 +60,7 @@ public static class ListCommands
 
         if (string.IsNullOrWhiteSpace(targetState))
         {
+            requireCurrent?.Invoke();
             togglePattern.Toggle();
             attempts = 1;
             after = togglePattern.ToggleState.ValueOrDefault.ToString();
@@ -58,6 +70,7 @@ public static class ListCommands
             while (!string.Equals(after, targetState, StringComparison.OrdinalIgnoreCase) &&
                    attempts < maxAttempts)
             {
+                requireCurrent?.Invoke();
                 togglePattern.Toggle();
                 attempts += 1;
                 after = togglePattern.ToggleState.ValueOrDefault.ToString();
@@ -140,21 +153,29 @@ public static class ListCommands
             ?? throw new InvalidOperationException("List item child not found.");
     }
 
-    private static string InvokeResolvedItem(AutomationElement itemElement, string invoke)
+    private static string InvokeItemCore(AutomationElement itemElement, string invoke, Action<AutomationElement>? sendEnter, Action? requireCurrent)
     {
         if (itemElement.Patterns.SelectionItem.TryGetPattern(out var selectionItem))
+        {
+            requireCurrent?.Invoke();
             selectionItem.Select();
+        }
 
         if (!string.Equals(invoke, "enter", StringComparison.OrdinalIgnoreCase) &&
             itemElement.Patterns.Invoke.TryGetPattern(out var invokePattern))
         {
+            requireCurrent?.Invoke();
             invokePattern.Invoke();
             return "InvokePattern";
         }
 
-        itemElement.Focus();
-        KeySequenceCommands.SendSignedKeyDown(VirtualKeyShort.RETURN);
-        KeySequenceCommands.SendSignedKeyUp(VirtualKeyShort.RETURN);
+        if (sendEnter is not null) sendEnter(itemElement);
+        else
+        {
+            itemElement.Focus();
+            KeySequenceCommands.SendSignedKeyDown(VirtualKeyShort.RETURN);
+            KeySequenceCommands.SendSignedKeyUp(VirtualKeyShort.RETURN);
+        }
         return "Keyboard.Enter";
     }
 

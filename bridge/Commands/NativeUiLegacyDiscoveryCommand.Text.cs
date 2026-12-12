@@ -9,6 +9,13 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 {
     private static ToolOutcome ObserveTextField(string tool, int pid, List<AutomationElement> windows, WindowScope scope, JsonObject arguments)
     {
+        bool receiptPin = arguments.Remove("_smokeReceiptPin", out var capture) && (bool?)capture == true;
+        int[]? expectedRuntime = null;
+        if (arguments.Remove("_smokeRuntimeId", out var pin))
+        {
+            expectedRuntime = NativeUiActionContract.ReadPreparedRuntimeId(pin);
+            if (expectedRuntime.Length == 0) return ToolOutcome.Refused(RefusedUnreadable);
+        }
         if (arguments.Count == 0 || arguments.Any(p => p.Key is not ("root_id" or "automation_id" or "name" or "control_type" or "xpath")) ||
             !TryReadElementArguments(arguments, out var selector, out var rootId, out var xpath, out _, out _))
             return ToolOutcome.Refused(RefusedUnreadable);
@@ -23,6 +30,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         catch (ArgumentException) when (selector.ContainsKey("controlType") && !TryControlType((string?)selector["controlType"], out _)) { return Error("primary_invalid_type"); }
         if (field is null) return Error("primary_missing");
         var runtime = NativeUiInvokeCommand.ReadRuntimeId(field);
+        if (expectedRuntime is not null && !expectedRuntime.AsSpan().SequenceEqual(runtime))
+            return ToolOutcome.Refused(RefusedTargetChanged);
         bool Current() => ScopedDiscoveryXPath.WithinRoot(root, scope.Root, pid, n => !boundary.IsContentOfRoot(n)) &&
             ScopedDiscoveryXPath.WithinRoot(field, root, pid, n => !boundary.IsContentOfRoot(n)) &&
             NativeUiInvokeCommand.ReadRuntimeId(field).AsSpan().SequenceEqual(runtime);
@@ -34,6 +43,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 ElementCommands.ExtractResolvedText(field, DiscoveryResponseJson.MaximumObservationFrameBytes + 1,
                     () => DescendantText(field, pid, boundary, walk));
             _ = NativeTextObservation.Complete((string?)data["text"]);
+            if (receiptPin) data["receiptRuntimeId"] = new JsonArray(runtime.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray());
             return Current() && field.Properties.IsPassword.TryGetValue(out var password) && !password ? ToolOutcome.Success(data, null, scope) : ToolOutcome.Refused(RefusedTargetChanged);
         }
         catch (NativeTextLimitException) { return ToolOutcome.Refused("UI_DISCOVERY_LIMIT_EXCEEDED"); }

@@ -112,8 +112,8 @@ def test_wpf_fixture_declares_cue_grid_drag_drop_bindings() -> None:
 
     assert 'PreviewMouseLeftButtonDown="CueDataGrid_PreviewMouseLeftButtonDown"' in xaml
     assert 'PreviewMouseMove="CueDataGrid_PreviewMouseMove"' in xaml
-    assert 'DragOver="CueDataGrid_DragOver"' in xaml
-    assert 'Drop="CueDataGrid_Drop"' in xaml
+    assert 'PreviewDragOver="CueDataGrid_DragOver"' in xaml
+    assert 'PreviewDrop="CueDataGrid_Drop"' in xaml
     assert 'AllowDrop="True"' in xaml
 
 

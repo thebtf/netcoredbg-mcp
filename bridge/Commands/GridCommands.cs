@@ -14,6 +14,7 @@ public static partial class GridCommands
     private static readonly string[] CellPlaceholderSubstrings =
     {
         "display column index",
+        "column display index:",
         "индекс отображения столбца"
     };
 
@@ -97,6 +98,9 @@ public static partial class GridCommands
         }
 
         internal GridReadScope Fresh() => new(_pid, _boundary, _excludedLimit, _boundActionEvidence);
+
+        internal bool Contains(AutomationElement ancestor, AutomationElement element) =>
+            ScopedDiscoveryXPath.WithinRoot(element, ancestor, _pid, node => !_boundary.IsContentOfRoot(node));
 
         internal void AdmitProjectedRow(JsonObject row)
         {
@@ -813,15 +817,43 @@ public static partial class GridCommands
         List<string> headers,
         GridReadScope? scope = null)
     {
-        var patternCells = BuildPatternCells(row, columns, headers, scope);
-        if (HasCompleteCellCoverage(patternCells, columns, headers))
+        var checkRequested = scope is not null && columns.Count != 0;
+        var patternCells = BuildPatternCells(row, columns, headers, scope, checkRequested);
+        if (checkRequested ? HasRequestedCells(patternCells.Object, columns) : HasLegacyCellCoverage(patternCells, columns, headers))
             return patternCells;
 
-        var descendantCells = BuildDescendantCells(row, columns, headers, scope);
-        return MergeCellEvidence(patternCells, descendantCells);
+        var descendantCells = BuildDescendantCells(row, columns, headers, scope, checkRequested);
+        var merged = MergeCellEvidence(patternCells, descendantCells);
+        if (scope is not null && checkRequested && !HasRequestedCells(merged.Object, columns))
+            RecoverRequestedCells(row, columns, headers, scope, merged);
+        return merged;
     }
 
-    private static bool HasCompleteCellCoverage(
+    private static bool HasRequestedCells(JsonObject cells, List<string> columns) =>
+        columns.All(cells.ContainsKey);
+
+    private static void RecoverRequestedCells(AutomationElement row, List<string> columns, List<string> headers,
+        GridReadScope scope, (JsonObject Object, JsonArray Array) cells)
+    {
+        // A nested text peer has no column identity. Only its owning grid cell can fill a missing column.
+        foreach (var cell in scope.PreorderDescendants(row))
+        {
+            if (!cell.Patterns.GridItem.TryGetPattern(out var item) ||
+                !item.Column.TryGetValue(out var index) || index < 0)
+                continue;
+            var key = CellKey(cell, index, columns, headers);
+            if (!columns.Contains(key) || cells.Object.ContainsKey(key) ||
+                !item.ContainingGrid.TryGetValue(out var grid) || grid is null || grid.Equals(row) ||
+                !scope.Contains(grid, row) || !scope.Contains(row, cell))
+                continue;
+            if (!TryReadProjectedCellText(cell, scope, allowBlank: true, out var text))
+                continue;
+            AddCellEvidence(cells, cell, key, text);
+            if (HasRequestedCells(cells.Object, columns)) return;
+        }
+    }
+
+    private static bool HasLegacyCellCoverage(
         (JsonObject Object, JsonArray Array) cells,
         List<string> columns,
         List<string> headers)
@@ -835,14 +867,14 @@ public static partial class GridCommands
         AutomationElement row,
         List<string> columns,
         List<string> headers,
-        GridReadScope? scope = null)
+        GridReadScope? scope,
+        bool indexedColumnsOnly)
     {
-        var cellMap = new JsonObject();
-        var cellValues = new JsonArray();
+        var cells = (Object: new JsonObject(), Array: new JsonArray());
         var candidates = Candidates(row, scope)
             .Where(IsCellTextCandidate)
             .ToArray();
-        if (candidates.Length == 0)
+        if (candidates.Length == 0 && !indexedColumnsOnly)
         {
             candidates = Descendants(row, scope)
                 .Where(IsCellTextCandidate)
@@ -852,26 +884,52 @@ public static partial class GridCommands
 
         foreach (var cell in candidates)
         {
-            var currentOrdinal = ordinal;
-            ordinal++;
-            var text = ReadCellText(cell, scope);
-            if (string.IsNullOrWhiteSpace(text) ||
-                IsLikelyClrTypeName(text) ||
-                IsLikelyCellPlaceholder(text))
+            var currentOrdinal = ordinal++;
+            var columnIndex = indexedColumnsOnly ? CellColumnIndex(cell, -1) : currentOrdinal;
+            var key = CellKey(cell, columnIndex < 0 ? currentOrdinal : columnIndex, columns, headers);
+            var requested = indexedColumnsOnly && columns.Contains(key);
+            if (requested && columnIndex < 0)
                 continue;
-            var key = CellKey(cell, currentOrdinal, columns, headers);
-            cellMap[key] = text;
-            cellValues.Add(new JsonObject
-            {
-                ["column"] = key,
-                ["text"] = text,
-                ["automation_id"] = SafeString(() => cell.AutomationId),
-                ["name"] = SafeString(() => cell.Name),
-                ["control_type"] = SafeString(() => cell.ControlType.ToString())
-            });
+            if (TryReadProjectedCellText(cell, scope, requested, out var text))
+                AddCellEvidence(cells, cell, key, text);
         }
 
-        return (cellMap, cellValues);
+        return cells;
+    }
+
+    private static bool TryReadProjectedCellText(AutomationElement cell, GridReadScope? scope,
+        bool allowBlank, out string text, string? patternText = null)
+    {
+        text = patternText ?? "";
+        if (Usable(text)) return true;
+        text = ReadCellText(cell, scope);
+        if (Usable(text)) return true;
+
+        // An empty value is evidence only when the bound cell's provider explicitly supplies it.
+        if (allowBlank && cell.Patterns.Value.TryGetPattern(out var valuePattern) &&
+            valuePattern.Value.TryGetValue(out var value) && value is not null && string.IsNullOrWhiteSpace(value))
+        {
+            text = value;
+            return true;
+        }
+        return false;
+
+        static bool Usable(string value) =>
+            !string.IsNullOrWhiteSpace(value) && !IsLikelyClrTypeName(value) && !IsLikelyCellPlaceholder(value);
+    }
+
+    private static void AddCellEvidence((JsonObject Object, JsonArray Array) cells,
+        AutomationElement cell, string key, string text)
+    {
+        cells.Object[key] = text;
+        cells.Array.Add(new JsonObject
+        {
+            ["column"] = key,
+            ["text"] = text,
+            ["automation_id"] = SafeString(() => cell.AutomationId),
+            ["name"] = SafeString(() => cell.Name),
+            ["control_type"] = SafeString(() => cell.ControlType.ToString())
+        });
     }
 
     private static (JsonObject Object, JsonArray Array) MergeCellEvidence(
@@ -937,10 +995,10 @@ public static partial class GridCommands
         AutomationElement row,
         List<string> columns,
         List<string> headers,
-        GridReadScope? scope = null)
+        GridReadScope? scope,
+        bool indexedColumnsOnly)
     {
-        var cellMap = new JsonObject();
-        var cellValues = new JsonArray();
+        var projected = (Object: new JsonObject(), Array: new JsonArray());
 
         try
         {
@@ -950,27 +1008,13 @@ public static partial class GridCommands
             {
                 var cell = cells[ordinal];
                 scope?.Admit(cell);
-                var columnIndex = CellColumnIndex(cell, ordinal);
-                var text = SafeString(() => cell.Value);
-                if (string.IsNullOrWhiteSpace(text) ||
-                    IsLikelyClrTypeName(text) ||
-                    IsLikelyCellPlaceholder(text))
-                    text = ReadCellText(cell, scope);
-                if (string.IsNullOrWhiteSpace(text) ||
-                    IsLikelyClrTypeName(text) ||
-                    IsLikelyCellPlaceholder(text))
+                var columnIndex = CellColumnIndex(cell, indexedColumnsOnly ? -1 : ordinal);
+                var key = CellKey(cell, columnIndex < 0 ? ordinal : columnIndex, columns, headers);
+                var requested = indexedColumnsOnly && columns.Contains(key);
+                if (requested && columnIndex < 0)
                     continue;
-
-                var key = CellKey(cell, columnIndex, columns, headers);
-                cellMap[key] = text;
-                cellValues.Add(new JsonObject
-                {
-                    ["column"] = key,
-                    ["text"] = text,
-                    ["automation_id"] = SafeString(() => cell.AutomationId),
-                    ["name"] = SafeString(() => cell.Name),
-                    ["control_type"] = SafeString(() => cell.ControlType.ToString())
-                });
+                if (TryReadProjectedCellText(cell, scope, requested, out var text, SafeString(() => cell.Value)))
+                    AddCellEvidence(projected, cell, key, text);
             }
         }
         catch (Exception ex) when (ex is not NativeWindowReadException)
@@ -981,7 +1025,7 @@ public static partial class GridCommands
             // expose GridRow.Cells consistently.
         }
 
-        return (cellMap, cellValues);
+        return projected;
     }
 
     private static List<string> ColumnHeaders(AutomationElement grid, GridReadScope? scope = null)

@@ -20,6 +20,9 @@ internal enum UiActionKind
     GridClick,
     GridRightClick,
     GridDoubleClick,
+    GridSelectSet,
+    ListInvoke,
+    ListToggle,
 }
 
 /// <summary>
@@ -299,6 +302,9 @@ internal static class NativeUiActionContract
         UiActionKind.Realize => "realize_virtualized_item",
         UiActionKind.FileDialog => "file_dialog",
         UiActionKind.GridRange => "grid_select_range",
+        UiActionKind.GridSelectSet => "grid_select_set",
+        UiActionKind.ListInvoke => "list_invoke_item",
+        UiActionKind.ListToggle => "list_toggle_item_child",
         UiActionKind.GridVisibility => "grid_ensure_visible",
         UiActionKind.GridSingle => "grid_select_row",
         UiActionKind.GridClick => "grid_click_row",
@@ -320,6 +326,9 @@ internal static class NativeUiActionContract
             case "realize_virtualized_item": kind = UiActionKind.Realize; return true;
             case "file_dialog": kind = UiActionKind.FileDialog; return true;
             case "grid_select_range": kind = UiActionKind.GridRange; return true;
+            case "grid_select_set": kind = UiActionKind.GridSelectSet; return true;
+            case "list_invoke_item": kind = UiActionKind.ListInvoke; return true;
+            case "list_toggle_item_child": kind = UiActionKind.ListToggle; return true;
             case "grid_ensure_visible": kind = UiActionKind.GridVisibility; return true;
             case "grid_select_row": kind = UiActionKind.GridSingle; return true;
             case "grid_click_row": kind = UiActionKind.GridClick; return true;
@@ -352,13 +361,15 @@ internal static class NativeUiActionContract
     /// mode for <c>ui_select_items</c>, and a non-empty string for the automation-id-only
     /// actions.
     /// </summary>
+    internal static bool IsListAction(UiActionKind kind) => kind is UiActionKind.ListInvoke or UiActionKind.ListToggle;
+
     internal static bool IsGridGesture(UiActionKind kind) => kind is UiActionKind.GridClick or UiActionKind.GridRightClick or UiActionKind.GridDoubleClick;
 
     internal static bool IsGridGestureRequest(JsonObject request) =>
         TryParseKind(ReadText(request, "action"), out var kind) && IsGridGesture(kind);
 
     internal static bool IsGridAction(UiActionKind kind) =>
-        IsGridGesture(kind) || kind is UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle;
+        IsGridGesture(kind) || kind is UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle or UiActionKind.GridSelectSet;
 
     internal static bool IsGridActionRequest(JsonObject request) =>
         TryParseKind(ReadText(request, "action"), out var kind) && IsGridAction(kind);
@@ -374,6 +385,17 @@ internal static class NativeUiActionContract
             request = new UiActionRequest(kind, null, null, null, null, null, GridRequest: selector);
             return true;
         }
+        if (IsListAction(kind))
+        {
+            request = new UiActionRequest(kind, null, null, null, null, null) { ListRequest = selector };
+            return selector["selector"] is JsonObject { Count: > 0 } list && ValidListSelector(list) &&
+                selector["item"] is JsonObject item && ValidListSelector(item, item: true) &&
+                (kind == UiActionKind.ListInvoke
+                    ? selector.Count == 4 && ReadText(selector, "invoke") is not null && selector["stealth"] is JsonValue flag && flag.TryGetValue<bool>(out _)
+                    : selector.Count == (selector.ContainsKey("target_state") ? 4 : 3) &&
+                        selector["child"] is JsonObject { Count: > 0 } child && ValidListSelector(child) &&
+                        (!selector.ContainsKey("target_state") || ReadText(selector, "target_state") is not null));
+        }
         if (!TryReadPublicSelector(kind, selector, out request)) return false;
         if (kind == UiActionKind.FileDialog) return selector.Count == 2 && FileDialogInputError(request) is null;
         if (kind != UiActionKind.SelectItems) return true;
@@ -381,6 +403,11 @@ internal static class NativeUiActionContract
         request = request with { Mode = canonical };
         return true;
     }
+
+    private static bool ValidListSelector(JsonObject selector, bool item = false) => selector.All(entry =>
+        entry.Key == "index" ? item && entry.Value is JsonValue index && index.TryGetValue<int>(out int value) && value >= 0 :
+        entry.Key is "automation_id" or "name" or "control_type" or "root_id" or "xpath" &&
+        entry.Value is JsonValue text && text.TryGetValue<string>(out string? criterion) && !string.IsNullOrWhiteSpace(criterion));
 
     internal static string? CanonicalSelectionMode(string? mode) =>
         string.Equals(mode, ReplaceMode, StringComparison.OrdinalIgnoreCase) ? ReplaceMode :
@@ -888,6 +915,7 @@ internal static class NativeUiActionContract
                 ["value"] = request.ItemValue,
             };
         if (IsGridAction(request.Kind)) return request.GridRequest!;
+        if (IsListAction(request.Kind)) return request.ListRequest!;
         var selector = new JsonObject();
         if (!string.IsNullOrEmpty(request.AutomationId))
             selector["automation_id"] = request.AutomationId;
@@ -938,7 +966,10 @@ internal readonly record struct UiActionRequest(
     string? ItemValue = null,
     string? DialogPath = null,
     string? AcceptButton = null,
-    JsonObject? GridRequest = null);
+    JsonObject? GridRequest = null)
+{
+    internal JsonObject? ListRequest { get; init; }
+}
 
 /// <summary>The element identity a refusal or a blocked selector can report.</summary>
 internal readonly record struct UiActionIdentity(string? AutomationId, string? Name, string? ControlType);

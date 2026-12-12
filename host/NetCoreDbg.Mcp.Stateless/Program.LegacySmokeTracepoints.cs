@@ -14,6 +14,9 @@ internal static partial class Program
         private const string LegacySmokeTraceGroupPrefix = ":smoke-trace:";
         private const int MaximumSmokeTraceLogBytes = 32 * 1024;
 
+        private readonly record struct LegacySmokeDispatchTrace(LegacyTracepoint Point, LegacyTraceHitScope Scope,
+            long? Sequence, long Attempts);
+
         private const string TracePathSegment = "[A-Za-z_][A-Za-z0-9_]*(?:\\[\\s*(?:\\d+|\"[^\"]*\"|'[^']*')\\s*\\])*";
         private const string TraceAtom = "(?:(?:" + TracePathSegment + ")(?:\\." + TracePathSegment + ")*|(?:\\d+(?:\\.\\d+)?|true|false|null|None|\"[^\"]*\"|'[^']*'))";
         private static readonly Regex LegacyV1TraceExpression = new(@"\A\s*[+-]?\s*" + TraceAtom + @"(?:\s*[+*/-]\s*" + TraceAtom + @")*\s*\z",
@@ -28,6 +31,8 @@ internal static partial class Program
         {
             var guardedGroups = new List<LegacyInstrumentationGroup>();
             var guardedBindings = new Dictionary<JsonObject, LegacyInstrumentationGroup>(ReferenceEqualityComparer.Instance);
+            var dispatchTraces = new Dictionary<JsonObject, LegacySmokeDispatchTrace>(ReferenceEqualityComparer.Instance);
+            LegacySmokeMediaTransition? dispatchMedia = null;
             var uncertainRemovals = new Dictionary<LegacyInstrumentationGroup, string>();
             var guardedSources = new Dictionary<string, string>(_legacyBreakpointPathComparer);
             string? unresolvedWrite = null;
@@ -70,8 +75,43 @@ internal static partial class Program
                 finally { _legacyGate.Release(); }
             }
 
+            bool DispatchBindingCurrent(JsonObject probe, LegacySmokeDispatchTrace binding, NetCoreDbgSession session)
+            {
+                var point = binding.Point;
+                return guardedBindings.TryGetValue(probe, out var group) && guardedGroups.Contains(group)
+                    && !uncertainRemovals.ContainsKey(group) && _legacyGroups.GetValueOrDefault(group.Name) == group
+                    && group.Tracepoints.Contains(point) && _legacyTracepoints.Contains(point) && point.Caller == owner
+                    && IsLegacyTraceSourceConfirmed(point.File) && binding.Scope == point.HitScope(generation, owner)
+                    && LegacyTraceObservationCurrent(point) && session.HasVerifiedLegacyBreakpoint(point.File, point.Line,
+                        binding.Scope.PhysicalIncarnation, point.BreakpointId, point.DapLine);
+            }
+
+            async Task MarkBeforeDispatchAsync(LegacySmokeMediaTransition media, CancellationToken token)
+            {
+                if (!ReferenceEquals(dispatchMedia, media)) return;
+                await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (!ReferenceEquals(dispatchMedia, media) || _legacyStopping || !TryGetSession(out var session, out _)) return;
+                    WithLegacyBreakpointState(() =>
+                    {
+                        // A breakpoint stop already in progress may not have reached the trace log yet.
+                        if (session.CaptureStoppedContext() is { State.StopReason: "breakpoint" }) return false;
+                        var sequence = _legacyTraceAppendCount;
+                        foreach (var probe in dispatchTraces.Keys.ToArray())
+                        {
+                            var binding = dispatchTraces[probe];
+                            if (DispatchBindingCurrent(probe, binding, session) && binding.Point.SmokeHits.Pending == 0)
+                                dispatchTraces[probe] = binding with { Sequence = sequence, Attempts = binding.Point.HitCount };
+                        }
+                        return true;
+                    });
+                }
+                finally { _legacyGate.Release(); }
+            }
+
             async Task<JsonObject> ObserveAsync(JsonObject? probe, bool guarded, bool after, CancellationToken cancellationToken,
-                LegacySmokeV1TracepointStep? legacy = null)
+                LegacySmokeV1TracepointStep? legacy = null, LegacySmokeMediaTransition? media = null)
             {
                 const string kind = "debug.tracepoint";
                 var name = probe?["name"]?.GetValue<string>();
@@ -153,6 +193,9 @@ internal static partial class Program
                     if (matching.Length > 1)
                         return Block("More than one tracepoint owns this location.");
                     var point = matching.SingleOrDefault();
+                    if (media is not null && after && (point is null || !ReferenceEquals(dispatchMedia, media)
+                        || !dispatchTraces.TryGetValue(probe!, out var original) || !ReferenceEquals(original.Point, point)))
+                        return Block("The original guarded tracepoint is unavailable.");
                     if (!guarded && point is not null && guardedGroups.Any(group => group.Tracepoints.Contains(point)))
                         return Block("The tracepoint is owned by this case's guard.");
                     if (point is null)
@@ -206,7 +249,28 @@ internal static partial class Program
                         && _legacyBreakpointPathComparer.Equals(other.File, file) && LegacyTraceObservationCurrent(other)
                         && (other.DapLine ?? other.Line) == boundLine))
                         return Block("The debugger bound the guarded tracepoint to a location already owned by another tracepoint.");
-                    return ProjectLegacySmokeTracepoint(result, probe, point, after, legacy, generation, owner);
+                    LegacySmokeDispatchTrace? dispatchTrace = null;
+                    if (media is not null)
+                    {
+                        if (!after)
+                        {
+                            if (!ReferenceEquals(dispatchMedia, media))
+                            {
+                                dispatchTraces.Clear();
+                                dispatchMedia = media;
+                            }
+                            WithLegacyBreakpointState(() =>
+                            {
+                                var candidate = new LegacySmokeDispatchTrace(point, point.HitScope(generation, owner), null, 0);
+                                if (guarded && DispatchBindingCurrent(probe!, candidate, session)) dispatchTraces[probe!] = candidate;
+                                return true;
+                            });
+                        }
+                        else if (!_legacyStopping && dispatchTraces.TryGetValue(probe!, out var dispatched)
+                            && WithLegacyBreakpointState(() => DispatchBindingCurrent(probe!, dispatched, session)))
+                            dispatchTrace = dispatched;
+                    }
+                    return ProjectLegacySmokeTracepoint(result, probe, point, after, legacy, generation, owner, media, dispatchTrace);
                 }
                 finally { _legacyGate.Release(); }
             }
@@ -225,6 +289,8 @@ internal static partial class Program
                         failure ??= observed.Failure;
                     }
                     guardedBindings.Clear();
+                    dispatchTraces.Clear();
+                    dispatchMedia = null;
                     guardedSources.Clear();
                     unresolvedWrite = null;
                     return new LegacyRuntimeSmokeTracepointCleanup(removed, failure);
@@ -378,8 +444,8 @@ internal static partial class Program
                 });
             }
 
-            return (new((probe, guarded, after, token) => ObserveAsync(probe, guarded, after, token),
-                ReadHit, RemoveAsync, RemoveExactAsync, CleanupAsync), RunV1Async);
+            return (new((probe, guarded, after, token, media) => ObserveAsync(probe, guarded, after, token, media: media),
+                ReadHit, RemoveAsync, RemoveExactAsync, CleanupAsync, MarkBeforeDispatchAsync), RunV1Async);
         }
 
         private async Task<(string? Failure, bool Unknown)> UpdateLegacySmokeTracepointAsync(NetCoreDbgSession session,
@@ -463,16 +529,21 @@ internal static partial class Program
         }
 
         private JsonObject ProjectLegacySmokeTracepoint(JsonObject result, JsonObject? probe, LegacyTracepoint point, bool after,
-            LegacySmokeV1TracepointStep? legacy, long generation, string? owner)
+            LegacySmokeV1TracepointStep? legacy, long generation, string? owner, LegacySmokeMediaTransition? media,
+            LegacySmokeDispatchTrace? dispatchTrace)
         {
             var scope = point.HitScope(generation, owner);
+            bool selectedAfter = media is not null && after;
             var entries = _legacyTraceLog.Where(entry => entry.tracepoint_id == point.Id &&
-                (legacy is not null || entry.SmokeScope == scope)).ToArray();
+                (legacy is not null || entry.SmokeScope == scope) &&
+                (!selectedAfter || dispatchTrace?.Sequence is long sequence && entry.Sequence > sequence)).ToArray();
             var newestFirst = new List<JsonNode?>();
             int bytes = 2;
             for (int index = entries.Length - 1; index >= 0; index--)
             {
-                var encoded = JsonSerializer.SerializeToUtf8Bytes(entries[index]);
+                var entry = entries[index];
+                var encoded = JsonSerializer.SerializeToUtf8Bytes(media is null ? entry : entry with
+                { value = LegacySmokeMediaRedactor.Replacement, expression = LegacySmokeMediaRedactor.Replacement });
                 if (bytes + encoded.Length + 1 > MaximumSmokeTraceLogBytes) break;
                 bytes += encoded.Length + 1;
                 newestFirst.Add(JsonNode.Parse(encoded));
@@ -495,15 +566,37 @@ internal static partial class Program
                 return result;
             }
             var hits = point.SmokeHits.Scope == scope ? point.SmokeHits : default;
-            var value = new JsonObject { ["hit_count"] = hits.Recorded, ["logs"] = logs };
+            long recorded = media is null ? hits.Recorded : selectedAfter ? entries.LongLength : 0;
+            var value = new JsonObject { ["hit_count"] = recorded, ["logs"] = logs };
             result["value"] = value;
-            if (LegacyRuntimeSmokeTraceHitFailure.Describe(hits.Outcome) is { } failure)
+            var outcome = hits.Outcome;
+            if (selectedAfter)
+            {
+                if (dispatchTrace is not { Sequence: not null } boundary || point.HitCount - boundary.Attempts != recorded
+                    || logs.Count != entries.Length)
+                {
+                    result["status"] = "BLOCKED";
+                    result["reason"] = "original tracepoint dispatch evidence is unavailable or incomplete";
+                    return result;
+                }
+                outcome = LegacyRuntimeSmokeTraceHit.None;
+                foreach (var entry in entries)
+                {
+                    if (entry.SmokeFailure == LegacyRuntimeSmokeTraceHit.None) continue;
+                    outcome = entry.SmokeFailure;
+                    if (outcome == LegacyRuntimeSmokeTraceHit.ExpressionFailed) break;
+                }
+                if (recorded == 1 && outcome == LegacyRuntimeSmokeTraceHit.None)
+                    media!.ObserveTrace(probe!, new(entries[0].value, entries[0].thread_id));
+            }
+            else if (media is not null) outcome = LegacyRuntimeSmokeTraceHit.None;
+            if (LegacyRuntimeSmokeTraceHitFailure.Describe(outcome) is { } failure)
             {
                 result["status"] = "BLOCKED";
                 result["classification"] = failure.Classification;
                 result["reason"] = failure.Reason;
             }
-            else if (after && hits.Outcome == LegacyRuntimeSmokeTraceHit.Pending)
+            else if (after && outcome == LegacyRuntimeSmokeTraceHit.Pending)
             {
                 result["status"] = "BLOCKED";
                 result["reason"] = "tracepoint hit has no recorded evaluation result";
@@ -524,14 +617,14 @@ internal static partial class Program
                 var route = probe["expected_route"]?.GetValue<string>();
                 if (!string.IsNullOrEmpty(route)) expectedValue["route"] = route;
                 result["expected"] = expectedValue;
-                if (after && expected > 0 && hits.Recorded == 0 && !string.IsNullOrEmpty(route))
+                if (after && expected > 0 && recorded == 0 && !string.IsNullOrEmpty(route))
                 {
                     result["status"] = "BLOCKED";
                     result["classification"] = "NO_ROUTE_HIT";
                     result["reason"] = "expected tracepoint route was not hit";
                     result["next_step"] = "Verify handler routing before blaming the debugger.";
                 }
-                else if (after && hits.Recorded != expected)
+                else if (after && recorded != expected)
                 {
                     result["status"] = "FAIL";
                     result["reason"] = "tracepoint hit count did not match";
@@ -539,13 +632,18 @@ internal static partial class Program
             }
             else if (probe.TryGetPropertyValue("expected", out var expectedPayload) || probe.TryGetPropertyValue("expect", out expectedPayload))
             {
-                result["expected"] = expectedPayload?.DeepClone();
+                result["expected"] = media is null ? expectedPayload?.DeepClone() : LegacySmokeMediaRedactor.Replacement;
                 if (after)
                 {
+                    var actual = media is null ? value : new JsonObject
+                    {
+                        ["hit_count"] = recorded,
+                        ["logs"] = JsonSerializer.SerializeToNode(entries),
+                    };
                     bool matches = expectedPayload is JsonValue expectedNode && expectedNode.TryGetValue<string>(out var pattern)
                         && pattern.StartsWith("contains:", StringComparison.Ordinal)
-                        ? LegacyRuntimeSmokeV2.PyString(value).Contains(pattern[9..], StringComparison.Ordinal)
-                        : JsonNode.DeepEquals(value, expectedPayload);
+                        ? LegacyRuntimeSmokeV2.PyString(actual).Contains(pattern[9..], StringComparison.Ordinal)
+                        : JsonNode.DeepEquals(actual, expectedPayload);
                     if (!matches)
                     {
                         result["status"] = "FAIL";

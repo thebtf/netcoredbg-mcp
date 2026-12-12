@@ -74,6 +74,8 @@ internal static class LegacyRuntimeSmokeValidation
     private static bool Eq(JsonNode? node, string value) => Str(node) == value;
     private static string Alias(string name) => name switch { "debug.hygiene_preflight" => "debug_hygiene_preflight", "debug.freshness.verify" => "verify_debug_freshness", "debug.output_checkpoint" => "output_checkpoint", "debug.output_assert_since" => "output_assert_since", "instrumentation.group_clear" => "instrumentation_group_clear", "ui.key_sequence" => "ui_key_sequence", _ => name };
 
+    internal static string? OperationAlias(string? name) => name is not null && Operations.ContainsKey(name) ? Alias(name) : null;
+
     internal static JsonObject Validate(JsonNode? plan) => ValidateCore(plan, native: false, out _);
     internal static JsonObject ValidateNative(JsonNode? plan) => ValidateNative(plan, out _);
     internal static JsonObject ValidateNative(JsonNode? plan, out List<JsonObject> generated) => ValidateCore(plan, native: true, out generated);

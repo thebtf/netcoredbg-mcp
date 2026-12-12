@@ -18,10 +18,14 @@ internal static partial class OpenClock
 
     internal static async Task<int> Run(string[] args)
     {
+        if (args is ["--check-publication-retention"]) return CheckPublicationRetention();
+        var publication = args is ["--publication", ..];
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess || Env("GITHUB_ACTIONS") != "true" ||
             Env("GITHUB_EVENT_NAME") != "workflow_dispatch" || Env("GITHUB_REPOSITORY") != "thebtf/netcoredbg-mcp" ||
-            Env("RUNNER_ENVIRONMENT") != "github-hosted" || Env("NCD044_FILE_OPEN_CLOCK") != "1")
-            throw new InvalidOperationException("The file-open witness requires the isolated Windows worker.");
+            Env("RUNNER_ENVIRONMENT") != "github-hosted" ||
+            Env(publication ? "NCD009_MEDIA_PUBLICATION" : "NCD044_FILE_OPEN_CLOCK") != "1")
+            throw new InvalidOperationException("The file witness requires the isolated Windows worker.");
+        if (publication) return await RunPublication(args);
 
         if (args.Length != 4 || !uint.TryParse(args[0], out var pid) || pid == 0 ||
             !long.TryParse(args[1], out var birth) || birth <= 0)
@@ -95,7 +99,7 @@ internal static partial class OpenClock
 
     private sealed record FileOpen(int Pid, int Tid, long Qpc);
 
-    private static unsafe ulong Start(string name, Guid instance)
+    private static unsafe ulong Start(string name, Guid instance, bool publication = false)
     {
         var buffer = stackalloc byte[sizeof(Properties) + 2048];
         new Span<byte>(buffer, sizeof(Properties) + 2048).Clear();
@@ -105,9 +109,9 @@ internal static partial class OpenClock
         options->Wnode.Instance = instance;
         options->Wnode.ClientContext = ClockQpc;
         options->BufferSize = 64;
-        options->LogFileMode = 0x02000100; // System logger | real time; never write an ETL.
+        options->LogFileMode = publication ? 0x00000100U : 0x02000100U; // The manifest provider uses a normal real-time session.
         options->FlushTimer = 1;
-        options->EnableFlags = 0x14000003; // No SysConfig | FileIoInit | Thread | Process.
+        options->EnableFlags = publication ? 0U : 0x14000003U; // No SysConfig | FileIoInit | Thread | Process.
         options->LoggerNameOffset = (uint)sizeof(Properties);
         var status = StartTraceW(out var handle, name, options);
         if (status != 0) throw new Win32Exception((int)status, "Start owned file-open trace failed.");

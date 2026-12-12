@@ -420,6 +420,17 @@ def environment(workspace: Path, executable: Path, adapter: Path) -> dict:
     return env
 
 
+def hosted_windows_fixture_environment(private: dict[str, str]) -> dict[str, str]:
+    """Pass only the execution markers required by the fixture's own hosted guard."""
+    markers = {key: os.environ.get(key) for key in (
+        "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "GITHUB_REPOSITORY",
+    )}
+    require(sys.platform == "win32" and tuple(markers.values()) == (
+        "true", "github-hosted", "thebtf/netcoredbg-mcp",
+    ), "Windows fixtures require the isolated hosted Windows executor")
+    return {**private, **markers}
+
+
 def dotnet_host() -> Path | None:
     """The .NET host this runner installed, so a framework-dependent target can launch."""
     found = shutil.which("dotnet")

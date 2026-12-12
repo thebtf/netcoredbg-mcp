@@ -218,6 +218,7 @@ internal static class NativeUiFallbackDiscovery
             return false;
         }
 
+        if (tool == NativeUiReadContract.SmokeDrag && selectedWindow is null) return false;
         envelope = new NativeUiFallbackEnvelope(tool, identity, hwnd, processId, arguments, selectedWindow);
         return true;
     }

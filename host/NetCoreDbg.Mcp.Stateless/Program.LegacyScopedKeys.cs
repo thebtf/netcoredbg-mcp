@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using FlaUIBridge.Commands;
 using ModelContextProtocol.Protocol;
+using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
 using NetCoreDbg.Mcp.Stateless.NativeUi;
 
@@ -60,11 +61,19 @@ internal static partial class Program
         private async Task<CallToolResult> CallScopedKeysAsync(JsonObject sequence, string state, LegacyWpfScope scope,
             NativeSceneSessionBinding binding, bool stealth, Func<bool> current, CancellationToken token)
         {
+            var answer = await RunScopedKeysAsync(sequence, scope, binding, stealth, current, token).ConfigureAwait(false);
+            return answer.Delivery == LegacySmokeUiDelivery.Unknown ? LegacyUncertainError(answer.Reason!, state) :
+                answer.Data is { } data ? LegacyResponse(data, state) : LegacyError(answer.Reason!, state);
+        }
+
+        private async Task<LegacySmokeUiReply> RunScopedKeysAsync(JsonObject sequence, LegacyWpfScope scope,
+            NativeSceneSessionBinding binding, bool stealth, Func<bool> current, CancellationToken token)
+        {
             ScopedKeyLease lease;
             lock (_lifetimeGate)
             {
-                if (!current()) return LegacyError("The selected window is no longer observable.", state);
-                if (_scopedKeyLease is { } pending) return LegacyUncertainError(pending.Release.Pending + " " + pending.Release.RecoveryGuidance, state);
+                if (!current()) return LegacySmokeUiReply.Refused("The selected window is no longer observable.");
+                if (_scopedKeyLease is { } pending) return LegacySmokeUiReply.Unknown(pending.Release.Pending + " " + pending.Release.RecoveryGuidance);
                 _scopedKeyLease = lease = new(scope, binding);
             }
             var reply = await binding.KeySequenceAsync(sequence, scope.WindowExplicitlySelected ? scope.Window : null,
@@ -79,10 +88,10 @@ internal static partial class Program
                     ClearScopedKeyLease(lease);
             }
             if (status == "unknown" || status == "complete" && (!lease.Release.Known || cleanupUnconfirmed))
-                return LegacyUncertainError((string?)reply["message"] ?? NativeKeySequence.Uncertain +
-                    (cleanupUnconfirmed ? " The scoped key helper cleanup could not be confirmed." : " The terminal release frame was invalid."), state);
-            return reply["data"] is JsonObject body ? LegacyResponse(body, state) :
-                LegacyResponse(NativeKeySequence.NonDelivery((string?)reply["message"] ?? "Key sequence was not dispatched."), state);
+                return LegacySmokeUiReply.Unknown((string?)reply["message"] ?? NativeKeySequence.Uncertain +
+                    (cleanupUnconfirmed ? " The scoped key helper cleanup could not be confirmed." : " The terminal release frame was invalid."));
+            return NativeUiInvokeSession.TakeData(reply) is { } body ? new(status == "blocked" ? LegacySmokeUiDelivery.Refused : LegacySmokeUiDelivery.Completed, body) :
+                LegacySmokeUiReply.Refused("Key sequence was not dispatched.", NativeKeySequence.NonDelivery((string?)reply["message"] ?? "Key sequence was not dispatched."));
         }
 
         private async Task RecoverScopedKeysAsync(ScopedKeyLease lease, JsonObject foreground, Func<bool> ownerCurrent)

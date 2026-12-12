@@ -89,6 +89,81 @@ public sealed class NativeUiFallbackContractTests
             (JsonArray?)values[4], (int)values[5]!);
     }
 
+    [Theory]
+    [InlineData("true", "true", "Completed")]
+    [InlineData("false", "false", "Completed")]
+    [InlineData("null", "true", "Refused")]
+    [InlineData("true", "1", "Refused")]
+    public void SmokeFallbackFindPreservesObservedFlags(string visible, string enabled, string delivery)
+    {
+        var registry = Contract.Assembly.GetType(AssemblyName + ".Program+DebugSessionRegistry", throwOnError: true)!;
+        var find = registry.GetMethod("SmokeFallbackFind", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var row = new JsonObject
+        {
+            ["automationId"] = "control", ["controlType"] = "Button", ["rectangle"] = new JsonObject(),
+            ["isVisible"] = JsonNode.Parse(visible), ["isEnabled"] = JsonNode.Parse(enabled),
+        };
+        var reply = find.Invoke(null, [row])!;
+        Assert.Equal(delivery, reply.GetType().GetProperty("Delivery")!.GetValue(reply)!.ToString());
+        if (delivery == "Completed")
+        {
+            Assert.True((bool?)row["found"]);
+            Assert.Equal(visible, row["isVisible"]!.ToJsonString());
+            Assert.Equal(enabled, row["isEnabled"]!.ToJsonString());
+        }
+        else Assert.False(row.ContainsKey("found"));
+        var missing = new JsonObject { ["found"] = false };
+        var miss = find.Invoke(null, [missing])!;
+        Assert.Equal("Completed", miss.GetType().GetProperty("Delivery")!.GetValue(miss)!.ToString());
+        Assert.False((bool?)missing["found"]);
+    }
+
+    [Theory]
+    [InlineData(true, "[42,7]", true)]
+    [InlineData(false, null, true)]
+    [InlineData(false, "[42,7]", false)]
+    [InlineData(true, null, false)]
+    [InlineData(true, "[]", false)]
+    [InlineData(true, "[42,\"7\"]", false)]
+    public void SmokeReceiptPreservesThePinnedReaderWithoutExposingItsIdentity(bool pin, string? runtime, bool accepted)
+    {
+        var registry = Contract.Assembly.GetType(AssemblyName + ".Program+DebugSessionRegistry", throwOnError: true)!;
+        var data = new JsonObject { ["text"] = "receipt", ["source"] = "ValuePattern" };
+        if (runtime is not null) data["receiptRuntimeId"] = JsonNode.Parse(runtime);
+        var reply = registry.GetMethod("SmokeFieldReply", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, ["text_extract", data, pin])!;
+        var delivery = reply.GetType().GetProperty("Delivery")!.GetValue(reply);
+        Assert.Equal(accepted ? "Completed" : "Refused", delivery!.ToString());
+        var observed = reply.GetType().GetProperty("Data")!.GetValue(reply);
+        var recipient = reply.GetType().GetProperty("Recipient")!.GetValue(reply);
+        if (!accepted)
+        {
+            Assert.Null(observed);
+            Assert.Null(recipient);
+            return;
+        }
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"text":"receipt","source":"ValuePattern"}"""), (JsonObject?)observed));
+        Assert.True(JsonNode.DeepEquals(pin ? JsonNode.Parse("[42,7]") : null, (JsonNode?)recipient));
+    }
+
+    [Theory]
+    [InlineData("SmokeActionReply", "succeeded", "result")]
+    [InlineData("SmokeControlReply", "complete", "data")]
+    public void SmokeReceiptKeepsTheOriginalProviderResult(string route, string status, string payloadKey)
+    {
+        var registry = Contract.Assembly.GetType(AssemblyName + ".Program+DebugSessionRegistry", throwOnError: true)!;
+        var payload = new JsonObject { ["automationId"] = "PatternInvoke", ["invoked"] = true };
+        var envelope = new JsonObject { ["status"] = status, [payloadKey] = payload };
+        var reply = registry.GetMethod(route, BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [envelope, (Func<bool>)(() => true), (Func<JsonObject, bool>)(data => (bool?)data["invoked"] == true)])!;
+        var observed = (JsonObject)reply.GetType().GetProperty("Data")!.GetValue(reply)!;
+        var receipt = new JsonObject { ["result"] = observed };
+
+        Assert.Equal("PatternInvoke", (string?)receipt["result"]?["automationId"]);
+        Assert.Equal(true, (bool?)receipt["result"]?["invoked"]);
+
+    }
+
     [Fact]
     public void AStrictEnvelopeIsAcceptedAndExtraPropertiesAreRefused()
     {

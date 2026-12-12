@@ -5411,7 +5411,10 @@ public sealed class ModernProtocolContractTests
     [Fact]
     public Task LegacyCompat_Continue_ColdTraceReplyCanArriveAfterWarmDeadline() => ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate.DelayedReply);
 
-    private enum TraceEvaluationGate { Cancelled, Expired, ExplicitDeadline, DelayedReply }
+    [Fact]
+    public Task LegacyCompat_Continue_LaterTraceReplyKeepsItsOwnDeadline() => ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate.LaterReply);
+
+    private enum TraceEvaluationGate { Cancelled, Expired, ExplicitDeadline, DelayedReply, LaterReply }
 
     private static async Task ObserveHeldLegacyTraceEvaluationAsync(TraceEvaluationGate test)
     {
@@ -5426,12 +5429,17 @@ public sealed class ModernProtocolContractTests
                 ["NETCOREDBG_EVALUATE_TIMEOUT"] = test == TraceEvaluationGate.ExplicitDeadline ? "0.5" : null,
             }, InheritEnvironmentVariables: false));
         var owner = new JsonObject { ["muxSessionId"] = "trace-continue-gate-owner" };
-        Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
+        async Task AddTraceAsync(string expression)
         {
-            ["file"] = source,
-            ["line"] = 2,
-            ["expression"] = "fixture:hold",
-        }, owner))["data"]?["id"]);
+            Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
+            {
+                ["file"] = source,
+                ["line"] = 2,
+                ["expression"] = expression,
+            }, owner))["data"]?["id"]);
+        }
+        if (test == TraceEvaluationGate.LaterReply) await AddTraceAsync("6 * 7");
+        await AddTraceAsync("fixture:hold");
         Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
         {
             ["program"] = driver.InertProgramPath,
@@ -5453,7 +5461,7 @@ public sealed class ModernProtocolContractTests
                 Assert.Fail($"Continue returned before sending the trace evaluation: {ModernMcpProcessDriver.LegacyPayload(early)?.ToJsonString()}");
             }
             await gated;
-            if (test is TraceEvaluationGate.DelayedReply or TraceEvaluationGate.ExplicitDeadline)
+            if (test is TraceEvaluationGate.DelayedReply or TraceEvaluationGate.LaterReply or TraceEvaluationGate.ExplicitDeadline)
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(650), deadline.Token);
                 driver.ReleaseStackTraceResponse();
@@ -5468,12 +5476,12 @@ public sealed class ModernProtocolContractTests
             {
                 var result = ModernMcpProcessDriver.RequireResult(await pending);
                 var body = Assert.IsType<JsonObject>(ModernMcpProcessDriver.LegacyPayload(result));
-                if (test == TraceEvaluationGate.DelayedReply)
+                if (test is TraceEvaluationGate.DelayedReply or TraceEvaluationGate.LaterReply)
                 {
                     Assert.Equal("stopped", body["state"]?.GetValue<string>());
                     Assert.Equal(3, body["location"]?["line"]?.GetValue<int>());
                     var actionsAfterReply = await driver.ReadNativeActionsAsync();
-                    Assert.Single(actionsAfterReply, action => action.Command == "evaluate");
+                    Assert.Equal(test == TraceEvaluationGate.LaterReply ? 2 : 1, actionsAfterReply.Count(action => action.Command == "evaluate"));
                     Assert.Equal(2, actionsAfterReply.Count(action => action.Command == "continue"));
                     return;
                 }

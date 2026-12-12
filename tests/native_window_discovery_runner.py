@@ -94,6 +94,12 @@ def installed_entry(host, env, fixture, expected_bridge, output):
         f"native setup failed: {setup.stderr.decode(errors='replace')[-800:]}",
     )
     config = json.loads(setup.stdout)
+    command, emitted = read_installed_entry(config, host, Path(env["NETCOREDBG_PATH"]), expected_bridge)
+    save(output, config)
+    return command, {**env, **emitted}
+
+
+def read_installed_entry(config, host, adapter, expected_bridge):
     entry = config["mcpServers"]["netcoredbg"]
     require(Path(entry["command"]).resolve(strict=True) == host, "setup selected another host")
     require(
@@ -103,15 +109,14 @@ def installed_entry(host, env, fixture, expected_bridge, output):
     emitted = entry["env"]
     require(
         set(emitted) <= {"NETCOREDBG_PATH", "FLAUI_BRIDGE_PATH"}
-        and Path(emitted["NETCOREDBG_PATH"]) == Path(env["NETCOREDBG_PATH"]),
+        and Path(emitted["NETCOREDBG_PATH"]) == adapter,
         "setup selected another adapter",
     )
     bridge = emitted.get("FLAUI_BRIDGE_PATH")
     require(
         (Path(bridge) if bridge else None) == expected_bridge, "setup selected the wrong bridge"
     )
-    save(output, config)
-    return [entry["command"], *entry["args"]], {**env, **emitted}
+    return [entry["command"], *entry["args"]], emitted
 
 
 def private_environment(workspace, host, debugger, bridge, dotnet):

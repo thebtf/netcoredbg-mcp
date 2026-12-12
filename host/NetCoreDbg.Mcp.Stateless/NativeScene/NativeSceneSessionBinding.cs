@@ -222,7 +222,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     }
 
     internal Task<JsonObject> ChangeControlAsync(string tool, JsonObject selector, JsonObject? selected, InitialStateRoot? initial,
-        Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
+        Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token, bool smokeControl = false)
     {
         static Task<JsonObject> Deny(string why) => Task.FromResult(new JsonObject { ["message"] = why });
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
@@ -242,9 +242,15 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             GetWindowThreadProcessId(new IntPtr(hwnd), out var owner) != 0 && owner == (uint)target.ProcessId);
         if (NativeControlFocus.ResolveLaunch() is not { } launch)
             return Deny(focus ? "The packaged control focus helper is unavailable." : "The packaged control helper is unavailable.");
+        string? heldGridBridge = null;
+        if (tool == NativePhysicalClick.DragTool && NativePhysicalClick.HeldGridObservationRequest(selector) is not null)
+        {
+            if (!primary || !TryGetBridgePath(out var bridge)) return Deny("The owned Grid provider is unavailable.");
+            heldGridBridge = bridge;
+        }
         return _uiInvoke.ChangeControlAsync(launch, target, hwnd, tool, selector, primary, selected,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var actual) && target.Equals(actual) &&
-                AnchorCurrent(), handoff, token);
+                AnchorCurrent(), handoff, token, smokeControl: smokeControl, heldGridBridge: heldGridBridge);
     }
 
     internal readonly record struct HeldModifierRecipient(long Hwnd, Func<bool> IsCurrent, Func<bool> CanReceive, Func<bool> Gone);
@@ -268,7 +274,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     }
 
     internal Task<JsonObject> SendTextKeysAsync(string tool, JsonObject input, JsonObject? selected, InitialStateRoot? initial,
-        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token, TimeSpan scheduledWait)
+        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token, TimeSpan scheduledWait, JsonNode? expectedRecipient = null)
     {
         static Task<JsonObject> Deny(string message) => Task.FromResult(new JsonObject { ["message"] = message });
         var primary = _bridgePath is not null;
@@ -287,7 +293,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         if (NativeControlFocus.ResolveLaunch() is not { } launch) return Deny("The packaged keyboard helper is unavailable.");
         return _uiInvoke.ChangeControlAsync(launch, target, hwnd, tool, input, primary, selected,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) &&
-                live.Equals(target) && TryGetBoundWindowHandle(out var bound) && (bound == hwnd || bound == selectedHwnd), handoff, token, scheduledWait);
+                live.Equals(target) && TryGetBoundWindowHandle(out var bound) && (bound == hwnd || bound == selectedHwnd), handoff, token, scheduledWait, expectedRecipient: expectedRecipient);
     }
 
     [DllImport("user32.dll")] private static extern bool IsWindow(nint hwnd);
@@ -1340,6 +1346,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             ? result.Payload
             : null;
     }
+
+    internal bool HasBoundWindow() => TryGetBoundWindowHandle(out _);
 
     private bool TryGetBoundWindowHandle(out long hwnd)
     {

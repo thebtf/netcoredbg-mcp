@@ -1065,6 +1065,17 @@ public static class ElementCommands
             clientRectangle));
     }
 
+    internal static JsonObject? ObserveGuardedChildAtOwnedWindow(AutomationElement element,
+        HashSet<IntPtr> topLevelHandles, int pid, long hwnd, out string? refusal)
+    {
+        var read = ReadGuardedChildSnapshot(element, topLevelHandles, pid);
+        refusal = read.FailureReason;
+        if (read.Snapshot is not { } snapshot) return null;
+        if (snapshot.Hwnd == hwnd) return GuardedChildAdmitted(snapshot);
+        refusal = "HWND_MISMATCH";
+        return null;
+    }
+
     internal static bool TryResolveOwningTopLevelHwnd(
         AutomationElement element,
         ICollection<IntPtr> topLevelHandles,

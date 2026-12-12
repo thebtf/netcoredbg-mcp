@@ -90,10 +90,13 @@ class Connection:
     def __init__(self, frames):
         self.frames = [capture.wire_message(frame) for frame in frames]
 
+    def tool_requests(self):
+        return ((index, msg) for index, (direction, msg) in enumerate(self.frames)
+                if direction == "sent" and msg.get("method") == "tools/call")
+
     def take(self, ident, tool, arguments=None):
         require(type(ident) is int, f"{tool}: missing original numeric call ID")
-        sent = [(i, msg) for i, (direction, msg) in enumerate(self.frames)
-                if direction == "sent" and msg.get("id") == ident]
+        sent = [(i, msg) for i, msg in self.tool_requests() if msg.get("id") == ident]
         replies = [(i, msg) for i, (direction, msg) in enumerate(self.frames)
                    if direction == "received" and msg.get("id") == ident and "method" not in msg]
         require(len(sent) == len(replies) == 1 and sent[0][0] < replies[0][0], f"{tool}: ambiguous wire exchange")
@@ -225,10 +228,10 @@ def peer_cell(evidence, identity, scenarios, scenario, side, *, image_check=live
     return folder, original, provenance
 
 
-def replay_evidence_followup(wire, calls, label, run_id, admission, start, terminal, *, allow_live_app_diagnostics=False):
+def replay_evidence_followup(wire, calls, label, run_id, admission, start, terminal):
     request = admission["agent_mode"]["next_request"]
     _, bundle, _, evidence = wire.take(calls.get(f"{label}-evidence"), request["tool"], request["arguments"])
-    delta_request = probe.bundle_followup(bundle, run_id, allow_live_app_diagnostics=allow_live_app_diagnostics)
+    delta_request = probe.bundle_followup(bundle, run_id)
     _, waited, _, wait = wire.take(calls.get(f"{label}-wait"), probe.WAIT, {"run_id": run_id, "timeout_ms": 8000})
     arguments, delta, _, followup = wire.take(calls.get(f"{label}-delta"), delta_request["tool"], delta_request["arguments"])
     require(json.dumps(arguments, sort_keys=True) == json.dumps(delta_request["arguments"], sort_keys=True),
@@ -420,15 +423,25 @@ def profile_inputs():
             for tool, fields in rows.items() for key, witness in fields.items()}
 
 
+def profile_work_root(identity):
+    path_type = PureWindowsPath if identity["platform"] == "windows-x64" else PurePosixPath
+    reservation = path_type(identity["package"]).parent
+    work = path_type(identity["scenarioWorkRoot"]) if "scenarioWorkRoot" in identity else reservation / "work"
+    require(work.is_absolute() and work.is_relative_to(reservation) and work != reservation
+            and ".." not in work.parts, "profile work root is outside the installed reservation")
+    return work
+
+
 def installed_process(identity, observation, image_check):
     path_type = PureWindowsPath if identity["platform"] == "windows-x64" else PurePosixPath
     entry = path_type(identity["host"])
     process = observation["installedProcess"]
     cwd = path_type(process["cwd"])
+    work = profile_work_root(identity)
     require(observation["command"][0] == str(entry) and path_type(process["image"]) == entry
             and image_check(process["image"], str(entry))
             and observation["cwd"] == process["cwd"] and not cwd.is_relative_to(path_type(capture.install.REPO))
-            and cwd.is_relative_to(entry.parent.parent / "work") and cwd.is_absolute(), "candidate bypassed the installed consumer path")
+            and cwd.is_relative_to(work) and cwd.is_absolute(), "candidate bypassed the installed consumer path")
     targets = (identity["runtimeLibrary"], "NetCoreDbg.Mcp.Stateless.dll", "YamlDotNet.dll")
     mapped = {path_type(path) for path in process["mapped"]}
     require(all(entry.parent / name in mapped for name in targets), "bundled runtime, server or YAML reader not observed in the installed process")
@@ -1409,7 +1422,7 @@ def replay_guard(folder, observation, identity, *, side, observer_pid):
     source = project / name / "Program.cs"
     csproj = source.with_name(f"{name}.csproj")
     program = csproj.parent / "bin" / "Debug" / "net8.0" / f"{name}.dll"
-    work = path_type(identity["package"]).parent / "work" / scenario / side
+    work = profile_work_root(identity) / scenario / side
     require(project.is_absolute() and project == work / "project" and observation["cwd"] == str(work)
             and observation["command"][0] == identity["host" if side == "candidate" else "reference"]
             and retained["project"] == str(csproj) and retained["program"] == str(program)
@@ -1578,8 +1591,7 @@ def _replay_wrapper(folder, observation, scenario, platform, *, side, historical
                     "guard-run: wrong durable admission or guidance")
             _, _, _, terminal = wire.take(original["guard-run-result"], capture.plans.RESULT, {"run_id": run_id})
             result["guard-run"].update(replay_evidence_followup(
-                wire, original, "guard-run", run_id, body, admission, terminal,
-                allow_live_app_diagnostics=side == "reference"))
+                wire, original, "guard-run", run_id, body, admission, terminal))
         _, waited, _, _ = wire.take(original["guard-run-wait"], probe.WAIT, {"run_id": run_id, "timeout_ms": 8000})
         require(waited["run_id"] == run_id and waited["final"] is True, "guard wait did not settle the original run")
         from .native_instrumentation_oracle import witness

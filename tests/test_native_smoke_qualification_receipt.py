@@ -27,6 +27,57 @@ def wire_pair(ident, tool, args, data):
     ]
 
 
+@pytest.mark.parametrize("when", ["during", "after"])
+def test_peer_callback_id_does_not_replace_the_clients_call(when):
+    request, response = wire_pair(3, "start_debug", {"program": "WpfSmokeApp.dll"}, {"success": True})
+    callback = {"direction": "received", "jsonrpc": "2.0", "id": 3, "method": "roots/list"}
+    answer = {"direction": "sent", "jsonrpc": "2.0", "id": 3, "result": {"roots": []}}
+    frames = [request, response, callback, answer] if when == "after" else [request, callback, answer, response]
+    connection = receipt.Connection(frames)
+    args, data, _, location = connection.take(3, "start_debug")
+    assert args == {"program": "WpfSmokeApp.dll"} and data == {"success": True}
+    assert location == {"id": 3, "sent": 0, "received": frames.index(response)}
+    assert list(connection.tool_requests()) == [(0, connection.frames[0][1])]
+
+
+@pytest.mark.parametrize("defect", ["duplicate", "duplicate-reply", "foreign", "reordered", "no-call"])
+def test_client_exchange_still_requires_one_ordered_original(defect):
+    request, response = wire_pair(3, "start_debug", {}, {"success": True})
+    frames = {
+        "duplicate": [request, request, response], "duplicate-reply": [request, response, response],
+        "foreign": [request, {**request, "method": "initialize", "id": 1}, response],
+        "reordered": [response, request], "no-call": [{**response, "direction": "sent"}, response],
+    }[defect]
+    with pytest.raises(ValueError):
+        receipt.Connection(frames).take(3, "start_debug")
+
+
+@pytest.mark.parametrize("subroot, expected", [("", "work"), ("profile-capture/work", "profile-capture/work")])
+def test_installed_peer_cwd_stays_in_its_bound_scenario_root(subroot, expected):
+    root = PureWindowsPath("C:/hosted-reservation")
+    entry = root / "install" / "NetCoreDbg.Mcp.Stateless.exe"
+    cwd = root / expected / "plan-files" / "candidate"
+    identity = {"platform": "windows-x64", "host": str(entry), "package": str(root / "package.zip"),
+                "runtimeLibrary": "coreclr.dll"}
+    if subroot:
+        identity["scenarioWorkRoot"] = str(root / subroot)
+    names = ("coreclr.dll", "NetCoreDbg.Mcp.Stateless.dll", "YamlDotNet.dll")
+    install = {"pid": 2, "birth": 1234, "parentPid": 1, "image": str(entry), "cwd": str(cwd),
+               "mapped": [str(entry.parent / name) for name in names]}
+    observed = {"installedProcess": install, "cwd": str(cwd), "command": [str(entry)],
+                "cleanup": {"observed": [{"pid": 2, "create_time": 1234, "parent": [1],
+                                           "role": "server", "executable": str(entry)}]},
+                "pythonPathProbe": {"directories": ["private"], "lookups": dict.fromkeys(receipt.pair.PYTHON_NAMES)}}
+    receipt.installed_process(identity, observed, lambda a, b: a == b)
+    assert receipt.profile_work_root(identity) / "probe-guard" / "reference" == root / expected / "probe-guard" / "reference"
+    observed["cwd"] = install["cwd"] = str(root / "another-work" / "plan-files" / "candidate")
+    with pytest.raises(ValueError, match="bypassed the installed"):
+        receipt.installed_process(identity, observed, lambda a, b: a == b)
+    identity["scenarioWorkRoot"] = str(root / ".." / "another-work")
+    with pytest.raises(ValueError, match="outside the installed reservation"):
+        receipt.profile_work_root(identity)
+
+
 def test_probe_profile_reads_the_same_run_and_original_file(tmp_path):
     fixture = tmp_path / "probe-profiles"
     marker = fixture / "marker.json"
@@ -132,7 +183,7 @@ def test_replay_advertised_evidence_binds_both_raw_requests_to_one_admitted_run(
             replay()
 
 
-@pytest.mark.parametrize("change", [None, "candidate", "invalid-source", "extra-source", "extra-field",
+@pytest.mark.parametrize("change", [None, "terminal-source", "invalid-source", "extra-source", "extra-field",
                                      "extra-bundle-cursor", "substituted-advice", "substituted-request", "typed-request",
                                      "source-in-delta-window", "lost-delta-source", "extra-delta-source",
                                      "stale-delta-source", "typed-delta-cursor", "foreign-event", "duplicate-completion",
@@ -166,7 +217,16 @@ def test_replay_frozen_guard_forwards_live_source_without_replacing_lifecycle(ch
              "source_deltas": {"app_diagnostics": {"entries": [], "available": 0, "limit": 20,
                                                   "limited": False, "stale_cursor": False, "dropped_count": 0}},
              "agent_mode": {**guidance(probe.EVENT_DELTA, delta_args(2)), "cursor": continuation(2)}}
-    if change == "invalid-source":
+    if change == "terminal-source":
+        bundle.update(status="PASS", lifecycle_status="PASS", final=True,
+                      result={"status": "PASS", "action_count": 1, "cleanup": {"status": "PASS"}})
+        bundle["events"].append(event(2, "completed", "PASS"))
+        bundle["event_cursor"]["next_cursor"] = 2
+        bundle["agent_mode"] = {**guidance(probe.EVENT_DELTA, delta_args(2)), "cursor": continuation(2)}
+        outgoing = delta_args(2)
+        delta["events"] = []
+        delta["event_cursor"]["after_cursor"] = 2
+    elif change == "invalid-source":
         sources["app_diagnostics"]["entry_count"] = False
     elif change == "extra-source":
         sources["trace_source"] = {}
@@ -212,8 +272,7 @@ def test_replay_frozen_guard_forwards_live_source_without_replacing_lifecycle(ch
     def replay():
         _, admitted, _, start = wire.take(12, probe.RUN_PROBE)
         _, _, _, terminal = wire.take(16, receipt.capture.plans.RESULT)
-        return receipt.replay_evidence_followup(wire, calls, "guard-run", run_id, admitted, start, terminal,
-                                                allow_live_app_diagnostics=change != "candidate")
+        return receipt.replay_evidence_followup(wire, calls, "guard-run", run_id, admitted, start, terminal)
 
     if change is None:
         assert {label: locator["id"] for label, locator in replay().items()} == {"evidence": 13, "delta": 15}

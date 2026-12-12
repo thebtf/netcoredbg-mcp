@@ -22,6 +22,7 @@ internal sealed partial class NativeUiActionCommand
             UiActionKind.GridRange => GridCommands.PrepareOwnedRange(grid, scope!, args["start_index"]!.GetValue<int>(),
                 args["end_index"]!.GetValue<int>(), out range),
             UiActionKind.GridSingle => GridCommands.PrepareOwnedSingle(grid, scope!, args, out row),
+            UiActionKind.GridSelectSet => GridCommands.PrepareOwnedSet(grid, scope!, args, out range),
             _ => null,
         };
         if (blocked is not null) return new JsonObject { ["status"] = "blocked", ["result"] = blocked };
@@ -58,7 +59,7 @@ internal sealed partial class NativeUiActionCommand
         if (!Current()) return Refused(NativeUiActionContract.RefusedTargetChanged);
         var result = _kind switch
         {
-            UiActionKind.GridRange => GridCommands.ApplyOwnedRange(grid, NewScope, mutation.Range!, Current, args),
+            UiActionKind.GridRange or UiActionKind.GridSelectSet => GridCommands.ApplyOwnedRange(grid, NewScope, mutation.Range!, Current, args),
             UiActionKind.GridSingle => GridCommands.ApplyOwnedSingle(grid, NewScope, mutation.Row!, Current, args),
             _ => GridCommands.EnsureOwnedVisible(grid, NewScope, Current, args),
         };

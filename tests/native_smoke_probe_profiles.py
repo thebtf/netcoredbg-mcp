@@ -163,7 +163,7 @@ def lifecycle_events(packet: dict, run_id: str, after: int) -> list[dict]:
 _EMPTY_APP_DIAGNOSTICS_CURSOR = {"app_diagnostics": {"after_index": 0, "entry_count": 0}}
 
 
-def bundle_followup(packet: dict, run_id: str, *, allow_live_app_diagnostics: bool = False) -> dict:
+def bundle_followup(packet: dict, run_id: str) -> dict:
     events = lifecycle_events(packet, run_id, 0)
     final = packet.get("final")
     result = packet.get("result")
@@ -185,8 +185,7 @@ def bundle_followup(packet: dict, run_id: str, *, allow_live_app_diagnostics: bo
                     "oldest_cursor": window.get("oldest_cursor"), "dropped_count": 0, "stale_cursor": False}
     if "sources" in window:
         sources = window["sources"]
-        # The frozen running guard exposed this empty buffer. General source-cursor behavior belongs to NCD-045.
-        smoke.require(allow_live_app_diagnostics and not final
+        smoke.require(not final
                       and json.dumps(sources, sort_keys=True) == json.dumps(_EMPTY_APP_DIAGNOSTICS_CURSOR, sort_keys=True),
                       "bundle returned an unsupported app-diagnostics source cursor")
         continuation["sources"] = sources
@@ -265,13 +264,13 @@ def verify_file_effect(result: dict, run_id: str, original: Path, archived: Path
 
 
 async def collect_result(wire: ProfileWire, label: str, run_id: str, errors: list,
-                         *, admission: dict | None = None, allow_live_app_diagnostics: bool = False) -> dict:
+                         *, admission: dict | None = None) -> dict:
     bundle = followup = None
     if admission is not None:
         request = admission["agent_mode"]["next_request"]
         bundle = await wire.payload(f"{label}-evidence", request["tool"], **request["arguments"])
         try:
-            followup = bundle_followup(bundle, run_id, allow_live_app_diagnostics=allow_live_app_diagnostics)
+            followup = bundle_followup(bundle, run_id)
         except (ValueError, TypeError, AttributeError) as exc:
             errors.append(f"{label}: {exc}")
     waited = await wire.payload(f"{label}-wait", WAIT, run_id=run_id, timeout_ms=8000)
@@ -562,8 +561,7 @@ async def exercise_tracepoint_guard(peer: smoke.Peer, family: Family, directory:
         error = wrapper_error(started, args) or admission_error(started, run_id, agent_mode=True)
         if error or started.get("run_created") is not True:
             errors.append(f"guard-run: {error or 'probe did not report run creation'}")
-        result = await collect_result(wire, "guard-run", run_id, errors, admission=started if not error else None,
-                                      allow_live_app_diagnostics=side == "reference")
+        result = await collect_result(wire, "guard-run", run_id, errors, admission=started if not error else None)
         try:
             record["caseTracepointId"] = verify_guard_result(result, run_id, case_line, source, caller_id)
         except (ValueError, KeyError, TypeError) as exc:

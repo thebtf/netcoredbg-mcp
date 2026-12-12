@@ -5,6 +5,62 @@ import pytest
 from tests import native_smoke_plan_files as smoke
 
 
+def test_cleanup_preserves_the_original_failure_and_each_release_outcome():
+    with pytest.raises(ValueError, match="original refusal") as problem:
+        try:
+            raise ValueError("original refusal")
+        finally:
+            with smoke.cleanup_step("stop run"):
+                raise TimeoutError("sensitive stop detail")
+            with smoke.cleanup_step("retire debugger"):
+                raise OSError("sensitive host detail")
+    assert problem.value.__notes__ == ["stop run: TimeoutError", "retire debugger: OSError"]
+
+
+def test_process_inspection_failure_keeps_the_original_result_and_only_safe_notes():
+    import psutil
+
+    with pytest.raises(ValueError, match="original refusal") as problem:
+        try:
+            raise ValueError("original refusal")
+        finally:
+            with smoke.cleanup_step("inspect receiver"):
+                raise psutil.AccessDenied(pid=429, msg="sensitive diagnostic")
+    assert problem.value.__notes__ == ["inspect receiver: AccessDenied"]
+    with pytest.raises(psutil.AccessDenied):
+        with smoke.cleanup_step("inspect receiver"):
+            raise psutil.AccessDenied(pid=429)
+
+
+def test_failed_teardown_without_prior_failure_is_a_failure():
+    with pytest.raises(TimeoutError):
+        with smoke.cleanup_step("close client"):
+            raise TimeoutError()
+
+
+def test_asyncio_timeout_keeps_the_original_failure_on_python_310():
+    import asyncio
+
+    with pytest.raises(ValueError, match="original refusal") as problem:
+        try:
+            raise ValueError("original refusal")
+        finally:
+            with smoke.cleanup_step("close client"):
+                raise asyncio.TimeoutError()
+    assert problem.value.__notes__ == ["close client: TimeoutError"]
+    with pytest.raises(asyncio.TimeoutError):
+        with smoke.cleanup_step("close client"):
+            raise asyncio.TimeoutError()
+
+
+def test_unconfirmed_input_release_is_its_own_signal():
+    assert issubclass(smoke.InputReleaseUnconfirmed, RuntimeError)
+    assert not issubclass(smoke.InputReleaseUnconfirmed, (ValueError, TimeoutError))
+    with pytest.raises(smoke.InputReleaseUnconfirmed):
+        with smoke.cleanup_step("check input release"):
+            raise smoke.InputReleaseUnconfirmed("shared input was not released")
+
+
 def test_exact_plan_source_is_required_for_admitted_file(tmp_path: Path):
     source = smoke.plan_source(tmp_path / "plan.yaml", "yaml")
     reply = {"status": "PASS", "can_run": True, "case_count": 1, "validation_errors": []}

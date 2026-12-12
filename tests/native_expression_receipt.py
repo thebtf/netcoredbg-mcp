@@ -575,6 +575,8 @@ def transactions(frames, single_session=False):
             claim(initialize_id)
             replied = notified = False
         elif sent and msg.get("method") == "notifications/initialized":
+            require(not single_session or (replied and not notified and "id" not in msg),
+                    "expected one notification after the completed initialize handshake")
             notified = True
         elif sent and msg.get("method") == "tools/call":
             require(not single_session or opened == 1, "console tool call precedes initialize")

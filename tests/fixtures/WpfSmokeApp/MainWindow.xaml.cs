@@ -34,9 +34,8 @@ public partial class MainWindow : Window
     private int _dataGridAnchorIndex;
     private int _nativeDiscoveryCount;
     private int _dataGridCurrentIndex;
-    private Point? _dragStartPoint;
-    private CueRow? _dragSourceRow;
-    private CueDragPayload? _dragPayload;
+    private (Point Start, CueDragPayload Payload)? _pendingCueDrag;
+    private CueDragPayload? _capturedCueDrag;
     private string _lastEdgeScrollDirection = "none";
     private int _lastEdgeScrollFirstVisible = -1;
     private int _lastEdgeScrollLastVisible = -1;
@@ -149,6 +148,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         AutomationProperties.SetAutomationId(NativeDiscoveryActionButton, Guid.NewGuid().ToString("N"));
         DataContext = _viewModel;
+        ConfigureGeneratedSmoke();
         _mutableFile = Environment.GetEnvironmentVariable("WPF_SMOKE_MUTABLE_FILE");
         _hoverCloseTimer = new DispatcherTimer
         {
@@ -256,9 +256,8 @@ public partial class MainWindow : Window
 
     private void ResetDragState()
     {
-        _dragStartPoint = null;
-        _dragSourceRow = null;
-        _dragPayload = null;
+        EndCueCapture();
+        _pendingCueDrag = null;
         ResetEdgeScrollEvidence();
     }
 
@@ -533,8 +532,8 @@ public partial class MainWindow : Window
     private void PerformMediaAction()
     {
         _viewModel.ToggleMedia();
-        _viewModel.MediaReceiptText = _viewModel.FormatMediaReceipt();
         WriteMediaDiagnostics();
+        _viewModel.MediaReceiptText = _viewModel.FormatMediaReceipt();
         _viewModel.StatusText =
             $"WpfWorkflow Media route=Handler state={MainViewModel.MediaState}";
         Console.WriteLine(_viewModel.StatusText);
@@ -600,6 +599,7 @@ public partial class MainWindow : Window
         {
             schema = "netcoredbg.runtime_smoke.diagnostics.v1",
             app = new { name = "WpfSmokeApp" },
+            process = new { process_id = Environment.ProcessId },
             status = "PASS",
             observations = new[] { new { kind = "media.playback", status = "PASS" } },
             redaction = new { omit_fields = Array.Empty<string>() },
@@ -698,43 +698,103 @@ public partial class MainWindow : Window
 
     private void CueDataGrid_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        _dragStartPoint = e.GetPosition(CueDataGrid);
-        _dragSourceRow = FindCueRowFromEventSource(e.OriginalSource);
-        _dragPayload = _dragSourceRow is null ? null : BuildCueDragPayload(_dragSourceRow);
-        ResetEdgeScrollEvidence();
+        ResetDragState();
+        if (Keyboard.Modifiers != ModifierKeys.None) return;
+
+        var point = e.GetPosition(CueDataGrid);
+        var source = FindCueRowFromEventSource(e.OriginalSource) ?? FindVisibleCueRowAtPoint(point).Row;
+        if (source is null) return;
+        _pendingCueDrag = (point, BuildCueDragPayload(source));
+        if (CueDataGrid.SelectedItems.Contains(source)) e.Handled = true;
+    }
+
+    private void CueDataGrid_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        _pendingCueDrag = null;
+        if (_capturedCueDrag is not { } payload || !CueDataGrid.IsMouseCaptured) return;
+        var point = e.GetPosition(CueDataGrid);
+        var target = CueDataGrid.InputHitTest(point);
+        EndCueCapture();
+        e.Handled = true;
+        if (target is not null) DropCueAt(payload, point, target);
+    }
+
+    private void CancelCueDrag(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape) return;
+        EndCueCapture();
+        e.Handled = true;
+    }
+
+    private void LostCueCapture(object sender, MouseEventArgs e)
+    {
+        if (!CueDataGrid.IsMouseCaptured) EndCueCapture();
+    }
+
+    private void EndCueCapture()
+    {
+        if (_capturedCueDrag is null) return;
+        _capturedCueDrag = null;
+        PreviewKeyDown -= CancelCueDrag;
+        CueDataGrid.LostMouseCapture -= LostCueCapture;
+        if (CueDataGrid.IsMouseCaptured) CueDataGrid.ReleaseMouseCapture();
     }
 
     private void CueDataGrid_PreviewMouseMove(object sender, MouseEventArgs e)
     {
-        if (e.LeftButton != MouseButtonState.Pressed ||
-            _dragStartPoint is not { } startPoint ||
-            _dragPayload is not { } payload)
+        if (e.LeftButton != MouseButtonState.Pressed) return;
+        var current = e.GetPosition(CueDataGrid);
+        if (_pendingCueDrag is { } drag)
         {
+            if (Math.Abs(current.X - drag.Start.X) < SystemParameters.MinimumHorizontalDragDistance &&
+                Math.Abs(current.Y - drag.Start.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+            _pendingCueDrag = null;
+            if (!CueDataGrid.CaptureMouse()) return;
+            _capturedCueDrag = drag.Payload;
+            CueDataGrid.LostMouseCapture += LostCueCapture;
+            PreviewKeyDown += CancelCueDrag;
+        }
+        if (_capturedCueDrag is not { } payload) return;
+        e.Handled = true;
+        if (new Rect(CueDataGrid.RenderSize).Contains(current))
+        {
+            TrackCueEdge(current, payload);
             return;
         }
-
-        var currentPoint = e.GetPosition(CueDataGrid);
-        if (Math.Abs(currentPoint.X - startPoint.X) < SystemParameters.MinimumHorizontalDragDistance &&
-            Math.Abs(currentPoint.Y - startPoint.Y) < SystemParameters.MinimumVerticalDragDistance)
-        {
-            return;
-        }
-
-        DragDrop.DoDragDrop(CueDataGrid, payload, DragDropEffects.Move);
-        _dragStartPoint = null;
-        _dragSourceRow = null;
-        _dragPayload = null;
+        EndCueCapture();
+        TransferCueDrag(payload);
     }
+
+    private void TransferCueDrag(CueDragPayload payload)
+    {
+        Point? last = null;
+        void OnFeedback(object sender, GiveFeedbackEventArgs args)
+        {
+            if (!GetCursorPos(out var screen)) return;
+            var point = CueDataGrid.PointFromScreen(new Point(screen.X, screen.Y));
+            if (point == last) return;
+            last = point;
+            TrackCueEdge(point, payload);
+        }
+
+        CueDataGrid.GiveFeedback += OnFeedback;
+        try { DragDrop.DoDragDrop(CueDataGrid, payload, DragDropEffects.Move); }
+        finally { CueDataGrid.GiveFeedback -= OnFeedback; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out System.Drawing.Point point);
 
     private void CueDataGrid_DragOver(object sender, DragEventArgs e)
     {
-        if (!TryGetCueDragPayload(e, out var payload))
-        {
-            return;
-        }
-
+        if (!TryGetCueDragPayload(e, out _)) return;
         e.Effects = DragDropEffects.Move;
-        var direction = ScrollCueGridNearEdge(e.GetPosition(CueDataGrid));
+        e.Handled = true;
+    }
+
+    private void TrackCueEdge(Point point, CueDragPayload payload)
+    {
+        var direction = ScrollCueGridNearEdge(point);
         if (direction is null)
         {
             return;
@@ -747,7 +807,6 @@ public partial class MainWindow : Window
         _viewModel.StatusText =
             $"WpfWorkflow DragEdgeScroll direction={direction} sourceIdentity={payload.SourceRow.Phrase} selectedPayloadMode={payload.SelectionMode} firstVisible={firstVisible} lastVisible={lastVisible}";
         Console.WriteLine(_viewModel.StatusText);
-        e.Handled = true;
     }
 
     private void CueDataGrid_Drop(object sender, DragEventArgs e)
@@ -757,9 +816,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        var dropPoint = e.GetPosition(CueDataGrid);
+        DropCueAt(payload, e.GetPosition(CueDataGrid), e.OriginalSource);
+    }
+
+    private void DropCueAt(CueDragPayload payload, Point dropPoint, object source)
+    {
         var (boundsTargetRow, boundsTargetIndex, boundsTarget) = FindVisibleCueRowAtPoint(dropPoint);
-        var targetRow = FindCueRowFromEventSource(e.OriginalSource);
+        var targetRow = FindCueRowFromEventSource(source);
         var diagnostics = new CueDropDiagnostics(
             dropPoint,
             targetRow,
@@ -1038,31 +1101,21 @@ public partial class MainWindow : Window
 
     private string? ScrollCueGridNearEdge(Point point)
     {
-        var scrollViewer = FindVisualChild<ScrollViewer>(CueDataGrid);
-        if (scrollViewer is null || CueDataGrid.ActualHeight <= 0)
-        {
+        if (point.X < 0 || point.X >= CueDataGrid.ActualWidth || point.Y < 0 || point.Y >= CueDataGrid.ActualHeight ||
+            FindVisualChild<DataGridRowsPresenter>(CueDataGrid) is not IScrollInfo rows)
             return null;
-        }
 
-        var bottomEdgeThreshold = Math.Max(20.0, CueDataGrid.ActualHeight * 0.18);
-        var topEdgeThreshold = Math.Max(48.0, CueDataGrid.ActualHeight * 0.32);
-        if (point.Y >= CueDataGrid.ActualHeight - bottomEdgeThreshold &&
-            scrollViewer.VerticalOffset < scrollViewer.ScrollableHeight)
-        {
-            scrollViewer.ScrollToVerticalOffset(
-                Math.Min(scrollViewer.ScrollableHeight, scrollViewer.VerticalOffset + 1));
-            CueDataGrid.UpdateLayout();
-            return "down";
-        }
-
-        if (point.Y <= topEdgeThreshold && scrollViewer.VerticalOffset > 0)
-        {
-            scrollViewer.ScrollToVerticalOffset(Math.Max(0, scrollViewer.VerticalOffset - 1));
-            CueDataGrid.UpdateLayout();
-            return "up";
-        }
-
-        return null;
+        var height = CueDataGrid.ActualHeight;
+        var step = point.Y >= height - Math.Max(20.0, height * 0.18) ? 1 :
+            point.Y <= Math.Max(48.0, height * 0.32) ? -1 : 0;
+        if (step == 0) return null;
+        var before = rows.VerticalOffset;
+        var next = Math.Clamp(before + step, 0, Math.Max(0, rows.ExtentHeight - rows.ViewportHeight));
+        if (next == before) return null;
+        rows.SetVerticalOffset(next);
+        CueDataGrid.UpdateLayout();
+        if ((rows.VerticalOffset - before) * step <= 0) return null;
+        return step > 0 ? "down" : "up";
     }
 
     private (int First, int Last) GetVisibleCueRange()
@@ -1546,6 +1599,8 @@ public class CueRow : INotifyPropertyChanged
     }
 
     public string Phrase { get; }
+
+    public override string ToString() => Phrase;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 

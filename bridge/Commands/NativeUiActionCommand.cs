@@ -41,12 +41,13 @@ internal sealed partial class NativeUiActionCommand : IDisposable
     private readonly int[] _elementRuntimeId;
     private readonly DialogTarget? _fileDialog;
     private readonly GridMutation? _gridMutation;
+    private readonly ListMutation? _listMutation;
     private int _commitStarted;
 
     private NativeUiActionCommand(
         Process process, string processIdentity, IntPtr hwnd, UiActionKind kind, UiActionRequest request,
         UIA3Automation automation, int[] rootRuntimeId, int[] elementRuntimeId,
-        GridMutation? gridMutation = null, DialogTarget? fileDialog = null)
+        GridMutation? gridMutation = null, DialogTarget? fileDialog = null, ListMutation? listMutation = null)
     {
         _process = process;
         _processIdentity = processIdentity;
@@ -57,6 +58,7 @@ internal sealed partial class NativeUiActionCommand : IDisposable
         _rootRuntimeId = rootRuntimeId;
         _elementRuntimeId = elementRuntimeId;
         _gridMutation = gridMutation;
+        _listMutation = listMutation;
         _fileDialog = fileDialog;
     }
 
@@ -150,6 +152,17 @@ internal sealed partial class NativeUiActionCommand : IDisposable
                 return Ready(mutation.GridId);
             }
 
+            if (NativeUiActionContract.IsListAction(kind))
+            {
+                var picked = ResolveList(main, action, pid, windows);
+                if (picked is null || !NativeUiInvokeCommand.IsProcessWindowCurrent(process, identity, handle))
+                    return Refused(NativeUiActionContract.RefusedTargetChanged);
+                command = new NativeUiActionCommand(process, identity, handle, kind, action, automation, rootId, picked.RecipientId,
+                    listMutation: picked);
+                process = null;
+                return Ready(picked.RecipientId);
+            }
+
             var resolution = Resolve(kind, main, action, pid, handle, windows, automation);
             switch (resolution.Status)
             {
@@ -212,6 +225,7 @@ internal sealed partial class NativeUiActionCommand : IDisposable
 
             if (_fileDialog is { } dialog) return AcceptFileDialog(dialog, main, windows);
             if (_gridMutation is { } mutation) return ApplyGridMutation(mutation, main, windows);
+            if (_listMutation is { } list) return ApplyListMutation(list, main, windows);
 
             var resolution = Resolve(_kind, main, _request, _process.Id, _hwnd, windows, _automation);
             if (resolution.Status != ResolutionStatus.Resolved)

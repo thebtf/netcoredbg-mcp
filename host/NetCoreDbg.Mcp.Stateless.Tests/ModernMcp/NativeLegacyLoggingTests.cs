@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 using Xunit;
@@ -87,6 +88,38 @@ public sealed class NativeLegacyLoggingTests
             Assert.True(error.InnerException is IOException or UnauthorizedAccessException);
         }
         finally { Directory.Delete(directory); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFailedDurableRunRetainsOnlySafeDiagnosticMetadata(bool brokenWriter)
+    {
+        const string privateValue = "private-receiver-7f6d";
+        const BindingFlags Any = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        var runs = RegistryType().Assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeRuns", true)!;
+        var registry = Activator.CreateInstance(runs, nonPublic: true)!;
+        var logs = new List<string>();
+        runs.GetProperty("FailureDiagnostic", Any)!.SetValue(registry, (Action<string>)(line =>
+        {
+            logs.Add(line);
+            if (brokenWriter) throw new IOException("diagnostic pipe closed");
+        }));
+        Func<JsonObject, CancellationToken, Task<JsonObject>> runner = (_, _) => throw new InvalidOperationException(privateValue);
+        var admission = (JsonObject)runs.GetMethod("StartWithRunner", Any)!
+            .Invoke(registry, [new JsonObject { ["name"] = "logging-control" }, "test", runner, null])!;
+        var id = (string)admission["run_id"]!;
+        var result = await (Task<JsonObject>)runs.GetMethod("WaitForResultAsync", Any)!
+            .Invoke(registry, [id, "test", 2000, 25, 0, 8, CancellationToken.None])!;
+
+        Assert.Equal(true, (bool?)result["final"]);
+        Assert.Equal("FAIL", (string?)result["status"]);
+        Assert.Equal("failed", (string?)result["events"]!.AsArray()[^1]!["kind"]);
+        var line = Assert.Single(logs);
+        Assert.Contains(id, line, StringComparison.Ordinal);
+        Assert.Contains("InvalidOperationException", line, StringComparison.Ordinal);
+        Assert.DoesNotContain(privateValue, line, StringComparison.Ordinal);
+        Assert.DoesNotContain(privateValue, result.ToJsonString(), StringComparison.Ordinal);
     }
 
     [Fact]

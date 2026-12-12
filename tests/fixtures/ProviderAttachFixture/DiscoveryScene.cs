@@ -863,6 +863,11 @@ internal sealed class DiscoveryScene
                 snapshot["dpi"] = FocusSceneState.DpiOf(window);
             }
             if (_foregroundGuard is not null) snapshot["foregroundGuard"] = _foregroundGuard.Observation();
+            if (_main is null)
+            {
+                _writer.Write(snapshot, force);
+                return;
+            }
             if (_virtualGrid is not null) snapshot["virtualGrid"] = _virtualGrid.Observe();
             if (_pointer is not null)
             {
@@ -891,6 +896,11 @@ internal sealed class DiscoveryScene
         var observation = DiscoveryObservation.Create(
             _sequence, live, _closedWindows, _appliedActions, _exitRequested, _rejections, _input.Snapshot(), _post,
             _focus?.Snapshot());
+        if (_main is null && _exitRequested)
+        {
+            _writer.Write(observation, force);
+            return;
+        }
         if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
         if (_main is not null && _emptyReadMarker is not null)
             observation["emptyReadMarker"] = new System.Text.Json.Nodes.JsonObject

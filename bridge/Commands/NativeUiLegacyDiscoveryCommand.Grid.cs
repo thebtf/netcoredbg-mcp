@@ -8,21 +8,30 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 {
     private static ToolOutcome ObserveGrid(int pid, List<AutomationElement> windows, WindowScope scope, JsonObject arguments)
     {
+        var smokeViewport = (bool?)arguments["smoke_viewport"] == true;
         var grid = ResolveOwnedGrid(pid, windows, scope, arguments, out var current, out var readScope,
-            out _, out var refusal, out var error);
+            out _, out var refusal, out var error, requireUnique: smokeViewport);
         if (refusal is not null) return ToolOutcome.Refused(refusal);
         if (grid is null) return ToolOutcome.Failed(error!);
         if (!current!()) return ToolOutcome.Refused(RefusedTargetChanged);
+        var gridIdentity = smokeViewport ? NativeUiInvokeCommand.ReadRuntimeId(grid) : null;
+        if (smokeViewport && gridIdentity is not { Length: > 0 and <= 64 }) return ToolOutcome.Refused(RefusedUnreadable);
         var action = NativeUiGridContract.Text(arguments, "action")!;
-        var data = action == "viewport"
-            ? GridCommands.ReadOwnedViewport(grid, readScope!, arguments)
-            : GridCommands.ReadOwnedGrid(grid, readScope!, action, arguments);
+        var data = action switch
+        {
+            "viewport" => GridCommands.ReadOwnedViewport(grid, readScope!, arguments),
+            "visible_rows" or "snapshot" or "get_state" or "selected_rows" =>
+                GridCommands.ReadOwnedAttachedGrid(grid, readScope!, action, arguments, current!),
+            _ => GridCommands.ReadOwnedGrid(grid, readScope!, action, arguments),
+        };
+        if (data is null) return ToolOutcome.Refused(current() ? RefusedUnreadable : RefusedTargetChanged);
+        if (gridIdentity is not null) data["gridRuntimeId"] = System.Text.Json.JsonSerializer.SerializeToNode(gridIdentity);
         return current() ? ToolOutcome.Success(data, null, null) : ToolOutcome.Refused(RefusedTargetChanged);
     }
 
     internal static AutomationElement? ResolveOwnedGrid(int pid, List<AutomationElement> windows, WindowScope scope,
         JsonObject arguments, out Func<bool>? current, out GridCommands.GridReadScope? readScope,
-        out int[]? searchRootId, out string? refusal, out string? error, bool forMutation = false)
+        out int[]? searchRootId, out string? refusal, out string? error, bool forMutation = false, bool requireUnique = false)
     {
         current = null;
         readScope = null;
@@ -45,7 +54,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         try
         {
             grid = FirstBoundMatch(root, automationId, name, controlType, pid, boundary, DiscoveryWalk.For(windows.Count),
-                requireUnique: forMutation, requireReadable: forMutation);
+                requireUnique: forMutation || requireUnique, requireReadable: forMutation || requireUnique);
         }
         catch (System.Reflection.AmbiguousMatchException)
         {

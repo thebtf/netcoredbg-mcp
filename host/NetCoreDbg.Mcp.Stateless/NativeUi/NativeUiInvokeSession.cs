@@ -10,6 +10,9 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
 internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
 {
+    internal static JsonObject? TakeData(JsonObject reply) =>
+        reply.Remove("data", out var payload) ? payload as JsonObject : null;
+
     private const uint SnapshotHelperMemoryLimit = 128 * 1024 * 1024;
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(2);
@@ -168,7 +171,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         var request = TargetRequest(NativeSelectorClickWire.Prepare, target, hwnd);
         request["tool"] = NativeSelectorClickWire.Tool;
         request["selectedWindow"] = window.DeepClone();
-        request["selector"] = selector;
+        request["selector"] = selector.DeepClone();
         request["stealth"] = stealth;
         return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)
             ? RunAsync(bridge, target, hwnd, request, false, current, token, handoff: handoff)
@@ -176,7 +179,8 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
     }
 
     internal Task<JsonObject> ChangeControlAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, string tool, JsonObject selector,
-        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token, TimeSpan scheduledWait = default)
+        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token, TimeSpan scheduledWait = default,
+        bool smokeControl = false, JsonNode? expectedRecipient = null, string? heldGridBridge = null)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
         request["tool"] = tool;
@@ -184,19 +188,21 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         request["windowTitle"] = null;
         request["selectedWindow"] = window?.DeepClone();
         var scroll = tool == NativeProviderScroll.Tool;
-        request[NativePhysicalClick.IsTool(tool) ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : NativeTextKeys.IsTool(tool) ? "keySend" : "focusSelector"] = selector;
+        request[NativePhysicalClick.IsTool(tool) ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : NativeTextKeys.IsTool(tool) ? "keySend" : "focusSelector"] = selector.DeepClone();
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)) return Task.FromResult(new JsonObject
         {
             ["message"] = scroll ? "The control request exceeds the private frame limit." : "The control focus request exceeds the private frame limit."
         });
-        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff, scheduledWait: scheduledWait);
+        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff, scheduledWait: scheduledWait,
+            smokeControl: smokeControl, expectedRecipient: expectedRecipient, heldGridBridge: heldGridBridge);
     }
 
     private async Task<JsonObject> RunAsync(
         string bridgePath, INativeUiProcessIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
         NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false,
-        bool packagedObserver = false, StealthRestoreHandoff? handoff = null, bool callerOwnsDeadline = false, TimeSpan scheduledWait = default)
+        bool packagedObserver = false, StealthRestoreHandoff? handoff = null, bool callerOwnsDeadline = false, TimeSpan scheduledWait = default,
+        bool smokeControl = false, JsonNode? expectedRecipient = null, string? heldGridBridge = null)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
@@ -205,8 +211,10 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         var tool = NativeUiDiscoveryContract.Text(request, "tool");
         var physical = NativePhysicalClick.IsTool(tool);
         var textKeys = NativeTextKeys.IsTool(tool);
-        var operationTimeout = tool == NativePhysicalClick.DragTool && request["dragRequest"]?["arguments"] is JsonObject drag
-            ? OperationTimeout + TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag))
+        var operationTimeout = tool == NativePhysicalClick.DragTool && request["dragRequest"] is JsonObject dragRequest
+            ? OperationTimeout + (dragRequest["arguments"] is JsonObject drag
+                ? TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag))
+                : heldGridBridge is not null ? NativePhysicalClick.HeldGridTimeout(dragRequest) : NativePhysicalClick.ShapedDragWait(dragRequest))
             : tool == NativePhysicalClick.HoverTool && request["hoverSelector"] is JsonObject hoverInput && NativePhysicalClick.ReadHover(hoverInput) is { } hover
                 ? OperationTimeout + TimeSpan.FromMilliseconds(hover.TimeoutMs) : OperationTimeout + scheduledWait;
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
@@ -215,7 +223,8 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         bool ApproveWindow(JsonObject window) => authorizeDispatch() && (foreground
             ? NativeForeground.MatchesPin(request, window) && IsOwnedTopLevel(new IntPtr(hwnd), target.ProcessId)
             : OwnedWindow(window) && MatchesWindowStateRequest(request, window)) && authorizeDispatch();
-        var selectorStealth = (string?)request["operation"] == NativeSelectorClickWire.Prepare && (bool?)request["stealth"] == true;
+        var selectorClick = (string?)request["operation"] == NativeSelectorClickWire.Prepare;
+        var selectorStealth = selectorClick && (bool?)request["stealth"] == true;
         NativeForeground.PinnedForeground? selectorPrior = null;
         async Task<bool> ApprovePreparedWindowAsync(JsonObject window, CancellationToken token)
         {
@@ -297,13 +306,26 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                 if (_drainCompletion is { } drainCompletion)
                     drains = CompleteDrainsAsync(drains, drainCompletion);
                 launch.Input.Dispose();
+                await using var gridReader = heldGridBridge is null ? null : new NativeUiInvokeSession();
+                Func<CancellationToken, Task<JsonObject?>>? observeGrid = null;
+                if (gridReader is not null && request["selectedWindow"] is JsonObject gridWindow &&
+                    request["dragRequest"] is JsonObject gridDrag && NativePhysicalClick.HeldGridObservationRequest(gridDrag) is { } gridQuery)
+                    observeGrid = async readToken =>
+                    {
+                        bool CurrentGridWindow() => !readToken.IsCancellationRequested && ApproveWindow(gridWindow);
+                        if (!CurrentGridWindow()) return null;
+                        var read = await gridReader.ObserveReadOnlyAsync(heldGridBridge!, target, hwnd, NativeUiReadContract.SmokeDrag,
+                            gridQuery, gridWindow, CurrentGridWindow, readToken, fallback: null).ConfigureAwait(false);
+                        return CurrentGridWindow() && JsonNode.DeepEquals(gridWindow, read["window"]) ? TakeData(read) : null;
+                    };
                 await using var client = new NativeUiInvokeBridgeClient(pipeName, operationTimeout);
                 result = action && NativeUiActionContract.IsGridGestureRequest(request)
                     ? await client.SendGridGestureAsync(nonce, request, authorizeDispatch, launch.Process, operation.Token).ConfigureAwait(false)
                     : bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                     : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                         : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
-                    : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApprovePreparedWindowAsync, launch.Process, operation.Token).ConfigureAwait(false)
+                    : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApprovePreparedWindowAsync, launch.Process, operation.Token,
+                        smokeControl, expectedRecipient, observeGrid).ConfigureAwait(false)
                     : action ? await client.SendActionAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false)
                     : await client.SendAsync(nonce, request, authorizeDispatch, operation.Token).ConfigureAwait(false);
                 if (observation)
@@ -410,11 +432,11 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             return result;
         }
         if (!cleaned && textKeys) return new JsonObject { ["status"] = "unknown", ["message"] = NativeTextKeys.Uncertain + " Keyboard helper cleanup was not confirmed." };
-        if (!cleaned && selectorStealth && (string?)result["status"] is "complete" or "unknown")
+        if (!cleaned && (selectorClick || smokeControl) && (string?)result["status"] is "complete" or "unknown")
         {
             result["status"] = "unknown";
             result.Remove("data");
-            result["message"] = "The click may have executed, but window helper cleanup was not confirmed; do not automatically retry.";
+            result["message"] = "The UI effect may have executed, but window helper cleanup was not confirmed; do not automatically retry.";
             return result;
         }
         if (!cleaned && windowState)
