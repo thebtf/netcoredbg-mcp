@@ -10,6 +10,7 @@ from tests.native_assembled_candidate import installed_identity
 from tests.native_clean_linux_transport import (
     CARD,
     GUEST_HOST,
+    GUEST_OWNER,
     HOST_NAME,
     PACKAGE_FILE,
     SERVER_NAME,
@@ -19,10 +20,12 @@ from tests.native_clean_linux_transport import (
     guest_admission,
     install,
     inventory_archive,
-    kernel_exec_events,
+    ptrace_conflict,
+    read_exec_trace,
     registered_receipt,
-    require_kernel_controls,
-    require_no_interpreters,
+    require_descriptor,
+    require_failed_python,
+    verify_debug_family,
     verify_exec,
 )
 
@@ -194,59 +197,84 @@ class RegisteredLinuxAdmissionTests(TestCase):
                 registered_receipt(inputs)
 
 
-class KernelExecTraceTests(TestCase):
-    def test_failed_interpreter_and_descriptor_control_are_observable(self):
-        trace = (
-            'READY\nenter\t10\t1\texecve\tp\t/usr/bin/python3\nreturn\t10\t1\t-2\n'
-            'enter\t11\t2\texecveat\t3\t\nreturn\t11\t2\t0\n'
-            '@entries: 2\n@returns: 2\n'
-        )
-        events = kernel_exec_events(trace)
-        require_kernel_controls(events, '/usr/bin/python3')
+class ProcessFamilyTraceTests(TestCase):
+    SH = '10 execve("/bin/sh", ["/bin/sh"], 0x10) = 0\n'
+    HOST = START + '41 clone(child_stack=NULL, flags=SIGCHLD <unfinished ...>\n'
+    CHILD = '42 execve("/opt/stock/netcoredbg", [], 0x11) = 0\n'
+    CLONE = '41 <... clone resumed>) = 42\n'
+    CHILD_EXIT = '42 +++ exited with 0 +++\n'
+
+    def test_interleaved_child_is_attributed_to_exact_candidate_family(self):
+        trace = read_exec_trace(self.HOST + self.CHILD + self.CLONE + self.CHILD_EXIT + EXIT, GUEST_HOST,
+                                family=True)
+        self.assertEqual(trace.parents, {42: 41})
+
+    def test_foreign_child_cannot_supply_an_adapter_exec(self):
+        with self.assertRaisesRegex(ValueError, 'unattributed process'):
+            read_exec_trace(START + self.CHILD + self.CHILD_EXIT + EXIT, GUEST_HOST, family=True)
+
+    def test_unfinished_exec_is_refused_even_when_parent_reports_zero(self):
+        raw = self.HOST + '42 execve("/usr/bin/python3", [], 0x11 <unfinished ...>\n'
+        with self.assertRaisesRegex(ValueError, 'incomplete syscall'):
+            read_exec_trace(raw + self.CLONE + self.CHILD_EXIT + EXIT, GUEST_HOST, family=True)
+
+    def test_split_failed_interpreter_attempt_never_passes_product(self):
+        raw = self.HOST + '42 execve("/usr/bin/python3", [], 0x11 <unfinished ...>\n'
+        raw += self.CLONE + '42 <... execve resumed>) = -1 ENOENT (No such file or directory)\n'
         with self.assertRaisesRegex(InterpreterAttemptError, '/usr/bin/python3'):
-            require_no_interpreters(events)
+            verify_exec(raw + self.CHILD_EXIT + EXIT, GUEST_HOST, family=True)
 
-    def test_relative_path_and_failed_file_descriptor_are_distinct(self):
-        trace = (
-            'READY\nenter\t6\t12\texecveat\t-100\tbin/python3\nreturn\t6\t12\t-2\n'
-            '@entries: 1\n@returns: 1\n'
-        )
-        events = kernel_exec_events(trace)
-        self.assertEqual(events, [('execveat', 'p', 'bin/python3', -2)])
-        with self.assertRaisesRegex(InterpreterAttemptError, 'bin/python3'):
-            require_no_interpreters(events)
+    def test_control_requires_both_root_and_descendant_failed_attempts(self):
+        failed = 'execve("/usr/bin/python3", [], 0x11) = -1 ENOENT (No such file or directory)\n'
+        parent = '10 ' + failed + '10 +++ exited with 127 +++\n'
+        child = '11 ' + failed + '11 +++ exited with 127 +++\n'
+        require_failed_python(self.SH + '10 clone(flags=SIGCHLD) = 11\n' + child + parent)
+        with self.assertRaisesRegex(ValueError, 'root and descendant'):
+            require_failed_python(self.SH + parent)
 
-    def test_descriptor_exec_cannot_hide_a_failed_interpreter(self):
-        trace = (
-            'READY\nenter\t6\t12\texecveat\t9\t\nreturn\t6\t12\t-13\n'
-            '@entries: 1\n@returns: 1\n'
-        )
-        with self.assertRaisesRegex(ValueError, 'descriptor'):
-            require_no_interpreters(kernel_exec_events(trace))
+    def test_descriptor_control_requires_successful_exec_of_the_witness_file(self):
+        start = f'10 execve("{GUEST_OWNER}", [], 0x11) = 0\n'
+        fd = '10 execveat(3</usr/bin/true>, "", [], 0x11, AT_EMPTY_PATH) = 0\n'
+        raw = start + fd + '10 +++ exited with 0 +++\n'
+        require_descriptor(raw, '/usr/bin/true')
+        with self.assertRaisesRegex(ValueError, 'Descriptor control'):
+            require_descriptor(raw.replace('/usr/bin/true', '/usr/bin/false'), '/usr/bin/true')
 
-    def test_any_descriptor_launch_in_product_phase_blocks_acceptance(self):
-        for status in (0, -2, -13):
-            with self.assertRaisesRegex(ValueError, 'descriptor'):
-                require_no_interpreters([('execveat', 'f', '7', status)])
+    def test_relative_fd_exec_requires_an_attributable_directory(self):
+        raw = START + '41 execveat(3, "tool", [], 0x11, 0) = -1 ENOENT\n' + EXIT
+        with self.assertRaisesRegex(ValueError, 'execveat descriptor'):
+            verify_exec(raw, GUEST_HOST, family=True)
 
-    def test_incomplete_or_unattributed_kernel_events_are_refused(self):
-        for entry, result, totals in (
-            ('3\t', '', '@entries: 1\n@returns: 1\n'),
-            ('-1\t', 'return\t6\t12\t0\n', '@entries: 1\n@returns: 1\n'),
-            ('-100\t' + 'x' * 127, 'return\t6\t12\t0\n', '@entries: 1\n@returns: 1\n'),
-            ('3\t', 'return\t6\t12\t0\n', '@entries: 2\n@returns: 1\n'),
-        ):
-            with self.subTest(entry=entry[:12], result=result, totals=totals):
-                trace = 'READY\nenter\t6\t12\texecveat\t' + entry + '\n' + result + totals
-                with self.assertRaises(ValueError):
-                    kernel_exec_events(trace)
+    def test_unresolved_proc_fd_alias_never_passes_product(self):
+        with self.assertRaisesRegex(ValueError, 'descriptor alias'):
+            verify_exec(START + '41 execve("/proc/self/fd/7", [], 0x11) = 0\n' + EXIT, GUEST_HOST, family=True)
 
-    def test_control_selector_requires_a_missing_interpreter_and_real_fd_exec(self):
-        trace = (
-            'READY\nenter\t10\t1\texecve\tp\t/usr/bin/python3\nreturn\t10\t1\t-13\n'
-            'enter\t11\t2\texecveat\t3\t\nreturn\t11\t2\t0\n'
-            '@entries: 2\n@returns: 2\n'
-        )
-        with self.assertRaisesRegex(ValueError, 'ENOENT'):
-            require_kernel_controls(kernel_exec_events(trace), '/usr/bin/python3')
+    def test_debug_family_requires_bound_stock_pids_and_an_independent_original(self):
+        raw = (self.HOST + self.CHILD + self.CLONE + '42 clone(flags=SIGCHLD) = 43\n'
+               '43 execveat(6</opt/runtime/dotnet>, "", [], 0x11, AT_EMPTY_PATH) = 0\n'
+               '43 +++ killed by SIGKILL +++\n' + self.CHILD_EXIT + '41 clone(flags=SIGCHLD) = 44\n'
+               '44 execve("/tmp/staged/netcoredbg", [], 0x11) = 0\n44 +++ exited with 0 +++\n' + EXIT)
+        observed = verify_exec(raw, GUEST_HOST, family=True)
+        record = {
+            'original': {'pid': 12, 'ppid': 11},
+            'launchAdapter': {'pid': 42, 'image': '/opt/stock/netcoredbg'},
+            'launchTarget': {'pid': 43, 'ppid': 42, 'exe': '/opt/runtime/dotnet'},
+            'attachAdapter': {'pid': 44, 'image': '/tmp/staged/netcoredbg'},
+        }
+        verify_debug_family(observed, record)
+        with self.assertRaisesRegex(ValueError, 'independently held original'):
+            verify_debug_family(observed, {**record, 'original': {'pid': 43, 'ppid': 42}})
+        with self.assertRaisesRegex(ValueError, 'exact live attachAdapter'):
+            verify_debug_family(observed, {**record, 'attachAdapter': {'pid': 42, 'image': '/tmp/staged/netcoredbg'}})
 
+    def test_ptrace_control_requires_denial_from_stock_for_an_active_traced_target(self):
+        tail = '43 +++ killed by SIGKILL +++\n' + self.CHILD_EXIT + EXIT
+        stock = '42 clone(flags=SIGCHLD) = 43\n43 --- SIGSTOP {si_signo=SIGSTOP} ---\n'
+        denied = '42 ptrace(PTRACE_ATTACH, 43, NULL, NULL) = -1 EPERM (Operation not permitted)\n'
+        for attempt, expected in ((denied, True), (denied.replace(', 43,', ', 999,'), False),
+                                  (denied.replace('EPERM', 'ESRCH'), False),
+                                  (denied.replace('42 ptrace', '41 ptrace'), False)):
+            with self.subTest(attempt=attempt):
+                trace = verify_exec(self.HOST + self.CHILD + self.CLONE + stock + attempt + tail,
+                                    GUEST_HOST, family=True)
+                self.assertIs(bool(ptrace_conflict(trace, '/opt/stock/netcoredbg')), expected)

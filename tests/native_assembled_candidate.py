@@ -281,8 +281,14 @@ def observe_posix_families(root, inputs):
     adapter = stock_adapter(inputs['platform'], root, evidence, stock)
     save(evidence / 'adapter.json', stock)
     prepared = dict(inputs, stockAdapter=str(adapter), stockAdapterSha256=stock['asset']['memberSha256'])
-    asyncio.run(capture_installed(root, prepared, evidence / 'behavior'))
+    result = asyncio.run(capture_installed(root, prepared, evidence / 'behavior'))
     verify_install(inputs)
+    if os.environ['CANDIDATE_SCOPE'] == 'candidate-darwin':
+        for scenario in ('plan-files', 'direct-plan'):
+            for side in ('reference', 'candidate'):
+                selected = f'{scenario}/{side}'
+                require(selected not in result['issues'] and result['smokeScenarios'][scenario][side]['calls'],
+                        f'No verified installed file-plan observation: {selected}')
 
 
 def observe(root, origin):
@@ -307,6 +313,10 @@ def observe(root, origin):
         save(root / 'evidence/candidate.json', inputs)
         return
     verify_install(inputs)
+    if os.environ['CANDIDATE_SCOPE'] in ('candidate-darwin', 'candidate-posix'):
+        require(origin.platform in posix.PLATFORMS, 'a POSIX candidate is required')
+        observe_posix_families(root, installer.prepare_observers(root, inputs))
+        return
     if os.environ['CANDIDATE_SCOPE'] in ('candidate-recovery', 'candidate-portability'):
         from .native_assembled_recovery import observe_recovery, recovery_registration
 

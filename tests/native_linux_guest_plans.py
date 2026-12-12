@@ -11,7 +11,9 @@ from contextlib import suppress
 from pathlib import Path, PurePosixPath
 
 from .installed_reference_consumer import PROTOCOL, require
-from .native_clean_linux_transport import GUEST_HOST, await_guest, docker, guest_quiet, write_json
+from .native_clean_linux_transport import (
+    GUEST_HOST, await_guest, docker, evidence, guest_quiet, traced, verify_exec, write_json,
+)
 from .native_expression_consumer import file_json_plan, tool_envelope
 from .native_protocol_subscriptions import NotificationWire
 from .native_smoke_plan_files import EXPRESSION, plan_source, restore_v2_result_error, validation_error
@@ -242,10 +244,13 @@ def observe(container: str, output: Path) -> dict:
     files = output / "files"
     files.mkdir()
     nonce = uuid.uuid4().hex
-    root = PurePosixPath("/tmp") / f"n47-plans-{nonce}"
+    workspace = PurePosixPath("/tmp") / f"n47-plans-{nonce}"
+    root = workspace / "granted"
     inputs = _inputs(root, nonce)
     # Keep the startup project outside the granted root so CWD fallback cannot open a plan.
-    command = ["docker", "exec", "-i", "-w", "/opt/project", container, GUEST_HOST, "--legacy-compat"]
+    remote_trace = str(workspace / "installed.exec")
+    command = ["docker", "exec", "-i", "-w", "/opt/project", container,
+               *traced(GUEST_HOST, remote_trace, "--legacy-compat", family=True)]
     record = {"container": container, "root": str(root), "command": command, "fileChecks": [],
               "qualification": False, "completed": False}
 
@@ -263,20 +268,25 @@ def observe(container: str, output: Path) -> dict:
     observed = False
     try:
         require(guest_quiet(container, output), "The admitted guest is not idle before the file-plan session")
-        docker("exec", container, "mkdir", "-m", "700", str(root))
+        docker("exec", container, "mkdir", "-m", "700", str(workspace))
         owned = True
+        docker("exec", container, "mkdir", "-m", "700", str(root))
         for name, content in inputs.items():
             _guest_bytes(container, root / name, content)
             require(snapshot("seed", name) == content, f"Guest input bytes differ: {name}")
         require(snapshot("seed", MISSING) is None, "A fresh guest diagnostic file already exists")
-        asyncio.run(_session(command, output, root, inputs, snapshot, record))
+        try:
+            asyncio.run(_session(command, output, root, inputs, snapshot, record))
+        finally:
+            raw = evidence(container, remote_trace, output / "installed.exec")
+        record["traceRoot"] = verify_exec(raw, GUEST_HOST, family=True).root
         asyncio.run(await_guest(lambda: guest_quiet(container, output), "file-plan guest process retirement"))
         observed = True
     finally:
         try:
             if owned and (observed or guest_quiet(container, output)):
-                docker("exec", container, "rm", "-r", "--", str(root))
-                docker("exec", container, "test", "!", "-e", str(root))
+                docker("exec", container, "rm", "-r", "--", str(workspace))
+                docker("exec", container, "test", "!", "-e", str(workspace))
                 record["workspaceRemoved"] = True
         finally:
             record["completed"] = observed and record.get("workspaceRemoved") is True

@@ -311,6 +311,8 @@ on:
             posix-native-path,
             posix-qualification,
             candidate-install,
+            candidate-darwin,
+            candidate-posix,
             candidate-recovery,
             candidate-portability,
             candidate-attach,
@@ -2360,13 +2362,13 @@ jobs:
 
   candidate-package:
     name: Build candidate / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-047' && inputs.scope == 'candidate-install' && inputs.mode == 'diagnostic' && !inputs.candidate_run
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-047' && (inputs.scope == 'candidate-install' || (inputs.scope == 'candidate-darwin' && contains(fromJSON('["all","macos-x64","macos-arm64"]'), inputs.install_platform))) && inputs.mode == 'diagnostic' && !inputs.candidate_run
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 30
     strategy: &candidate-strategy
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON((!inputs.install_platform || inputs.install_platform == 'all') && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || format('[{0}]', toJSON(inputs.install_platform))) }}
+        platform: ${{ fromJSON(inputs.scope == 'candidate-darwin' && inputs.install_platform == 'all' && '["macos-x64","macos-arm64"]' || inputs.scope == 'candidate-posix' && inputs.install_platform == 'all' && '["linux-x64","linux-arm64","macos-x64","macos-arm64"]' || (!inputs.install_platform || inputs.install_platform == 'all') && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || format('[{0}]', toJSON(inputs.install_platform))) }}
     env: &candidate-environment
       CANDIDATE_SCOPE: ${{ inputs.scope }}
       CANDIDATE_MODE: ${{ inputs.mode }}
@@ -2412,7 +2414,9 @@ jobs:
     if: >-
       !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
       inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' &&
-      (inputs.scope == 'candidate-install' || ((inputs.scope == 'candidate-recovery' || inputs.scope == 'candidate-portability') && inputs.candidate_run != '') ||
+      ((inputs.scope == 'candidate-darwin' && !inputs.candidate_run && needs.candidate-package.result == 'success') ||
+       (inputs.scope == 'candidate-posix' && inputs.candidate_run != '' && inputs.install_platform != 'windows-x64') ||
+       inputs.scope == 'candidate-install' || ((inputs.scope == 'candidate-recovery' || inputs.scope == 'candidate-portability') && inputs.candidate_run != '') ||
        (inputs.scope == 'candidate-attach' && inputs.candidate_run != '' &&
        contains(fromJSON('["linux-x64","linux-arm64","macos-x64","macos-arm64"]'), inputs.install_platform)))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
@@ -2440,6 +2444,14 @@ jobs:
         run: python -m tests.native_assembled_candidate receive ${{ matrix.platform }}
       - name: Configure the client and observe installation, recovery and stock debugging
         run: python -m tests.native_assembled_candidate observe ${{ matrix.platform }}
+      - name: Verify the native Darwin file-plan contract
+        if: ${{ !cancelled() && inputs.scope == 'candidate-darwin' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true \
+            --filter 'FullyQualifiedName~DarwinFilePlanContractTests' --logger 'trx;LogFileName=darwin.trx' \
+            --results-directory "$RUNNER_TEMP/install-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/evidence/darwin-tests"
       - name: Retain installed effects separately from qualification
         if: always()
         uses: actions/upload-artifact@v7
@@ -2481,8 +2493,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo -n apt-get update -qq
-          sudo -n apt-get install -y --no-install-recommends bpftrace
+
           stage="$RUNNER_TEMP/native-debug-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir "$stage" "$stage/runtime"
           case "$INSTALL_PLATFORM" in

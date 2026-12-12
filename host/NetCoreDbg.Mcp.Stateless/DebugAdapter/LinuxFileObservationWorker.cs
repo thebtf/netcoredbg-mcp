@@ -42,15 +42,17 @@ internal static class FileJsonDiagnosticAlias
 }
 
 /// <summary>
-/// A path lookup, metadata read or file read on Linux can block inside the kernel where no
-/// managed deadline reaches it. Potentially blocking observation of one already validated
-/// regular file therefore runs in a child of this same executable: same assembly, private
+/// A path lookup, metadata read or file read on Unix can block inside the kernel where no
+/// managed deadline reaches it. The bounded observation of a single regular file therefore
+/// runs in a child of this same executable: same assembly, private
 /// pipes, one fixed operation. The parent keeps ownership of that child and reports cleanup as
 /// unconfirmed until it observes the exit. A session starts its child on the first probe, so one
 /// runtime smoke run with several file probes pays for one process, not one per expression.
 /// </summary>
 internal static class LinuxFileObservationWire
 {
+    internal static bool Supported => LinuxRegularJsonFile.Supported || DarwinRegularJsonFile.Supported;
+
     internal const string WorkerArgument = "--linux-file-observation-worker";
     internal const int MaximumFileBytes = 16 * 1024 * 1024;
     internal const int MaximumPathBytes = 8192;
@@ -181,11 +183,15 @@ internal static class LinuxFileObservationWire
         if (path.Length is 0 or > MaximumPathBytes || path[0] != '/' || path.StartsWith("//", StringComparison.Ordinal)
             || path.Contains('\0'))
             return FailedReply("The file observation path is not an absolute local Linux path.");
+        if (!Supported) return FailedReply("Regular file observation is not supported on this platform.");
         try
         {
-            using var stream = FileJsonDiagnosticAlias.Matches(path)
-                ? FileJsonDiagnosticAlias.Open(path, maximumBytes, CancellationToken.None, out var resolved)
-                : LinuxRegularJsonFile.Open(path, maximumBytes, out resolved);
+            string resolved;
+            using var stream = OperatingSystem.IsMacOS()
+                ? DarwinRegularJsonFile.Open(path, out resolved)
+                : FileJsonDiagnosticAlias.Matches(path)
+                    ? FileJsonDiagnosticAlias.Open(path, maximumBytes, CancellationToken.None, out resolved)
+                    : LinuxRegularJsonFile.Open(path, maximumBytes, out resolved);
             var resolvedBytes = Encoding.UTF8.GetBytes(resolved);
             if (resolvedBytes.Length > MaximumPathBytes)
                 return FailedReply("The resolved JSON path exceeded its bound.");
@@ -197,7 +203,7 @@ internal static class LinuxFileObservationWire
         catch (FileNotFoundException) { return (Missing, [], []); }
         catch (DirectoryNotFoundException) { return (MissingDirectory, [], []); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException
-            or NotSupportedException or InvalidOperationException or DecoderFallbackException)
+            or NotSupportedException or InvalidOperationException or DecoderFallbackException or EntryPointNotFoundException)
         {
             return FailedReply(exception.Message);
         }
@@ -362,6 +368,8 @@ internal sealed class LinuxFileObservationOwnership
 
 internal sealed class LinuxFileObservationSession : IAsyncDisposable
 {
+    private static string WorkerName => OperatingSystem.IsMacOS() ? "Darwin file observation worker" : "Linux file observation worker";
+
     // An explicit plan deadline wins if it arrives first; an unbudgeted plan still bounds each file read.
     private static readonly TimeSpan DefaultObservationDeadline = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan DefaultCleanupDeadline = TimeSpan.FromMilliseconds(500);
@@ -421,7 +429,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_ownership.UnresolvedReason is string unresolved)
                 throw new LinuxFileObservationUnavailableException(
-                    $"No Linux file observation worker can be created while an earlier one is still owned: {unresolved}");
+                    $"No {WorkerName} can be created while an earlier one is still owned: {unresolved}");
             if (_unavailable) throw Unavailable(_startFailure);
             // The frame is settled before any worker exists and outside the transport handler
             // below: a path that cannot be a request must not abandon a worker that is still able
@@ -453,7 +461,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
             catch (Exception exception) when (exception is IOException or ObjectDisposedException)
             {
                 await AbandonAsync().ConfigureAwait(false);
-                throw new LinuxFileObservationUnavailableException($"The Linux file observation worker failed: {exception.Message}");
+                throw new LinuxFileObservationUnavailableException($"The {WorkerName} failed: {exception.Message}");
             }
             var reply = await exchange.ConfigureAwait(false);
             if (reply.Status != LinuxFileObservationWire.Ok)
@@ -495,7 +503,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
             }
             // Unconfirmed: the exact process and its streams stay owned by the host until the
             // exit settles. They are never released early and never looked up again by identity.
-            const string reason = "the Linux file observation worker did not report exit after it was signalled";
+            string reason = $"the {WorkerName} did not report exit after it was signalled";
             _cleanupFailure = _ownership.Retain(reason, _exit, ReleaseOwned)
                 ? reason
                 : reason + "; an earlier unconfirmed worker is still owned";
@@ -510,7 +518,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     {
         if (_ownership.UnresolvedReason is string unresolved)
             throw new LinuxFileObservationUnavailableException(
-                $"No Linux file observation worker can be created while an earlier one is still owned: {unresolved}");
+                $"No {WorkerName} can be created while an earlier one is still owned: {unresolved}");
         var assemblyPath = typeof(LinuxFileObservationSession).Assembly.Location;
         if (string.IsNullOrWhiteSpace(assemblyPath))
             throw SetUnavailable(new InvalidOperationException("The stateless worker assembly path is unavailable."));
@@ -532,7 +540,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
         try
         {
             worker = Process.Start(startInfo)
-                ?? throw new InvalidOperationException("Could not start the Linux file observation worker.");
+                ?? throw new InvalidOperationException($"Could not start the {WorkerName}.");
         }
         catch (Exception exception) when (exception is InvalidOperationException or Win32Exception or IOException or UnauthorizedAccessException)
         {
@@ -549,12 +557,12 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     {
         _unavailable = true;
         _startFailure = cause;
-        return new LinuxFileObservationUnavailableException($"Could not start the Linux file observation worker: {cause.Message}");
+        return new LinuxFileObservationUnavailableException($"Could not start the {WorkerName}: {cause.Message}");
     }
 
     private static LinuxFileObservationUnavailableException Unavailable(Exception? cause) => new(cause is null
-        ? "The Linux file observation worker is not available."
-        : $"Could not use the Linux file observation worker: {cause.Message}");
+        ? $"The {WorkerName} is not available."
+        : $"Could not use the {WorkerName}: {cause.Message}");
 
     private async Task AbandonAsync()
     {
@@ -566,7 +574,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
             ReleaseOwned();
             return;
         }
-        const string reason = "the Linux file observation worker did not report exit after it was signalled";
+        string reason = $"the {WorkerName} did not report exit after it was signalled";
         if (_ownership.Retain(reason, _exit, ReleaseOwned))
             _cleanupFailure = reason;
         else

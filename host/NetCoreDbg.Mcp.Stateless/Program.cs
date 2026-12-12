@@ -53,7 +53,7 @@ internal static partial class Program
                 OperatingSystem.IsLinux() ? arguments[3] : null).ConfigureAwait(false);
             return;
         }
-        if (!OperatingSystem.IsWindows()
+        if (LinuxFileObservationWire.Supported
             && arguments.Length == 1
             && string.Equals(arguments[0], LinuxFileObservationWire.WorkerArgument, StringComparison.Ordinal))
         {

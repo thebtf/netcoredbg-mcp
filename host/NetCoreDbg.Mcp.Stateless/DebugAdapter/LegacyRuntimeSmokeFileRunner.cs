@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case. Actions support noop, ui.noop, wait and owned native UI operations. Settle supports idle_ms or an owned await_tracepoint_id with a bounded tracepoint_timeout_ms. Case metrics support action latency and observed memory thresholds, including wait and settle. Baseline supports control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, ui.disconnect, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. Plan cleanup can remove a caller-owned tracepoint by exact ID. file.json requires local regular files on Windows or Linux; evaluation uses an owned debugger and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case. Actions support noop, ui.noop, wait and owned native UI operations. Settle supports idle_ms or an owned await_tracepoint_id with a bounded tracepoint_timeout_ms. Case metrics support action latency and observed memory thresholds, including wait and settle. Baseline supports control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, ui.disconnect, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. Plan cleanup can remove a caller-owned tracepoint by exact ID. file.json requires local regular files on Windows, Linux or supported macOS APFS mounts; evaluation uses an owned debugger and can execute code.";
 
     private const string ActionLatency = "action_latency_ms";
 
@@ -639,12 +639,14 @@ internal static class LegacyRuntimeSmokeFileRunner
             return null;
         }
         if (Text(probe["kind"]) != "file.json") return "unsupported native smoke probe kind";
-        if (!OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported) return "native file observation requires Windows or 64-bit Linux";
+        if (!OperatingSystem.IsWindows() && !LinuxFileObservationWire.Supported)
+            return OperatingSystem.IsMacOS() ? "native file observation requires macOS 15.5 or later on x64 or arm64"
+                : "native file observation requires Windows or 64-bit Linux";
         if (!Only(probe, "kind", "phase", "phases", "name", "path", "jsonpath", "path_expr", "expected", "expect")) return "unsupported probe field";
         string? path = Text(probe["path"]) is { Length: > 0 } rawPath ? ResolveFileProbePath(rawPath) : null;
         if (path is null || !LocalFilePath(path)) return OperatingSystem.IsWindows()
             ? "file path must be on a Windows drive reported as fixed, without device names or alternate streams"
-            : "file path must be an absolute local Linux path";
+            : OperatingSystem.IsMacOS() ? "file path must be an absolute local macOS path" : "file path must be an absolute local Linux path";
         if (FileJsonExpression(probe) is not { Length: > 0 and <= LegacyJsonPath.MaxExpressionLength }) return "jsonpath must be a nonempty bounded expression";
         return null;
     }
@@ -689,7 +691,7 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private static bool LocalFilePath(string path)
     {
-        if (!OperatingSystem.IsWindows()) return LinuxRegularJsonFile.Supported && path.StartsWith('/') &&
+        if (!OperatingSystem.IsWindows()) return LinuxFileObservationWire.Supported && path.StartsWith('/') &&
             !path.StartsWith("//", StringComparison.Ordinal) && !path.Contains('\0');
         if (path.Length < 4 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return false;
         foreach (string part in path[3..].Split(['\\', '/']))
@@ -1066,7 +1068,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                             JsonObject observation;
                             if (kind == "file.json")
                             {
-                                if (OperatingSystem.IsLinux()) fileObservation ??= new LinuxFileObservationSession();
+                                if (LinuxFileObservationWire.Supported) fileObservation ??= new LinuxFileObservationSession();
                                 observation = await ObserveAsync(probe, afterPhase, fileObservation, executionToken).ConfigureAwait(false);
                             }
                             else if (kind == "debug.tracepoint" && tracepoints is not null)
@@ -2416,10 +2418,11 @@ internal static class LegacyRuntimeSmokeFileRunner
             }
             else
             {
-                // The path lookup, the mount classification and the read happen in a child this
-                // run owns, so a kernel-side block cannot outlive the deadline.
+                // A kernel-side block cannot keep the parent waiting past the observation deadline.
                 if (fileObservation is null)
-                    throw new LinuxFileObservationUnavailableException("The Linux file observation worker was not prepared for this run.");
+                    throw new LinuxFileObservationUnavailableException(OperatingSystem.IsMacOS()
+                        ? "The Darwin file observation worker was not prepared for this run."
+                        : "The Linux file observation worker was not prepared for this run.");
                 (content, resolvedPath) = await fileObservation.ObserveAsync(path, MaxFileBytes, cancellationToken).ConfigureAwait(false);
                 result["resolved_path"] = resolvedPath;
             }
