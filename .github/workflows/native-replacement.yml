@@ -314,6 +314,7 @@ on:
             candidate-attach,
             candidate-smoke,
             candidate-windows,
+            candidate-linux,
             intel-startup-phase,
           ]
         default: qualification
@@ -2438,6 +2439,55 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-install-NCD-047-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
+  candidate-linux:
+    name: Installed Linux guest / ${{ matrix.platform }}
+    if: >-
+      github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
+      inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' && inputs.scope == 'candidate-linux' &&
+      inputs.candidate_run != '' && contains(fromJSON('["all","linux-x64","linux-arm64"]'), inputs.install_platform)
+    runs-on: ${{ matrix.platform == 'linux-arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.install_platform == 'all' && '["linux-x64","linux-arm64"]' || format('[{0}]', toJSON(inputs.install_platform))) }}
+    env: *candidate-environment
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install mcp==1.25.0 psutil==7.2.2
+      - name: Receive the authenticated Linux package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B -m tests.native_assembled_candidate receive "$INSTALL_PLATFORM"
+      - name: Exercise the mounted host in a clean guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=mcr.microsoft.com/dotnet/runtime-deps@sha256:b1a0b1e8116082810ca5962a25a5fbbbc5c1254562305454f6747122dbf25545
+          tag="ncd-clean-linux:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker image rm "$tag" >/dev/null' EXIT
+          docker build --build-arg BASE="$base" --label "netcoredbg-mcp.ncd-047.run=$GITHUB_RUN_ID" --tag "$tag" - <<'DOCKERFILE'
+          ARG BASE
+          FROM ${BASE}
+          RUN apt-get update && apt-get install -y --no-install-recommends strace && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+          export GUEST_IMAGE="$(docker image inspect --format '{{.Id}}' "$tag")"
+          export GUEST_BASE="$base"
+          python -B -m tests.native_assembled_candidate observe "$INSTALL_PLATFORM"
+      - name: Retain guest process, package and transport observations
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diagnostic-linux-NCD-047-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 

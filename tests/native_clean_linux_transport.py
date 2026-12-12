@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -82,6 +83,88 @@ def install(archive: Path, scratch: Path) -> Path:
     return installed
 
 
+CARD = "NCD-047"
+PACKAGE_FILE = "candidate.tar.gz"
+SERVER_NAME = "NetCoreDbg.Mcp.Stateless.dll"
+GUEST_SERVER = f"/opt/installed/{SERVER_NAME}"
+BASE_IMAGE = "mcr.microsoft.com/dotnet/runtime-deps@sha256:b1a0b1e8116082810ca5962a25a5fbbbc5c1254562305454f6747122dbf25545"
+MACHINES = {"linux-x64": "x86_64", "linux-arm64": "aarch64"}
+DOCKER_ARCH = {"linux-x64": "amd64", "linux-arm64": "arm64"}
+STAMP = ("card", "platform", "sourceSha", "runId", "attempt", "packageArtifact", "packageFile")
+ELF_MACHINES = {62: "x86_64", 183: "aarch64"}
+PROJECT_MARKER = "InstalledTransportMarker"
+SOURCE_FILE = "InstalledTransportMarker.cs"
+SOURCE_TEXT = f"namespace InstalledTransport {{ internal sealed class {PROJECT_MARKER} {{ }} }}\n"
+
+
+def apphost_machine(path):
+    """Read the ELF machine of the prepared entry point without executing it."""
+    with Path(path).open("rb") as image:
+        header = image.read(64)
+    if len(header) < 64 or header[:4] != b"\x7fELF":
+        raise ValueError("The prepared entry point is not an ELF image")
+    if header[4] != 2 or header[5] != 1:
+        raise ValueError("The prepared entry point is not a little-endian 64-bit ELF image")
+    return int.from_bytes(header[18:20], "little")
+
+def admit_registered(inputs):
+    from .native_assembled_candidate import verify_install
+
+    label = inputs['platform']
+    if label not in MACHINES or inputs['rid'] != label or inputs['packageFile'] != PACKAGE_FILE:
+        raise ValueError('Expected a registered Linux package matching the requested RID')
+    verify_install(inputs)
+    host = Path(inputs['host'])
+    if ELF_MACHINES.get(apphost_machine(host)) != MACHINES[label]:
+        raise ValueError(f'Installed apphost is not {MACHINES[label]}')
+    return host.parent
+
+
+def guest_admission(label, image, observed_platform, observed_machine):
+    """Refuse a guest that is not the native machine for this packaged architecture."""
+    if label not in MACHINES:
+        raise ValueError("A registered Linux package is required")
+    expected = MACHINES[label]
+    if observed_machine != expected:
+        raise ValueError(f"The guest machine is {observed_machine}, not {expected}")
+    wanted = f"linux/{DOCKER_ARCH[label]}"
+    if observed_platform != wanted:
+        raise ValueError(f"The guest image {image} is not {wanted}")
+    return {"machine": expected, "platform": wanted, "image": image}
+
+
+def image_platform(image):
+    return docker("image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image).stdout.strip()
+
+
+def require_guest_cleanup(container):
+    """The installed guest process must not outlive the client session."""
+    listing = docker("top", container, check=False)
+    if listing.returncode != 0:
+        raise ValueError("Cannot observe the guest process table")
+    if GUEST_HOST in listing.stdout:
+        raise ValueError("The installed guest process survived the client session")
+
+
+def transport_project(scratch):
+    project = scratch / "project"
+    project.mkdir()
+    (project / SOURCE_FILE).write_text(SOURCE_TEXT, encoding="utf-8")
+    return project
+
+def registered_receipt(inputs):
+    producer = {name: inputs[name] for name in STAMP}
+    observer = inputs['observer']
+    if producer['card'] != CARD or any(producer[k] != observer[k] for k in ('platform', 'card', 'packageFile')):
+        raise ValueError('The producer and observer name different platforms or packages')
+    return dict(scope='installed-transport', qualification=False, replay=producer != observer,
+                producer=producer, observer=observer, observerJobId=inputs['jobId'],
+                producerJobId=inputs['producerJobId'], packageArtifactId=inputs['packageArtifactId'],
+                packageArchiveSha256=inputs['packageArchiveSha256'], packageSha256=inputs['packageSha256'],
+                hostSha256=inputs['hostSha256'], serverSha256=inputs['serverSha256'],
+                payloadSha256=inputs['payloadSha256'], packageMembers=inputs['packageMembers'])
+
+
 def verify_exec(trace: str, executable: str) -> None:
     matched_pid = None
     zero_exits = set()
@@ -146,10 +229,11 @@ def traced(executable, file, *args):
             "--", executable, *args]
 
 
-async def session(container, output):
+async def session(container, output, *, registered=False):
+    project = ('--project', '/opt/project') if registered else ('--project-from-cwd',)
     cmd = StdioServerParameters(command="docker", args=[
         "exec", "-i", container,
-        *traced(GUEST_HOST, "/tmp/installed.exec", "--legacy-compat", "--project-from-cwd"),
+        *traced(GUEST_HOST, "/tmp/installed.exec", "--legacy-compat", *project),
     ])
     with ((output / "stdio.jsonl").open("w", encoding="utf-8") as wire,
           (output / "stdio.stderr").open("w", encoding="utf-8") as err):
@@ -160,6 +244,15 @@ async def session(container, output):
                 catalog = await asyncio.wait_for(peer.list_tools(), 10)
                 if "attach_debug" not in {tool.name for tool in catalog.tools}:
                     raise ValueError("The installed catalog did not return attach_debug")
+                if registered:
+                    reply = await asyncio.wait_for(peer.call_tool('search_source', {'pattern': PROJECT_MARKER}), 30)
+                    if reply.isError:
+                        raise ValueError('The installed host refused the mounted project')
+                    body = reply.structuredContent or json.loads(reply.content[0].text)
+                    data = body.get('result', body).get('data', {})
+                    expected = {'file': SOURCE_FILE, 'line': 1, 'context': SOURCE_TEXT.rstrip()}
+                    if data.get('count') != 1 or data.get('results') != [expected]:
+                        raise ValueError(f'The installed host did not find its unique mounted source: {data}')
 
 
 def evidence(container, remote, local):
@@ -204,9 +297,18 @@ def inventory_filesystem(container, output):
         raise ValueError("The guest root filesystem contains a Python candidate")
 
 
-def run(archive, image, base_image, output):
+def run_installed(inputs, image, base_image, output):
+    if base_image != BASE_IMAGE or not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
+        raise ValueError('Expected the pinned Linux base and an exact local image')
+    if platform.machine().lower() != MACHINES[inputs['platform']]:
+        raise ValueError('The runner is not native to the supplied package')
+    run(Path(inputs['package']), image, base_image, output, registered=inputs)
+
+
+def run(archive, image, base_image, output, *, registered=None):
     output.mkdir(parents=True, exist_ok=True)
-    label = f"netcoredbg-mcp.ncd-050.run={os.environ.get('GITHUB_RUN_ID', uuid.uuid4().hex)}"
+    card = 'ncd-047' if registered else 'ncd-050'
+    label = f"netcoredbg-mcp.{card}.run={os.environ.get('GITHUB_RUN_ID', uuid.uuid4().hex)}"
     with tempfile.TemporaryDirectory(prefix="ncd-050-") as folder:
         try:
             verify_digest(archive, "0" * 64)
@@ -214,13 +316,17 @@ def run(archive, image, base_image, output):
             (output / "wrong-digest.txt").write_text(str(error) + "\n", encoding="utf-8")
         else:
             raise ValueError("Wrong-digest control was accepted")
-        installed = install(archive, Path(folder))
+        installed = admit_registered(registered) if registered else install(archive, Path(folder))
+        extra = []
+        if registered:
+            project = transport_project(Path(folder))
+            extra = ['--mount', f'type=bind,source={project},target=/opt/project,readonly']
         container = docker(
             "create", "--label", label, "--network", "none", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", "65532:65532", "--env", "HOME=/tmp",
             "--tmpfs", "/tmp:rw,nosuid,nodev", "--workdir", "/tmp",
             "--mount", f"type=bind,source={installed},target=/opt/installed,readonly",
-            image, "/bin/sleep", "infinity",
+            *extra, image, "/bin/sleep", "infinity",
         ).stdout.strip()
         try:
             docker("start", container)
@@ -230,15 +336,23 @@ def run(archive, image, base_image, output):
             if observed_guest != f"{image} none 65532:65532":
                 raise ValueError(f"Unexpected guest identity: {observed_guest}")
             apphost_hash = docker("exec", container, "sha256sum", GUEST_HOST).stdout.split()[0]
-            if apphost_hash != HOST_SHA:
-                raise ValueError("Mounted guest apphost does not match the accepted package")
-            identity = dict(
-                sourceSha=os.environ.get("GITHUB_SHA"), runId=os.environ.get("GITHUB_RUN_ID"),
-                attempt=os.environ.get("GITHUB_RUN_ATTEMPT"), image=observed_guest,
-                baseImage=base_image, outerSHA256=UPLOAD_SHA, packageSHA256=PACKAGE_SHA,
-                hostSHA256=HOST_SHA,
-            )
-            (output / "identity.json").write_text(json.dumps(identity, indent=2), encoding="utf-8")
+            expected_host = registered['hostSha256'] if registered else HOST_SHA
+            if apphost_hash != expected_host:
+                raise ValueError('Mounted guest apphost does not match the accepted package')
+            if registered:
+                guest = guest_admission(registered['platform'], image, image_platform(image),
+                                        docker('exec', container, 'uname', '-m').stdout.strip())
+                mounted = docker('exec', container, 'sha256sum', GUEST_SERVER).stdout.split()[0]
+                if mounted != registered['serverSha256']:
+                    raise ValueError('Mounted guest server differs from the registered package')
+                identity = {**registered_receipt(registered), 'guest': guest, 'image': observed_guest,
+                            'baseImage': base_image, 'mountedServerSha256': mounted, 'mountedHostSha256': apphost_hash}
+            else:
+                identity = dict(sourceSha=os.environ.get('GITHUB_SHA'), runId=os.environ.get('GITHUB_RUN_ID'),
+                                attempt=os.environ.get('GITHUB_RUN_ATTEMPT'), image=observed_guest,
+                                baseImage=base_image, outerSHA256=UPLOAD_SHA, packageSHA256=PACKAGE_SHA,
+                                hostSHA256=HOST_SHA)
+            (output / 'identity.json').write_text(json.dumps(identity, indent=2), encoding='utf-8')
             inventory = docker("exec", container, "/bin/sh", "-c", INVENTORY, check=False)
             (output / "inventory.txt").write_text(
                 inventory.stdout + inventory.stderr, encoding="utf-8",
@@ -259,10 +373,12 @@ def run(archive, image, base_image, output):
             else:
                 raise ValueError("Failed interpreter exec was accepted")
             try:
-                asyncio.run(session(container, output))
+                asyncio.run(session(container, output, registered=registered is not None))
             finally:
                 trace = evidence(container, "/tmp/installed.exec", output / "installed.exec")
             verify_exec(trace, GUEST_HOST)
+            if registered:
+                require_guest_cleanup(container)
         finally:
             docker("rm", "-f", container)
     print("CLEAN_LINUX_TRANSPORT_OK: external MCP session, native EOF, and both controls")

@@ -230,12 +230,13 @@ def receive(root, current):
     origin = producer_origin(current, os.environ.get('CANDIDATE_RUN'), os.environ['CANDIDATE_MODE'])
     inputs = download_registered(root, origin)
     job_name = {'candidate-install': 'Installed client', 'smoke-installed-windows': 'Installed smoke',
+                'candidate-linux': 'Installed Linux guest',
                 'clean-windows-interactive': 'Installed Windows guest'}[os.environ['GITHUB_JOB']]
     consumer = hosted_job(current, f'{job_name} / {current.platform}')
     require(consumer['status'] == 'in_progress', 'consumer is not running')
     inputs.update(observer=current.stamp(), jobId=consumer['id'], buildSdk=shutil.which('dotnet'),
                   runnerImage=f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}")
-    if origin.platform in posix.PLATFORMS and os.environ['CANDIDATE_SCOPE'] != 'candidate-attach':
+    if origin.platform in posix.PLATFORMS and os.environ['CANDIDATE_SCOPE'] == 'candidate-install':
         latest = subprocess.check_output(['gh', 'api', 'repos/samsung/netcoredbg/releases/latest'])
         (root / 'latest.json').write_bytes(latest)
     if os.environ['GITHUB_JOB'] == 'clean-windows-interactive':
@@ -274,6 +275,13 @@ def observe_attach(root, inputs):
 def observe(root, origin):
     inputs = json.loads((root / 'received.json').read_bytes())
     require_consumer(inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE'])
+    if os.environ['GITHUB_JOB'] == 'candidate-linux':
+        from .native_clean_linux_transport import run_installed
+
+        run_installed(inputs, os.environ['GUEST_IMAGE'], os.environ['GUEST_BASE'], root / 'evidence')
+        verify_install(inputs)
+        save(root / 'evidence/candidate.json', inputs)
+        return
     verify_install(inputs)
     inputs = installer.prepare_observers(root, inputs)
     if os.environ['CANDIDATE_SCOPE'] == 'candidate-attach':
