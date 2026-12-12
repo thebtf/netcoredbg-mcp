@@ -85,6 +85,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
         McpClient? client = null;
         Process? fixtureProcess = null;
         GuestModuleObserver? modules = null;
+        GuestAttachJourney? attach = null;
         bool eofSent = false;
         bool invokeAttempted = false;
         bool invokeReplyObserved = false;
@@ -179,7 +180,11 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             Probe.Require(stop.GetProperty("state").GetString() == "idle" && stop.GetProperty("data").GetProperty("success").GetBoolean(),
                 "The public debugger did not confirm a clean stop.");
             if (journey is not null)
+            {
                 await journey.CheckIdleAsync(client, token);
+                attach = new GuestAttachJourney(workspace, staged, evidence);
+                await attach.RunAsync(client, consumer, modules!, token);
+            }
             peerProcess.StandardInput.Close();
             eofSent = true;
             await Task.WhenAll(responses.Eof, peerProcess.WaitForExitAsync(token), stderr).WaitAsync(CleanupLimit, token);
@@ -211,12 +216,18 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             catch (IOException error) { cleanupErrors.Add(error.ToString()); }
 
             using var cleanup = new CancellationTokenSource(CleanupLimit);
+            var attachRetirement = attach?.RetireAfterFailureAsync(cleanup.Token);
             try { await Task.WhenAll(peerProcess.WaitForExitAsync(cleanup.Token), stderr.WaitAsync(cleanup.Token)); }
             catch (Exception error) { cleanupErrors.Add(error.ToString()); }
             stderrLifetime.Cancel();
             if (client is not null)
             {
                 try { await client.DisposeAsync().AsTask().WaitAsync(cleanup.Token); }
+                catch (Exception error) { cleanupErrors.Add(error.ToString()); }
+            }
+            if (attachRetirement is not null)
+            {
+                try { await attachRetirement; }
                 catch (Exception error) { cleanupErrors.Add(error.ToString()); }
             }
             receiver.RetainLast();
@@ -240,6 +251,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
         }
         finally
         {
+            attach?.Dispose();
             fixtureProcess?.Dispose();
             if (modules is not null) await modules.SaveAsync();
         }

@@ -8,11 +8,39 @@ from urllib.parse import unquote, urlsplit
 
 from tests.native_clean_windows_boot import (
     content_envelope, observed_path, positive_int, read_observation, read_sdk_wire,
-    require, require_sdk_journey, windows_ticks,
+    require, require_receiver, require_sdk_journey, windows_ticks, zero_exit,
 )
 
 
-def require_wire(directory, paths, fixture, *, failed_effect=False):
+ATTACH_TOOLS = ["attach_debug", "get_debug_state", "stop_debug", "get_debug_state"]
+PASSIVE_STOP = "Debugger adapter stopped; CLR detach is unconfirmed."
+SAMSUNG_STAGE_MEMBERS = frozenset((
+    "netcoredbg.exe", "dbgshim.dll", "ManagedPart.dll", "Microsoft.CodeAnalysis.dll",
+    "Microsoft.CodeAnalysis.CSharp.dll", "Microsoft.CodeAnalysis.Scripting.dll",
+    "Microsoft.CodeAnalysis.CSharp.Scripting.dll",
+))
+
+
+def require_attach_wire(calls, replies, target):
+    require([call["params"]["name"] for call in calls] == ATTACH_TOOLS,
+            "The installed SDK stream has no distinct attach and passive stop")
+    attach, live, stop, idle = calls
+    require(attach["params"]["arguments"] == {"process_id": target["pid"]} and
+            positive_int(attach["params"]["arguments"]["process_id"]) and
+            all(call["params"].get("arguments") in (None, {}) for call in (live, stop, idle)),
+            "The public attach sequence used an unowned PID or unexpected arguments")
+    admitted, state, stopped, final = (content_envelope(replies[call["id"]]["result"]) for call in calls)
+    require(all(reply.get("error") is None for reply in (admitted, state, stopped, final)) and
+            admitted["data"]["success"] is True and positive_int(admitted["data"]["processId"]) and
+            admitted["data"]["processId"] == target["pid"] and state["data"]["debuggeeAlive"] is True and
+            positive_int(state["data"]["debuggeePid"]) and state["data"]["debuggeePid"] == target["pid"],
+            "The attach reply and live public state do not bind the independent receiver")
+    require(stopped["state"] == "idle" and stopped["data"]["success"] is True and stopped["message"] == PASSIVE_STOP and
+            final["data"]["state"] == "idle" and final["data"]["debuggeePid"] is None and final["data"]["debuggeeAlive"] is False,
+            "The public passive stop did not leave the original peer idle")
+
+
+def require_wire(directory, paths, fixture, *, failed_effect=False, attach=None):
     outgoing = read_sdk_wire(directory / "stdio.client-to-server.jsonl")
     incoming = read_sdk_wire(directory / "stdio.server-to-client.jsonl")
     initialize, initialized, catalog = outgoing[:3]
@@ -28,7 +56,9 @@ def require_wire(directory, paths, fixture, *, failed_effect=False):
     terminal = ["runtime_smoke_stop", "runtime_smoke_get_result", "runtime_smoke_tail_events",
                 "runtime_smoke_run_plan", "runtime_smoke_wait_for_result", "runtime_smoke_get_result"]
     suffix = names[stop_index:]
-    expected = (terminal[:-1], terminal) if failed_effect else (terminal + ["stop_debug", "get_debug_state"],)
+    launch_terminal = terminal + ["stop_debug", "get_debug_state"]
+    expected = (terminal[:-1], terminal) if failed_effect else (launch_terminal + (ATTACH_TOOLS if attach else []),)
+    launch_end = len(calls) if failed_effect else stop_index + len(launch_terminal)
     require(stop_index >= 8 and all(name == "runtime_smoke_evidence_bundle" for name in names[7:stop_index]) and
             suffix in expected,
             "Unexpected, repeated or missing lifecycle mutation in the SDK journey")
@@ -91,12 +121,14 @@ def require_wire(directory, paths, fixture, *, failed_effect=False):
             "The cancelled request produced a successful, foreign or mismatched error reply")
     kept = [initialize, initialized, catalog, calls[2], calls[3]]
     if not failed_effect:
-        kept.append(calls[-2])
+        kept.append(calls[launch_end - 2])
     require_sdk_journey(directory.parent, paths, wire=(kept, [replies[frame["id"]] for frame in kept if "id" in frame]),
                         completed=not failed_effect)
     catalog_names = [tool["name"] for tool in replies[catalog["id"]]["result"]["tools"]]
     require(all(catalog_names.count(name) == 1 for name in names), "The original tools/list did not admit the journey")
-    results = [content_envelope(replies[call["id"]]["result"])["data"] for call in calls[1:]]
+    if attach is not None:
+        require_attach_wire(calls[launch_end:], replies, attach)
+    results = [content_envelope(replies[call["id"]]["result"])["data"] for call in calls[1:launch_end]]
     source, _, _, threads, state, held_start = results[:6]
     source_line = (directory / marker_name).read_text(encoding="utf-8")
     require(re.fullmatch(r"class Marker_[a-f0-9]{32} \{ \}\n", source_line) and
@@ -260,7 +292,51 @@ def require_installed_members(directory, registered):
     return members
 
 
-def require_retirement(receipts, paths, processes):
+def receipt_ticks(value):
+    require(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{17}", value), "Invalid observed UTC ticks")
+    return int(value)
+
+
+def require_attach_receiver(directory, terminal, paths, processes, staged):
+    target = read_observation(directory / "target-process.json")
+    adapter = terminal["adapter"]
+    stage_image = observed_path(adapter["imagePath"])
+    stage = stage_image.parent
+    require(target == terminal["target"] and positive_int(target["pid"]) and positive_int(adapter["pid"]) and
+            target["pid"] != adapter["pid"] and receipt_ticks(target["startTicks"]) > receipt_ticks(processes["fixture"]["startTicks"]) and
+            target["sessionId"] == adapter["sessionId"] == processes["client"]["sessionId"] and
+            observed_path(target["imagePath"]) == paths["fixture"] and stage_image.name == paths["stock"].name and
+            stage.parent == paths["workspace"].parent.parent and re.fullmatch(r"\.native-passive-stage-[0-9a-f]{32}", stage.name),
+            "Original standalone target or private Samsung adapter did not bind the new guest lifetimes")
+    stage_members = terminal["stageMembers"]
+    require(stage_members.keys() == SAMSUNG_STAGE_MEMBERS and
+            all(value == staged[f"stock/{name}"]["sha256"] for name, value in stage_members.items()) and
+            terminal["stageRemoved"] is True, "The passive stage was modified, incomplete, or remained on disk")
+    require(terminal["forcedCleanup"] is False and zero_exit(terminal["targetExitCode"]),
+            "The independent target did not exit naturally")
+    require_receiver(directory, target, terminal["receiverHwnd"], attach=True)
+    before, during, after, final = (read_observation(directory / f"receiver-{phase}.json")
+                                   for phase in ("ready", "attached", "detached", "exit"))
+    controls = before["smokeControls"]
+    require(controls["arm"] is None and controls["publication"] == "unarmed" and
+            type(controls["invokeCount"]) is int and controls["invokeCount"] == 0 and
+            type(controls["pointerCount"]) is int and controls["pointerCount"] == 0 and
+            observed_path(controls["path"]) == paths["workspace"] / "attach-oracle/smoke-effect.json" and
+            all(row["smokeControls"] == controls for row in (during, after, final)),
+            "Attach changed the external receiver's untouched smoke controls or reused the launch oracle")
+    require(before["debuggerAttached"] is False and during["debuggerAttached"] is True and
+            after["debuggerAttached"] is False and final["debuggerAttached"] is False,
+            "The same live CLR did not witness managed attach followed by passive detach")
+    attach_start, attached, stop_start, stopped, idle, exit_request = (receipt_ticks(terminal[key]) for key in (
+        "attachIssuedTicks", "attachReturnedTicks", "stopIssuedTicks", "stopReturnedTicks", "idleObservedTicks", "exitRequestedTicks"))
+    ready, live, detached, exited = (receipt_ticks(row["observedUtcTicks"]) for row in (before, during, after, final))
+    require(receipt_ticks(target["startTicks"]) <= ready <= attach_start <= receipt_ticks(adapter["startTicks"]) <= attached <=
+            live <= stop_start <= stopped <= detached <= idle <= exit_request <= exited and ready < live < detached < exited,
+            "Receiver publications did not bracket the original public attach, passive stop and voluntary exit")
+    return target, adapter
+
+
+def require_retirement(receipts, paths, processes, *, attach=None):
     audit = read_observation(receipts / "process-audit.json")
     starts = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8-sig"))
     exits = json.loads((receipts / "process-exits.json").read_text(encoding="utf-8-sig"))
@@ -284,7 +360,7 @@ def require_retirement(receipts, paths, processes):
         known[role] = matches[0]["recordId"]
 
     births = {event["recordId"] for event in starts}
-    latest, owned, terminal = {}, {}, {}
+    latest, owned, terminal, parents = {}, {}, {}, {}
     for event in sorted(events, key=lambda row: row["recordId"]):
         record, pid = event["recordId"], event["pid"]
         current = latest.get(pid)
@@ -296,6 +372,8 @@ def require_retirement(receipts, paths, processes):
                     parent["recordId"] in owned and parent["recordId"] not in terminal and
                     image(event["parentImage"] or "") == image(parent["image"])):
                 owned[record] = event
+                if parent is not None:
+                    parents[record] = parent["recordId"]
             latest[pid] = event
         elif current is not None and current["recordId"] in owned:
             birth = current["recordId"]
@@ -315,6 +393,24 @@ def require_retirement(receipts, paths, processes):
                 for event in starts if image(event["image"]) in (paths["stock"], paths["bridge"])),
             "An admitted stock or bridge image started outside the owned process tree or principal")
     require(owned.keys() == terminal.keys(), "An original process has no audited exit")
+    if attach is not None:
+        target, adapter = known["attach-target"], known["attach-stock"]
+        require(parents.get(target) == known["client"] and parents.get(adapter) == known["peer"] and
+                terminal[known["fixture"]]["recordId"] < target < adapter < terminal[adapter]["recordId"] <
+                terminal[target]["recordId"] < terminal[known["peer"]]["recordId"],
+                "Audit did not witness a new external sibling and passive adapter retirement before voluntary exit and EOF")
+        stage_parent = paths["attach-stock"].parent.parent
+        require({event["recordId"] for event in starts if image(event["image"]) == paths["fixture"]} ==
+                {known["fixture"], target} and
+                {event["recordId"] for event in starts if PureWindowsPath(event["image"]).parent.parent == stage_parent and
+                 re.fullmatch(r"\.native-passive-stage-[0-9a-f]{32}", PureWindowsPath(event["image"]).parent.name)} == {adapter},
+                "Audit found a missing or additional external receiver or private adapter lifetime")
+        require(all(owned[key]["integritySid"] == client["integritySid"] and actor(owned[key]) == actor(client)
+                    for key in (target, adapter)), "External receiver or private adapter executed outside the original guest principal")
+        sampled_exit = read_observation(receipts / "client/attach/receiver-exit.json")
+        require(windows_ticks(terminal[adapter]["createdUtc"]) <= receipt_ticks(attach["exitRequestedTicks"]) and
+                receipt_ticks(sampled_exit["observedUtcTicks"]) <= windows_ticks(terminal[target]["createdUtc"]),
+                "Original audit did not establish adapter retirement before the receiver's voluntary exit")
     retired = [{"startRecordId": record, "exitRecordId": terminal[record]["recordId"], "pid": start["pid"],
                 "image": start["image"], "status": terminal[record]["status"], "startedUtc": start["createdUtc"],
                 "exitedUtc": terminal[record]["createdUtc"]} for record, start in owned.items()]
@@ -330,6 +426,9 @@ def require_live_modules(directory, paths, processes, staged, members, retired, 
                    "stock": staged["stock/netcoredbg.exe"]["sha256"], "bridge": members["bridge/FlaUIBridge.exe"]}
     runtimes = {"client": staged["client/coreclr.dll"]["sha256"], "peer": members["coreclr.dll"],
                 "fixture": staged["fixture/coreclr.dll"]["sha256"]}
+    if "attach-target" in processes:
+        role_hashes.update({"attach-target": role_hashes["fixture"], "attach-stock": role_hashes["stock"]})
+        runtimes["attach-target"] = runtimes["fixture"]
     expected = {role: {known[role]} for role in processes}
     for role in ("stock", "bridge"):
         expected[role] = {row["startRecordId"] for row in retired if PureWindowsPath(row["image"]) == paths[role]}
@@ -345,7 +444,7 @@ def require_live_modules(directory, paths, processes, staged, members, retired, 
                      windows_ticks(row["startedUtc"]) <= first <= last <= windows_ticks(row["exitedUtc"])]
         require(born <= first and len(lifetimes) == 1, "Module observation did not occur inside an audited lifetime")
         record = lifetimes[0]["startRecordId"]
-        exe = paths["host" if role == "peer" else role]
+        exe = paths[{"peer": "host", "attach-target": "fixture"}.get(role, role)]
         loaded = [observed_path(value) for value in snap["modules"]]
         require(observed_path(process["imagePath"]) == exe and exe in loaded and snap["imageSha256"] == role_hashes[role] and
                 process["sessionId"] == processes["client"]["sessionId"] and
@@ -353,6 +452,8 @@ def require_live_modules(directory, paths, processes, staged, members, retired, 
                 not any(re.fullmatch(r"(?:lib)?(?:python|pypy|micropython|graalpy|ironpython)[^\\/]*\.(dll|exe|pyd)",
                                      module.name, re.IGNORECASE) for module in loaded),
                 "Module snapshot is foreign, duplicated or contains an interpreter image")
+        if role == "attach-stock":
+            require(exe.parent / "dbgshim.dll" in loaded, "The passive adapter did not load the staged Samsung shim")
         if role in runtimes:
             require(exe.parent / "coreclr.dll" in loaded and snap["runtimeSha256"] == runtimes[role],
                     "A sampled .NET process did not load the staged self-contained CLR")
@@ -363,17 +464,25 @@ def require_live_modules(directory, paths, processes, staged, members, retired, 
     return {role: sorted(records) for role, records in role_records.items()}
 
 
-def require_product_journey(receipts, paths, processes, evidence):
+def require_product_journey(receipts, paths, processes, evidence, *, historical_launch_only=False):
     directory = receipts / "client"
     fixture = processes["fixture"]
-    args, results, stop_index, held_start, cancelled_reply = require_wire(directory, paths, fixture)
+    attach = target = adapter = None
+    if not historical_launch_only:
+        attach = read_observation(directory / "attach/terminal.json")
+        target, adapter = require_attach_receiver(directory / "attach", attach, paths, processes,
+                                                  evidence["media"]["payload_files"])
+    args, results, stop_index, held_start, cancelled_reply = require_wire(directory, paths, fixture, attach=target)
     held, effect = require_file_plans(directory, paths["workspace"], fixture, args, results, stop_index, held_start)
     journey = {"heldRunId": held, "effectRunId": effect, "cancelReplyObserved": cancelled_reply}
     evidence["windows_product_journey"] = journey
-    retired, known = require_retirement(receipts, paths, processes)
+    if attach is not None:
+        processes = {**processes, "attach-target": target, "attach-stock": adapter}
+        paths = {**paths, "attach-stock": observed_path(adapter["imagePath"])}
+    retired, known = require_retirement(receipts, paths, processes, attach=attach)
     journey["retiredProcesses"] = retired
     require(all(int(row["status"], 16) == 0 for row in retired if row["startRecordId"] in known.values()),
-            "An audited client, setup, peer or receiver exit was nonzero")
+            "An audited client, setup, peer, receiver or passive adapter exit was nonzero")
     members = require_installed_members(directory, evidence["candidate"])
     try:
         records = require_live_modules(directory, paths, processes, evidence["media"]["payload_files"], members, retired, known)
@@ -381,3 +490,6 @@ def require_product_journey(receipts, paths, processes, evidence):
         journey["loadedModules"] = {"status": "unverified", "error": str(error)}
         raise
     journey["loadedModules"] = {"status": "observed", "startRecordIds": records}
+    if attach is not None:
+        journey["attach"] = {"status": "observed-detached", "target": target, "adapter": adapter,
+                             "targetStartRecordId": known["attach-target"], "adapterStartRecordId": known["attach-stock"]}

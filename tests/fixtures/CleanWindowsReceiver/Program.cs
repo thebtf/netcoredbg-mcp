@@ -172,6 +172,8 @@ internal static class Program
                 ["seq"] = seq,
                 ["pid"] = pid,
                 ["processStartTicks"] = processStartTicks,
+                ["observedUtcTicks"] = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture),
+                ["debuggerAttached"] = Debugger.IsAttached,
                 ["phase"] = liveWindow is null ? "exited" : "main",
                 ["exitRequested"] = liveWindow is null,
                 ["windows"] = windows,

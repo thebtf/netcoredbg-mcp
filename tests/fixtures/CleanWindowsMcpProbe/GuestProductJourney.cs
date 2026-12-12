@@ -12,7 +12,7 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
 {
     internal static readonly string[] Tools = ["get_source_context", "start_debug", "get_threads", "get_debug_state",
         "ui_invoke", "runtime_smoke_run_plan", "runtime_smoke_evidence_bundle", "runtime_smoke_stop",
-        "runtime_smoke_wait_for_result", "runtime_smoke_get_result", "runtime_smoke_tail_events", "stop_debug"];
+        "runtime_smoke_wait_for_result", "runtime_smoke_get_result", "runtime_smoke_tail_events", "stop_debug", "attach_debug"];
     private const string RunPlan = "runtime_smoke_run_plan";
     private const string WaitResult = "runtime_smoke_wait_for_result";
     private readonly TaskCompletionSource _heldRoots = new(TaskCreationOptions.RunContinuationsAsynchronously);

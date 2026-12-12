@@ -167,7 +167,8 @@ class TestGuestProductEvidence(TestCase):
               patch.object(product, "require_retirement", return_value=(retired, {"client": 577})),
               patch.object(product, "require_live_modules", side_effect=RuntimeError("missing bridge evidence"))):
             with self.assertRaisesRegex(RuntimeError, "missing bridge evidence"):
-                product.require_product_journey(workspace, {"workspace": workspace}, {"fixture": {}}, evidence)
+                product.require_product_journey(workspace, {"workspace": workspace}, {"fixture": {}}, evidence,
+                                                historical_launch_only=True)
         self.assertEqual(evidence["windows_product_journey"], {
             "heldRunId": "held-id", "effectRunId": "effect-id", "cancelReplyObserved": True, "retiredProcesses": retired,
             "loadedModules": {"status": "unverified", "error": "missing bridge evidence"},

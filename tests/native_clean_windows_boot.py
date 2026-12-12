@@ -776,12 +776,14 @@ def require_sdk_journey(receipts, paths, *, wire=None, completed=True):
                 "Original SDK stop_debug reply did not confirm a clean stop")
 
 
-def require_receiver(directory, fixture, hwnd, *, direct=False, product=False):
+def require_receiver(directory, fixture, hwnd, *, direct=False, product=False, attach=False):
     require(positive_int(hwnd), "Terminal receipt did not identify a live receiver HWND")
     counters = None
     prefix = "direct-" if direct else ""
     steps = [("ready", None)]
-    if not direct:
+    if attach:
+        steps += [("attached", "pattern-sample"), ("detached", "pattern-sample")]
+    elif not direct:
         steps += [("before", "pattern-sample"), ("after", "pattern-sample")]
     if product:
         steps += [("effect-armed", "smoke-arm"), ("effect-settled", "pattern-sample")]
@@ -807,7 +809,7 @@ def require_receiver(directory, fixture, hwnd, *, direct=False, product=False):
                     and window["visible"] is True and window["identityKind"] == "hwnd"
                     and window["root"]["automationId"] == "ScopedRoot", f"Raw receiver {name} HWND or root changed")
         controls = original["patternControls"]
-        invoke_count = int(not direct and seq >= 2)
+        invoke_count = int(not direct and not attach and seq >= 2)
         require(all(type(controls[key]) is int and controls[key] == expected for key, expected in (
             ("invokeCount", invoke_count), ("buttonPointerCount", 0), ("replacementInvokeCount", 0))),
             f"Raw receiver {name} does not show one original Invoke and zero pointer presses")
@@ -1208,7 +1210,8 @@ def require_guest_completion(media, output, evidence, *, stock_first=False, gues
                 and guest_paired == (evidence["media"].get("fixture_profile") == GUEST_PAIRED_SCOPE),
                 "Guest completion cannot substitute another fixture profile")
         if (guest.get("status") != expected and evidence.get("identity", {}).get("BOOT_SCOPE") == ASSEMBLED_SCOPE
-                and (receipts / "client/failed-terminal.json").is_file()):
+                and (receipts / "client/failed-terminal.json").is_file()
+                and not (receipts / "client/attach").is_dir()):
             from tests.native_clean_windows_product import inspect_failed_effect
 
             try:
