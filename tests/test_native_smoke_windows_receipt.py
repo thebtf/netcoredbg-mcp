@@ -1,5 +1,6 @@
 import asyncio
 import json
+from subprocess import check_output
 from zipfile import ZipFile, ZipInfo
 
 import pytest
@@ -31,6 +32,7 @@ def test_input_loss_stops_the_shared_desktop_before_another_observer(tmp_path):
 
 @pytest.mark.parametrize(("mode", "scope"), [
     ("diagnostic", "smoke-installed-windows"), ("qualification", "smoke-installed-media"),
+    ("diagnostic", "candidate-assembled"), ("qualification", "candidate-smoke"),
     ("auto", "smoke-installed-actions"), ("diagnostic", "smoke-installed-unknown"),
 ])
 def test_unknown_dispatch_cannot_start_observers_or_qualify(mode, scope, tmp_path):
@@ -46,6 +48,7 @@ def test_unknown_dispatch_cannot_start_observers_or_qualify(mode, scope, tmp_pat
     ("media", ["media"]), ("profiles", ["installed-profiles"]), ("generated", ["generated"]),
     ("frameworks", ["frameworks"]), ("actions", ["actions", "actions-reference"]),
     ("windows", ["actions", "actions-reference", "frameworks", "generated", "media", "installed-profiles"]),
+    ("candidate-assembled", ["actions", "actions-reference", "frameworks", "generated", "media", "installed-profiles"]),
 ])
 def test_dispatch_only_starts_selected_observers_and_keeps_diagnostics_out_of_acceptance(
         suffix, expected, tmp_path, monkeypatch):
@@ -63,9 +66,10 @@ def test_dispatch_only_starts_selected_observers_and_keeps_diagnostics_out_of_ac
             return {key: {side: {"status": "PASS"} for side in receipt.capture.SIDES} for key in receipt.FRAMEWORKS}
         return {"status": "OBSERVED"}
 
-    mode = "qualification" if suffix == "windows" else "diagnostic"
+    mode = "qualification" if suffix in ("windows", "candidate-assembled") else "diagnostic"
+    scope = suffix if suffix == "candidate-assembled" else f"smoke-installed-{suffix}"
     lanes = {key: lambda name=key: record(name) for key in expected}
-    asyncio.run(receipt.run_observers(mode, f"smoke-installed-{suffix}", lanes, tmp_path, lambda: calls.append("qualify")))
+    asyncio.run(receipt.run_observers(mode, scope, lanes, tmp_path, lambda: calls.append("qualify")))
     assert calls == expected + (["qualify"] if mode == "qualification" else [])
     assert (tmp_path / "ordinary-comparison.json").exists() == ("actions" in expected)
 
@@ -242,11 +246,11 @@ def test_smoke_rejects_a_peer_from_another_registered_candidate(field):
         assembly.require_consumer(issued, stamp, "qualification")
 
 
-def test_reservation_rejects_a_foreign_installed_host(tmp_path):
-    installed = tmp_path / "install"
-    installed.mkdir()
+def write_smoke_package(root, install_dir, name):
+    installed = root / install_dir
+    installed.mkdir(parents=True)
     candidate = installed / receipt.HOST
-    package = tmp_path / receipt.PACKAGE
+    package = root / name
     expected_members = ("NetCoreDbg.Mcp.Stateless.dll", "YamlDotNet.dll", "coreclr.dll", "bridge/FlaUIBridge.exe")
     with ZipFile(package, "w") as archive:
         for name in (receipt.HOST, *expected_members):
@@ -256,12 +260,72 @@ def test_reservation_rejects_a_foreign_installed_host(tmp_path):
             member = ZipInfo(name)
             member.create_system, member.external_attr = 3, 0o100644 << 16
             archive.writestr(member, target.read_bytes())
+    return package, candidate
+
+
+def test_reservation_rejects_a_foreign_installed_host(tmp_path):
+    package, candidate = write_smoke_package(tmp_path, "install", receipt.PACKAGE)
     reservation = {"card": "NCD-009", "platform": "windows-x64", "sourceSha": "a" * 40,
                    "runId": 1234, "attempt": 1, "jobId": 9876, "hostSha256": receipt.pair.sha256(candidate),
                    "packageSha256": receipt.pair.sha256(package)}
 
     _, members = receipt.reservation_identity(reservation, package, candidate)
-    assert members["bridge/FlaUIBridge.exe"] == receipt.pair.sha256(installed / "bridge/FlaUIBridge.exe")
+    assert members["bridge/FlaUIBridge.exe"] == receipt.pair.sha256(candidate.parent / "bridge/FlaUIBridge.exe")
     candidate.write_bytes(b"a different installed host")
     with pytest.raises(ValueError):
         receipt.reservation_identity(reservation, package, candidate)
+
+
+@pytest.mark.parametrize("defect", (None, "job", "producer-sha", "producer-run", "scope"))
+def test_assembled_smoke_binds_the_windows_receiver(tmp_path, monkeypatch, defect):
+    from . import native_assembled_candidate as assembly
+
+    platform = "windows-x64"
+    run, job = 220, 987
+    source = check_output(["git", "rev-parse", "HEAD"], cwd=receipt.frozen.TESTS.parent, text=True).strip()
+    origin = assembly.Origin(platform, source, run, 1)
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"inputs": {
+        "card": "NCD-047", "mode": "qualification", "scope": "candidate-assembled", "install_platform": "all",
+        "read_profile": "both", "ui_batch": "all", "candidate_run": "",
+    }}), encoding="utf-8")
+    env = {
+        "GITHUB_ACTIONS": "true", "GITHUB_JOB": "smoke-installed-windows", "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp", "GITHUB_REF": "refs/heads/task/NCD-047", "GITHUB_SHA": source,
+        "GITHUB_WORKFLOW_SHA": source, "GITHUB_RUN_ID": str(run), "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_PATH": str(event),
+        "RUNNER_TEMP": str(tmp_path), "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "Windows",
+        "RUNNER_ARCH": "X64", "ImageOS": "win25", "ImageVersion": "test", "SMOKE_CARD": "NCD-047",
+        "NCD009_MODE": "qualification", "NCD009_SCOPE": "candidate-assembled", "NCD009_JOB_ID": str(job),
+        "CANDIDATE_MODE": "qualification", "CANDIDATE_SCOPE": "candidate-assembled", "CANDIDATE_RUN": "",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(receipt.pair.sys, "platform", "win32")
+    monkeypatch.setattr(receipt.pair.platform, "machine", lambda: "AMD64")
+    root = receipt.pair.owned_scratch("009", platform, run, 1)
+    evidence = receipt.pair.owned_evidence("009", platform, run, 1)
+    evidence.mkdir()
+    package, candidate = write_smoke_package(root, "installed", origin.package)
+    registered = assembly.registration(origin, 123, 456, "b" * 64, package, candidate.parent)
+    inputs = {**registered, "observer": origin.stamp(), "jobId": job, "host": str(candidate), "package": str(package),
+              "server": str(candidate.parent / assembly.SERVER), "runnerImage": "win25:test"}
+    stamp = {**origin.stamp(), "jobId": job, "runnerImage": "win25:test", "runnerOs": "Windows", "runnerArch": "X64",
+             "ownedChildren": 0, "hostSha256": inputs["hostSha256"], "packageSha256": inputs["packageSha256"]}
+    if defect == "job":
+        monkeypatch.setenv("NCD009_JOB_ID", "988")
+    elif defect == "producer-sha":
+        inputs["sourceSha"] = "c" * 40
+    elif defect == "producer-run":
+        previous = assembly.Origin(platform, source, run - 1, 1)
+        inputs.update(previous.stamp())
+    elif defect == "scope":
+        monkeypatch.setenv("NCD009_SCOPE", "smoke-installed-windows")
+    receipt.pair.save(root / "received.json", inputs)
+    if defect is None:
+        receipt.reserve_smoke(root, evidence, stamp, package, candidate, inputs)
+        assert receipt.load(evidence / "candidate.json")["producerJobId"] == 123
+    else:
+        with pytest.raises(ValueError):
+            receipt.reserve_smoke(root, evidence, stamp, package, candidate, inputs)
+        assert not (evidence / "candidate.json").exists()
+

@@ -11,7 +11,12 @@ import pytest
 import yaml
 
 from . import native_ui_qualification_job as job
-from .test_native_ui_qualification_pair import COMPOSED, DOWNSTREAM, qualification_inputs
+from .test_native_ui_qualification_pair import (
+    COMPOSED,
+    DOWNSTREAM,
+    assembly_inputs,
+    qualification_inputs,
+)
 
 
 @pytest.mark.parametrize(
@@ -102,6 +107,97 @@ def test_partial_ui_cannot_replace_full_or_unregistered_evidence(monkeypatch, ba
     monkeypatch.setenv("CANDIDATE_MODE", "qualification")
     with pytest.raises(ValueError, match="registered diagnostic"):
         job.selected_families(boundary, batch)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows hosted PowerShell guard")
+def test_assembly_desktop_guards_reject_replay_before_any_side_effect(tmp_path):
+    shell = shutil.which("pwsh")
+    if shell is None:
+        pytest.skip("PowerShell 7 is needed to evaluate the admission guards")
+    env = assembly_inputs(tmp_path)
+    probe = r"""
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$bindRoot = '$PSScriptRoot = $env:N47_GUARD_ROOT' + [Environment]::NewLine
+$Mode = 'guest-publisher'
+$LeaseId = '7a3cdfe21e5b4c6699ae734297d065aa'
+$IntegratedAdmission = $true
+$HostedAdmission = $false
+$scripts = @('Invoke-HostedDisplayTopology.ps1', 'Invoke-HostedSetupApiStaging.ps1',
+             'Invoke-IsolatedClipboardProof.ps1')
+foreach ($name in $scripts) {
+    $tokens = $errors = $null
+    $path = Join-Path $env:N47_GUARD_ROOT $name
+    $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+    if ($errors) { throw ($errors -join [Environment]::NewLine) }
+    $statements = $ast.EndBlock.Statements
+    if ($name -eq 'Invoke-IsolatedClipboardProof.ps1') {
+        foreach ($assignment in $statements | Where-Object {
+            $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $_.Left.Extent.Text -in @('$qualification', '$integrated')
+        }) { . ([scriptblock]::Create($bindRoot + $assignment.Extent.Text)) }
+    }
+    $entry = $statements | Where-Object {
+        $_ -is [Management.Automation.Language.IfStatementAst]
+    } | Select-Object -First 1
+    -not (& ([scriptblock]::Create($bindRoot + $entry.Clauses[0].Item1.Extent.Text)))
+}
+"""
+    env["N47_GUARD_ROOT"] = str(Path(__file__).resolve().parent)
+    cases = (
+        ({}, "True"), ({"CANDIDATE_RUN": "76/1"}, "False"),
+        ({"CANDIDATE_UI_BATCH": "display"}, "False"), ({"PARITY_JOB_ID": "100"}, "False"),
+        ({"RUNNER_ENVIRONMENT": "self-hosted"}, "False"),
+    )
+    for overrides, expected in cases:
+        result = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-Command", probe],
+            env={**os.environ, **env, **overrides},
+            capture_output=True, text=True, timeout=8,
+        )
+        assert (result.returncode, result.stdout.splitlines()) == (0, [expected] * 3), result.stderr
+
+
+def test_assembly_checks_registered_bytes_before_staging_reference(monkeypatch, tmp_path):
+    from .native_assembled_candidate import installed_identity
+    from .test_native_ui_qualification_pair import candidate_zip, member_bytes
+
+    env = assembly_inputs(tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    scratch = Path(env["PARITY_SCRATCH"])
+    package = Path(env["PARITY_PACKAGE"])
+    package.unlink()
+    candidate_zip(package, members={**member_bytes(), "YamlDotNet.dll": b"yaml"})
+    installed = scratch / "installed"
+    with job.ZipFile(package) as archive:
+        archive.extractall(installed)
+    receipt_path = scratch / "received.json"
+    receipt = {
+        **job.load(receipt_path), **installed_identity("windows-x64", installed),
+        "packageSha256": job.sha256(package),
+        "host": str(installed / "NetCoreDbg.Mcp.Stateless.exe"),
+        "server": str(installed / "NetCoreDbg.Mcp.Stateless.dll"),
+    }
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    boundary = {"card": "NCD-006", "platform": "windows-x64", "sourceSha": env["GITHUB_SHA"],
+                "runId": 77, "attempt": 1, "jobId": 9123, "scratch": scratch,
+                "purpose": "qualification", "registered": True}
+    monkeypatch.setattr(job, "catalog_owners", lambda: None)
+    reached = []
+
+    def stop_after_package_check(path):
+        reached.append(path)
+        raise StopIteration
+
+    monkeypatch.setattr(job, "fetch_wheel", stop_after_package_check)
+    with pytest.raises(StopIteration):
+        job.stage(tmp_path, boundary)
+    assert reached == [scratch]
+    package.write_bytes(b"not the registered candidate bytes")
+    with pytest.raises(ValueError, match="foreign observation reservation"):
+        job.stage(tmp_path, boundary)
+    assert reached == [scratch]
 
 
 def test_every_released_ui_tool_has_exactly_one_real_qualification_family():

@@ -210,6 +210,13 @@ def test_smoke_rejects_a_modified_original_wire():
         read_diagnostic_family(registration, altered)
 
 
+def test_smoke_rejects_a_modified_criterion_trace():
+    registration, upload = retained("windows-smoke")
+    altered = rewrite(upload, "traces/criteria.json", lambda value: value["records"][0]["actual"].update(opaque={}))
+    with pytest.raises(ValueError, match="unsealed smoke member: traces/criteria.json"):
+        read_diagnostic_family(registration, altered)
+
+
 def test_current_composer_cannot_relabel_a_diagnostic_observer():
     registration, debugger = retained("windows-debugger")
     _, smoke = retained("windows-smoke")
@@ -221,6 +228,13 @@ def test_current_composer_cannot_relabel_a_diagnostic_observer():
     )
     with pytest.raises(ValueError, match="not in the current candidate run and attempt"):
         compose_current_profiles(registration, [renamed, smoke, ui], current=registration)
+
+
+def test_current_composer_refuses_a_later_attempt():
+    registration, _ = retained("windows-smoke")
+    attempt = {**registration, "attempt": 2, "packageArtifact": registration["packageArtifact"].removesuffix("-1") + "-2"}
+    with pytest.raises(ValueError, match="selected current candidate"):
+        compose_current_profiles(attempt, [], current=attempt)
 
 
 def test_current_composer_does_not_infer_platform_absence():

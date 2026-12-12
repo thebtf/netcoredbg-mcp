@@ -759,7 +759,7 @@ def family_reader(archive, upload, observer, registration, catalog, expected):
                     row == replayed_rows[ident], f"smoke trace differs from paired replay: {ident}"
                 )
                 originals = smoke_record(archive, row, historical)
-                for member in (*originals, *context, "profiles.json", locator):
+                for member in (*originals, *context, "profiles.json"):
                     if member != summary_name:
                         need(
                             summary["originalMembers"][member] == archive.digests[member],
@@ -792,6 +792,11 @@ def family_reader(archive, upload, observer, registration, catalog, expected):
                 {**{k: v for k, v in row.items() if k != "status"}, "sourceEvidence": pointer}
             )
             sources[ident] = locator
+        if family == "smoke":
+            need(
+                summary["originalMembers"][locator] == archive.digests[locator],
+                f"unsealed smoke member: {locator}",
+            )
     return rows, sources
 
 
@@ -832,7 +837,7 @@ def compose_current_profiles(
     """
     check_registration(registration)
     need(
-        same_keys(current, registration, (*STAMP, "packageArtifact", "packageFile")),
+        registration["attempt"] == 1 and same_keys(current, registration, (*STAMP, "packageArtifact", "packageFile")),
         "registration is not the selected current candidate",
     )
     catalog, expected = frozen_catalog(catalog_path)

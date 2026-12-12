@@ -725,7 +725,8 @@ def capture_installed(profile, peer, arguments, workspace, adapter, retain, *, e
     command.extend(("--", *arguments))
     keys = ("GITHUB_ACTIONS", "GITHUB_REPOSITORY", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_TEMP",
             "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_EVENT_NAME", "GITHUB_JOB", "GITHUB_SHA",
-            "RUNNER_ARCH", "ImageOS", "ImageVersion", "CANDIDATE_SCOPE", "INSTALL_PLATFORM", *NCD043_IDENTITY, *NCD007_IDENTITY,
+            "GITHUB_EVENT_PATH", "GITHUB_REF", "GITHUB_WORKFLOW_SHA", "RUNNER_ARCH", "ImageOS", "ImageVersion",
+            "CANDIDATE_SCOPE", "CANDIDATE_MODE", "CANDIDATE_RUN", "INSTALL_PLATFORM", *NCD043_IDENTITY, *NCD007_IDENTITY,
             "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432",
             "SystemRoot", "WINDIR", "PATH", "DOTNET_ROOT", "DOTNET_ROOT_X64", "LD_LIBRARY_PATH")
     env = {key: os.environ[key] for key in keys if key in os.environ}

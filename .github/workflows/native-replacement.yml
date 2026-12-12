@@ -4219,6 +4219,7 @@ jobs:
       MSBUILDDISABLENODEREUSE: "1"
       UseSharedCompilation: "false"
       CANDIDATE_UI_BATCH: ${{ inputs.ui_batch }}
+      PARITY_READ_PROFILE: ${{ inputs.read_profile }}
       CANDIDATE_SCOPE: ${{ inputs.card == 'NCD-047' && inputs.scope || '' }}
       CANDIDATE_RUN: ${{ inputs.candidate_run }}
       CANDIDATE_MODE: ${{ inputs.mode }}
@@ -4420,7 +4421,9 @@ jobs:
           if ($env:PARITY_CARD -eq 'NCD-006') {
             $runUri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT"
             $run = Invoke-RestMethod -Uri $runUri -Headers $headers -Method Get -TimeoutSec 30
-            $expectedTitle = if ($env:CANDIDATE_SCOPE) {
+            $expectedTitle = if ($env:CANDIDATE_SCOPE -ceq 'candidate-assembled') {
+              'Native replacement / NCD-047'
+            } elseif ($env:CANDIDATE_SCOPE) {
               "Candidate diagnostic / $env:CANDIDATE_SCOPE / windows-x64"
             } elseif ($env:PARITY_MODE -cin @('ui-downstream','ui-composed','ui-contract-gaps','ui-keyboard-selectors')) {
               "Native diagnostic / NCD-006 / $env:PARITY_MODE"

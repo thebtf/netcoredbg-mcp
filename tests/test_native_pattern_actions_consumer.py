@@ -93,8 +93,11 @@ def test_fallback_witness_admits_only_its_routes_frozen_site(tmp_path, card, mod
                GITHUB_SHA="c" * 40, GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="1",
                RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Windows", RUNNER_ARCH="X64",
                RUNNER_TEMP=str(tmp_path), PARITY_SCRATCH=str(scratch), PARITY_CARD=card, PARITY_MODE=mode,
-               PARITY_DISPATCH_MODE=dispatch, CANDIDATE_MODE="diagnostic", CANDIDATE_SCOPE="candidate-ui",
-               CANDIDATE_RUN="123/1", PARITY_RUN_TITLE="Candidate diagnostic / candidate-ui / windows-x64")
+               PARITY_DISPATCH_MODE=dispatch, CANDIDATE_MODE=dispatch,
+               CANDIDATE_SCOPE="candidate-ui" if dispatch == "diagnostic" else "",
+               CANDIDATE_RUN="123/1" if dispatch == "diagnostic" else "",
+               PARITY_RUN_TITLE=("Candidate diagnostic / candidate-ui / windows-x64"
+                                 if dispatch == "diagnostic" else "Native replacement / NCD-006"))
     probe = """
 import runpy, sys
 from pathlib import Path
@@ -110,6 +113,35 @@ assert admitted == Path(sys.argv[2]).resolve(strict=True)
     result = subprocess.run([sys._base_executable, "-I", "-S", "-c", probe, str(witness), str(site)],
                             env=env, capture_output=True, text=True, timeout=5)
     assert result.returncode == (0 if accepted else 3), result.stdout + result.stderr
+
+
+def test_assembled_witness_rejects_replayed_or_relabelled_reference(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from .test_native_ui_qualification_pair import assembly_inputs
+
+    env = assembly_inputs(tmp_path)
+    scratch = Path(env["PARITY_SCRATCH"])
+    site = scratch / "installed-ui-qualification/released/env/Lib/site-packages"
+    site.mkdir(parents=True)
+    witness = Path(__file__).with_name("native_pywinauto_invoke_witness.py")
+    probe = """
+import runpy, sys
+sys.platform = 'win32'
+runpy.run_path(sys.argv[1])['require_reference_site'](sys.argv[2])
+"""
+    for overrides, code in (({}, 0), ({"CANDIDATE_RUN": "76/1"}, 1), ({"CANDIDATE_SCOPE": ""}, 1),
+                            ({"PARITY_RUN_TITLE": "Native replacement / NCD-006"}, 1)):
+        result = subprocess.run(
+            [sys._base_executable, "-I", "-S", "-B", "-c", probe, str(witness), str(site)],
+            env={**os.environ, **env, **overrides}, capture_output=True, text=True, timeout=5,
+        )
+        assert result.returncode == code, result.stdout + result.stderr
+        if code:
+            assert "ValueError:" in result.stderr
 
 
 def test_fallback_witness_processes_reference_site_pth_before_uia_import(tmp_path):

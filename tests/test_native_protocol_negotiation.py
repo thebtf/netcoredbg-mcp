@@ -481,8 +481,19 @@ def qualification_route(request, monkeypatch, tmp_path):
         "PROCESSOR_ARCHITECTURE": "AMD64" if windows else "x86_64",
         "GH_TOKEN": "must-not-cross-the-boundary",
     }
+    event = tmp_path / "assembly-dispatch.json"
+    event.write_text(json.dumps({"inputs": {
+        "card": "NCD-047", "scope": "candidate-assembled", "mode": "qualification",
+        "install_platform": "all", "read_profile": "both", "ui_batch": "all", "candidate_run": "",
+    }}), encoding="utf-8")
     routes = {
         "NCD-047": {"GITHUB_JOB": "candidate-debugger"},
+        "NCD-047-assembly": {
+            "GITHUB_JOB": "candidate-debugger", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_EVENT_PATH": str(event), "GITHUB_REF": "refs/heads/task/NCD-047", "GITHUB_WORKFLOW_SHA": source,
+            "CANDIDATE_SCOPE": "candidate-assembled", "CANDIDATE_MODE": "qualification", "CANDIDATE_RUN": "",
+            "INSTALL_PLATFORM": platform,
+        },
         "NCD-007": {
             "GITHUB_JOB": "debugger-qualification", "NCD007_CARD": "NCD-007",
             "NCD007_SCOPE": "qualification", "NCD007_MODE": "qualification",
@@ -511,13 +522,16 @@ def qualification_route(request, monkeypatch, tmp_path):
     def prepare(card, side):
         for key in marker_keys:
             monkeypatch.delenv(key, raising=False)
-        for key, value in (common | routes[card]).items():
+        env = common | routes[card]
+        for key, value in env.items():
             monkeypatch.setenv(key, value)
-        root = {"NCD-007": f"ncd-007-qual-{platform}-77-2",
-                "NCD-043": f"ncd-043-content-{platform}-77-2/work", "NCD-047": "install-77-2"}[card]
+        assembled = card.startswith("NCD-047")
+        root = f"install-77-{env['GITHUB_RUN_ATTEMPT']}" if assembled else {
+            "NCD-007": f"ncd-007-qual-{platform}-77-2", "NCD-043": f"ncd-043-content-{platform}-77-2/work",
+        }[card]
         work = tmp_path.resolve() / root
         if side == "candidate":
-            folder = "installed" if card == "NCD-047" else "install"
+            folder = "installed" if assembled else "install"
             entry = folder + "/NetCoreDbg.Mcp.Stateless" + (".exe" if windows else "")
             arguments = ["--legacy-compat"]
         else:
@@ -534,7 +548,7 @@ def qualification_route(request, monkeypatch, tmp_path):
     return prepare
 
 
-@pytest.mark.parametrize("card", ("NCD-007", "NCD-043", "NCD-047"))
+@pytest.mark.parametrize("card", ("NCD-007", "NCD-043", "NCD-047", "NCD-047-assembly"))
 @pytest.mark.parametrize("side", ("candidate", "reference"))
 def test_qualification_route_reaches_peer_boundary(qualification_route, card, side, monkeypatch):
     work, peer, arguments, adapter = qualification_route(card, side)
@@ -555,6 +569,10 @@ def test_qualification_route_reaches_peer_boundary(qualification_route, card, si
             "--", *arguments,
         ]
         assert "GH_TOKEN" not in env
+        if card == "NCD-047-assembly":
+            assert all(env[key] == os.environ[key] for key in (
+                "GITHUB_EVENT_PATH", "GITHUB_REF", "GITHUB_WORKFLOW_SHA", "CANDIDATE_MODE", "CANDIDATE_RUN",
+            ))
         assert env["PROCESSOR_ARCHITECTURE"] == os.environ["PROCESSOR_ARCHITECTURE"]
         with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", command[3:]):
             negotiation.main()

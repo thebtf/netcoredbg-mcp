@@ -9,6 +9,7 @@ from ctypes import wintypes
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
+from runpy import run_path
 from site import addsitedir
 
 
@@ -37,8 +38,13 @@ def require_reference_site(path):
     match env.get("PARITY_CARD"):
         case "NCD-030":
             install = "installed-read"
+        case "NCD-006" if env.get("CANDIDATE_SCOPE") == "candidate-assembled":
+            admission = run_path(str(Path(__file__).with_name("native_ui_assembly_admission.py")))
+            admission["require_assembly"](env)
+            install = "installed-ui-qualification"
         case "NCD-006" if env.get("PARITY_MODE") == "qualification" and (
-            env.get("PARITY_DISPATCH_MODE") == "qualification" or (
+            (not env.get("CANDIDATE_SCOPE") and env.get("PARITY_DISPATCH_MODE") == "qualification"
+             and env.get("PARITY_RUN_TITLE") == "Native replacement / NCD-006") or (
                 env.get("PARITY_DISPATCH_MODE") == env.get("CANDIDATE_MODE") == "diagnostic"
                 and env.get("CANDIDATE_SCOPE") == "candidate-ui" and attempt == 1
                 and env.get("PARITY_RUN_TITLE") == "Candidate diagnostic / candidate-ui / windows-x64"

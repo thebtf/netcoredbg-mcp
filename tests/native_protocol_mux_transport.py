@@ -45,7 +45,7 @@ import psutil
 from . import native_installed_pair as pair
 from . import native_protocol_mux as mux
 from .installed_reference_consumer import require
-from .native_debugger_platforms import ADDITIONAL
+from .native_debugger_platforms import ADDITIONAL, debugger_qualification
 from .native_replacement_probe import RecordingWire
 
 CLIENTS = ("a", "b")
@@ -86,14 +86,16 @@ def admission(side_plan: dict, executable, *, environ=None) -> dict:
     )
     key = side_plan["platform"]
     mux.attestable(key)
+    qualification = debugger_qualification(key, environ)
     if key in ADDITIONAL:
         from .native_install_runner import PLATFORMS
 
         runner_os, arch, _, _ = PLATFORMS[key]
         sys_platform = "darwin" if runner_os == "macOS" else "linux"
-        require((environ.get("GITHUB_JOB"), environ.get("CANDIDATE_SCOPE"), environ.get("INSTALL_PLATFORM"),
-                 environ.get("RUNNER_ARCH")) == ("candidate-debugger", "candidate-debugger", key, arch),
-                "Expected the exact assembled debugger mux reservation")
+        if not qualification:
+            require((environ.get("GITHUB_JOB"), environ.get("CANDIDATE_SCOPE"), environ.get("INSTALL_PLATFORM"),
+                     environ.get("RUNNER_ARCH")) == ("candidate-debugger", "candidate-debugger", key, arch),
+                    "Expected the exact assembled debugger mux reservation")
     else:
         runner_os, sys_platform = pair.RUNNERS[key]
     require(("pipe" in space) == (key == "windows-x64")

@@ -1,3 +1,6 @@
+import json
+from subprocess import check_output
+
 import pytest
 
 from . import native_debugger_platforms as platforms
@@ -6,6 +9,55 @@ from . import native_expression_family as families
 from . import native_protocol_mux as mux
 from . import native_protocol_negotiation as negotiation
 from .native_posix_provision_choice import HOSTS, recorded_release
+
+
+@pytest.fixture(params=("windows-x64", "linux-x64", "linux-arm64", "macos-arm64", "macos-x64"))
+def hosted_assembly(request, monkeypatch, tmp_path):
+    from . import native_install_runner as installer
+    from . import native_install_journey as journey
+
+    label = request.param
+    runner_os, arch, _, _ = installer.PLATFORMS[label]
+    actual_os = "Darwin" if runner_os == "macOS" else runner_os
+    source = check_output(["git", "rev-parse", "HEAD"], cwd=installer.REPO, text=True).strip()
+    event = tmp_path / "event.json"
+    payload = {"inputs": {"card": "NCD-047", "scope": "candidate-assembled", "mode": "qualification",
+                          "install_platform": "all", "read_profile": "both", "ui_batch": "all", "candidate_run": ""}}
+    event.write_text(json.dumps(payload), encoding="utf-8")
+    env = {
+        "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_JOB": "candidate-debugger",
+        "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp", "GITHUB_RUN_ID": "142", "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_SHA": source, "GITHUB_WORKFLOW_SHA": source, "GITHUB_REF": "refs/heads/task/NCD-047",
+        "GITHUB_EVENT_PATH": str(event), "RUNNER_TEMP": str(tmp_path), "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": runner_os, "RUNNER_ARCH": arch, "INSTALL_PLATFORM": label,
+        "CANDIDATE_SCOPE": "candidate-assembled", "CANDIDATE_MODE": "qualification", "CANDIDATE_RUN": "",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(platforms.platform, "system", lambda: actual_os)
+    monkeypatch.setattr(platforms.platform, "machine", lambda: "arm64" if arch == "ARM64" else "x86_64")
+    monkeypatch.setattr(platforms.sys, "platform", {"Windows": "win32", "Darwin": "darwin", "Linux": "linux"}[actual_os])
+    monkeypatch.setattr(platforms.os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(platforms.os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(journey, "running_translated", lambda: False)
+    return label, event, payload
+
+
+def test_exact_assembly_dispatch_reserves_each_debugger_matrix_host(hosted_assembly, tmp_path):
+    label, _, _ = hosted_assembly
+    assert platforms.admit_assembled(label) == tmp_path.resolve() / "install-142-1"
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("card", "NCD-007"), ("install_platform", "windows-x64"), ("read_profile", "primary"),
+    ("ui_batch", "identity"), ("candidate_run", "132/1"),
+])
+def test_assembly_debugger_refuses_foreign_or_partial_dispatch(hosted_assembly, key, value):
+    label, event, payload = hosted_assembly
+    payload["inputs"][key] = value
+    event.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError):
+        platforms.admit_assembled(label)
 
 
 def assembled_origin(platform):
@@ -18,7 +70,7 @@ def assembled_origin(platform):
             "assembly": received, "candidateEntry": received["host"]}
 
 
-@pytest.mark.parametrize("label", ("linux-arm64", "macos-arm64", "macos-x64"))
+@pytest.mark.parametrize("label", platforms.ASSEMBLED)
 def test_fresh_observer_may_replay_the_pinned_archive_without_relabeling_it(label):
     origin = assembled_origin(label)
     assert platforms.replay_platform(origin) == label

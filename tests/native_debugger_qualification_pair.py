@@ -110,7 +110,7 @@ def prepare(platform: str, checkout: Path) -> PreparedDebuggerPair:
 
 
 def prepare_installed(inputs, scratch, evidence, checkout):
-    from .native_assembled_candidate import require_consumer, verify_install
+    from .native_assembled_candidate import Origin, require_consumer, verify_install
 
     from .native_install_runner import PLATFORMS as HOSTS, REPO
 
@@ -125,7 +125,17 @@ def prepare_installed(inputs, scratch, evidence, checkout):
     current = {"card": "NCD-047", "platform": platform, "sourceSha": os.environ["GITHUB_SHA"],
                "runId": run, "attempt": attempt, "runnerImage": image, "runnerOs": os_label,
                "runnerArch": arch, "ownedChildren": 0}
-    require_consumer(inputs, {**inputs, **current}, os.environ["CANDIDATE_MODE"])
+    mode = os.environ["CANDIDATE_MODE"]
+    require_consumer(inputs, {**inputs, **current}, mode)
+    if mode == "qualification":
+        from .native_assembled_profiles import check_registration, positive, same_keys
+
+        expected = Origin(platform, current["sourceSha"], run, attempt).stamp()
+        check_registration(inputs)
+        require(same_keys(inputs["observer"], expected, expected) and positive(inputs["jobId"])
+                and inputs["jobId"] != inputs["producerJobId"]
+                and Path(inputs["package"]) == reserved / expected["packageFile"],
+                "Wrong assembled debugger producer or observer")
     candidate = Path(inputs["host"])
     require(scratch == reserved and scratch.resolve(strict=True) == scratch
             and candidate.parent == scratch / "installed" and evidence == scratch / "evidence"

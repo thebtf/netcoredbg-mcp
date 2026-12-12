@@ -12,8 +12,16 @@ from . import native_installed_pair as pair
 from . import native_ui_qualification_receipt as evidence
 from .installed_python_reference import WHEEL, fetch_wheel, install_reference, run
 from .native_replacement_verify import frozen, load, require, save, sha256
+from .native_ui_assembly_admission import SCOPE
 from .native_ui_qualification_pair import (
-    COMPOSED, CONTRACT_GAPS, DOWNSTREAM, KEYBOARD_SELECTORS, admitted_run, attachment_identity, prepared_pair, staged_file,
+    COMPOSED,
+    CONTRACT_GAPS,
+    DOWNSTREAM,
+    KEYBOARD_SELECTORS,
+    admitted_run,
+    attachment_identity,
+    prepared_pair,
+    staged_file,
 )
 from .native_window_discovery_runner import fixture_runtime
 
@@ -95,6 +103,9 @@ def stage(checkout: Path, boundary: dict) -> None:
     if formal:
         catalog_owners()
     scratch = boundary["scratch"]
+    if os.environ.get("CANDIDATE_SCOPE") == SCOPE:
+        package = staged_file(Path(os.environ["PARITY_PACKAGE"]), scratch, "candidate package")
+        registered_package(boundary, package)
     fetch_wheel(scratch)
     if not formal:
         return
@@ -280,6 +291,20 @@ def attest(package: Path, prepared) -> None:
     require(sha256(package) == prepared.identity["packageSha256"], "Candidate ZIP changed")
 
 
+def registered_package(boundary: dict, package: Path) -> dict:
+    from .native_assembled_candidate import require_consumer, verify_install
+
+    inputs = load(boundary["scratch"] / "received.json")
+    observation = {
+        **boundary, "card": "NCD-047", "packageSha256": sha256(package),
+        "hostSha256": inputs["hostSha256"],
+    }
+    require_consumer(inputs, observation, os.environ["CANDIDATE_MODE"])
+    require(package == Path(inputs["package"]), "wrong registered UI package path")
+    verify_install(inputs)
+    return inputs
+
+
 def capture(boundary: dict) -> None:
     scratch = boundary["scratch"]
     purpose = boundary["purpose"]
@@ -287,14 +312,9 @@ def capture(boundary: dict) -> None:
     formal = purpose == "qualification"
     package = staged_file(Path(os.environ["PARITY_PACKAGE"]), scratch, "candidate package")
     if boundary.get("registered"):
-        from .native_assembled_candidate import require_consumer, verify_install
+        from .native_assembled_candidate import verify_install
 
-        inputs = load(scratch / "received.json")
-        observation = {**boundary, "card": "NCD-047", "packageSha256": sha256(package),
-                       "hostSha256": inputs["hostSha256"]}
-        require_consumer(inputs, observation, os.environ["CANDIDATE_MODE"])
-        require(package == Path(inputs["package"]), "wrong registered UI package path")
-        verify_install(inputs)
+        inputs = registered_package(boundary, package)
     debugger = staged_file(Path(os.environ["PARITY_DEBUGGER"]), scratch, "stock adapter")
     wheel, bridge = scratch / WHEEL, scratch / "reference-bridge/FlaUIBridge.exe"
     names = FIXTURES if formal else ("wpf", "winforms", "avalonia")

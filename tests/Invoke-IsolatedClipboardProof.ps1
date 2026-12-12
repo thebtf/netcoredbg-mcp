@@ -8,7 +8,10 @@ $PSNativeCommandUseErrorActionPreference = $true
 $qualification = !$HostedAdmission -and !$IntegratedAdmission -and $env:PARITY_CARD -ceq 'NCD-033' -and $env:PARITY_MODE -ceq 'qualification'
 $integrated = $IntegratedAdmission -and $env:PARITY_CARD -ceq 'NCD-006' -and
     $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch' -and $env:PARITY_MODE -ceq 'qualification' -and
-    ($env:PARITY_DISPATCH_MODE -ceq 'qualification' -or
+    (($env:CANDIDATE_SCOPE -ceq 'candidate-assembled' -and
+        $(python -I -S -B (Join-Path $PSScriptRoot 'native_ui_assembly_admission.py')) -ceq 'ADMITTED') -or
+        (!$env:CANDIDATE_SCOPE -and $env:PARITY_DISPATCH_MODE -ceq 'qualification' -and
+         $env:PARITY_RUN_TITLE -ceq 'Native replacement / NCD-006') -or
         ($env:CANDIDATE_SCOPE -ceq 'candidate-ui' -and $env:PARITY_DISPATCH_MODE -ceq 'diagnostic' -and
          $env:CANDIDATE_MODE -ceq 'diagnostic' -and $env:CANDIDATE_RUN -cmatch '\A[1-9][0-9]*/[1-9][0-9]*\z' -and
          $env:PARITY_RUN_TITLE -ceq 'Candidate diagnostic / candidate-ui / windows-x64')) -and $env:PARITY_INSTALL_PLATFORM -ceq 'windows-x64' -and
