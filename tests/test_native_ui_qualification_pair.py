@@ -330,6 +330,17 @@ def hosted_run(monkeypatch, tmp_path, **overrides):
     return pair.admitted_run("a" * 40)
 
 
+def test_registered_keyboard_pair_cannot_run_other_ui_families(monkeypatch, tmp_path):
+    boundary = hosted_run(monkeypatch, tmp_path, CANDIDATE_SCOPE=pair.KEYBOARD_SELECTORS,
+                          CANDIDATE_MODE="diagnostic", CANDIDATE_RUN="123/1",
+                          PARITY_MODE=pair.KEYBOARD_SELECTORS, PARITY_DISPATCH_MODE="diagnostic",
+                          PARITY_RUN_TITLE="Candidate diagnostic / ui-keyboard-selectors / windows-x64")
+    assert boundary["purpose"] == pair.KEYBOARD_SELECTORS and boundary["registered"]
+    monkeypatch.setenv("PARITY_MODE", "qualification")
+    with pytest.raises(ValueError, match="registered UI consumer"):
+        pair.admitted_run("a" * 40)
+
+
 def test_complete_registered_consumer_requires_the_matching_observer_run(monkeypatch, tmp_path):
     boundary = hosted_run(monkeypatch, tmp_path, CANDIDATE_SCOPE="candidate-ui", CANDIDATE_MODE="diagnostic",
                           CANDIDATE_RUN="220/1", PARITY_DISPATCH_MODE="diagnostic",

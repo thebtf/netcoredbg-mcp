@@ -163,6 +163,40 @@ def test_scoped_xpath_refusal_requires_typed_zero_delivery_and_brackets(changed)
             editor.check_selector_effect(case, 'candidate', reply, before, after)
 
 
+@pytest.mark.parametrize('side', ['candidate', 'reference'])
+@pytest.mark.parametrize('changed', [None, 'missing-before', 'missing-after', 'stale-caret', 'selection',
+                                     'repeat', 'other-window', 'other-editor'])
+def test_linked_root_requires_one_append_and_collapsed_selection_on_the_original_editor(side, changed):
+    case = next(case for case in editor.SELECTOR_CASES if case.label == 'fallback-linked-root')
+    owned, _ = neutral_receivers()
+    before = owned['keyboard'] | {'foreground': '510', 'focus': 'ScopedKeysNext', 'text': '😀\r\nb',
+                                  'caretIndex': 5, 'selectionStart': 5, 'selectionLength': 0}
+    packets = [dict(hwnd='510', foreground='511' if changed == 'other-window' else '510',
+                    focus='ScopedKeysEditor', vk=0xE7, scan=0, extended=False, down=down,
+                    signature=SIGNATURE if side == 'candidate' else 0) for down in (True, False)]
+    after = before | {'focus': 'ScopedKeysEditor', 'text': before['text'] + 'r', 'caretIndex': 6, 'selectionStart': 6,
+                      'packets': packets * 2 if changed == 'repeat' else packets}
+    if changed == 'missing-before':
+        del before['selectionStart']
+    elif changed == 'missing-after':
+        del after['caretIndex']
+    elif changed == 'stale-caret':
+        after['caretIndex'] = 5
+    elif changed == 'selection':
+        after['selectionLength'] = 1
+    elif changed == 'other-editor':
+        after['nextText'] = 'r'
+    args = {'automation_id': 'ScopedKeysEditor', 'root_id': 'ScopedRoot', 'keys': 'r'}
+    frames = frame_pair(22, 'ui_send_keys', args, {'sent': 'r', 'method': 'element_search'})
+    reply = qualification.Call('ui_send_keys', args, frames['request'], frames['response'])
+
+    if changed is None:
+        editor.check_selector_effect(case, side, reply, before, after)
+    else:
+        with pytest.raises(ValueError):
+            editor.check_selector_effect(case, side, reply, before, after)
+
+
 @pytest.mark.parametrize('changed', [None, 'wrong-title', 'wrong-key', 'wrong-window'])
 def test_wheel_fallback_name_replays_current_document_title_and_real_end(monkeypatch, changed):
     case = next(case for case in editor.SELECTOR_CASES if case.label == 'fallback-document-name')

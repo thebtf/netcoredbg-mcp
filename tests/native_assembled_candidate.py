@@ -376,7 +376,8 @@ def main():
         if name == 'parity':
             from .native_ui_qualification_pair import run_scratch
 
-            require(platform == 'windows-x64' and env['CANDIDATE_SCOPE'] == 'candidate-ui', 'wrong UI receiver')
+            require(platform == 'windows-x64' and env['CANDIDATE_SCOPE'] in ('candidate-ui', 'ui-keyboard-selectors'),
+                    'wrong UI receiver')
             root = run_scratch(origin.run, origin.attempt)
             require(root.is_dir() and root == Path(env['PARITY_SCRATCH']).resolve(), 'unowned UI scratch')
         else:

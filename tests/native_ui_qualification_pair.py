@@ -174,12 +174,14 @@ def admitted_run(source_sha: str) -> dict:
     )
     require(env.get("GITHUB_SHA") == source_sha, "the checkout is not the registered run source")
     purpose = env.get("PARITY_MODE", "")
-    registered = env.get("CANDIDATE_SCOPE") == "candidate-ui"
+    scope = env.get("CANDIDATE_SCOPE")
+    registered = scope in ("candidate-ui", KEYBOARD_SELECTORS)
     if registered:
-        require(purpose == "qualification" and env.get("CANDIDATE_MODE") == "diagnostic"
+        expected = "qualification" if scope == "candidate-ui" else KEYBOARD_SELECTORS
+        require(purpose == expected and env.get("CANDIDATE_MODE") == "diagnostic"
                 and env.get("PARITY_DISPATCH_MODE") == "diagnostic" and env.get("CANDIDATE_RUN"),
                 "invalid registered UI consumer")
-        title = "Candidate diagnostic / candidate-ui / windows-x64"
+        title = f"Candidate diagnostic / {scope} / windows-x64"
     else:
         title = _RUN_TITLES.get((purpose, env.get("PARITY_DISPATCH_MODE", "")))
     require(
