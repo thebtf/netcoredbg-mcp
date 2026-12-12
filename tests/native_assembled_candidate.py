@@ -308,7 +308,10 @@ def observe(root, origin):
     if os.environ['GITHUB_JOB'] == 'candidate-linux':
         from .native_clean_linux_transport import run_installed
 
-        run_installed(inputs, os.environ['GUEST_IMAGE'], os.environ['GUEST_BASE'], root / 'evidence')
+        scope = os.environ['CANDIDATE_SCOPE']
+        diagnostic = scope == 'candidate-linux-debug' and os.environ['CANDIDATE_MODE'] == 'diagnostic'
+        run_installed(inputs, os.environ['GUEST_IMAGE'], os.environ['GUEST_BASE'], root / 'evidence',
+                      disposition='debug-only' if diagnostic else 'full')
         verify_install(inputs)
         save(root / 'evidence/candidate.json', inputs)
         return

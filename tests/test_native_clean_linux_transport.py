@@ -23,6 +23,7 @@ from tests.native_clean_linux_transport import (
     collect_after,
     digest,
     guest_admission,
+    guest_journeys,
     install,
     inventory_archive,
     ptrace_conflict,
@@ -36,6 +37,14 @@ from tests.native_clean_linux_transport import (
 
 START = f'41 execve("{GUEST_HOST}", ["{GUEST_HOST}"], 0x10) = 0\n'
 EXIT = '41 +++ exited with 0 +++\n'
+
+
+class CleanLinuxAttachEvidenceTests(TestCase):
+    def test_isolated_debug_disposition_does_not_schedule_file_effects(self):
+        self.assertEqual(guest_journeys('debug-only', registered=True), ('debug',))
+        self.assertEqual(guest_journeys('full', registered=True), ('transport', 'debug', 'files'))
+        with self.assertRaisesRegex(ValueError, 'Unsupported clean Linux disposition'):
+            guest_journeys('debug-only', registered=False)
 
 
 class CleanLinuxTransportTests(TestCase):
@@ -217,6 +226,48 @@ class ProcessFamilyTraceTests(TestCase):
     def test_foreign_child_cannot_supply_an_adapter_exec(self):
         with self.assertRaisesRegex(ValueError, 'unattributed process'):
             read_exec_trace(START + self.CHILD + self.CHILD_EXIT + EXIT, GUEST_HOST, family=True)
+
+    def test_attach_trace_keeps_procfs_denial_and_checks_exact_family_exit(self):
+        def timestamp(row):
+            pid, text = row.split(maxsplit=1)
+            return f'{pid} 1797101240.959000 {text}\n'
+
+        preflight = (
+            '41 pidfd_open(170, 0) = 9<pid:170>\n'
+            '41 openat(AT_FDCWD, "/proc", O_PATH|O_CLOEXEC) = 10</proc>\n'
+            '41 openat(10</proc>, "170/root", O_PATH <unfinished ...>\n'
+            '41 <... openat resumed>) = -1 EACCES (Permission denied)\n'
+        )
+        raw = ''.join(map(timestamp, (START + preflight + EXIT).splitlines()))
+        observed = verify_exec(raw, GUEST_HOST, family=True, attach_boundary=True)
+        self.assertEqual(observed.exits, {41: 0})
+        self.assertEqual(observed.ptrace_denials, [])
+        with self.assertRaisesRegex(ValueError, 'unattributed process'):
+            foreign = raw.replace('41 1797101240.959000 openat(AT_FDCWD', '42 1797101240.959000 openat(AT_FDCWD')
+            verify_exec(foreign, GUEST_HOST, family=True, attach_boundary=True)
+        with self.assertRaisesRegex(ValueError, 'retirement'):
+            verify_exec(raw.removesuffix(timestamp(EXIT.strip())), GUEST_HOST, family=True, attach_boundary=True)
+
+    def test_attach_trace_signal_death_can_interrupt_metadata_but_not_exec(self):
+        base = self.HOST + self.CLONE + self.CHILD
+        killed = '42 +++ killed by SIGKILL +++\n'
+
+        def observe(body):
+            lines = (base + body + killed + EXIT).splitlines()
+            raw = ''.join(f'{pid} 1797101240.959000 {text}\n'
+                          for pid, text in (row.split(maxsplit=1) for row in lines))
+            return verify_exec(raw, GUEST_HOST, family=True, attach_boundary=True)
+
+        self.assertEqual(observe('42 read(0x9, 0x7ffc0000, 0x1000 <unfinished ...>\n').exits[42], 'SIGKILL')
+        with self.assertRaisesRegex(ValueError, 'incomplete syscall'):
+            observe('42 execve("/usr/bin/python3", [], 0x11 <unfinished ...>\n')
+
+    def test_attach_trace_still_rejects_failed_python_exec(self):
+        trace = (START + '41 read(0x9, 0x7ffc0000, 0x1000) = 0xff\n'
+                 + '41 execve("/usr/bin/python3", [], 0x11) = -1 ENOENT\n' + EXIT)
+        raw = ''.join(row.replace('41 ', '41 1797101240.959000 ', 1) + '\n' for row in trace.splitlines())
+        with self.assertRaises(InterpreterAttemptError):
+            verify_exec(raw, GUEST_HOST, family=True, attach_boundary=True)
 
     def test_unfinished_exec_is_refused_even_when_parent_reports_zero(self):
         raw = self.HOST + '42 execve("/usr/bin/python3", [], 0x11 <unfinished ...>\n'
