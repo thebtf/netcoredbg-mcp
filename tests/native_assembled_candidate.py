@@ -289,6 +289,12 @@ def observe(root, origin):
         save(root / 'evidence/candidate.json', inputs)
         return
     verify_install(inputs)
+    if os.environ['CANDIDATE_SCOPE'] == 'candidate-recovery':
+        from .native_assembled_recovery import observe_recovery
+
+        inputs = installer.prepare_observers(root, inputs, fixture=None)
+        asyncio.run(observe_recovery(root, inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE']))
+        return
     inputs = installer.prepare_observers(root, inputs)
     if os.environ['CANDIDATE_SCOPE'] == 'candidate-attach':
         return observe_attach(root, inputs)
@@ -305,6 +311,10 @@ def observe(root, origin):
         directory.mkdir()
         os.environ['POSIX_LATEST_METADATA'] = str(root / 'latest.json')
         posix.capture_installed(root, inputs, directory)
+    if os.environ['CANDIDATE_MODE'] == 'qualification':
+        from .native_assembled_recovery import observe_recovery
+
+        asyncio.run(observe_recovery(root, inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE']))
     verify_install(inputs)
     save(evidence / 'candidate.json', inputs)
 
