@@ -31,7 +31,6 @@ RESULT = "runtime_smoke_get_result"
 TAIL = "runtime_smoke_tail_events"
 WAIT = "runtime_smoke_wait_for_result"
 TOOLS = {SOURCE, START, ATTACH, STOP_DEBUG, STATE, OUTPUT, RUN, EVIDENCE, STOP, RESULT, TAIL, WAIT}
-MUTATIONS = [START, STOP_DEBUG, ATTACH, STOP_DEBUG, RUN, STOP, RUN]
 MARKER = "MacGuestMarker.cs"
 MISSING = "never-published.json"
 HELD = "held.json"
@@ -247,6 +246,18 @@ def _natural_exit(raw, pid, *, started=None):
         require(row["startedUnixMs"] == started, "Different original target retired")
 
 
+def _initialized_peer(ready):
+    require(ready.protocolVersion in SUPPORTED_PROTOCOL_VERSIONS and ready.capabilities.tools is not None
+            and ready.serverInfo.name == "netcoredbg-mcp-stateless" and bool(ready.serverInfo.version),
+            "Invalid original initialize negotiation")
+
+
+def _attached(data, pid):
+    require(data.keys() == {"success", "processId"} and data["success"] is True
+            and type(data["processId"]) is int and data["processId"] == pid,
+            "Original attach did not bind the independent fixture")
+
+
 def _state(data, pid=None):
     if pid is None:
         require(data["state"] == "idle" and data["debuggeePid"] is None and data["debuggeeAlive"] is False,
@@ -331,7 +342,7 @@ async def _exercise(wire, project, console, evidence, hooks, marker, nonce, inpu
         retain(stage + ".json", _json_bytes({"absent": str(root / MISSING)}))
 
     async with ClientSession(wire, wire, list_roots_callback=roots) as peer:
-        await peer.initialize()
+        _initialized_peer(await peer.initialize())
         catalog = await peer.list_tools()
         names = [tool.name for tool in catalog.tools]
         require(all(names.count(tool) == 1 for tool in TOOLS), "Installed catalog did not admit the journey")
@@ -377,9 +388,7 @@ async def _exercise(wire, project, console, evidence, hooks, marker, nonce, inpu
 
         original = _attach_sample(retain("attach-before.json", await hooks.attach(1)), 1, False)
         require(original[0] not in (pid, server_pid), "Attach fixture reused the launch or peer PID")
-        admitted = await call(ATTACH, process_id=original[0])
-        require(admitted["success"] is True and type(admitted["processId"]) is int and admitted["processId"] == original[0],
-                "MCP attach did not bind the independent fixture")
+        _attached(await call(ATTACH, process_id=original[0]), original[0])
         _state(await call(STATE), original[0])
         _attach_sample(retain("attach-during.json", await hooks.attach(2)), 2, True, original)
         require((await call(STOP_DEBUG))["success"] is True, "Installed host did not passively stop the attach")
@@ -422,7 +431,7 @@ async def _exercise(wire, project, console, evidence, hooks, marker, nonce, inpu
 def _replay_wire(evidence, project):
     filenames = {"tx": "stdio.client-to-server.jsonl", "rx": "stdio.server-to-client.jsonl"}
     frames = []
-    terminal = []
+    eofs = {}
     facts = {}
     with ExitStack() as stack:
         logs = {key: stack.enter_context((evidence / name).open("rb")) for key, name in filenames.items()}
@@ -431,23 +440,24 @@ def _replay_wire(evidence, project):
                 direction, *entry = json.loads(line)
                 if direction == "fact":
                     name, = entry
-                    require(name not in facts and (name == "peer-exit.json") == (terminal == ["stdin-eof", "stdout-eof"]),
-                            "Fact recorded outside its lifecycle phase")
+                    require(name not in facts and ((tuple(eofs) == ("stdin-eof", "stdout-eof"))
+                            if name == "peer-exit.json" else not eofs), "Fact recorded outside its lifecycle phase")
                     facts[name] = position
                     continue
                 if direction not in logs:
-                    terminal.append(direction)
+                    require(direction not in eofs, "Repeated MCP transport boundary")
+                    eofs[direction] = position
                     continue
                 length, = entry
                 require(_positive(length), "Invalid SDK frame size")
                 raw = logs[direction].read(length)
                 require(len(raw) == length and raw.endswith(b"\n") and b"\n" not in raw[:-1], "Invalid raw SDK frame boundary")
                 frame = json.loads(raw)
-                require(frame["jsonrpc"] == "2.0" and "stdout-eof" not in terminal
-                        and not (direction == "tx" and terminal), "SDK frame outside the live transport")
+                require(frame["jsonrpc"] == "2.0" and "stdout-eof" not in eofs
+                        and not (direction == "tx" and eofs), "SDK frame outside the live transport")
                 frames.append((position, direction, frame))
         require(not any(log.read(1) for log in logs.values()), "SDK trace omitted original bytes")
-    require(terminal == ["stdin-eof", "stdout-eof"], "MCP stdin close and stdout EOF were not observed")
+    require(tuple(eofs) == ("stdin-eof", "stdout-eof"), "MCP stdin close and stdout EOF were not observed")
 
     requests = {}
     replies = {}
@@ -512,8 +522,9 @@ def _replay_wire(evidence, project):
     require(all(key in replies and "result" in replies[key][1] for key in requests if key != first[0]) and
             (first[0] not in replies or replies[first[0]][1].get("error") == {"code": 0, "message": "Request cancelled"}),
             "Original SDK replies are absent, mismatched or incorrectly accepted after cancellation")
-    require([name for _, name, _ in calls if name in MUTATIONS] == MUTATIONS
-            and calls[-1][1] == STATE, "Repeated, missing or unordered SDK lifecycle mutation")
+    # The cancelled lookup has no waiter, so its reply may be recorded while draining stdout.
+    require(all(replied < eofs["stdin-eof"] for key, (replied, _) in replies.items() if key != first[0]),
+            "Original awaited SDK reply was recorded after stdin EOF")
     require(sent_methods.count("initialize") == sent_methods.count("tools/list") == 1
             and sent_methods.count("notifications/initialized") == 1
             and set(sent_methods) <= {"initialize", "notifications/initialized", "tools/list", "tools/call", "notifications/cancelled"}
@@ -528,10 +539,9 @@ def _replay_wire(evidence, project):
         ready = types.InitializeResult.model_validate(acknowledgement["result"])
     except ValueError as error:
         raise ValueError("Invalid original initialize request or result") from error
-    require(request.protocolVersion in SUPPORTED_PROTOCOL_VERSIONS
-            and ready.protocolVersion in SUPPORTED_PROTOCOL_VERSIONS
-            and ready.serverInfo.name == "netcoredbg-mcp-stateless" and bool(ready.serverInfo.version),
-            "Invalid original initialize negotiation")
+    require(request.protocolVersion in SUPPORTED_PROTOCOL_VERSIONS and request.capabilities.roots is not None,
+            "Invalid original initialize offer")
+    _initialized_peer(ready)
     return requests, replies, calls, facts, list(callbacks)
 
 
@@ -558,7 +568,8 @@ def replay_session(evidence: Path) -> dict:
         require(pending is not None, f"Original {name} call was missing")
         key, actual, args = pending
         sent, replied = requests[key][0], replies[key][0]
-        require((actual, args) == (name, arguments) and previous_reply < sent < replied,
+        require((actual, args) == (name, arguments) and previous_reply < sent < replied
+                and all(type(args[key]) is type(value) for key, value in arguments.items()),
                 f"Wrong arguments or position for original {name} call")
         result = replies[key][1]["result"]
         data, body = tool_envelope(result)
@@ -594,9 +605,8 @@ def replay_session(evidence: Path) -> dict:
     _state(take(STATE))
 
     original = _attach_sample(fact("attach-before.json"), 1, False)
-    require(original[0] not in (pid, server_pid)
-            and take(ATTACH, process_id=original[0]) == {"success": True, "processId": original[0]},
-            "Original attach did not bind the independent fixture")
+    require(original[0] not in (pid, server_pid), "Attach fixture reused the launch or peer PID")
+    _attached(take(ATTACH, process_id=original[0]), original[0])
     _state(take(STATE), original[0])
     _attach_sample(fact("attach-during.json"), 2, True, original)
     require(take(STOP_DEBUG)["success"] is True, "Original passive stop failed")

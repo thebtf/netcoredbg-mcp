@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from . import native_posix_behavior as behavior
+from .native_expression_consumer import CLIENT
 from .native_posix_behavior import (
     FILES,
     OUTPUT,
@@ -327,7 +328,7 @@ def test_console_replay_correlates_failed_snapshot_lookup(tmp_path, monkeypatch,
              }})}
     facts = {"pid": 812, "generation": "original-token"}
     output = {"output": behavior.FACTS_PREFIX + json.dumps(facts)}
-    monkeypatch.setattr(behavior, "replay_fixture", lambda *_: (calls, output, {"token": "original-token"}))
+    monkeypatch.setattr(behavior, "replay_fixture", lambda *_, **__: (calls, output, {"token": "original-token"}))
     if mutation == "late-baseline":
         record["beforeUi"] = record["after"]
         calls[30] = exchange(30, behavior.STATE, {}, {"state": "idle"})
@@ -365,11 +366,14 @@ class ReceiverPeer:
         self.late_replies = []
         self.frames = []
         self.requests = []
-        append_frame(self.frames, "sent", id=1, method="initialize", params={})
-        append_frame(self.frames, "received", id=1, result={})
-        append_frame(self.frames, "sent", method="notifications/initialized")
-        append_frame(self.frames, "sent", id=2, method="tools/list")
-        append_frame(self.frames, "received", id=2, result={"tools": [{"name": name} for name in sorted(tools)]})
+        append_frame(self.frames, "sent", id=1, method="initialize", params={
+            "protocolVersion": behavior.plans.PROTOCOL, "clientInfo": CLIENT, "capabilities": {"roots": {}},
+        })
+        append_frame(self.frames, "received", id=1, result={"protocolVersion": behavior.plans.PROTOCOL})
+        append_frame(self.frames, "sent", method="notifications/initialized", params={})
+        append_frame(self.frames, "sent", id=2, method="tools/list", params={})
+        catalog = set(tools) | {behavior.STATE, "start_debug", "stop_debug", "get_output_tail"}
+        append_frame(self.frames, "received", id=2, result={"tools": [{"name": name} for name in sorted(catalog)]})
 
     async def begin(self, method, params):
         self.requests.append(params)
@@ -380,7 +384,9 @@ class ReceiverPeer:
     async def response(self, ident):
         request = self.requests[ident - 3]
         tool = request["name"]
-        if tool in ("start_debug", "stop_debug"):
+        if tool == "stop_debug" and self.failure in {"reused-pid-stop-failed", "stop-failed"}:
+            body = {"data": {"success": False}}
+        elif tool in ("start_debug", "stop_debug"):
             self.running = tool == "start_debug"
             if self.running:
                 self.token = request["arguments"]["env"][behavior.ENTRY_RECEIPT]
@@ -395,6 +401,8 @@ class ReceiverPeer:
             })}}
         elif not self.running:
             body = {"error": behavior.ui_profiles.IDLE_ERROR, "state": "idle"}
+        elif self.failure == "interrupted-wire" and tool == "ui_get_window_tree":
+            raise TimeoutError("receiver reply interrupted")
         elif self.failure == "wrong-pid" and tool == "ui_get_window_tree":
             body = {"error": "Cannot connect to process 813: No module named 'pywinauto'", "state": "running"}
         elif self.failure == "point-effect" and tool == "ui_click_at":
@@ -429,6 +437,9 @@ class ReceiverPeer:
     ("candidate", "late-reply"), ("reference", "point-effect"), ("candidate", "changed-point"),
     ("candidate", "swapped-job-scope"), ("candidate", "wrong-final-state"),
     ("candidate", "foreign-operation"), ("candidate", "reused-pid"), ("candidate", "qualification"),
+    ("candidate", "foreign-method"), ("candidate", "catalog-after-ui"), ("candidate", "initialize-payload"),
+    ("candidate", "wrong-poll-arguments"), ("candidate", "wrong-poll-order"), ("candidate", "bad-poll-reply"),
+    ("candidate", "reused-pid-stop-failed"), ("candidate", "stop-failed"), ("candidate", "interrupted-wire"),
 ])
 def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path, monkeypatch, side, failure):
     project = tmp_path / "project"
@@ -460,6 +471,8 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
     peer = ReceiverPeer(record["advertisedUiTools"], side, "effect" if failure == "post-halt-call" else failure)
 
     async def active_fixture(peer, owned, program, project, evidence, token, record):
+        await behavior.application_call(peer, behavior.STATE, {})
+        await behavior.application_call(peer, "get_output_tail", {"lines": 30})
         state_id, _, _ = await behavior.application_call(peer, behavior.STATE, {})
         output_id, _, _ = await behavior.application_call(peer, "get_output_tail", {"lines": 30})
         receipt = f"ncd-entry-{token}.json"
@@ -469,16 +482,25 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
                             "stateRequestId": state_id, "outputRequestId": output_id}
         if failure == "foreign-operation":
             await peer.call_raw("attach_debug", {"pid": 813})
-        if failure == "reused-pid":
+        if failure in {"reused-pid", "reused-pid-stop-failed"}:
             record["target"]["create_time"] += 1
 
     monkeypatch.setattr(behavior, "active_fixture", active_fixture)
     observation = behavior.observe_fixture(peer, None, project, folder, record, tmp_path / "fixture.dll", "/usr/bin", behavior.UI)
-    if failure == "reused-pid":
-        with pytest.raises(ValueError, match="disappeared before action"):
+    if failure in {"reused-pid", "reused-pid-stop-failed", "stop-failed"}:
+        primary = "fixture stop refused" if failure == "stop-failed" else "disappeared before action"
+        with pytest.raises(ValueError, match=primary) as caught:
             asyncio.run(observation)
-        assert peer.requests[-2:] == [{"name": "get_output_tail", "arguments": {"lines": 30}},
-                                      {"name": "stop_debug", "arguments": {}}]
+        if failure != "stop-failed":
+            assert peer.requests[-2:] == [{"name": "get_output_tail", "arguments": {"lines": 30}},
+                                          {"name": "stop_debug", "arguments": {}}]
+        if failure == "reused-pid-stop-failed":
+            assert any("fixture stop refused" in note for note in caught.value.__notes__)
+        return
+    if failure == "interrupted-wire":
+        with pytest.raises(TimeoutError, match="receiver reply interrupted"):
+            asyncio.run(observation)
+        assert peer.requests[-1]["name"] == "ui_get_window_tree"
         return
     asyncio.run(observation)
     if failure == "swapped-job-scope":
@@ -499,11 +521,45 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
         duplicate, = (frame for frame in peer.frames if frame["direction"] == "received"
                       and json.loads(frame["text"]).get("id") == source)
         peer.frames.insert(peer.frames.index(duplicate) + 1, duplicate)
+    if failure in {"foreign-method", "catalog-after-ui"}:
+        method = "resources/list" if failure == "foreign-method" else "tools/list"
+        ident = len(peer.requests) + 3
+        trailing = []
+        if failure == "foreign-method":
+            trailing = peer.frames[-2:]
+            del peer.frames[-2:]
+            ident -= 1
+            for frame in trailing:
+                frame["text"] = json.dumps(json.loads(frame["text"]) | {"id": ident + 1})
+            last, = (row for row in record["uiCalls"]["afterStop"].values() if row.get("requestId") == ident)
+            last["requestId"] += 1
+        append_frame(peer.frames, "sent", id=ident, method=method, params={})
+        result = {"tools": []} if method == "tools/list" else {"resources": []}
+        append_frame(peer.frames, "received", id=ident, result=result)
+        peer.frames.extend(trailing)
+    elif failure == "initialize-payload":
+        peer.frames[0]["text"] = peer.frames[0]["text"].replace(behavior.plans.PROTOCOL, "2024-11-05")
+    elif failure in {"wrong-poll-arguments", "wrong-poll-order", "bad-poll-reply"}:
+        ident = record["launchRequestId"] + 2
+        direction = "received" if failure == "bad-poll-reply" else "sent"
+        frame, = (frame for frame in peer.frames if frame["direction"] == direction
+                  and json.loads(frame["text"]).get("id") == ident)
+        message = json.loads(frame["text"])
+        if failure == "bad-poll-reply":
+            del message["result"]
+            message["error"] = {"code": -32603, "message": "output unavailable"}
+        elif failure == "wrong-poll-order":
+            message["params"] = {"name": behavior.STATE, "arguments": {}}
+        else:
+            message["params"]["arguments"]["lines"] = 1
+        frame["text"] = json.dumps(message)
     behavior.install.save(folder / "frames.json", peer.frames)
     if failure in {"cross-job", "stale-source", "post-halt-call", "late-reply", "changed-point",
-                   "swapped-job-scope", "wrong-final-state", "foreign-operation"}:
+                   "swapped-job-scope", "wrong-final-state", "foreign-operation", "foreign-method", "catalog-after-ui",
+                   "initialize-payload", "wrong-poll-arguments", "wrong-poll-order", "bad-poll-reply"}:
         with pytest.raises(ValueError, match="proof does not identify|provenance differs|followed the recorded receiver halt|"
-                                             "late receiver reply|fixture stop not idle|foreign receiver operation"):
+                                             "late receiver reply|fixture stop not idle|foreign receiver operation|"
+                                             "foreign or incomplete|did not return application data"):
             behavior.ui_exchanges(folder, record, receiver_job_scope=job_scope)
         return
     replayed = behavior.ui_exchanges(folder, record, receiver_job_scope=job_scope)

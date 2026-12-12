@@ -1,5 +1,8 @@
 """Offline controls for the POSIX UI request inventory and replay boundary."""
 
+import base64
+import builtins
+import io
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -7,6 +10,7 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
+from .native_posix_behavior import wire_outcome
 from .native_posix_ui_profiles import ActiveHistory, build_profiles, classify, inventory, phase_profiles
 
 CATALOG = Path(__file__).parent / "fixtures" / "installed_python_0.23.17" / "catalog.json"
@@ -204,7 +208,7 @@ def test_failed_and_idle_replies_cannot_materialize_live_bindings():
     assert observe(guard, exchange(guard, payload), phase="idle") == "FIELD_VALIDATION_REFUSAL"
 
 
-def test_live_tree_and_annotation_are_retained_without_dispatching_physical_input():
+def test_live_tree_is_retained_without_dispatching_physical_input():
     history = ActiveHistory("candidate", 812)
     tree = inputs("ui_get_window_tree")
     def element(name, left):
@@ -217,20 +221,57 @@ def test_live_tree_and_annotation_are_retained_without_dispatching_physical_inpu
     assert history.decision(drag, {drag.tool}) == {
         "status": "UNMET_PREREQUISITES", "missing": ["isolated-display-and-owned-input-receiver"],
     }
-    capture = inputs("ui_take_annotated_screenshot", "expanded-jpeg")
+
+@pytest.mark.parametrize(("tool", "profile_key", "fact"), [
+    ("ui_take_annotated_screenshot", "expanded-jpeg", "current-annotation"),
+    ("ui_take_screenshot", "evidence", "owned-physical-window"),
+])
+@pytest.mark.parametrize("image_case", ["valid-jpeg", "valid-png", "valid-webp", "garbage", "wrong-format", "truncated", "no-decoder"])
+def test_only_decoded_images_establish_capture_evidence(tool, profile_key, fact, image_case, monkeypatch):
+    history = ActiveHistory("candidate", 812)
+    capture = inputs(tool, profile_key)
+    format = image_case.removeprefix("valid-").upper() if image_case.startswith("valid-") else "JPEG"
+    mime = f"image/{format.lower()}"
+    raw = b"sample"
+    if image_case != "garbage":
+        image_module = pytest.importorskip("PIL.Image")
+        with io.BytesIO() as encoded:
+            image_module.new("RGB", (8, 12)).save(encoded, format="PNG" if image_case == "wrong-format" else format)
+            raw = encoded.getvalue()
+        if image_case == "truncated":
+            raw = raw[:len(raw) // 2]
+    if image_case == "no-decoder":
+        original_import = builtins.__import__
+
+        def import_without_pillow(name, *args, **kwargs):
+            if name == "PIL":
+                raise ImportError("Pillow is unavailable")
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", import_without_pillow)
+    metadata = {"generation": 3, "process_id": 812, "elements": [{"id": 7, "automationId": "Ncd047Control"}],
+                "hwnd": 2048, "capture_metadata": {"physical_width": 8, "physical_height": 12}}
     wire = exchange(capture, {})
     wire["response"]["result"] = {"content": [
-        {"type": "image", "data": "c2FtcGxl", "mimeType": "image/jpeg"},
-        {"type": "text", "text": json.dumps({"generation": 3, "process_id": 812,
-                                             "elements": [{"id": 7, "automationId": "Ncd047Control"}]})},
+        {"type": "image", "data": base64.b64encode(raw).decode("ascii"), "mimeType": mime},
+        {"type": "text", "text": json.dumps(metadata)},
     ]}
     decision = history.decision(capture, {capture.tool})
     history.remember(capture, decision, wire, observe(capture, wire, side=history.side, pid=history.pid))
-    assert history.facts["current-annotation"] == {"requestIds": [7], "values": {"element_id": 7, "generation": 3}}
-    click = inputs("ui_click_annotated", "current")
-    assert history.decision(click, {click.tool})["missing"] == ["isolated-display-and-owned-input-receiver"]
-    remember(history, capture, 17, {"error": "capture unavailable"})
-    assert history.decision(click, {click.tool})["missing"][0] == "current-annotation"
+    if not image_case.startswith("valid-"):
+        assert fact not in history.facts
+        assert wire_outcome(wire)["kind"] == "UNRECOGNIZED_RESULT"
+    elif fact == "current-annotation":
+        assert history.facts[fact] == {"requestIds": [7], "values": {"element_id": 7, "generation": 3}}
+        click = inputs("ui_click_annotated", "current")
+        assert history.decision(click, {click.tool})["missing"] == ["isolated-display-and-owned-input-receiver"]
+        remember(history, capture, 17, {"error": "capture unavailable"})
+        assert history.decision(click, {click.tool})["missing"][0] == fact
+    else:
+        assert history.facts[fact] == {"requestIds": [7], "values": {
+            "expected_hwnd": 2048, "expected_physical_width": 8, "expected_physical_height": 12,
+        }}
+
 
 
 def test_uncertain_mutation_stops_shared_history_without_a_retry():

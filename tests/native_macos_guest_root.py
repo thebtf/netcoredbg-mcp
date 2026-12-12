@@ -39,9 +39,9 @@ def verify_audit(path, inputs, session, server_pid, controls):
         require(header.get('schema') == 'mac-guest-executions-v1' and header.get('binding') == reservation(inputs)
                 and header.get('controls') == controls and header.get('dropped') == 0,
                 'wrong or incomplete clean Mac audit reservation')
-        pending, observed, retired = set(), set(), set()
-        modules, failures, positives = set(), set(), set()
-        sealed = server_exec_seen = False
+        pending, retired, checked_controls = set(), set(), set()
+        original_pid = session['originalPid']
+        sealed = clr_loaded = False
         for index, raw in enumerate(stream, 1):
             row = json.loads(raw)
             require(not sealed and row['sequence'] == index, 'unattributed or incomplete Mac audit chronology')
@@ -55,19 +55,17 @@ def verify_audit(path, inputs, session, server_pid, controls):
             if kind == 'control':
                 name = row['name']
                 require(name in controls and row['path'] == controls[name], 'unrelated process control')
-                require(name not in failures and name not in positives, 'repeated process control')
+                require(name not in checked_controls, 'repeated process control')
                 before = name in {'before', 'positiveBefore'}
-                require(not server_exec_seen if before else server_pid in retired,
+                require((server_pid not in pending and server_pid not in retired) if before else server_pid in retired,
                         'process control outside its Mac session phase')
-                if row['errno'] == 2 and PurePosixPath(row['path']).name == 'python3':
-                    failures.add(name)
-                elif row['errno'] == 0 and row['path'] == '/usr/bin/true':
-                    positives.add(name)
-                else:
-                    raise ValueError('incorrect process control result')
+                require(row['errno'] == (2 if name in {'before', 'after'} else 0), 'incorrect process control result')
+                checked_controls.add(name)
                 continue
             if kind == 'exit':
                 require(pid in pending and row['forced'] is False and row['code'] == 0, 'missing or forced process exit')
+                if pid == server_pid:
+                    require(original_pid in retired, 'peer exited before the original attach target')
                 pending.remove(pid)
                 retired.add(pid)
                 continue
@@ -75,26 +73,23 @@ def verify_audit(path, inputs, session, server_pid, controls):
             require(not re.search(r'^(?:lib)?(?:python|pypy|uvx?$)', name, re.I), 'interpreter attempt or module')
             if kind == 'module':
                 require(pid in pending, 'module outside its process lifetime')
-                if pid == server_pid:
-                    modules.add(name)
+                if pid == server_pid and name == 'libcoreclr.dylib':
+                    clr_loaded = True
                 continue
             require(kind == 'exec' and pid not in retired, 'unknown or reused execution identity')
-            if pid == server_pid:
-                server_exec_seen = True
             if row['errno']:
                 require(row['parent'] in pending or pid in pending, 'unowned failed execution')
                 continue
-            if pid in (server_pid, session['originalPid']):
-                require(pid not in observed, 'duplicate original execution')
+            if pid in (server_pid, original_pid):
+                require(pid not in pending, 'duplicate original execution')
             else:
                 require(pid in pending or row['parent'] in pending, 'unowned guest execution')
             if pid == server_pid:
+                require(original_pid in pending, 'peer started without the original live attach target')
                 require(row['sha256'] == inputs['hostSha256'], 'substituted installed executable')
             pending.add(pid)
-            observed.add(pid)
-    require(sealed and {server_pid, session['launchPid'], session['originalPid']} <= retired
-            and len(controls) == 4 and failures == {'before', 'after'} and positives == {'positiveBefore', 'positiveAfter'}
-            and 'libcoreclr.dylib' in modules, 'no continuous process, control and CLR evidence for this session')
+    require(sealed and {server_pid, session['launchPid'], original_pid} <= retired
+            and checked_controls == controls.keys() and clr_loaded, 'no continuous process, control and CLR evidence for this session')
     return {'naturalExits': sorted(retired), 'audit': 'execution-events.jsonl'}
 
 

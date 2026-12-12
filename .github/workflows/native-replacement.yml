@@ -2389,7 +2389,7 @@ jobs:
     if: >-
       github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
       inputs.scope == 'candidate-assembled'
-    runs-on: ubuntu-24.04
+    runs-on: windows-latest
     steps:
       - name: Reject partial, diagnostic or replayed assembly requests
         if: >-
@@ -2404,9 +2404,26 @@ jobs:
         shell: pwsh
         env:
           NCD009_RECIPIENT: ${{ inputs.smoke_evidence_recipient }}
-        run: |
+        run: &prepare-smoke-encryption |
+          $ErrorActionPreference = 'Stop'
           if ($env:NCD009_RECIPIENT -cnotmatch '^age1[a-z0-9]{50,3000}\z') { throw 'Expected the independent judge public age recipient' }
+          $zip = Join-Path $env:RUNNER_TEMP "ncd009-age-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.zip"
+          $dir = [IO.Path]::ChangeExtension($zip, $null)
+          Invoke-WebRequest -Uri 'https://github.com/FiloSottile/age/releases/download/v1.3.1/age-v1.3.1-windows-amd64.zip' -OutFile $zip -TimeoutSec 60
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine 'c56e8ce22f7e80cb85ad946cc82d198767b056366201d3e1a2b93d865be38154') {
+            throw 'The age tool digest differs from its release'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $tool = @(Get-ChildItem -LiteralPath $dir -Filter 'age.exe' -File -Recurse)
+          if ($tool.Count -ne 1) { throw 'Expected the single pinned age executable' }
+          $check = Join-Path $dir 'recipient-check.age'
+          'Native replacement transport probe' | & $tool[0].FullName --encrypt --recipient $env:NCD009_RECIPIENT --output $check
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $check -PathType Leaf)) {
+            throw 'Cannot encrypt to the configured evidence recipient'
+          }
+          "NCD009_AGE_EXE=$($tool[0].FullName)" >> $env:GITHUB_ENV
       - name: Require a reservation for both native Mac architectures before any build
+        shell: bash
         env:
           MAC_CONTROLLER_SHA: ${{ vars.NCD047_MAC_CONTROLLER_SHA }}
         run: |
@@ -3242,24 +3259,7 @@ jobs:
         shell: pwsh
         env:
           NCD009_RECIPIENT: ${{ inputs.smoke_evidence_recipient }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:NCD009_RECIPIENT -cnotmatch '^age1[a-z0-9]{50,3000}$') { throw 'Expected the independent judge public age recipient' }
-          $zip = Join-Path $env:RUNNER_TEMP "ncd009-age-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.zip"
-          $dir = [IO.Path]::ChangeExtension($zip, $null)
-          Invoke-WebRequest -Uri 'https://github.com/FiloSottile/age/releases/download/v1.3.1/age-v1.3.1-windows-amd64.zip' -OutFile $zip -TimeoutSec 60
-          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine 'c56e8ce22f7e80cb85ad946cc82d198767b056366201d3e1a2b93d865be38154') {
-            throw 'The age tool digest differs from its release'
-          }
-          Expand-Archive -LiteralPath $zip -DestinationPath $dir
-          $tool = @(Get-ChildItem -LiteralPath $dir -Filter 'age.exe' -File -Recurse)
-          if ($tool.Count -ne 1) { throw 'Expected the single pinned age executable' }
-          $check = Join-Path $dir 'recipient-check.age'
-          'NCD-009 transport probe' | & $tool[0].FullName --encrypt --recipient $env:NCD009_RECIPIENT --output $check
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $check -PathType Leaf)) {
-            throw 'Cannot encrypt to the configured evidence recipient'
-          }
-          "NCD009_AGE_EXE=$($tool[0].FullName)" >> $env:GITHUB_ENV
+        run: *prepare-smoke-encryption
       - name: Observe the installed product in one isolated Windows session
         shell: pwsh
         run: |

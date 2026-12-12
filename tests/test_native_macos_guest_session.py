@@ -58,18 +58,24 @@ def test_launch_retirement_rejects_substituted_peer():
         mac._launch_witness(json.dumps(retired).encode(), 110, 600, False, identity)
 
 
-def original_roots_trace(directory, *, cancel_id=2, returned_root="file:///private/project", repeated_attach=False,
-                         initialize_change=None):
+def original_session_trace(directory, *, cancel_id=2, returned_root="file:///private/project", repeated_attach=False,
+                           initialize_change=None, early_eof=False, request_pid=12, reply_pid=12, cancelled_reply_in_drain=False):
     tx, rx = "tx", "rx"
     root = PurePosixPath("/private/project")
-    outbound = directory / "stdio.client-to-server.jsonl"
-    inbound = directory / "stdio.server-to-client.jsonl"
-    order = directory / "wire-order.jsonl"
+    nonce = "9264254dfb6945d8a2e46f4fd6959f4f"
+    program = str(root / "fixture.dll")
+    marker = "NATIVE_PAUSE_READY"
+    (directory / "session-inputs.json").write_text(json.dumps(dict(
+        guestProject=str(root), nonce=nonce, program=program, cwd=str(root), launchMarker=marker,
+    )), encoding="utf-8")
+    inputs = mac._inputs(root, nonce)
+    for name, raw in inputs.items():
+        (directory / name).write_bytes(raw)
     lookup = {"name": mac.SOURCE, "arguments": {"file": mac.MARKER, "line": 1, "radius": 0}}
     error = {"code": 0, "message": "Request cancelled"}
     initialize = {"protocolVersion": "2025-11-25", "capabilities": {"roots": {"listChanged": True}},
                   "clientInfo": {"name": "test-client", "version": "1"}}
-    initialized = {"protocolVersion": "2025-11-25", "capabilities": {},
+    initialized = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
                    "serverInfo": {"name": "netcoredbg-mcp-stateless", "version": "1"}}
     if initialize_change == "empty":
         initialized.clear()
@@ -81,61 +87,147 @@ def original_roots_trace(directory, *, cancel_id=2, returned_root="file:///priva
         initialized.pop("capabilities")
     elif initialize_change == "invalid-capabilities":
         initialized["capabilities"] = {"tools": False}
+    elif initialize_change == "no-tools":
+        initialized["capabilities"] = {}
+    elif initialize_change == "no-roots":
+        initialize["capabilities"] = {}
+    cancelled_reply = (rx, {"id": 2, "error": error})
     frames = [
         (tx, {"id": 0, "method": "initialize", "params": initialize}),
         (rx, {"id": 0, "result": initialized}),
         (tx, {"method": "notifications/initialized"}),
         (tx, {"id": 1, "method": "tools/list"}),
-        (rx, {"id": 1, "result": {}}),
+        (rx, {"id": 1, "result": {"tools": [{"name": name} for name in sorted(mac.TOOLS)]}}),
         (tx, {"id": 2, "method": "tools/call", "params": lookup}),
         (rx, {"id": "first-roots", "method": "roots/list"}),
         (tx, {"method": "notifications/cancelled", "params": {"reason": mac.CANCEL_REASON, "requestId": cancel_id}}),
         (tx, {"id": "first-roots", "error": error}),
-        (rx, {"id": 2, "error": error}),
+        *([] if cancelled_reply_in_drain else [cancelled_reply]),
         (tx, {"id": 3, "method": "tools/call", "params": lookup}),
         (rx, {"id": "second-roots", "method": "roots/list"}),
         (tx, {"id": "second-roots", "result": {"roots": [{"uri": returned_root}]}}),
-        (rx, {"id": 3, "result": {}}),
+        (rx, {"id": 3, "result": {"structuredContent": {"data": {
+            "project_root": str(root), "lines": [{"text": inputs[mac.MARKER].decode().rstrip("\n")}],
+        }}}}),
     ]
     if initialize_change == "late":
         frames[1], frames[2] = frames[2], frames[1]
-    mutations = ["start_debug", "stop_debug", "attach_debug", "stop_debug", "runtime_smoke_run_plan",
-                 "runtime_smoke_stop", "runtime_smoke_run_plan", "get_debug_state"]
+    key = 3
+
+    def call(name, data, **arguments):
+        nonlocal key
+        key += 1
+        frames.extend(((tx, {"id": key, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+                       (rx, {"id": key, "result": {"structuredContent": {"data": data}}})))
+
+    def fact(name, raw):
+        (directory / name).write_bytes(raw)
+        frames.append(("fact", name))
+
+    def state(pid=None):
+        call(mac.STATE, dict(state="idle" if pid is None else "running", debuggeePid=pid, debuggeeAlive=pid is not None))
+
+    def begin(name, run):
+        path = str(root / name)
+        call(mac.RUN, dict(run_id=run, final=False, validation=dict(
+            plan_source=dict(kind="file", path=path, format="json"), status="PASS", can_run=True,
+            case_count=1, validation_errors=[],
+        )), plan_path=path)
+
+    success = {"success": True}
+    call(mac.START, success, program=program, cwd=str(root), stop_at_entry=False, pre_build=False, env={mac.FACTS: nonce})
+    console = dict(pid=14, startedUnixMs=600, generation=nonce, argv=[program], cwd=str(root))
+    call(mac.OUTPUT, {"output": f"{marker}\n{mac.FACTS} {json.dumps(console)}"}, lines=30)
+    state(14)
+    launch = dict(pid=14, startedUnixMs=600, serverPid=11, adapterPid=13, adapterStartedUnixMs=500)
+    fact("launch-live.json", mac._json_bytes(dict(launch, alive=True, adapterAlive=True)))
+    call(mac.STOP_DEBUG, success)
+    fact("launch-stopped.json", mac._json_bytes(dict(launch, alive=False, adapterAlive=False)))
+    state()
+    original = dict(pid=12, startedUnixMs=100)
+    fact("attach-before.json", mac._json_bytes(dict(original, sequence=1, debuggerAttached=False)))
+    call(mac.ATTACH, dict(success=True, processId=reply_pid), process_id=request_pid)
     if repeated_attach:
-        mutations.insert(3, "attach_debug")
-    for key, name in enumerate(mutations, start=4):
-        frames.extend(((tx, {"id": key, "method": "tools/call", "params": {"name": name, "arguments": {}}}),
-                       (rx, {"id": key, "result": {}})))
-    with outbound.open("wb") as sent, inbound.open("wb") as received, order.open("w", encoding="utf-8") as ledger:
-        for direction, frame in frames:
-            raw = (json.dumps({"jsonrpc": "2.0", **frame}) + "\n").encode("utf-8")
-            (sent if direction == tx else received).write(raw)
-            ledger.write(json.dumps([direction, len(raw)]) + "\n")
-        ledger.write('["stdin-eof"]\n["stdout-eof"]\n')
-    return root
+        call(mac.ATTACH, dict(success=True, processId=12), process_id=12)
+    state(12)
+    fact("attach-during.json", mac._json_bytes(dict(original, sequence=2, debuggerAttached=True)))
+    call(mac.STOP_DEBUG, success)
+    fact("attach-after.json", mac._json_bytes(dict(original, sequence=3, debuggerAttached=False)))
+    state()
+    fact("target-exit.json", mac._json_bytes(dict(original, code=0, forced=False)))
+
+    cleanup = dict(status="PASS", failures=[], failed_case_cleanups=[])
+    stopped = dict(run_id="held", status="IMPASSE", lifecycle_status="STOPPED", stopped=True, final=True,
+                   action_count=0, cases=[], completed_steps=[], cleanup=cleanup)
+    absent = mac._json_bytes({"absent": str(root / mac.MISSING)})
+    begin(mac.HELD, "held")
+    call(mac.EVIDENCE, dict(run_id="held", final=False, event_cursor={"sources": {"app_diagnostics": {"entry_count": 1}}}),
+         run_id="held")
+    fact("held-waiting.json", absent)
+    call(mac.STOP, stopped, run_id="held")
+    call(mac.RESULT, stopped, run_id="held")
+    call(mac.TAIL, dict(run_id="held", final=True, dropped_count=0, events=[
+        dict(run_id="held", kind=kind) for kind in ("started", "stop_requested", "stopped")
+    ]), run_id="held")
+    fact("held-stopped.json", absent)
+    fact("publication-before.json", inputs[mac.DESTINATION])
+    begin(mac.EFFECT, "effect")
+    completed = dict(run_id="effect", status="PASS", final=True, cleanup=cleanup)
+    call(mac.WAIT, completed, run_id="effect", timeout_ms=10000)
+    raw = inputs[mac.BASELINE]
+    path = str(root / mac.DESTINATION)
+    probe = dict(kind="file.json", status="PASS", jsonpath="$.run_id", resolved_path=path, value=json.loads(raw)["run_id"])
+    restored = dict(status="PASS", path=path, source="baseline_file", char_count=len(raw.decode()), byte_count=len(raw))
+    step = dict(status="PASS", id="effect", kind="fixture.restore", result=restored)
+    call(mac.RESULT, dict(completed, action_count=0, baseline=dict(status="PASS", steps=[step]),
+                          cases=[dict(transitions=[dict(probes=dict(before=[], after=[probe]))])]), run_id="effect")
+    fact("publication-after.json", raw)
+    fact("held-after-publication.json", absent)
+    call(mac.RESULT, stopped, run_id="held")
+    state()
+    frames.insert(len(frames) - int(early_eof), ("stdin-eof", None))
+    if cancelled_reply_in_drain:
+        frames.append(cancelled_reply)
+    frames.append(("stdout-eof", None))
+    fact("peer-exit.json", mac._json_bytes(dict(pid=11, code=0, forced=False, remaining=[])))
+
+    with ((directory / "stdio.client-to-server.jsonl").open("wb") as sent,
+          (directory / "stdio.server-to-client.jsonl").open("wb") as received,
+          (directory / "wire-order.jsonl").open("w", encoding="utf-8") as ledger):
+        for direction, payload in frames:
+            if direction in (tx, rx):
+                raw = (json.dumps({"jsonrpc": "2.0", **payload}) + "\n").encode("utf-8")
+                (sent if direction == tx else received).write(raw)
+                payload = len(raw)
+            ledger.write(json.dumps([direction] if payload is None else [direction, payload]) + "\n")
 
 
-def test_original_record_correlates_cancellation_to_held_callback(tmp_path):
-    root = original_roots_trace(tmp_path)
+@pytest.mark.parametrize("cancelled_reply_in_drain", [False, True])
+def test_original_record_qualifies_the_witnessed_lifecycle(tmp_path, cancelled_reply_in_drain):
+    original_session_trace(tmp_path, cancelled_reply_in_drain=cancelled_reply_in_drain)
 
-    _, _, _, _, callbacks = mac._replay_wire(tmp_path, root)
-
-    assert callbacks == ["first-roots", "second-roots"]
+    assert mac.replay_session(tmp_path) == {
+        "serverPid": 11, "launchPid": 14, "originalPid": 12, "heldRunId": "held", "publishedRunId": "effect",
+        "cancelRequestId": 2, "cancelReplyObserved": True, "rootsCallbacks": ["first-roots", "second-roots"],
+    }
 
 
 @pytest.mark.parametrize(("change", "message"), [
     ({"cancel_id": 3}, "cancel its original marker lookup"),
     ({"returned_root": "file:///private/sibling"}, "different guest directory"),
-    ({"repeated_attach": True}, "unordered SDK lifecycle mutation"),
+    ({"repeated_attach": True}, "position for original get_debug_state call"),
+    ({"early_eof": True}, "stdin EOF"),
+    ({"request_pid": 12.0}, "position for original attach_debug call"),
+    ({"reply_pid": 12.0}, "attach did not bind"),
     *[({"initialize_change": change}, "initialize") for change in (
-        "empty", "foreign-version", "no-identity", "no-capabilities", "invalid-capabilities", "late",
+        "empty", "foreign-version", "no-identity", "no-capabilities", "invalid-capabilities", "late", "no-tools", "no-roots",
     )],
 ])
 def test_replay_rejects_substituted_or_repeated_action(tmp_path, change, message):
-    root = original_roots_trace(tmp_path, **change)
+    original_session_trace(tmp_path, **change)
 
     with pytest.raises(ValueError, match=message):
-        mac._replay_wire(tmp_path, root)
+        mac.replay_session(tmp_path)
 
 
 @pytest.mark.parametrize("journey_fails", [True, False])

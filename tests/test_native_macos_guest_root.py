@@ -10,7 +10,7 @@ from .native_macos_guest_session import _launch_witness
 @pytest.mark.parametrize('platform', ['macos-arm64', 'macos-x64'])
 @pytest.mark.parametrize('change', [
     None, 'foreign', 'dropped', 'missing-control', 'missing-end', 'python', 'forced', 'child', 'missing-clr', 'reused',
-    'other-server', 'before-late', 'positive-before-late', 'after-early', 'positive-after-early', 'duplicate-control',
+    'other-server', 'target-after-peer', 'target-ends-after-peer', 'before-late', 'positive-before-late', 'after-early', 'positive-after-early', 'duplicate-control',
 ])
 def test_guest_audit_binds_every_native_lifetime_and_failed_attempt(tmp_path, platform, change):
     inputs = dict(platform=platform, sourceSha='a'*40, runId=1, attempt=1, jobId=2,
@@ -21,9 +21,9 @@ def test_guest_audit_binds_every_native_lifetime_and_failed_attempt(tmp_path, pl
     rows = [dict(event='control', name=name, pid=50+i, path=controls[name],
                  errno=2 if controls[name].endswith('python3') else 0)
             for i, name in enumerate(('before', 'positiveBefore', 'after', 'positiveAfter'))]
-    rows[2:2] = [dict(event='exec', pid=11, parent=1, path='/installed/host', sha256='b'*64, errno=0),
+    rows[2:2] = [dict(event='exec', pid=12, parent=1, path='/runtime/dotnet', errno=0),
+                 dict(event='exec', pid=11, parent=1, path='/installed/host', sha256='b'*64, errno=0),
                  dict(event='module', pid=11, path='/installed/libcoreclr.dylib'),
-                 dict(event='exec', pid=12, parent=1, path='/runtime/dotnet', errno=0),
                  dict(event='exec', pid=13, parent=11, path='/stock/netcoredbg', errno=0),
                  dict(event='exec', pid=14, parent=13, path='/runtime/dotnet', errno=0),
                  *(dict(event='exit', pid=pid, code=0, forced=False) for pid in (14, 13, 12, 11))]
@@ -43,9 +43,13 @@ def test_guest_audit_binds_every_native_lifetime_and_failed_attempt(tmp_path, pl
     elif change == 'child':
         rows[6]['parent'] = 88
     elif change == 'missing-clr':
-        rows[3]['path'] = '/somewhere/other.dylib'
+        rows[4]['path'] = '/somewhere/other.dylib'
     elif change == 'reused':
         rows.insert(9, dict(rows[6]))
+    elif change == 'target-after-peer':
+        rows[2], rows[3] = rows[3], rows[2]
+    elif change == 'target-ends-after-peer':
+        rows[9], rows[10] = rows[10], rows[9]
     elif change == 'before-late':
         rows.insert(-1, rows.pop(0))
     elif change == 'positive-before-late':

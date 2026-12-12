@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 from zipfile import ZipFile
@@ -26,7 +26,7 @@ from . import native_smoke_probe_profiles as probes
 from . import native_smoke_qualification_receipt as replay
 from . import native_smoke_state_matrix as state
 from .installed_python_reference import DIGEST, REFERENCE, RELEASE
-from .native_expression_consumer import Owned, Peer, spawn_options
+from .native_expression_consumer import CLIENT, Owned, Peer, spawn_options
 from .native_expression_family import consumer_family
 from .native_expression_receipt import transactions
 from .native_install_journey import ENTRY_RECEIPT, installed_intel_companion, private_env
@@ -44,6 +44,8 @@ ACTIVE_SMOKE = "smoke-active-fixture"
 DIAGNOSTICS = "darwin-diagnostics"
 FIXTURE_SCENARIOS = (UI, OUTPUT, ACTIVE_SMOKE)
 STATE = plans.STATE
+FIXTURE_POLL = ((STATE, {}), ("get_output_tail", {"lines": 30}))
+FIXTURE_TOOLS = {STATE, "start_debug", "stop_debug", "get_output_tail"}
 UI_FILE = "ncd047-file-dialog.txt"
 UI_FILE_CONTENT = b"NCD-047 owned file-dialog input\n"
 BRIDGE_SOURCE = "netcoredbg_mcp/bridge/"
@@ -112,19 +114,84 @@ def validate_receiver_binding(inputs, record, job_scope):
                     "headless receiver proof does not identify the fresh owned process group")
 
 
-def validate_receiver_wire(frames):
-    last_id, awaiting = 0, None
-    for frame in frames:
-        message = json.loads(frame["text"])
-        ident = message.get("id")
-        if frame["direction"] == "sent" and "method" in message and "id" in message:
-            install.require(awaiting is None and type(ident) is int and ident > last_id,
-                            "overlapping or replayed receiver request")
-            last_id = awaiting = ident
-        if frame["direction"] == "received" and "method" not in message and "id" in message:
-            install.require(type(ident) is int and ident == awaiting, "unexpected late receiver reply")
-            awaiting = None
-    install.require(awaiting is None, "receiver reply is absent")
+def receiver_wire(frames, project):
+    def unique(pairs):
+        values = dict(pairs)
+        install.require(len(values) == len(pairs), "duplicate JSON key in receiver frame")
+        return values
+
+    def message(frame):
+        direction = frame["direction"]
+        value = json.loads(frame["text"], object_pairs_hook=unique)
+        install.require(direction in ("sent", "received") and isinstance(value, dict)
+                        and value.get("jsonrpc") == "2.0", "invalid receiver frame")
+        return direction, value
+
+    wire = iter(map(message, frames))
+    end = (None, None)
+    next_id = 1
+
+    def exchange(frame, method, params):
+        nonlocal next_id
+        direction, request = frame
+        ident = next_id
+        install.require(direction == "sent" and type(request.get("id")) is int and request == {
+            "jsonrpc": "2.0", "id": ident, "method": method, "params": params,
+        }, f"foreign receiver operation: expected {method} request {ident}")
+        next_id += 1
+        for direction, response in wire:
+            install.require(direction == "received", "overlapping receiver request")
+            if "method" not in response:
+                install.require(type(response.get("id")) is int and response["id"] == ident,
+                                "unexpected late receiver reply")
+                install.require(("result" in response) != ("error" in response), "invalid receiver reply")
+                return response
+            if "id" in response:
+                if response["method"] == "roots/list":
+                    fields = {"result": {"roots": [{"uri": PurePosixPath(project).as_uri(),
+                                                    "name": "expression fixture"}]}}
+                else:
+                    fields = {"error": {"code": -32601, "message": "unsupported by consumer"}}
+                install.require(next(wire, end) == ("sent", {"jsonrpc": "2.0", "id": response["id"], **fields}),
+                                "foreign receiver callback response")
+        raise ValueError("receiver reply is absent")
+
+    initialized = exchange(next(wire, end), "initialize", {
+        "protocolVersion": plans.PROTOCOL, "clientInfo": CLIENT, "capabilities": {"roots": {}},
+    }).get("result")
+    install.require(isinstance(initialized, dict) and initialized.get("protocolVersion") == plans.PROTOCOL,
+                    "receiver protocol negotiation failed")
+    install.require(next(wire, end) == ("sent", {
+        "jsonrpc": "2.0", "method": "notifications/initialized", "params": {},
+    }), "foreign receiver operation: expected initialized notification")
+
+    tools, cursors, params = set(), set(), {}
+    while True:
+        page = exchange(next(wire, end), "tools/list", params).get("result")
+        install.require(isinstance(page, dict) and isinstance(page.get("tools"), list), "invalid receiver catalog")
+        for item in page["tools"]:
+            install.require(isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"] not in tools,
+                            "invalid or duplicate original catalog entry")
+            tools.add(item["name"])
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            break
+        install.require(isinstance(cursor, str) and cursor not in cursors and len(cursors) < 999,
+                        "invalid receiver catalog cursor chain")
+        cursors.add(cursor)
+        params = {"cursor": cursor}
+
+    install.require(FIXTURE_TOOLS <= tools, "receiver catalog lacks fixture tools")
+    calls = {}
+    for direction, request in wire:
+        install.require(direction == "sent", "unexpected late receiver reply")
+        params = request.get("params")
+        install.require(isinstance(params, dict) and params.keys() == {"name", "arguments"}
+                        and isinstance(params["name"], str) and isinstance(params["arguments"], dict),
+                        "foreign receiver operation: expected tools/call")
+        response = exchange((direction, request), "tools/call", params)
+        calls[request["id"]] = {"request": request, "response": response}
+    return calls, {name for name in tools if name.startswith("ui_")}
 
 
 def scenarios(platform, scope=None):
@@ -229,13 +296,16 @@ def wheel_bridge_sources(entry, wheel):
     return {"directory": str(source), "members": sorted(names)}
 
 
+def fixture_application(exchange, tool):
+    data, envelope = application(exchange)
+    install.require(envelope and not (data.get("error") or envelope.get("error")),
+                    f"{tool} did not return application data: {exchange['response']}")
+    return data, envelope
+
+
 async def application_call(peer, tool, args):
     exchange = await peer.call_raw(tool, args)
-    data, envelope = application(exchange)
-    result = exchange["response"].get("result", {})
-    install.require(isinstance(result, dict) and result.get("isError") is not True and envelope
-                    and not refusal(exchange), f"{tool} did not return application data: {exchange['response']}")
-    return exchange["request"]["id"], data, envelope
+    return exchange["request"]["id"], *fixture_application(exchange, tool)
 
 
 async def send_ui_request(peer, record, profile, decision, *, require_live):
@@ -327,8 +397,9 @@ async def active_fixture(peer, owned, program, project, evidence, token, record)
     receipt = project / f".ncd-entry-{token}.json"
     deadline = time.monotonic() + 22
     while time.monotonic() < deadline:
-        state_id, snapshot, _ = await application_call(peer, STATE, {})
-        output_id, output, _ = await application_call(peer, "get_output_tail", {"lines": 30})
+        (state_id, snapshot, _), (output_id, output, _) = [
+            await application_call(peer, tool, args) for tool, args in FIXTURE_POLL
+        ]
         pid = snapshot.get("debuggeePid")
         if (snapshot.get("state") in ACTIVE and snapshot.get("debuggeeAlive") is True
                 and type(pid) is int and receipt.is_file() and not receipt.is_symlink()
@@ -365,6 +436,28 @@ def output_request(token):
                       "required": [token], "regex": False, "max_matches": 1}}
 
 
+@asynccontextmanager
+async def preserve_primary(cleanup, *args):
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            await cleanup(*args)
+        except (Exception, asyncio.CancelledError) as secondary:
+            primary.add_note(f"{cleanup.__name__}: {type(secondary).__name__}: {secondary}")
+        raise
+    else:
+        await cleanup(*args)
+
+
+async def stop_fixture(peer, record):
+    # An unanswered action may still have executed. Do not send further commands on that wire.
+    if not record.get("uiTransportInterrupted") and "uiRefusalHaltRequestId" not in record:
+        stop, reply, _ = await application_call(peer, "stop_debug", {})
+        record["stopRequestId"] = stop
+        install.require(reply.get("success") is True, f"fixture stop refused: {reply}")
+
+
 async def observe_fixture(peer, owned, project, evidence, record, program, target_path, scenario):
     history = None
     if scenario == UI:
@@ -387,7 +480,7 @@ async def observe_fixture(peer, owned, project, evidence, record, program, targe
     start, reply, _ = await application_call(peer, "start_debug", launch)
     install.require(reply.get("success") is True, f"fixture launch refused: {reply}")
     record["launchRequestId"] = start
-    try:
+    async with preserve_primary(stop_fixture, peer, record):
         await active_fixture(peer, owned, program, project, evidence, token, record)
         if scenario == UI:
             history = ui_profiles.ActiveHistory(record["side"], record["target"]["pid"])
@@ -411,12 +504,6 @@ async def observe_fixture(peer, owned, project, evidence, record, program, targe
                         and Owned.live((target["pid"], target["create_time"])) is not None,
                         "fixture lifetime changed during observation")
         target["lastStateRequestId"] = ident
-    finally:
-        # An unanswered action may still have executed. Do not send further commands on that wire.
-        if not record.get("uiTransportInterrupted") and "uiRefusalHaltRequestId" not in record:
-            stop, reply, _ = await application_call(peer, "stop_debug", {})
-            record["stopRequestId"] = stop
-            install.require(reply.get("success") is True, f"fixture stop refused: {reply}")
     record["after"] = await plans.idle(peer)
     install.require(record["after"]["state"] == "idle", "debugger did not return to idle")
     if history is not None and history.stop_after is None:
@@ -497,7 +584,14 @@ async def capture_cell(root, evidence, inputs, scenario, side, family, *, reserv
             process = await asyncio.create_subprocess_exec(*args, cwd=work, env=env, stdin=-1, stdout=-1,
                                                            stderr=stderr, limit=4 * 1024 * 1024, **spawn_options())
             sampler = None
-            try:
+
+            async def stop_sampler():
+                if sampler is not None:
+                    sampler.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await sampler
+
+            async with preserve_primary(stop_sampler), preserve_primary(retire, process, owned, record["cleanup"]):
                 owned.bind(process.pid)
                 install.require(os.getpgid(process.pid) == process.pid, "stdio peer is not its own process group")
                 sampler = asyncio.create_task(plans.sample(owned))
@@ -529,7 +623,7 @@ async def capture_cell(root, evidence, inputs, scenario, side, family, *, reserv
                     elif scenario == ACTIVE_SMOKE:
                         required.update(active_smoke.TOOLS)
                     elif scenario in FIXTURE_SCENARIOS:
-                        required.update(("start_debug", "stop_debug", "get_output_tail"))
+                        required.update(FIXTURE_TOOLS)
                         if scenario == UI:
                             record["advertisedUiTools"] = sorted(name for name in tools if name.startswith("ui_"))
                         else:
@@ -555,18 +649,9 @@ async def capture_cell(root, evidence, inputs, scenario, side, family, *, reserv
                     else:
                         await smoke(peer, owned, work, project, folder, record, scenario)
                     install.require(not peer.late_replies, "uncorrelated late replies")
-            finally:
-                try:
-                    await retire(process, owned, record["cleanup"])
-                finally:
-                    if sampler is not None:
-                        sampler.cancel()
-                        try:
-                            await sampler
-                        except asyncio.CancelledError:
-                            pass
     except (OSError, ValueError, TimeoutError, RuntimeError, LookupError, TypeError, psutil.Error) as exc:
         record["issues"].append(f"{type(exc).__name__}: {exc}")
+        record["issues"].extend(getattr(exc, "__notes__", ()))
     finally:
         if family is not None:
             record["processFamily"] = family()
@@ -625,21 +710,31 @@ def idle_witness(calls, witness):
             and not (data.get("error") or envelope.get("error")))
 
 
-def replay_fixture(folder, record):
-    frames = load(folder / "frames.json")
-    original = transactions(frames, single_session=True)
-    calls = {call["request"]["id"]: call for call in original}
-    if record.get("uiCaptureVersion") in RECEIVER_VERSIONS:
-        validate_receiver_wire(frames)
+def fixture_calls(frames):
+    return {call["request"]["id"]: call for call in transactions(frames, single_session=True)}
+
+
+def receiver_poll_ids(calls, record):
+    target = record["target"]
+    last_pair = (target["stateRequestId"], target["outputRequestId"])
+    polls = tuple(ident for ident in calls if record["launchRequestId"] < ident <= last_pair[1])
+    install.require(len(polls) % len(FIXTURE_POLL) == 0 and polls[-2:] == last_pair,
+                    "foreign receiver operation: expected complete fixture poll pairs")
+    for index, ident in enumerate(polls[:-2]):
+        tool, args = FIXTURE_POLL[index % len(FIXTURE_POLL)]
+        fixture_application(correlate(calls, ident, tool, args), tool)
+    return polls
+
+
+def replay_fixture(folder, record, *, calls=None):
+    if calls is None:
+        calls = fixture_calls(load(folder / "frames.json"))
     target = record["target"]
     start = record["launchRequestId"]
     halt = record.get("uiRefusalHaltRequestId")
     if halt is not None:
-        requests = [message for frame in frames if frame["direction"] == "sent"
-                    and "method" in (message := json.loads(frame["text"]))]
         install.require(record.get("uiCaptureVersion") in RECEIVER_VERSIONS and type(halt) is int
-                        and requests[-1].get("method") == "tools/call" and requests[-1].get("id") == halt
-                        and halt in calls and calls[halt]["response"] is not None
+                        and next(reversed(calls), None) == halt and calls[halt]["response"] is not None
                         and "stopRequestId" not in record and "after" not in record
                         and "lastStateRequestId" not in target,
                         "MCP request followed the recorded receiver halt")
@@ -647,7 +742,8 @@ def replay_fixture(folder, record):
     token = calls[start]["request"]["params"]["arguments"]["env"][ENTRY_RECEIPT]
     receipt = retained_fixture_receipt(folder, target["receipt"], token)
     start_args = fixture_launch(target["program"], record["project"], token, record["targetPath"])
-    install.require(application(correlate(calls, start, "start_debug", start_args))[0].get("success") is True
+    launch, _ = fixture_application(correlate(calls, start, "start_debug", start_args), "start_debug")
+    install.require(launch.get("success") is True
                     and receipt["pid"] == target["pid"] and receipt["utcUnixMs"] >= record["launchEpochMs"]
                     and abs(receipt["writerStartUnixTicks"] / 10_000_000 - target["create_time"]) < 1,
                     "original fixture lifetime witness differs")
@@ -656,23 +752,24 @@ def replay_fixture(folder, record):
                     and target_rows[0]["create_time"] == target["create_time"], "target not bound to retained process tree")
     before = target["stateRequestId"]
     after = target.get("lastStateRequestId")
+    state_tool, state_args = FIXTURE_POLL[0]
     for ident in (before,) if halt is not None else (before, after):
-        snapshot, envelope = application(correlate(calls, ident, STATE, {}))
+        snapshot, envelope = fixture_application(correlate(calls, ident, state_tool, state_args), state_tool)
         status = snapshot.get("state")
         reported = state_event(envelope.get("state", status))
-        install.require(not (snapshot.get("error") or envelope.get("error"))
-                        and type(snapshot.get("debuggeePid")) is int and snapshot["debuggeePid"] == target["pid"]
+        install.require(type(snapshot.get("debuggeePid")) is int and snapshot["debuggeePid"] == target["pid"]
                         and snapshot.get("debuggeeAlive") is True and status == reported and status in ACTIVE,
                         "raw state does not identify a live owned fixture")
-    output, _ = application(correlate(calls, target["outputRequestId"], "get_output_tail", {"lines": 30}))
+    output_tool, output_args = FIXTURE_POLL[1]
+    output, _ = fixture_application(correlate(calls, target["outputRequestId"], output_tool, output_args), output_tool)
     install.require(start < before < target["outputRequestId"]
                     and "NATIVE_PAUSE_READY" in output.get("output", "").splitlines(), "raw fixture window differs")
     if halt is not None:
         install.require(target["outputRequestId"] < halt, "receiver halt precedes its live fixture")
         return calls, output, receipt
     stop = record["stopRequestId"]
-    install.require(target["outputRequestId"] < after < stop
-                    and application(correlate(calls, stop, "stop_debug", {}))[0].get("success") is True,
+    stopped, _ = fixture_application(correlate(calls, stop, "stop_debug", {}), "stop_debug")
+    install.require(target["outputRequestId"] < after < stop and stopped.get("success") is True,
                     "raw fixture window differs")
     final = record["after"]
     install.require(type(final["requestId"]) is int and stop < final["requestId"] and idle_witness(calls, final),
@@ -707,12 +804,15 @@ def ui_exchanges(folder, record, *, receiver_job_scope=None):
                     "unrecognized POSIX UI capture version")
     receiver = version in RECEIVER_VERSIONS
     headless = version in (2, 3, *RECEIVER_VERSIONS)
+    frames = load(folder / "frames.json")
     if receiver:
         validate_receiver_binding(inputs, record, receiver_job_scope)
+        calls, advertised = receiver_wire(frames, record["project"])
     else:
         install.require("headlessReceiver" not in record and "uiRefusalHaltRequestId" not in record,
                         "receiver proof belongs to a different capture version")
-    calls, output, receipt = replay_fixture(folder, record)
+        calls, advertised = fixture_calls(frames), advertised_ui(frames)
+    calls, output, receipt = replay_fixture(folder, record, calls=calls)
     target = record["target"]
     facts = [json.loads(line.removeprefix(FACTS_PREFIX)) for line in output["output"].splitlines()
              if line.startswith(FACTS_PREFIX)]
@@ -727,15 +827,9 @@ def ui_exchanges(folder, record, *, receiver_job_scope=None):
                     "original UI history did not start idle")
     halt = record.get("uiRefusalHaltRequestId")
     if receiver:
-        ready = target["stateRequestId"]
-        witness_ids = {before, launch, ready, target["outputRequestId"]}
+        witness_ids = {before, launch, *receiver_poll_ids(calls, record)}
         if halt is None:
             witness_ids.update((target["lastStateRequestId"], record["stopRequestId"], record["after"]["requestId"]))
-        for ident, call in calls.items():
-            tool = call["request"]["params"]["name"]
-            install.require(tool.startswith("ui_") or ident in witness_ids
-                            or launch < ident < ready and tool in {STATE, "get_output_tail"},
-                            "foreign receiver operation outside the original UI fixture sequence")
     phases = {"idle": (before, record["launchRequestId"]),
               "active": (target["outputRequestId"], halt + 1 if halt is not None else target["lastStateRequestId"])}
     if halt is None:
@@ -743,7 +837,6 @@ def ui_exchanges(folder, record, *, receiver_job_scope=None):
     else:
         install.require("afterStop" not in record["uiCalls"], "observation continued after its receiver halt")
     profiles = ui_profiles.build_profiles(PurePosixPath(record["project"]) / UI_FILE)
-    advertised = advertised_ui(load(folder / "frames.json"))
     install.require(sorted(advertised) == record["advertisedUiTools"], "original UI catalog differs")
     history = ui_profiles.ActiveHistory(record["side"], target["pid"], headless=headless, receiver_refusals=receiver)
     exchanges, request_ids = {}, set()
@@ -831,8 +924,12 @@ def ui_exchanges(folder, record, *, receiver_job_scope=None):
                     route = ui_profiles.platform_refusal(selected, original, history.side, control_outcome)
                     if route is not None:
                         row["platformRefusal"] = route
-    install.require(request_ids == {ident for ident, call in calls.items()
-                    if call["request"]["params"]["name"].startswith("ui_")}, "unattributed original UI request")
+    if receiver:
+        install.require(witness_ids.isdisjoint(request_ids) and calls.keys() == witness_ids | request_ids,
+                        "foreign receiver operation outside the original UI fixture sequence")
+    else:
+        install.require(request_ids == {ident for ident, call in calls.items()
+                        if call["request"]["params"]["name"].startswith("ui_")}, "unattributed original UI request")
     install.require(record["uiPrerequisites"] == history.facts, "replayed live prerequisite values differ")
     install.require(not receiver or halt == history.stop_after, "receiver halt does not match the original wire")
     stop_reason = ("PRE_DISPATCH_REFUSAL" if archived_path_stop is not None else

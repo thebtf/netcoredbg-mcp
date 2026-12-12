@@ -193,14 +193,15 @@ def test_owned_shell_forwards_stdin_and_preserves_a_nonzero_child_exit(tmp_path)
     assert observed.returncode == mac._row(base.with_suffix(".exit").read_bytes(), pid)[1] == 7
 
 
-@pytest.mark.parametrize("cancel", [False, True])
-def test_interrupted_observation_retires_its_local_ssh(tmp_path, monkeypatch, cancel):
+@pytest.mark.parametrize("mode", ["timeout", "cancel", "spawn-error"])
+def test_interrupted_observation_retires_its_local_ssh(tmp_path, monkeypatch, mode):
     g = guest(tmp_path)
     observer = mac._Observer(g, tmp_path, tmp_path / "control", None, g.debugger)
     timeout, wait_for = asyncio.timeout, asyncio.wait_for
+    failure = OSError("could not start the connector")
 
     async def drive():
-        waiting = asyncio.Event()
+        waiting = asyncio.get_running_loop().create_future()
 
         class Connector:
             returncode = None
@@ -211,27 +212,35 @@ def test_interrupted_observation_retires_its_local_ssh(tmp_path, monkeypatch, ca
 
             async def wait(self):
                 if self.returncode is None:
-                    waiting.set()
+                    waiting.set_result(None)
                     await asyncio.Event().wait()
                 return self.returncode
 
         connector = Connector()
 
         async def spawn(*args, **kwargs):
+            if mode == "spawn-error":
+                raise failure
             return connector
 
         monkeypatch.setattr(mac, "_start", spawn)
-        monkeypatch.setattr(mac.asyncio, "timeout", lambda seconds: timeout(0 if not cancel and seconds == 12 else seconds))
+        monkeypatch.setattr(mac.asyncio, "timeout", lambda seconds: timeout(0 if mode == "timeout" and seconds == 12 else seconds))
         monkeypatch.setattr(mac.asyncio, "wait_for", lambda awaitable, seconds: wait_for(
-            awaitable, 0 if not cancel and seconds == 12 else seconds))
+            awaitable, 0 if mode == "timeout" and seconds == 12 else seconds))
         pending = asyncio.create_task(observer.command("admitted-files", mac._PREFLIGHT))
-        if cancel:
-            await waiting.wait()
-            pending.cancel()
-        with pytest.raises(asyncio.CancelledError if cancel else TimeoutError):
-            await pending
-        assert connector.returncode == -1
-        assert (tmp_path / "001-admitted-files.exit").read_bytes() == b"-1\n"
+        expected = {"timeout": TimeoutError, "cancel": asyncio.CancelledError, "spawn-error": OSError}
+        with pytest.raises(expected[mode]) as captured:
+            async with timeout(1):
+                if mode != "timeout":
+                    done, _ = await asyncio.wait((waiting, pending), return_when=asyncio.FIRST_COMPLETED)
+                    if pending not in done:
+                        pending.cancel()
+                await pending
+        if mode == "spawn-error":
+            assert captured.value is failure
+        else:
+            assert connector.returncode == -1
+            assert (tmp_path / "001-admitted-files.exit").read_bytes() == b"-1\n"
 
     asyncio.run(drive())
 

@@ -14,6 +14,8 @@ of admission, observed refusals, and verified effects.
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 from dataclasses import dataclass, replace
 from pathlib import PurePath
@@ -527,11 +529,27 @@ def positive_application(exchange: dict) -> dict:
 
 
 def image_reply(exchange: dict) -> bool:
-    response = exchange.get("response") or {}
-    result = response.get("result") or {}
-    return any(isinstance(item, dict) and item.get("type") == "image"
-               and isinstance(item.get("data"), str) and item["data"]
-               for item in (result.get("content") or []))
+    content = exchange["response"]["result"].get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    item = content[0]
+    if not isinstance(item, dict) or item.get("type") != "image" or not isinstance(item.get("data"), str):
+        return False
+    mime = item.get("mimeType")
+    if mime not in ("image/jpeg", "image/png", "image/webp"):
+        return False
+    try:
+        from PIL import Image
+    except ImportError:
+        return False
+    try:
+        with Image.open(io.BytesIO(base64.b64decode(item["data"], validate=True))) as image:
+            if image.format != mime.removeprefix("image/").upper():
+                return False
+            image.load()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        return False
+    return True
 
 
 def tree_points(data: dict) -> dict:
