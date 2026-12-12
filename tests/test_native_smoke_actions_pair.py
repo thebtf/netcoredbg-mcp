@@ -23,6 +23,116 @@ def test_cancelled_drag_rejects_range_selection_even_with_unchanged_order():
         require_cancelled_selection(probes)
 
 
+@pytest.mark.parametrize("note", ["", "Item: Virtual row 0, Column Display Index: 1"])
+def test_original_empty_note_row_keeps_its_own_value(note):
+    from . import native_smoke_actions_pair as actions
+
+    row = {"index": 0, "cells": {"Name": "Virtual row 0", "Note": note}}
+    assert actions.grid_window([row], [0]) == [(0, "Virtual row 0", note)]
+
+
+@pytest.mark.parametrize("index, note", [
+    (1, "Note 1"), (3, ""), (3, "Item: Virtual row 3, Column Display Index: 1"),
+])
+def test_original_note_rows_keep_their_own_text(index, note):
+    from . import native_smoke_actions_pair as actions
+
+    row = {"index": index, "cells": {"Name": f"Virtual row {index}", "Note": note}}
+    assert actions.grid_window([row], [index]) == [(index, f"Virtual row {index}", note)]
+
+
+@pytest.mark.parametrize("index, note", [
+    (0, "Note 0"), (1, ""), (1, "Note 2"),
+    (3, "Item: Virtual row 0, Column Display Index: 1"),
+    (0, "Item: Virtual row 0, Column Display Index: 2"),
+])
+def test_note_must_be_the_original_rows_value(index, note):
+    from . import native_smoke_actions_pair as actions
+
+    row = {"index": index, "cells": {"Name": f"Virtual row {index}", "Note": note}}
+    with pytest.raises(ValueError, match="Grid data"):
+        actions.grid_window([row], [index])
+
+
+def held_desktop(held):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        user=SimpleNamespace(GetAsyncKeyState=lambda key: -1 if held else 0),
+        foreground=lambda: 42,
+    )
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_release_evidence_failure_never_hides_or_invents_a_release(tmp_path, monkeypatch, held):
+    from types import SimpleNamespace
+    from . import native_smoke_actions_pair as actions
+
+    def refuse(path, value):
+        raise OSError("evidence is unwritable")
+
+    monkeypatch.setattr(actions.install, "save", refuse)
+    peer = SimpleNamespace(next_id=1)
+    if held:
+        with pytest.raises(actions.smoke.InputReleaseUnconfirmed):
+            actions.check_released(held_desktop(True), tmp_path, "lane", peer)
+    else:
+        with pytest.raises(OSError, match="evidence is unwritable"):
+            actions.check_released(held_desktop(False), tmp_path, "lane", peer)
+
+
+def test_release_scope_reports_a_lost_release_instead_of_the_scenario_error(tmp_path):
+    from types import SimpleNamespace
+    from . import native_smoke_actions_pair as actions
+
+    peer = SimpleNamespace(next_id=1)
+    with pytest.raises(actions.smoke.InputReleaseUnconfirmed) as error:
+        with actions.released(held_desktop(True), tmp_path, "lane", peer):
+            raise ValueError("scenario failed")
+    assert isinstance(error.value.__context__, ValueError)
+
+
+def test_release_scope_keeps_the_scenario_error_when_input_is_released(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from . import native_smoke_actions_pair as actions
+
+    peer = SimpleNamespace(next_id=7)
+    with pytest.raises(ValueError, match="scenario failed"):
+        with actions.released(held_desktop(False), tmp_path, "lane", peer):
+            raise ValueError("scenario failed")
+    record = json.loads((tmp_path / "lane-desktop.json").read_bytes())
+    assert record == {"heldKeys": [], "foregroundHwnd": 42,
+                      "monotonicNs": record["monotonicNs"], "nextRequest": 7}
+
+
+def test_stop_error_still_checks_the_fixture_debugger_state(monkeypatch):
+    import asyncio
+    from . import native_smoke_actions_pair as actions
+
+    calls = []
+
+    async def exchange(_, tool, **kwargs):
+        calls.append(tool)
+        if tool == "stop_debug":
+            raise ValueError("stop refused")
+        return len(calls), {"success": True}
+
+    async def idle(_):
+        calls.append("idle")
+        return {"state": "running"}
+
+    async def use():
+        async with actions.started_fixture(None, {}):
+            calls.append("body")
+
+    monkeypatch.setattr(actions, "tool", exchange)
+    monkeypatch.setattr(actions.smoke, "idle", idle)
+    with pytest.raises(ValueError, match="stop refused"):
+        asyncio.run(use())
+    assert calls == ["start_debug", "body", "stop_debug", "idle"]
+
+
 @pytest.mark.parametrize("fault", ["caret_index", "selection", "focus_within", "text"])
 def test_editor_state_requires_the_receivers_actual_caret_selection_and_focus(fault):
     from . import native_smoke_actions_pair as actions

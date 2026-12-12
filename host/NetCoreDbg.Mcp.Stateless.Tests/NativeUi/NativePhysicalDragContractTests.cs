@@ -268,6 +268,30 @@ public sealed class NativePhysicalDragContractTests
         Assert.Equal(expected, (string?)Invoke("DragRejection", JsonNode.Parse(input)));
 
     [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    public void RetiringAnOwnedGestureNeverReplaysAnEdge(bool owns, bool accepted, bool expected)
+    {
+        var edgeType = Drag.GetNestedType("DragEdges", BindingFlags.NonPublic)!;
+        var packets = new List<string>();
+        Func<bool, bool> mouse = up => { packets.Add(up ? "up" : "down"); return !up || accepted; };
+        Func<ushort, bool, bool> key = (_, _) => throw new InvalidOperationException();
+        var edges = Activator.CreateInstance(edgeType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            null, [key, mouse], null)!;
+        object? Edge(string name, params object?[] args) =>
+            edgeType.GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(edges, args);
+        Assert.True((bool)Edge("PressButton")!);
+        Func<bool> permitted = () => owns;
+        Assert.Equal(expected, (bool)Edge("Release", permitted, permitted)!);
+        var original = owns ? new[] { "down", "up" } : new[] { "down" };
+        owns = accepted = true;
+        Assert.Equal(expected, (bool)Edge("Release", permitted, permitted)!);
+        Assert.False((bool)Edge("PressButton")!);
+        Assert.Equal(original, packets);
+    }
+
+    [Theory]
     [InlineData("owned-abort", "complete", true)]
     [InlineData("cancelled", "unknown", true)]
     [InlineData("takeover-on-escape", "unknown", false)]

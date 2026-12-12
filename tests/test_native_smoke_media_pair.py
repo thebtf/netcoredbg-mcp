@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -208,6 +210,10 @@ def lifecycle_fixture(tmp_path, *, resources=None, gap=None):
                 raise OSError(gap)
 
         def debugger_resources(self, target):
+            if gap == "psutil":
+                import psutil
+
+                raise psutil.AccessDenied()
             if isinstance(gap, str):
                 raise observer.EvidenceError(gap)
             return resources or []
@@ -216,6 +222,7 @@ def lifecycle_fixture(tmp_path, *, resources=None, gap=None):
         def __init__(self):
             self.calls = []
             self.stop_requested = False
+            self.frames = []
 
         async def call(self, tool, phase, **arguments):
             self.calls.append((tool, phase))
@@ -233,7 +240,7 @@ def lifecycle_fixture(tmp_path, *, resources=None, gap=None):
     return observer, fixture
 
 
-@pytest.mark.parametrize("gap", [None, "one live stock adapter was not observed", "capture denied"])
+@pytest.mark.parametrize("gap", [None, "one live stock adapter was not observed", "capture denied", "psutil"])
 def test_stop_is_attempted_even_when_resource_accounting_is_unverified(tmp_path, gap):
     observer, fixture = lifecycle_fixture(tmp_path, gap=gap)
     record = {}
@@ -286,6 +293,66 @@ def test_teardown_plan_failure_still_stops_the_launched_owner(tmp_path):
         asyncio.run(observer.retire(fixture, {}, cleanup_plan=True))
     assert [call[0] for call in fixture.capture.calls] == ["stop_debug"]
     assert fixture.stop_requested is True
+
+
+def teardown_dispatch(tmp_path, *, answered, run_id):
+    """Run one teardown whose admission reply may be absent or refuse to name a run."""
+    observer, fixture = lifecycle_fixture(tmp_path, resources=[(11, 2.0)])
+    calls = {1: {"case": "teardown", "phase": "admit", "runId": None, "tool": observer.plans.RUN}}
+    frames = [{"direction": "sent", "text": json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                       "params": {"name": observer.plans.RUN}})}]
+    if answered:
+        frames.append({"direction": "received", "text": json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps(
+                {"status": "RUNNING", "run_id": run_id} if run_id else {"status": "FAIL", "error": "refused"})}]}})})
+        calls[1]["runId"] = run_id
+
+    async def validate(plan):
+        return {"plan_path": "teardown.json"}, {"kind": "file"}
+
+    async def start(args, source):
+        raise asyncio.TimeoutError("teardown admission reply never arrived")
+
+    async def final(run, *, stopped=False):
+        raise AssertionError("an unadmitted teardown must not reach its terminal read")
+
+    fixture.capture = observer.Capture(cast(Any, SimpleNamespace(frames=frames)), tmp_path, tmp_path)
+    fixture.capture.validate = validate
+    fixture.capture.start = start
+    fixture.capture.final = final
+    fixture.capture.calls = calls
+    return observer, fixture
+
+
+@pytest.mark.parametrize(
+    ("answered", "run_id", "delivery"),
+    [(False, None, "unknown"), (True, None, "refused"), (True, "teardown-run", "admitted")],
+)
+def test_admission_delivery_separates_unknown_from_an_answered_refusal(tmp_path, answered, run_id, delivery):
+    _, fixture = teardown_dispatch(tmp_path, answered=answered, run_id=run_id)
+    fixture.capture.case = "teardown"
+    assert fixture.capture.admission_delivery() == delivery
+
+
+def test_unknown_teardown_delivery_never_signals_a_second_stop(tmp_path):
+    observer, fixture = teardown_dispatch(tmp_path, answered=False, run_id=None)
+    record = {}
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(observer.retire(fixture, record, cleanup_plan=True))
+    assert record["teardownDelivery"] == "dispatched"
+    assert "teardownRunId" not in record
+    assert fixture.stop_requested is True
+    assert "stop_debug" not in [call["tool"] for call in fixture.capture.calls.values()]
+
+
+def test_answered_refusal_leaves_the_original_session_stoppable(tmp_path):
+    observer, fixture = teardown_dispatch(tmp_path, answered=True, run_id=None)
+    record = {}
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(observer.retire(fixture, record, cleanup_plan=True))
+    assert "teardownDelivery" not in record
+    assert "teardownRunId" not in record
+    assert fixture.stop_requested is False
 
 
 def test_declared_teardown_order_is_the_only_accepted_retirement(tmp_path):
@@ -387,61 +454,82 @@ def teardown_evidence(tmp_path):
         "debug_stop": {"status": "PASS"},
     }
     exchanges = {
-        ("validate", receipt.capture.plans.VALIDATE): {
+        ("replacement", "launch", "start_debug"): {
+            "args": {}, "data": {"success": True},
+            "locator": {"id": 71, "sent": 10, "received": 11},
+        },
+        ("fresh", "full-final", receipt.capture.plans.RESULT): {
+            "args": {"run_id": "fresh-run"},
+            "data": {"run_id": "fresh-run", "final": True, "status": "PASS"},
+            "locator": {"id": 72, "sent": 20, "received": 21},
+        },
+        ("teardown", "validate", receipt.capture.plans.VALIDATE): {
             "args": args,
             "data": {"status": "PASS", "can_run": True, "case_count": 1, "validation_errors": [],
                      "plan_source": source},
+            "locator": {"id": 73, "sent": 30, "received": 31},
         },
-        ("admit", receipt.capture.plans.RUN): {
+        ("teardown", "admit", receipt.capture.plans.RUN): {
             "args": args,
             "data": {"status": "RUNNING", "run_id": "teardown-run", "final": False,
                      "validation": {"status": "PASS", "can_run": True, "case_count": 1,
                                     "validation_errors": [], "plan_source": source}},
+            "locator": {"id": 74, "sent": 40, "received": 41},
         },
-        ("full-final", receipt.capture.plans.RESULT): {
+        ("teardown", "full-final", receipt.capture.plans.RESULT): {
             "args": {"run_id": "teardown-run"},
             "data": {"run_id": "teardown-run", "final": True, "status": "PASS", "cleanup": cleanup},
+            "locator": {"id": 75, "sent": 50, "received": 51},
         },
-        ("retired-debugger-state", receipt.capture.plans.STATE): {
-            "args": {},
-            "data": {"state": "idle"},
+        ("teardown", "retired-debugger-state", receipt.capture.plans.STATE): {
+            "args": {}, "data": {"state": "idle"},
+            "locator": {"id": 76, "sent": 60, "received": 61},
         },
-        ("retired-trace-log", "get_trace_log"): {
-            "args": {},
-            "data": {"entries": [], "total": 0, "truncated": False},
+        ("teardown", "retired-trace-log", "get_trace_log"): {
+            "args": {}, "data": {"entries": [], "total": 0, "truncated": False},
+            "locator": {"id": 77, "sent": 70, "received": 71},
         },
     }
-    order = list(exchanges)
-    locators = {key: {"id": index, "sent": 10 * index, "received": 10 * index + 1}
-                for index, key in enumerate(order, start=1)}
+    locators = {key: row["locator"] for key, row in exchanges.items()}
 
     def matched(case, phase, tool):
-        key = (phase, tool)
+        key = (case, phase, tool)
         row = exchanges[key]
-        return [(row["args"], row["data"], {}, locators[key])]
+        return [(row["args"], row["data"], {}, row["locator"])]
 
     return receipt, matched, project, private, report, exchanges, locators
 
 
 def test_replacement_retirement_is_bound_to_its_own_teardown_plan(tmp_path):
     receipt, matched, project, private, report, exchanges, locators = teardown_evidence(tmp_path)
-    idle, empty = receipt.replacement_teardown(matched, project, private, report)
+    idle, empty = receipt.replacement_teardown(
+        matched, project, private, report,
+        launch=matched("replacement", "launch", "start_debug")[0],
+        measured=matched("fresh", "full-final", receipt.capture.plans.RESULT)[0],
+    )
     assert idle[1]["state"] == "idle"
     assert empty[1] == {"entries": [], "total": 0, "truncated": False}
-    assert idle[3] == locators[("retired-debugger-state", receipt.capture.plans.STATE)]
-    assert empty[3] == locators[("retired-trace-log", "get_trace_log")]
+    assert idle[3] == locators[("teardown", "retired-debugger-state", receipt.capture.plans.STATE)]
+    assert empty[3] == locators[("teardown", "retired-trace-log", "get_trace_log")]
 
 
 def test_replacement_retirement_rejects_reused_substituted_or_gapped_evidence(tmp_path):
     receipt, matched, project, private, report, exchanges, locators = teardown_evidence(tmp_path)
-    result = ("full-final", receipt.capture.plans.RESULT)
-    admit = ("admit", receipt.capture.plans.RUN)
+    terminal = ("teardown", "full-final", receipt.capture.plans.RESULT)
+    admit = ("teardown", "admit", receipt.capture.plans.RUN)
+    validate = ("teardown", "validate", receipt.capture.plans.VALIDATE)
+    idle = ("teardown", "retired-debugger-state", receipt.capture.plans.STATE)
+    empty = ("teardown", "retired-trace-log", "get_trace_log")
+    fresh = ("fresh", "full-final", receipt.capture.plans.RESULT)
 
     def rewritten(key, **changes):
         return {key: {**exchanges[key], "data": {**exchanges[key]["data"], **changes}}}
 
+    def relabelled(key, **locator):
+        return {key: {**exchanges[key], "locator": {**exchanges[key]["locator"], **locator}}}
+
     def reeled(**cleanup):
-        return rewritten(result, cleanup={**exchanges[result]["data"]["cleanup"], **cleanup})
+        return rewritten(terminal, cleanup={**exchanges[terminal]["data"]["cleanup"], **cleanup})
 
     variants = {
         # The replacement's own measured run is not a teardown plan.
@@ -450,9 +538,9 @@ def test_replacement_retirement_rejects_reused_substituted_or_gapped_evidence(tm
         # A different admitted run cannot stand in for the declared teardown run.
         "substituted": ({}, rewritten(admit, run_id="other-run")),
         # The terminal result must be this run's own final.
-        "foreign-result": ({}, rewritten(result, run_id="other-run")),
-        "open-result": ({}, rewritten(result, final=False)),
-        "failed-result": ({}, rewritten(result, status="FAIL")),
+        "foreign-result": ({}, rewritten(terminal, run_id="other-run")),
+        "open-result": ({}, rewritten(terminal, final=False)),
+        "failed-result": ({}, rewritten(terminal, status="FAIL")),
         # The declared cleanup sequence is the only accepted order.
         "reordered": ({}, reeled(attempted=["process.registry.assert_empty", "debug.stop:graceful",
                                             "debug.trace_log.clear", "ui.disconnect"])),
@@ -462,62 +550,74 @@ def test_replacement_retirement_rejects_reused_substituted_or_gapped_evidence(tm
         "registry-not-empty": ({}, reeled(process_registry_after=1)),
         "stop-not-graceful": ({}, reeled(debug_stop={"status": "FAIL"})),
         "failed-cleanup": ({}, reeled(status="FAIL")),
+        # The teardown block cannot be replayed ahead of the owner it retires.
+        "teardown-before-launch": ({}, relabelled(validate, sent=1)
+                                   | relabelled(admit, sent=2, received=3)
+                                   | relabelled(terminal, sent=4)),
+        "teardown-before-fresh-final": ({}, relabelled(validate, sent=20)),
+        "same-frame-as-fresh-final": ({}, relabelled(validate, sent=21)),
+        # The fresh anchor must be the replacement's own terminal result.
+        "fresh-anchor-open": ({}, rewritten(fresh, final=False)),
+        "fresh-anchor-foreign": ({}, rewritten(fresh, run_id="other-run")),
         # Later reads only count after the teardown plan's own final reply.
-        "idle-before-final": ({}, {}),
+        "idle-before-final": ({}, relabelled(idle, sent=49) | relabelled(empty, sent=62)),
+        "empty-not-after-idle": ({}, relabelled(empty, sent=61)),
         "plan-absent": ({}, {}),
     }
     for name, (cases, overrides) in variants.items():
         variant = {**report, "cases": {**report["cases"], **cases}} if cases else report
         swapped = dict(exchanges)
         swapped.update(overrides)
-        if name == "idle-before-final":
-            # The idle and empty reads answer before the teardown plan's final reply.
-            swapped[("retired-debugger-state", receipt.capture.plans.STATE)] = {
-                **exchanges[("retired-debugger-state", receipt.capture.plans.STATE)],
-            }
-        local = {key: {"id": index, "sent": 10 * index, "received": 10 * index + 1}
-                 for index, key in enumerate(swapped, start=1)}
-        if name == "idle-before-final":
-            local[("retired-debugger-state", receipt.capture.plans.STATE)] = {
-                "id": 3, "sent": 29, "received": 30,
-            }
-            local[("retired-trace-log", "get_trace_log")] = {"id": 4, "sent": 31, "received": 32}
-            local[result] = {"id": 9, "sent": 90, "received": 91}
         if name == "plan-absent":
-            for phase in ("validate", "admit"):
-                swapped.pop((phase, receipt.capture.plans.VALIDATE if phase == "validate"
-                             else receipt.capture.plans.RUN))
+            swapped.pop(validate)
+            swapped.pop(admit)
 
-        def lookup(case, phase, tool, _swapped=swapped, _local=local, _name=name):
-            key = (phase, tool)
+        def lookup(case, phase, tool, _swapped=swapped, _name=name):
+            key = (case, phase, tool)
             if key not in _swapped:
                 raise ValueError(f"{_name}: {key} is absent from the archive")
-            return [(_swapped[key]["args"], _swapped[key]["data"], {}, _local[key])]
+            return [(_swapped[key]["args"], _swapped[key]["data"], {}, _swapped[key]["locator"])]
 
         with pytest.raises(ValueError):
-            receipt.replacement_teardown(lookup, project, private, variant)
+            receipt.replacement_teardown(
+                lookup, project, private, variant,
+                launch=lookup("replacement", "launch", "start_debug")[0],
+                measured=lookup("fresh", "full-final", receipt.capture.plans.RESULT)[0],
+            )
+
+    # The unmodified originals still retire the replacement, so each rejection above
+    # turned on the single substitution it names.
+    receipt.replacement_teardown(
+        matched, project, private, report,
+        launch=matched("replacement", "launch", "start_debug")[0],
+        measured=matched("fresh", "full-final", receipt.capture.plans.RESULT)[0],
+    )
 
 
 def test_replacement_retirement_rejects_a_substituted_plan_member(tmp_path):
     receipt, matched, project, private, report, exchanges, locators = teardown_evidence(tmp_path)
     retained, admitted = private / "teardown.plan.json", project / "teardown.json"
     original = retained.read_bytes()
+    anchors = dict(
+        launch=matched("replacement", "launch", "start_debug")[0],
+        measured=matched("fresh", "full-final", receipt.capture.plans.RESULT)[0],
+    )
     for substitution in ("changed", "deleted"):
         if substitution == "changed":
             retained.write_bytes(original.replace(b"ui.disconnect", b"ui.disconnect "))
         else:
             retained.unlink()
         with pytest.raises(ValueError, match="retained teardown plan"):
-            receipt.replacement_teardown(matched, project, private, report)
+            receipt.replacement_teardown(matched, project, private, report, **anchors)
     retained.write_bytes(original)
-    receipt.replacement_teardown(matched, project, private, report)
+    receipt.replacement_teardown(matched, project, private, report, **anchors)
     reordered = json.dumps(
         {**receipt.load(admitted), "cleanup": {"steps": list(reversed(media_pair_steps()))}}
     ).encode()
     retained.write_bytes(reordered)
     admitted.write_bytes(reordered)
     with pytest.raises(ValueError, match="declared steps"):
-        receipt.replacement_teardown(matched, project, private, report)
+        receipt.replacement_teardown(matched, project, private, report, **anchors)
 
 
 def media_pair_steps():

@@ -8,6 +8,7 @@ import os
 import sys
 from pathlib import Path, PureWindowsPath
 from time import perf_counter_ns
+from typing import NoReturn
 
 from . import native_installed_pair as install
 from . import native_smoke_actions_pair as actions
@@ -35,39 +36,77 @@ require = actions.require
 def release_observation(desktop, evidence, template, peer):
     """One bounded read of the shared desktop before any next lifetime may start."""
     primary = sys.exc_info()[1]
+
+    def refuse(message, notes, source) -> NoReturn:
+        failure = smoke.InputReleaseUnconfirmed(f"{template}: {message}")
+        failure.__notes__ = [*smoke.cleanup_notes(primary), *notes]
+        raise failure from (primary if primary is not None else source)
+
     try:
-        held = [key for key in RELEASE_KEYS if desktop.user.GetAsyncKeyState(key) < 0]
         foreground = desktop.foreground()
-    except (OSError, AttributeError, TypeError, ValueError) as error:
-        failure = smoke.InputReleaseUnconfirmed(
-            f"{template}: the shared desktop could not confirm input release"
+        reachable = bool(foreground) and bool(desktop.owner(foreground))
+        held = (
+            [key for key in RELEASE_KEYS if desktop.user.GetAsyncKeyState(key) < 0]
+            if reachable
+            else None
         )
+    except (OSError, AttributeError, TypeError, ValueError) as error:
+        refuse(
+            "the shared desktop could not confirm input release",
+            [f"{template}: desktop read: {type(error).__name__}"],
+            error,
+        )
+    observation = {
+        "desktopAccessible": reachable,
+        "heldKeys": held,
+        "foregroundHwnd": foreground,
+        "monotonicNs": perf_counter_ns(),
+        "nextRequest": getattr(peer, "next_id", None),
+    }
+    try:
+        install.save(evidence / f"{template}-release.json", observation)
+    except (OSError, ValueError) as error:
+        report = f"{template}: release report: {type(error).__name__}"
+        if not reachable:
+            refuse(
+                "the shared desktop could not confirm input release",
+                [f"{template}: desktop inaccessible", report],
+                error,
+            )
+        if held:
+            refuse(
+                "shared input was not released",
+                [
+                    *(
+                        [f"{template}: {type(primary).__name__} preceded the unconfirmed release"]
+                        if primary is not None
+                        else []
+                    ),
+                    report,
+                ],
+                error,
+            )
         if primary is None:
-            raise failure from error
-        failure.__notes__ = [
-            *smoke.cleanup_notes(primary),
-            f"{template}: desktop read: {type(error).__name__}",
-        ]
-        raise failure from primary
-    install.save(
-        evidence / f"{template}-release.json",
-        {
-            "heldKeys": held,
-            "foregroundHwnd": foreground,
-            "monotonicNs": perf_counter_ns(),
-            "nextRequest": getattr(peer, "next_id", None),
-        },
-    )
+            raise
+        primary.__notes__ = [*getattr(primary, "__notes__", ()), report]
+        raise primary
+    if not reachable:
+        refuse(
+            "the shared desktop could not confirm input release",
+            [f"{template}: desktop inaccessible"],
+            None,
+        )
     if not held:
         return
-    error = smoke.InputReleaseUnconfirmed(f"{template}: shared input was not released")
-    if primary is None:
-        raise error
-    error.__notes__ = [
-        *smoke.cleanup_notes(primary),
-        f"{template}: {type(primary).__name__} preceded the unconfirmed release",
-    ]
-    raise error from primary
+    refuse(
+        "shared input was not released",
+        (
+            [f"{template}: {type(primary).__name__} preceded the unconfirmed release"]
+            if primary is not None
+            else []
+        ),
+        None,
+    )
 
 
 async def observe_lifetimes(entries, observe):

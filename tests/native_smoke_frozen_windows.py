@@ -123,28 +123,28 @@ async def bracket(receiver, decoy, desktop, project, evidence, plan, route, row,
     name = plan["name"]
     await receiver.sample(name + "-before")
     untouched = await actions.foreign_sample(decoy, evidence, name + "-before", receiver.peer)
-    operation = execute(receiver.peer, project, evidence, plan, route, row)
-    if hold:
-        task = asyncio.create_task(operation)
-        stamps = []
-        try:
-            while not task.done():
-                sample = await receiver.sample(None)
-                pointer = sample["pointer"]
-                if pointer["cursor"] == {key: hold[key] for key in ("x", "y")} and desktop.left_down() and pointer["drag"]["captured"]:
-                    stamps.append({"monotonicNs": perf_counter_ns(), "observation": sample})
-            await task
-        finally:
-            if not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            install.save(evidence / f"{name}-held.json", stamps)
-    else:
-        await operation
-    after = await receiver.sample(name + "-after")
-    foreign = await actions.foreign_sample(decoy, evidence, name + "-after", receiver.peer)
-    actions.unchanged_decoy(untouched, foreign, receiver.bound)
-    actions.check_released(desktop, evidence, name, receiver.peer)
+    with actions.released(desktop, evidence, name, receiver.peer):
+        operation = execute(receiver.peer, project, evidence, plan, route, row)
+        if hold:
+            task = asyncio.create_task(operation)
+            stamps = []
+            try:
+                while not task.done():
+                    sample = await receiver.sample(None)
+                    pointer = sample["pointer"]
+                    if pointer["cursor"] == {key: hold[key] for key in ("x", "y")} and desktop.left_down() and pointer["drag"]["captured"]:
+                        stamps.append({"monotonicNs": perf_counter_ns(), "observation": sample})
+                await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                install.save(evidence / f"{name}-held.json", stamps)
+        else:
+            await operation
+        after = await receiver.sample(name + "-after")
+        foreign = await actions.foreign_sample(decoy, evidence, name + "-after", receiver.peer)
+        actions.unchanged_decoy(untouched, foreign, receiver.bound)
     row["observed"] = True
     if name == "right-verified" and after["pointer"]["menuOpen"]:
         await receiver.sample(name + "-menu-closed", command="close-pointer-menu")
@@ -157,18 +157,18 @@ async def capture_baseline(receiver, decoy, desktop, project, evidence, report):
     row = report["rows"][BASELINE] = {"before": await smoke.idle(receiver.peer)}
     task = asyncio.create_task(execute(receiver.peer, project, evidence, plan, "file", row))
     try:
-        row["fixture"] = await receiver.bind(desktop)
-        await receiver.sample(BASELINE + "-before")
-        untouched = await actions.foreign_sample(decoy, evidence, BASELINE + "-before", receiver.peer)
-        require(not task.done(), "reference baseline crossed the unopened fixture gate")
-        install.save(gates["before"], declaration)
-        await receiver.observe_invoke(BASELINE, task)
-        foreign = await actions.foreign_sample(decoy, evidence, BASELINE + "-after", receiver.peer)
-        actions.unchanged_decoy(untouched, foreign, receiver.bound)
-        require(not task.done(), "reference baseline retired before its receiver read")
-        actions.check_released(desktop, evidence, BASELINE, receiver.peer)
-        install.save(gates["after"], declaration)
-        await task
+        with actions.released(desktop, evidence, BASELINE, receiver.peer):
+            row["fixture"] = await receiver.bind(desktop)
+            await receiver.sample(BASELINE + "-before")
+            untouched = await actions.foreign_sample(decoy, evidence, BASELINE + "-before", receiver.peer)
+            require(not task.done(), "reference baseline crossed the unopened fixture gate")
+            install.save(gates["before"], declaration)
+            await receiver.observe_invoke(BASELINE, task)
+            foreign = await actions.foreign_sample(decoy, evidence, BASELINE + "-after", receiver.peer)
+            actions.unchanged_decoy(untouched, foreign, receiver.bound)
+            require(not task.done(), "reference baseline retired before its receiver read")
+            install.save(gates["after"], declaration)
+            await task
         await receiver.confirm_retired()
         retired = await actions.foreign_sample(decoy, evidence, BASELINE + "-cleanup", receiver.peer)
         actions.unchanged_decoy(foreign, retired, receiver.bound, after_retirement=True)
@@ -209,16 +209,18 @@ async def capture_held(peer, owned, program, decoy, desktop, project, evidence, 
                       "nextRequest": peer.next_id, "monotonicNs": perf_counter_ns()}
             install.save(evidence / f"{name}-before.json", before)
             untouched = await actions.foreign_sample(decoy, evidence, name + "-before", peer)
-            _, held = await actions.held_action(
-                execute(peer, project, evidence, cell.plan(), cell.route, row),
-                desktop, identity, hwnd, evidence, name,
-            )
-            install.save(evidence / f"{name}-after.json", {**before, "file": mutable.read_text(encoding="utf-8"),
-                         "heldSamplesNs": held, "released": not desktop.left_down(), "nextRequest": peer.next_id,
-                         "monotonicNs": perf_counter_ns()})
+            with actions.released(desktop, evidence, name, peer):
+                _, held = await actions.held_action(
+                    execute(peer, project, evidence, cell.plan(), cell.route, row),
+                    desktop, identity, hwnd, evidence, name,
+                )
+                require(owned.live(identity) is not None and desktop.owner(hwnd) == pid,
+                        "reference WPF receiver changed before final snapshot")
+                install.save(evidence / f"{name}-after.json", {**before, "file": mutable.read_text(encoding="utf-8"),
+                             "heldSamplesNs": held, "released": not desktop.left_down(), "nextRequest": peer.next_id,
+                             "monotonicNs": perf_counter_ns()})
             foreign = await actions.foreign_sample(decoy, evidence, name + "-after", peer)
             actions.unchanged_decoy(untouched, foreign, bound)
-            actions.check_released(desktop, evidence, name, peer)
             row["observed"] = True
     await actions.wait_retired(identity)
 

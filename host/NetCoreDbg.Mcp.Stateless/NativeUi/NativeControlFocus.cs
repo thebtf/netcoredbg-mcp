@@ -358,7 +358,7 @@ internal static class NativeControlFocus
                     endpoint.Element is { } element ? PinAt(endpoint.Point, element.Bounds,
                         runtimeId => element.RuntimeId.AsSpan().SequenceEqual(runtimeId), HoldsClick,
                         "The drag endpoint or its receiver changed; no drag was dispatched.") : null;
-                IUIAutomationElement? heldGrid = null;
+                var observedGrids = new List<(NativePhysicalClick.ShapedDragElement Pin, IUIAutomationElement Element)>(2);
                 (IUIAutomationElement Hit, IUIAutomationElement Target)? FindGridHit(NativePhysicalClick.PhysicalClick point,
                     NativePhysicalClick.ShapedDragElement grid, NativePhysicalClick.ShapedDragElement? row = null)
                 {
@@ -375,9 +375,17 @@ internal static class NativeControlFocus
                         var runtime = local.GetRuntimeId();
                         if (grid.RuntimeId.AsSpan().SequenceEqual(runtime))
                         {
-                            if (!CurrentBounds(local, grid) || !InPinnedRoot(local) || !HoldsClick() ||
-                                heldGrid is not null && automation.CompareElements(heldGrid, local) == 0) return null;
-                            heldGrid ??= local;
+                            if (!CurrentBounds(local, grid) || !InPinnedRoot(local) || !HoldsClick()) return null;
+                            bool known = false;
+                            foreach (var observed in observedGrids)
+                            {
+                                if (!observed.Pin.RuntimeId.AsSpan().SequenceEqual(runtime)) continue;
+                                if (observed.Pin.Bounds != grid.Bounds || automation.CompareElements(observed.Element, local) == 0)
+                                    return null;
+                                known = true;
+                                break;
+                            }
+                            if (!known) observedGrids.Add((grid, local));
                             return row is null ? (hit, local) : target is not null ? (hit, target) : null;
                         }
                         if (local.CurrentControlType is UIA_ControlTypeIds.UIA_DataGridControlTypeId or UIA_ControlTypeIds.UIA_TableControlTypeId)

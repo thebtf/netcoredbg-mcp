@@ -83,7 +83,8 @@ def test_window_compares_only_requested_identities_but_keeps_original_viewport()
 
     witness = sample(1)
     witness["virtualGrid"]["visibleIndices"] = [0, 1, 2, 3, 4]
-    rows = [{"index": i, "cells": {"Name": f"Virtual row {i}", "Note": f"Note {i}"}} for i in range(6)]
+    rows = [{"index": i, "cells": {"Name": f"Virtual row {i}",
+                                  "Note": "" if i % 3 == 0 else f"Note {i}"}} for i in range(6)]
 
     def probe(values):
         return {"probes": {phase: [dict(name="window", kind="ui.grid", path="ui.grid.window", status="PASS",

@@ -207,6 +207,7 @@ def test_release_observation_bounds_shared_input_before_the_next_lifetime(tmp_pa
     desktop = SimpleNamespace(
         user=SimpleNamespace(GetAsyncKeyState=lambda key: -32767 if held and key == 0x20 else 0),
         foreground=lambda: 7,
+        owner=lambda hwnd: 128 if hwnd == 7 else 0,
     )
     peer = SimpleNamespace(next_id=41)
     if held:
@@ -216,6 +217,7 @@ def test_release_observation_bounds_shared_input_before_the_next_lifetime(tmp_pa
         generated.release_observation(desktop, tmp_path, TEMPLATES[0], peer)
     observed = json.loads((tmp_path / f"{TEMPLATES[0]}-release.json").read_text(encoding="utf-8"))
     assert observed == {
+        "desktopAccessible": True,
         "heldKeys": [0x20] if held else [],
         "foregroundHwnd": 7,
         "monotonicNs": observed["monotonicNs"],
@@ -224,13 +226,66 @@ def test_release_observation_bounds_shared_input_before_the_next_lifetime(tmp_pa
     assert type(observed["monotonicNs"]) is int and observed["monotonicNs"] > 0
 
 
+@pytest.mark.parametrize(
+    ("foreground", "owner"),
+    [(0, 0), (7, 0)],
+    ids=["zero-foreground", "foreground-without-owner"],
+)
+def test_a_desktop_that_cannot_be_read_never_confirms_release(tmp_path, foreground, owner):
+    import json
+    from types import SimpleNamespace
+
+    from . import native_smoke_generated_pair as generated
+
+    reads = []
+
+    def key_state(key):
+        reads.append(key)
+        return 0
+
+    desktop = SimpleNamespace(
+        user=SimpleNamespace(GetAsyncKeyState=key_state),
+        foreground=lambda: foreground,
+        owner=lambda hwnd: owner,
+    )
+    with pytest.raises(generated.smoke.InputReleaseUnconfirmed) as problem:
+        generated.release_observation(desktop, tmp_path, TEMPLATES[3], SimpleNamespace(next_id=1))
+    assert problem.value.__cause__ is None
+    assert problem.value.__notes__ == [f"{TEMPLATES[3]}: desktop inaccessible"]
+    assert reads == []
+    observed = json.loads((tmp_path / f"{TEMPLATES[3]}-release.json").read_text(encoding="utf-8"))
+    assert (observed["desktopAccessible"], observed["heldKeys"]) == (False, None)
+
+
+def test_an_unreadable_input_desktop_cannot_look_released(tmp_path):
+    from types import SimpleNamespace
+
+    from . import native_smoke_generated_pair as generated
+
+    def lost(key):
+        raise OSError("the input desktop is gone")
+
+    desktop = SimpleNamespace(
+        user=SimpleNamespace(GetAsyncKeyState=lost),
+        foreground=lambda: 7,
+        owner=lambda hwnd: 128,
+    )
+    with pytest.raises(generated.smoke.InputReleaseUnconfirmed) as problem:
+        generated.release_observation(desktop, tmp_path, TEMPLATES[3], SimpleNamespace(next_id=1))
+    assert isinstance(problem.value.__cause__, OSError)
+    assert problem.value.__notes__ == [f"{TEMPLATES[3]}: desktop read: OSError"]
+    assert not (tmp_path / f"{TEMPLATES[3]}-release.json").exists()
+
+
 def test_unconfirmed_release_retains_the_primary_failure(tmp_path):
     from types import SimpleNamespace
 
     from . import native_smoke_generated_pair as generated
 
     desktop = SimpleNamespace(
-        user=SimpleNamespace(GetAsyncKeyState=lambda key: -32767), foreground=lambda: 0
+        user=SimpleNamespace(GetAsyncKeyState=lambda key: -32767),
+        foreground=lambda: 7,
+        owner=lambda hwnd: 128,
     )
     with pytest.raises(generated.smoke.InputReleaseUnconfirmed) as problem:
         try:
@@ -242,6 +297,92 @@ def test_unconfirmed_release_retains_the_primary_failure(tmp_path):
     assert problem.value.__notes__ == [
         f"{TEMPLATES[1]}: ValueError preceded the unconfirmed release"
     ]
+
+
+def test_a_release_report_write_error_after_held_input_still_stops_the_run(tmp_path):
+    from types import SimpleNamespace
+
+    from . import native_smoke_generated_pair as generated
+
+    def refuse_write(path, value):
+        raise OSError("no space left on device")
+
+    desktop = SimpleNamespace(
+        user=SimpleNamespace(GetAsyncKeyState=lambda key: -32767 if key == 0x10 else 0),
+        foreground=lambda: 7,
+        owner=lambda hwnd: 128,
+    )
+    original = generated.install.save
+    generated.install.save = refuse_write
+    try:
+        with pytest.raises(generated.smoke.InputReleaseUnconfirmed) as problem:
+            generated.release_observation(desktop, tmp_path, TEMPLATES[1], SimpleNamespace(next_id=3))
+    finally:
+        generated.install.save = original
+    assert isinstance(problem.value.__cause__, OSError)
+    assert problem.value.__notes__ == [f"{TEMPLATES[1]}: release report: OSError"]
+
+
+def test_a_release_report_write_error_after_held_input_retains_the_primary(tmp_path):
+    from types import SimpleNamespace
+
+    from . import native_smoke_generated_pair as generated
+
+    desktop = SimpleNamespace(
+        user=SimpleNamespace(GetAsyncKeyState=lambda key: -32767 if key == 0x10 else 0),
+        foreground=lambda: 7,
+        owner=lambda hwnd: 128,
+    )
+    original = generated.install.save
+    generated.install.save = lambda path, value: (_ for _ in ()).throw(OSError("no space"))
+    try:
+        with pytest.raises(generated.smoke.InputReleaseUnconfirmed) as problem:
+            try:
+                raise TimeoutError("observation budget")
+            finally:
+                generated.release_observation(
+                    desktop, tmp_path, TEMPLATES[2], SimpleNamespace(next_id=4)
+                )
+    finally:
+        generated.install.save = original
+    assert isinstance(problem.value.__cause__, TimeoutError)
+    assert problem.value.__notes__ == [
+        f"{TEMPLATES[2]}: TimeoutError preceded the unconfirmed release",
+        f"{TEMPLATES[2]}: release report: OSError",
+    ]
+
+
+@pytest.mark.parametrize("primary", [False, True])
+def test_a_release_report_write_error_after_a_healthy_handoff_marks_it_incomplete(tmp_path, primary):
+    from types import SimpleNamespace
+
+    from . import native_smoke_generated_pair as generated
+
+    desktop = SimpleNamespace(
+        user=SimpleNamespace(GetAsyncKeyState=lambda key: 0),
+        foreground=lambda: 7,
+        owner=lambda hwnd: 128,
+    )
+    original = generated.install.save
+    generated.install.save = lambda path, value: (_ for _ in ()).throw(OSError("no space"))
+    try:
+        with pytest.raises(OSError if primary is False else TimeoutError) as problem:
+            try:
+                if primary:
+                    raise TimeoutError("observation budget")
+                generated.release_observation(
+                    desktop, tmp_path, TEMPLATES[0], SimpleNamespace(next_id=5)
+                )
+            finally:
+                if primary:
+                    generated.release_observation(
+                        desktop, tmp_path, TEMPLATES[0], SimpleNamespace(next_id=5)
+                    )
+    finally:
+        generated.install.save = original
+    if primary:
+        assert problem.value.__notes__ == [f"{TEMPLATES[0]}: release report: OSError"]
+    assert not (tmp_path / f"{TEMPLATES[0]}-release.json").exists()
 
 
 @pytest.mark.parametrize("holding", [True, False])
@@ -307,7 +448,11 @@ def test_release_read_failure_also_retains_the_primary_failure(tmp_path):
     def lost(*_):
         raise OSError("the input desktop is gone")
 
-    desktop = SimpleNamespace(user=SimpleNamespace(GetAsyncKeyState=lost), foreground=lambda: 0)
+    desktop = SimpleNamespace(
+        user=SimpleNamespace(GetAsyncKeyState=lost),
+        foreground=lambda: 7,
+        owner=lambda hwnd: 128,
+    )
     with pytest.raises(generated.smoke.InputReleaseUnconfirmed) as problem:
         try:
             raise TimeoutError("observation budget")
@@ -365,7 +510,9 @@ def test_launch_owns_cleanup_before_a_receiver_is_trusted(tmp_path, monkeypatch,
     events = []
     report = {"row": {}, "decoyCleanup": {}}
     desktop = SimpleNamespace(
-        user=SimpleNamespace(GetAsyncKeyState=lambda key: 0), foreground=lambda: 0
+        user=SimpleNamespace(GetAsyncKeyState=lambda key: 0),
+        foreground=lambda: 7,
+        owner=lambda hwnd: 128,
     )
     owned = SimpleNamespace(capture=lambda: None, rows={(42, 20.0): {"pid": 42, "role": "debuggee"}})
 

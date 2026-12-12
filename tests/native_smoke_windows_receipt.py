@@ -510,12 +510,14 @@ def worker_observation(matched, label, expected):
             "before": before[3], "resume": resume[3], "after": after[3]}
 
 
-def replacement_teardown(matched, project, private, report):
+def replacement_teardown(matched, project, private, report, *, launch, measured):
     """Credit the replacement retirement only to its own retained teardown plan.
 
     A dead process and an empty log do not say which plan retired the owner, so bind
     the declared cleanup sequence to this run's validation, admission and terminal
-    RESULT, then require both later state reads to start after that final reply.
+    RESULT, then require both later state reads to start after that final reply. The
+    block also has to follow the replacement launch reply and the fresh run's own full
+    final reply, so a replayed archive cannot credit an earlier retirement to it.
     """
     replacement = report["cases"]["fresh"]
     run = replacement.get("teardownRunId")
@@ -548,6 +550,7 @@ def replacement_teardown(matched, project, private, report):
             ("retired-trace-log", "get_trace_log"),
         )
     )
+    launch_reply, measured_final = launch, measured
     cleanup = finished[1].get("cleanup") or {}
     require(
         checked[0] == admitted[0] == args
@@ -558,6 +561,14 @@ def replacement_teardown(matched, project, private, report):
         and finished[1].get("run_id") == run
         and finished[1].get("final") is True
         and finished[1].get("status") == "PASS"
+        # The owner this teardown retires is the replacement debugger, so its plan can
+        # only begin after that launch answered and the fresh run published its own
+        # final result. Otherwise a replayed archive could credit an earlier block.
+        and launch_reply[1].get("success") is True
+        and launch_reply[3]["received"] < checked[3]["sent"]
+        and measured_final[1].get("run_id") == replacement["runId"]
+        and measured_final[1].get("final") is True
+        and measured_final[3]["received"] < checked[3]["sent"]
         and checked[3]["received"] < admitted[3]["sent"] < admitted[3]["received"]
         and finished[3]["sent"] > admitted[3]["received"]
         and idle[3]["sent"] > finished[3]["received"]
@@ -597,9 +608,11 @@ def media_originals(evidence, private, candidate, reservation):
     transactions(frames, single_session=True)
     wire = replay.Connection(frames)
     publications = {}
+    launches = {}
     for origin in ("original", "replacement"):
         (request_id,) = (key for key, row in calls.items() if row["case"] == origin and row["phase"] == "launch")
-        arguments, started, _, _ = wire.take(request_id, "start_debug")
+        launches[origin] = launch_exchange = wire.take(request_id, "start_debug")
+        arguments, started = launch_exchange[0], launch_exchange[1]
         paths = {label: project / f"{origin}-{label}.json" for label in ("live", "conflict")}
         require(started["success"] is True and arguments["program"] == report["inputs"]["program"]["path"]
                 and arguments["env"]["WPF_SMOKE_MEDIA_DIAGNOSTICS"] == str(paths["live"])
@@ -782,7 +795,13 @@ def media_originals(evidence, private, candidate, reservation):
             and clear[1].get("cleared") == len(original_hits), "original trace lifetime did not close before replacement")
     media.require_trace_history(history[1], original_hits)
     media.require_trace_history(empty[1], [])
-    final_idle, final_empty = replacement_teardown(matched, project, private, report)
+    (fresh_request,) = (key for key, row in calls.items()
+                        if row["case"] == "fresh" and row["phase"] == "full-final")
+    final_idle, final_empty = replacement_teardown(
+        matched, project, private, report,
+        launch=launches["replacement"],
+        measured=wire.take(fresh_request, capture.plans.RESULT),
+    )
     require(
         final_idle[1].get("state") == "idle"
         and final_idle[3]["received"] < final_empty[3]["sent"],

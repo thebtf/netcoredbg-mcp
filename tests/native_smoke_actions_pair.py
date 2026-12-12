@@ -9,7 +9,7 @@ import json
 import os
 import sys
 from ctypes import create_unicode_buffer, wintypes
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter_ns
@@ -807,8 +807,10 @@ def grid_window(rows, indices):
     for row in rows:
         index, cells = row["index"], row["cells"]
         name, note = cells.get("Name"), cells.get("Note")
+        original = "" if index % 3 == 0 else f"Note {index}"
+        fallback = f"Item: Virtual row {index}, Column Display Index: 1"
         require(name == f"Virtual row {index}" and isinstance(note, str)
-                and (index % 3 == 0 or note == f"Note {index}"),
+                and (note == original or index % 3 == 0 and note == fallback),
                 "wrong row order or identity or missing requested Grid data")
         values.append((index, name, note))
     require([item[0] for item in values] == indices, "wrong row order or identity in Grid window")
@@ -1159,17 +1161,48 @@ def check_released(desktop, evidence, name, peer):
         for key in (0x01, 0x02, 0x10, 0x11, 0x12, 0x1B, 0x5B, 0x5C)
         if desktop.user.GetAsyncKeyState(key) < 0
     ]
-    install.save(
-        evidence / f"{name}-desktop.json",
-        {
-            "heldKeys": held,
-            "foregroundHwnd": desktop.foreground(),
-            "monotonicNs": perf_counter_ns(),
-            "nextRequest": peer.next_id,
-        },
-    )
+    record = {
+        "heldKeys": held,
+        "foregroundHwnd": desktop.foreground(),
+        "monotonicNs": perf_counter_ns(),
+        "nextRequest": peer.next_id,
+    }
+    try:
+        install.save(evidence / f"{name}-desktop.json", record)
+    except (OSError, ValueError) as error:
+        if not held:
+            raise
+        failure = smoke.InputReleaseUnconfirmed(f"{name}: physical input remained pressed")
+        failure.__notes__ = [f"release evidence: {type(error).__name__}"]
+        raise failure from error
     if held:
         raise smoke.InputReleaseUnconfirmed(f"{name}: physical input remained pressed")
+
+
+@contextmanager
+def released(desktop, evidence, name, peer):
+    """Prove the physical release once, on the success and on the failure path alike."""
+    failure = None
+    try:
+        yield
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        try:
+            check_released(desktop, evidence, name, peer)
+        except smoke.InputReleaseUnconfirmed as error:
+            if failure is not None:
+                error.__notes__ = [
+                    *getattr(error, "__notes__", ()), f"scenario: {type(failure).__name__}: {failure}"
+                ]
+            raise
+        except (OSError, ValueError) as error:
+            if failure is None:
+                raise
+            failure.__notes__ = [
+                *getattr(failure, "__notes__", ()), f"release evidence: {type(error).__name__}"
+            ]
 
 
 def check_drag_effect(cell, action, before, after, packets):
@@ -1319,11 +1352,13 @@ async def started_fixture(peer, launch):
     try:
         yield request
     finally:
-        with smoke.cleanup_step("stop fixture"):
-            _, stopped = await tool(peer, "stop_debug")
-            require(stopped.get("success") is True, "ordinary owner did not stop its fixture")
-        with smoke.cleanup_step("check fixture debugger state"):
-            require((await smoke.idle(peer))["state"] == "idle", "fixture debugger did not return to idle")
+        try:
+            with smoke.cleanup_step("stop fixture"):
+                _, stopped = await tool(peer, "stop_debug")
+                require(stopped.get("success") is True, "ordinary owner did not stop its fixture")
+        finally:
+            with smoke.cleanup_step("check fixture debugger state"):
+                require((await smoke.idle(peer))["state"] == "idle", "fixture debugger did not return to idle")
 
 
 @asynccontextmanager
@@ -1497,43 +1532,43 @@ async def observe_cell(receiver, decoy, desktop, project, evidence, cell, rows):
     row = rows[name] = {"action": cell.action, "expectedStatus": cell.status}
     before = await receiver.sample(name + "-before")
     untouched = await foreign_sample(decoy, evidence, name + "-before", receiver.peer)
-    run = execute(receiver.peer, project, evidence, cell.plan(), name, cell.route, row)
-    if cell.effect == "shaped-drag":
-        pending = asyncio.create_task(run)
-        waypoint = {axis: cell.expected[axis] for axis in ("x", "y")}
-        held = []
-        try:
-            while not pending.done():
-                live = await receiver.sample(None)
-                pointer = live["pointer"]
-                if (
-                    pointer["cursor"] == waypoint
-                    and desktop.left_down()
-                    and pointer["drag"]["captured"]
-                ):
-                    held.append({"monotonicNs": perf_counter_ns(), "observation": live})
-            result, run_id = await pending
-        finally:
-            if not pending.done():
-                pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
-            install.save(evidence / f"{name}-held.json", held)
-        require(
-            len(held) > 1
-            and held[-1]["monotonicNs"] - held[0]["monotonicNs"] >= 350_000_000
-            and all(
-                record["observation"]["pointer"]["drag"]["drops"]
-                == before["pointer"]["drag"]["drops"]
-                for record in held
-            ),
-            "the receiver did not observe a sustained non-collinear hold before the drop",
-        )
-    else:
-        result, run_id = await run
-    after = await receiver.sample(name + "-after")
-    foreign_after = await foreign_sample(decoy, evidence, name + "-after", receiver.peer)
-    unchanged_decoy(untouched, foreign_after, receiver.bound)
-    check_released(desktop, evidence, name, receiver.peer)
+    with released(desktop, evidence, name, receiver.peer):
+        run = execute(receiver.peer, project, evidence, cell.plan(), name, cell.route, row)
+        if cell.effect == "shaped-drag":
+            pending = asyncio.create_task(run)
+            waypoint = {axis: cell.expected[axis] for axis in ("x", "y")}
+            held = []
+            try:
+                while not pending.done():
+                    live = await receiver.sample(None)
+                    pointer = live["pointer"]
+                    if (
+                        pointer["cursor"] == waypoint
+                        and desktop.left_down()
+                        and pointer["drag"]["captured"]
+                    ):
+                        held.append({"monotonicNs": perf_counter_ns(), "observation": live})
+                result, run_id = await pending
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+                install.save(evidence / f"{name}-held.json", held)
+            require(
+                len(held) > 1
+                and held[-1]["monotonicNs"] - held[0]["monotonicNs"] >= 350_000_000
+                and all(
+                    record["observation"]["pointer"]["drag"]["drops"]
+                    == before["pointer"]["drag"]["drops"]
+                    for record in held
+                ),
+                "the receiver did not observe a sustained non-collinear hold before the drop",
+            )
+        else:
+            result, run_id = await run
+        after = await receiver.sample(name + "-after")
+        foreign_after = await foreign_sample(decoy, evidence, name + "-after", receiver.peer)
+        unchanged_decoy(untouched, foreign_after, receiver.bound)
     cleanup = result.get("cleanup")
     require(result.get("run_id") == run_id and isinstance(cleanup, dict) and cleanup.get("status") == "PASS"
             and cleanup.get("failures") == [], f"{name}: run or cleanup not confirmed ({result.get('reason')})")
@@ -1821,23 +1856,23 @@ async def baseline_owned(receiver, decoy, desktop, project, evidence, rows):
         execute(receiver.peer, project, evidence, plan, cell.name, cell.route, row)
     )
     try:
-        row["fixture"] = await receiver.bind(desktop)
-        before = await receiver.sample(cell.name + "-before")
-        untouched = await foreign_sample(decoy, evidence, cell.name + "-before", receiver.peer)
-        require(
-            before["pointer"]["buttonClicks"] == 0 and not task.done(),
-            "baseline action crossed the unopened before gate",
-        )
-        install.save(gates["before"], declaration)
-        after = await receiver.observe_invoke(cell.name, task)
-        foreign_after = await foreign_sample(decoy, evidence, cell.name + "-after", receiver.peer)
-        unchanged_decoy(untouched, foreign_after, receiver.bound)
-        require(not task.done(), "baseline retired before the independent receiver read")
-        install.save(gates["after"], declaration)
-        result, run_id = await task
+        with released(desktop, evidence, cell.name, receiver.peer):
+            row["fixture"] = await receiver.bind(desktop)
+            before = await receiver.sample(cell.name + "-before")
+            untouched = await foreign_sample(decoy, evidence, cell.name + "-before", receiver.peer)
+            require(
+                before["pointer"]["buttonClicks"] == 0 and not task.done(),
+                "baseline action crossed the unopened before gate",
+            )
+            install.save(gates["before"], declaration)
+            after = await receiver.observe_invoke(cell.name, task)
+            foreign_after = await foreign_sample(decoy, evidence, cell.name + "-after", receiver.peer)
+            unchanged_decoy(untouched, foreign_after, receiver.bound)
+            require(not task.done(), "baseline retired before the independent receiver read")
+            install.save(gates["after"], declaration)
+            result, run_id = await task
         _, action = check_result(cell, result, run_id)
         check_effect(cell, action, before, after, receiver.nonce)
-        check_released(desktop, evidence, cell.name, receiver.peer)
         (launch,) = result["baseline"]["steps"]
         cleanup = result["cleanup"]
         require(
@@ -1926,12 +1961,13 @@ async def v1_invoke(receiver, decoy, desktop, project, evidence, rows):
     row = rows[name] = {}
     before = await receiver.sample(name + "-before")
     foreign_before = await foreign_sample(decoy, evidence, name + "-before", receiver.peer)
-    result, run_id = await execute(
-        receiver.peer, project, evidence, v1_invoke_plan(), name, "file", row
-    )
-    after = await receiver.sample(name + "-after")
-    foreign_after = await foreign_sample(decoy, evidence, name + "-after", receiver.peer)
-    unchanged_decoy(foreign_before, foreign_after, receiver.bound)
+    with released(desktop, evidence, name, receiver.peer):
+        result, run_id = await execute(
+            receiver.peer, project, evidence, v1_invoke_plan(), name, "file", row
+        )
+        after = await receiver.sample(name + "-after")
+        foreign_after = await foreign_sample(decoy, evidence, name + "-after", receiver.peer)
+        unchanged_decoy(foreign_before, foreign_after, receiver.bound)
     invoke, assertion = result["completed_steps"]
     require(
         result["run_id"] == run_id
@@ -1948,7 +1984,6 @@ async def v1_invoke(receiver, decoy, desktop, project, evidence, rows):
     check_effect(
         Cell(name, {"kind": "ui.invoke"}, "invoke"), invoke["result"], before, after, receiver.nonce
     )
-    check_released(desktop, evidence, name, receiver.peer)
     row.update(observed=True, actionStatus="PASS", assertionStatus="PASS")
 
 
@@ -2228,24 +2263,28 @@ async def observe_held(peer, owned, wpf_fixture, decoy, desktop, project, eviden
                 {"receiver": bound, "birth": identity[1], "file": before},
             )
             untouched = await foreign_sample(decoy, evidence, name + "-before", peer)
-            (result, run_id), held = await held_action(
-                execute(peer, project, evidence, cell.plan(), name, cell.route, row),
-                desktop, identity, hwnd, evidence, name,
-            )
-            after = mutable.read_text(encoding="utf-8")
-            install.save(
-                evidence / f"{name}-after.json",
-                {
-                    "receiver": bound,
-                    "birth": identity[1],
-                    "file": after,
-                    "heldSamplesNs": held,
-                    "released": not desktop.left_down(),
-                },
-            )
+            with released(desktop, evidence, name, peer):
+                (result, run_id), held = await held_action(
+                    execute(peer, project, evidence, cell.plan(), name, cell.route, row),
+                    desktop, identity, hwnd, evidence, name,
+                )
+                require(
+                    Owned.live(identity) is not None and desktop.owner(hwnd) == pid,
+                    "WPF receiver changed before the final held snapshot",
+                )
+                after = mutable.read_text(encoding="utf-8")
+                install.save(
+                    evidence / f"{name}-after.json",
+                    {
+                        "receiver": bound,
+                        "birth": identity[1],
+                        "file": after,
+                        "heldSamplesNs": held,
+                        "released": not desktop.left_down(),
+                    },
+                )
             foreign_after = await foreign_sample(decoy, evidence, name + "-after", peer)
             unchanged_decoy(untouched, foreign_after, bound)
-            check_released(desktop, evidence, name, peer)
             transition, action = check_result(cell, result, run_id)
             check_cue_effect(name, action, transition["probes"], before, after, held)
             row.update(observed=True, actionStatus=action["status"])
@@ -2452,9 +2491,9 @@ async def observe_actions(
                         await asyncio.gather(sampler, return_exceptions=True)
     except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
         report["issues"].append(str(error) or type(error).__name__)
+        report["issues"].extend(smoke.cleanup_notes(error))
         if isinstance(error, smoke.InputReleaseUnconfirmed):
             raise
-        report["issues"].extend(smoke.cleanup_notes(error))
     finally:
         if peer is not None:
             install.save(evidence / "actions-frames.json", peer.frames)

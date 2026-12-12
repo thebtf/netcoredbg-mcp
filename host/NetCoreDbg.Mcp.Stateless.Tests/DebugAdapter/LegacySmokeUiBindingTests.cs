@@ -11,6 +11,28 @@ public sealed class LegacySmokeUiBindingTests
     private static readonly Assembly Host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(
         RepositoryLayout.Root, Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
 
+    [Fact]
+    public void SmokePauseRetainsTheApplicationThreadUntilExitAndHonorsUserSelection()
+    {
+        var type = Resolve("NetCoreDbgSession").GetNestedType("LaunchThread", BindingFlags.NonPublic)!;
+        var lifetime = Activator.CreateInstance(type)!;
+        void Event(string name, int id) => type.GetMethod(name, Any)!.Invoke(lifetime, [id]);
+        int? Select(int? requested = null, int? current = null) =>
+            (int?)type.GetMethod("Select", Any)!.Invoke(lifetime, [requested, current]);
+
+        Assert.Null(Select());
+        Event("Started", 40);
+        Event("Started", 11);
+        Assert.Equal(40, Select());
+        Assert.Equal(11, Select(current: 11));
+        Assert.Equal(17, Select(requested: 17, current: 11));
+        Event("Exited", 11);
+        Assert.Equal(40, Select());
+        Event("Exited", 40);
+        Event("Started", 40);
+        Assert.Null(Select());
+    }
+
     [Theory]
     [InlineData("Completed", "PASS")]
     [InlineData("Refused", "BLOCKED")]

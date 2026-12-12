@@ -17,6 +17,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import psutil
+
 from . import native_installed_pair as pair
 from . import native_smoke_plan_files as plans
 from . import wpf_media_consumer as media
@@ -406,6 +408,22 @@ class Capture:
             if call["case"] == self.case and call["runId"] is None:
                 call["runId"] = run
         return run
+
+    def admission_delivery(self) -> str:
+        """Classify how this case's admission ended: admitted, refused or unknown.
+
+        A reply is the only evidence of an outcome. Without one the run may already own
+        this shutdown, so its delivery stays unknown and is never retried.
+        """
+        (request,) = [key for key, row in self.calls.items()
+                      if row["case"] == self.case and row["phase"] == "admit"]
+        answered = any(
+            direction == "received" and message.get("id") == request and "method" not in message
+            for direction, message in (wire_message(frame) for frame in self.peer.frames or [])
+        )
+        if not answered:
+            return "unknown"
+        return "admitted" if self.calls[request]["runId"] else "refused"
 
     async def read(self, tool, run, phase, **arguments):
         if tool != DELTA:
@@ -1052,6 +1070,10 @@ def retirement_resources(fixture):
     try:
         fixture.owned.capture()
         return fixture.owned.debugger_resources(fixture.process), None
+    except psutil.AccessDenied:
+        # A denied read is an unverified inventory, not a reason to leave the session
+        # running: the caller still sends its one authorised stop and credits nothing.
+        return None, "process inventory is unverified"
     except (ValueError, OSError) as error:
         return None, str(error) if isinstance(error, EvidenceError) else type(error).__name__
 
@@ -1087,11 +1109,21 @@ async def stop_owner(fixture, record, cleanup_plan):
             stopped = await capture.call("stop_debug", "retire-fallback-stop")
             require(stopped.get("success") is True, "the fallback stop did not confirm")
         raise
-    # From admission onward the run owns its own cleanup. A second signal here could
-    # land on an already-retired session, so an unknown admission stays unproven
-    # instead of being retried.
-    started = await capture.start(args, source)
+    # From admission onward the run owns its own cleanup. The dispatch is recorded
+    # before its reply exists, so a reply that never arrives leaves retirement
+    # unproven instead of authorising a second stop on a possibly retired session.
     fixture.stop_requested = True
+    record["teardownDelivery"] = "dispatched"
+    try:
+        started = await capture.start(args, source)
+    except (AssertionError, KeyError, TypeError, ValueError, asyncio.TimeoutError):
+        if capture.admission_delivery() == "refused":
+            # An answered refusal named no run, so the launched session is still this
+            # caller's to stop once. Any other outcome leaves retirement unproven.
+            fixture.stop_requested = False
+            record.pop("teardownDelivery", None)
+        raise
+    record["teardownDelivery"] = "admitted"
     stopped = await capture.final(started)
     cleanup = stopped["cleanup"]
     require(
@@ -1115,6 +1147,9 @@ async def retire(fixture, record, *, cleanup_plan=False):
             async with asyncio.timeout(RETIREMENT_WAIT_SECONDS):
                 while any(Owned.live(identity) is not None for identity in resources):
                     await asyncio.sleep(0.04)
+        except psutil.AccessDenied:
+            # Unconfirmed identities are not polled and never become a retirement claim.
+            gap = "process inventory is unverified"
         except TimeoutError:
             gap = "owned adapter subtree did not exit"
     state = await capture.call(plans.STATE, "retired-debugger-state")
@@ -1369,7 +1404,7 @@ async def observe_media(
                                 await sampler
                             except asyncio.CancelledError:
                                 pass
-    except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+    except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError, asyncio.TimeoutError) as exc:
         problem = str(exc) if isinstance(exc, EvidenceError) else type(exc).__name__
         record["issues"].append(f"{capture.case if capture else 'setup'}: {problem}")
         pair.save(private / "failure.json", {"error": str(exc), "notes": getattr(exc, "__notes__", [])})

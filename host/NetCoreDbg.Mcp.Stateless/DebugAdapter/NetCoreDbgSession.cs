@@ -132,6 +132,27 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private double? _legacyLastResumeAt;
     private long _activityContinued, _activityStopped, _activityStepStops, _activityOutput;
     private long _threadExitRevision;
+    private struct LaunchThread
+    {
+        private bool _seen;
+        private int? _live;
+
+        internal void Started(int id)
+        {
+            if (_seen || id <= 0) return;
+            _seen = true;
+            _live = id;
+        }
+
+        internal void Exited(int? id)
+        {
+            if (id is null || id == _live) _live = null;
+        }
+
+        internal readonly int? Select(int? requested, int? current) => requested ?? current ?? _live;
+    }
+
+    private LaunchThread _launchThread;
     private long _activityModuleNew, _activityModuleChanged, _activityModuleRemoved;
     private long _legacyBreakpointRevision;
     private volatile bool _legacyTraceEvaluatorReady;
@@ -1704,8 +1725,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     }
 
     internal Task<DapQuickEvaluationResult> QuickEvaluateForSmokeAsync(string expression, int? threadId, string? frameName,
-        CancellationToken cancellationToken, Action onEvaluationWriteStarted) =>
-        QuickEvaluateCoreAsync(expression, null, threadId, frameName, cancellationToken, onEvaluationWriteStarted);
+        CancellationToken cancellationToken, Action onEvaluationWriteStarted)
+    {
+        lock (_stateGate) threadId = _launchThread.Select(threadId, _state.CurrentThreadId);
+        return QuickEvaluateCoreAsync(expression, null, threadId, frameName, cancellationToken, onEvaluationWriteStarted);
+    }
 
     private async Task<DapQuickEvaluationResult> QuickEvaluateCoreAsync(string expression, int? frameId, int? threadId, string? frameName,
         CancellationToken cancellationToken, Action? onEvaluationWriteStarted)
@@ -4388,8 +4412,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             case "invalidated":
                 InvalidateInspectionContext();
                 break;
+            case "thread" when string.Equals(TryGetString(body, "reason"), "started", StringComparison.Ordinal):
+                if (TryGetInt32(body, "threadId") is { } startedThread)
+                    lock (_stateGate) _launchThread.Started(startedThread);
+                break;
             case "thread" when string.Equals(TryGetString(body, "reason"), "exited", StringComparison.Ordinal):
-                lock (_stateGate) _threadExitRevision++;
+                lock (_stateGate)
+                {
+                    _threadExitRevision++;
+                    _launchThread.Exited(TryGetInt32(body, "threadId"));
+                }
                 InvalidateInspectionContext();
                 break;
             case "exited":
