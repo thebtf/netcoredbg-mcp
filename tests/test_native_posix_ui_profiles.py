@@ -318,3 +318,76 @@ def test_a_proven_pre_dispatch_refusal_does_not_poison_later_profiles():
     action = inputs("ui_switch_window", "id")
     remember(history, action, 23, {"error": "The local discovery helper is unavailable."})
     assert history.decision(action, {action.tool}) == {"arguments": action.arguments, "sources": []}
+
+@pytest.mark.parametrize(("tool", "key", "sent"), [
+    ("ui_click", "id", True), ("ui_set_focus", "xpath", True),
+    ("ui_send_keys", "id", True), ("ui_invoke", "id", True),
+    ("ui_send_keys", "focused-default", False), ("ui_hold_modifiers", "shift", False),
+    ("ui_clipboard_write", "unicode", False), ("ui_click_at", "owned-point", False),
+    ("ui_drag", "cached-ids", False), ("ui_click_annotated", "current", False),
+])
+def test_headless_history_probes_only_target_scoped_requests(tool, key, sent):
+    profile = inputs(tool, key)
+    history = ActiveHistory("reference", 812, headless=True)
+    if sent:
+        assert "arguments" not in history.decision(profile, {tool})
+    tree = inputs("ui_get_window_tree")
+    remember(history, tree, 32, {"state": "running", "error": "Cannot connect to process 812: No module named 'pywinauto'"})
+    decision = history.decision(profile, {tool})
+    assert ("arguments" in decision) is sent
+    if sent:
+        assert decision["sources"] == [32]
+        remember(history, tree, 33, {"state": "running", "data": {"windows": []}})
+        assert "arguments" not in history.decision(profile, {tool})
+
+
+def test_delivered_pattern_predispatch_refusal_does_not_stop_the_headless_pair():
+    toggle = inputs("ui_toggle", "id")
+    action = inputs("ui_toggle", "root-name-type")
+    history = ActiveHistory("candidate", 812, headless=True)
+    error = "The local UI helper is unavailable before dispatch."
+    remember(history, toggle, 106, {"error": error, "state": "running"})
+    assert history.decision(action, {action.tool}) == {"arguments": action.arguments, "sources": []}
+
+
+@pytest.mark.parametrize("error", ["The local UI helper is unavailable before dispatch.",
+                                   "The bound debuggee window is unavailable."])
+def test_same_predispatch_text_from_an_unrelated_tool_does_not_clear_uncertainty(error):
+    action = inputs("ui_maximize_window")
+    history = ActiveHistory("candidate", 812, headless=True)
+    remember(history, action, 106, {"error": error, "state": "running"})
+    assert history.decision(action, {action.tool}) == {
+        "status": "NOT_SENT_AFTER_UNCERTAIN_ACTION", "requestId": 106,
+    }
+
+
+def test_platform_route_requires_a_correlated_running_application_refusal():
+    from .native_posix_ui_profiles import platform_refusal
+
+    profile = inputs("ui_get_window_tree")
+    history = ActiveHistory("candidate", 812, headless=True)
+    payload = {"error": "The local discovery helper is unavailable.", "state": "running"}
+    for key, value in (("state", "idle"), ("data", {"effect_state": "unknown"})):
+        wire = exchange(profile, payload | {key: value})
+        status = observe(profile, wire, side=history.side)
+        assert platform_refusal(profile, wire, history.side, status) is None
+    wire = exchange(profile, payload)
+    status = observe(profile, wire, side=history.side)
+    assert platform_refusal(profile, wire, history.side, status) == "windows-discovery"
+    wire["response"]["id"] = 8
+    assert platform_refusal(profile, wire, history.side, observe(profile, wire, side=history.side)) is None
+
+
+def test_file_dialog_requires_original_explicit_no_dispatch_receipt():
+    from .native_posix_ui_profiles import platform_refusal
+
+    profile = inputs("ui_file_dialog", "default-accept")
+    payload = {"error": "The packaged provider is required for an owned file dialog.", "state": "running"}
+    wire = exchange(profile, payload)
+    assert platform_refusal(profile, wire, "candidate", observe(profile, wire, side="candidate")) is None
+    payload["data"] = {"input_status": "not_dispatched", "application_outcome": "not_attempted"}
+    wire = exchange(profile, payload)
+    assert platform_refusal(profile, wire, "candidate", observe(profile, wire, side="candidate")) == "windows-file-dialog"
+    payload["data"] = {"status": "BLOCKED", "effect_state": "unknown"}
+    wire = exchange(profile, payload)
+    assert platform_refusal(profile, wire, "candidate", observe(profile, wire, side="candidate")) is None

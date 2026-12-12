@@ -166,3 +166,30 @@ def test_blocked_and_idle_rows_never_count_as_paired_active_requests():
         "NO_PAIRED_ACTIVE_REQUEST": sorted(behavior.ui_profiles.identity(profile) for profile in profile_set),
     }
     assert result["uiCases"]["ui_get_window_tree/default"]["originals"]["candidate"]["phases"]["idle"]["requestId"] == 9
+
+
+@pytest.mark.parametrize(("candidate", "expected"), [
+    ({"status": "APPLICATION_FAILURE_UNCLASSIFIED", "platformRefusal": "windows-grid"},
+     "PAIRED_PLATFORM_REFUSALS_OBSERVED"),
+    ({"status": "APPLICATION_FAILURE_UNCLASSIFIED"}, "PAIRED_REQUESTS_EFFECT_UNVERIFIED"),
+    ({"status": "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT"}, "PAIRED_REQUESTS_UI_DELTA_OBSERVED"),
+    ({"status": "PROTOCOL_OR_TOOL_ERROR"}, "PAIRED_REQUESTS_PROTOCOL_OR_TOOL_FAILURE"),
+])
+def test_original_refusal_and_unproven_effects_get_different_pair_results(candidate, expected):
+    catalog = behavior.load(behavior.REFERENCE / "catalog.json")["catalog"]["tools"]
+    text_delta = candidate["status"] == "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT"
+    selected = "ui_text/set" if text_delta else "ui_grid/viewport"
+    planned = behavior.ui_profiles.build_profiles(Path(behavior.UI_FILE))
+    profile, = (p for p in planned if behavior.ui_profiles.identity(p) == selected)
+    captures = {}
+    for side in SIDES:
+        rows = {behavior.ui_profiles.identity(p): {"status": "UNMET_PREREQUISITES"} for p in planned}
+        rows[selected] = {"requestId": 11, "arguments": profile.arguments, **(
+            {"status": "REFERENCE_WINDOWS_BACKEND_MISSING", "platformRefusal": "windows-backend"}
+            if side == "reference" else candidate)}
+        captures[side] = {"wire": {"member": side}, "calls": {"platform": "linux-x64", "captureVersion": 2,
+                          "phases": {"active": rows}, "prerequisites": {}, "stoppedAfterRequestId": None}}
+    result = behavior.ui_workbook(catalog, captures)
+    assert result["uiCases"][selected]["status"] == expected
+    assert (selected not in result["unresolvedUiProfiles"]) is (expected == "PAIRED_PLATFORM_REFUSALS_OBSERVED")
+    assert result["uiProfileAccounting"]["verifiedUiEffects"] == 0

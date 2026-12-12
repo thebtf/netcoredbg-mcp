@@ -308,11 +308,11 @@ def active_order(profile: Profile) -> int:
     return 5 if mutation(profile) else 2
 
 
-def phase_profiles(profiles: tuple[Profile, ...], phase: str):
+def phase_profiles(profiles: tuple[Profile, ...], phase: str, *, headless: bool = False):
     if phase == "active":
         return profiles
     return tuple(profile for profile in profiles if identity(profile) in LIFETIME_CONTROLS or (
-        phase == "idle" and profile.route in FRESH_CONTROLS - {"annotation-missing", "drag-cache-missing"}
+        (phase == "idle" or headless) and profile.route in FRESH_CONTROLS - {"annotation-missing", "drag-cache-missing"}
     ))
 
 
@@ -479,10 +479,120 @@ def tree_points(data: dict) -> dict:
     return points
 
 
+
+# These refusal probes bind a selector or a private file to the owned console
+# lifetime. No global, focused-default, coordinate, or generated input runs here.
+HEADLESS_RECEIVER_PROBES = {
+    "ui_bring_to_front", "ui_click", "ui_double_click", "ui_file_dialog", "ui_hover", "ui_invoke",
+    "ui_key_sequence", "ui_right_click", "ui_scroll", "ui_select_items", "ui_set_focus",
+}
+DISCOVERY_TOOLS = {
+    "ui_find_element", "ui_focus", "ui_get_focused_element", "ui_get_selected_item", "ui_get_window_tree",
+    "ui_monitor_start", "ui_property", "ui_query", "ui_read_text", "ui_snapshot", "ui_switch_window",
+    "ui_text", "ui_wait_for",
+}
+PATTERN_TOOLS = {"ui_toggle", "ui_expand", "ui_collapse", "ui_set_value", "ui_select_items", "ui_invoke"}
+WINDOW_TOOLS = {
+    "ui_close_window", "ui_maximize_window", "ui_minimize_window", "ui_move_window", "ui_resize_window",
+    "ui_restore_window",
+}
+WINDOW_INPUT_TOOLS = {
+    "ui_bring_to_front", "ui_double_click", "ui_right_click", "ui_scroll", "ui_send_keys", "ui_set_focus",
+    "ui_send_keys_batch",
+}
+
+
+def headless_receiver_probe(profile: Profile) -> bool:
+    if profile.tool in HEADLESS_RECEIVER_PROBES:
+        return True
+    if profile.tool in {"ui_send_keys", "ui_send_keys_batch"}:
+        return bool({"automation_id", "name", "xpath"} & profile.arguments.keys())
+    return profile.tool == "ui_grid" and requires_input_receiver(profile)
+
+
+def platform_refusal(profile: Profile, exchange: dict, side: str, outcome: str) -> str | None:
+    """Identify a known Windows provider branch after correlation and POSIX admission."""
+    if outcome not in BACKEND_OBSERVATIONS | {"APPLICATION_FAILURE_UNCLASSIFIED"}:
+        return None
+    data, envelope = tool_envelope(exchange["response"]["result"])
+    state = envelope.get("state")
+    if isinstance(state, dict):
+        state = state.get("event")
+    if state not in ("running", "launch", "continued"):
+        return None
+    tool, args = profile.tool, profile.arguments
+    error = envelope.get("error")
+    bare_error = envelope.keys() <= REFUSAL_ENVELOPE_FIELDS
+    if side == "reference":
+        if outcome == "REFERENCE_WIN32_API_MISSING" and bare_error:
+            return "win32-capture"
+        if outcome == "REFERENCE_WINDOWS_BACKEND_MISSING" and (
+            bare_error or profile.route == "grid-viewport" and
+            data.get("requested_action") == data.get("canonical_action") == "viewport"
+        ):
+            return "windows-backend"
+        return None
+    if not bare_error:
+        if (tool == "ui_file_dialog" and error == "The packaged provider is required for an owned file dialog."
+                and data == {"input_status": "not_dispatched", "application_outcome": "not_attempted"}
+                and envelope.keys() <= REFUSAL_ENVELOPE_FIELDS | {"data"}):
+            return "windows-file-dialog"
+        if tool == "ui_hover" and not error and data.get("status") == "BLOCKED" and (
+                data.get("backend"), data.get("capability"), data.get("reason")) == (
+                "pywinauto", "selector-scoped pointer hover",
+                "selector-scoped pointer hover requires the FlaUI bridge backend"):
+            return "windows-hover"
+        if tool == "ui_key_sequence" and not error and data == {
+            "status": "BLOCKED", "unsupported": True, "backend": "pywinauto",
+            "reason": "FlaUI bridge required for scoped key sequence. The pywinauto backend cannot prove held modifiers across keys.",
+        }:
+            return "windows-keys"
+        return None
+    if outcome == "CANDIDATE_HELPER_UNAVAILABLE_CAUSE_UNPROVEN" and (
+        tool in DISCOVERY_TOOLS and not (tool == "ui_text" and args.get("action") == "set_text")
+        or tool == "ui_events" and args["action"] == "start"
+    ):
+        return "windows-discovery"
+    if tool in PATTERN_TOOLS and error == "The local UI helper is unavailable before dispatch.":
+        return "windows-pattern"
+    if tool == "ui_grid" and error == "The owned Grid read requires a configured provider.":
+        return "windows-grid"
+    if tool == "ui_take_screenshot" and error == "No PNG is available for the originally observed window.":
+        return "win32-capture"
+    if tool == "ui_take_annotated_screenshot" and error == (
+            "No usable nonactivating raster and stable marks are available for the originally observed window."):
+        return "windows-annotation"
+    if outcome == "CANDIDATE_CLIPBOARD_BRIDGE_REQUIRED":
+        return "windows-clipboard"
+    if tool in WINDOW_TOOLS and error == "The debug session is unavailable or retired.":
+        return "windows-window-state"
+    if tool in WINDOW_INPUT_TOOLS and error == "The bound debuggee window is unavailable.":
+        return "windows-window-input"
+    if tool == "ui_click" and error == "The original window could not be verified for the click.":
+        return "windows-window-input"
+    if tool == "ui_click" and "xpath" in args and error == (
+        "XPath click requires the FlaUI bridge. Use an exact AutomationId, name, control type, or root instead."
+    ):
+        return "windows-selector"
+    if tool == "ui_toggle" and "xpath" in args and error == (
+        "XPath search requires FlaUI backend. Use automationId/name/controlType for toggle on pywinauto."
+    ):
+        return "windows-pattern"
+    if tool == "ui_invoke" and "xpath" in args and error == (
+        "XPath search requires FlaUI backend. Use automationId/name/controlType for invoke on pywinauto."
+    ):
+        return "windows-selector"
+    if tool == "ui_realize_virtualized_item" and error == "FlaUI bridge required for VirtualizedItemPattern":
+        return "windows-pattern"
+    return None
+
+
 class ActiveHistory:
-    def __init__(self, side: str, pid: int):
+    def __init__(self, side: str, pid: int, *, headless: bool = False):
         self.side = side
         self.pid = pid
+        self.headless = headless
+        self.headless_tree_refusal = None
         self.facts = {}
         self.snapshots = {}
         self.failed_find_request_id = None
@@ -494,11 +604,13 @@ class ActiveHistory:
         if profile.tool not in advertised:
             return {"status": "NOT_ADVERTISED"}
         missing = [need for need in profile.prerequisites if need not in self.facts]
-        # The candidate's failed find clears its invoke selection before any action can dispatch.
-        cache_refusal = (self.failed_find_request_id if self.side == "candidate" and profile.tool == "ui_invoke" and profile.key == "id"
-                         else None)
+        # A failed find invalidates the candidate's invocation cache. The reference
+        # has no corresponding cache precondition and must get its own request.
+        cache_refusal = (self.failed_find_request_id if self.side == "candidate" and profile.tool == "ui_invoke"
+                         and (self.headless or profile.key == "id") else None)
+        receiver_source = self.headless_tree_refusal if self.headless and headless_receiver_probe(profile) else None
         if PHYSICAL_PREREQUISITES.intersection(profile.prerequisites) or (
-                requires_input_receiver(profile) and cache_refusal is None):
+                requires_input_receiver(profile) and cache_refusal is None and receiver_source is None):
             missing.append("isolated-display-and-owned-input-receiver")
         if missing:
             return {"status": "UNMET_PREREQUISITES", "missing": missing}
@@ -506,6 +618,8 @@ class ActiveHistory:
         bindings = {key: value for fact in sources.values() for key, value in fact["values"].items()
                     if key in profile.bound_fields}
         source_ids = {ident for fact in sources.values() for ident in fact["requestIds"]}
+        if receiver_source is not None:
+            source_ids.add(receiver_source)
         if cache_refusal is not None:
             source_ids.add(cache_refusal)
         return {"arguments": profile.request(bindings), "sources": sorted(source_ids)}
@@ -530,6 +644,8 @@ class ActiveHistory:
             self.facts[name] = {"values": values, "requestIds": list(ids or (ident,))}
 
         if tool == "ui_get_window_tree":
+            if self.headless:
+                self.headless_tree_refusal = (ident if platform_refusal(profile, exchange, self.side, outcome) else None)
             self.facts.pop("verified-tree-cache", None)
             windows = data.get("windows")
             roots = windows if isinstance(windows, list) else [data]
@@ -575,7 +691,13 @@ class ActiveHistory:
                 if all(type(value) is int and value > 0 for value in values.values()):
                     retain("owned-physical-window", values)
         if mutation(profile) or requires_input_receiver(profile):
-            if self.action_uncertain(profile, outcome, exchange):
+            if self.headless:
+                continued = outcome in ACTIVE_GUARDS | {
+                    "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT", "CANDIDATE_INVOKE_CACHE_PRECONDITION",
+                } or platform_refusal(profile, exchange, self.side, outcome) is not None
+            else:
+                continued = not self.action_uncertain(profile, outcome, exchange)
+            if not continued:
                 self.stop_after = ident
         return outcome
 

@@ -61,6 +61,8 @@ def load(path):
 
 
 def scenarios(platform, scope=None):
+    if scope == "candidate-ui-refusals":
+        return (UI,)
     if scope == "candidate-controls":
         return controls.DURABLE, ACTIVE_SMOKE
     if scope == "candidate-darwin":
@@ -164,12 +166,19 @@ async def application_call(peer, tool, args):
 
 
 async def ui_read_calls(peer, record, profiles, phase, history=None):
+    if phase == "idle":
+        # capture_cell admits a disposable POSIX worker and strips the desktop
+        # and external bridge environment before starting the installed peer.
+        record["uiCaptureVersion"] = 2
+    headless = record["uiCaptureVersion"] == 2
+    if history is not None:
+        history.headless = headless
     rows = record["uiCalls"][phase] = {}
     advertised = set(record["advertisedUiTools"])
     original_timeout = peer.response_timeout
     first_backend = phase == "active" and record["side"] == "reference"
     try:
-        for profile in ui_profiles.phase_profiles(profiles, phase):
+        for profile in ui_profiles.phase_profiles(profiles, phase, headless=headless):
             decision = ui_decision(profile, advertised, history)
             rows[ui_profiles.identity(profile)] = decision
             if "arguments" not in decision:
@@ -183,6 +192,10 @@ async def ui_read_calls(peer, record, profiles, phase, history=None):
                 live = record["target"]
                 install.require(Owned.live((live["pid"], live["create_time"])) is not None,
                                 "owned UI target disappeared before action")
+            if profile.tool == "ui_file_dialog":
+                path = Path(decision["arguments"]["path"])
+                install.require(path == Path(record["project"]) / UI_FILE and not path.is_symlink()
+                                and path.read_bytes() == UI_FILE_CONTENT, "dialog input is not the owned file")
             record["uiTransportInterrupted"] = True
             params = {"name": profile.tool, "arguments": decision["arguments"]}
             ident = await peer.begin("tools/call", params)
@@ -190,6 +203,9 @@ async def ui_read_calls(peer, record, profiles, phase, history=None):
             response = await peer.response(ident)
             record.pop("uiTransportInterrupted")
             exchange = {"request": {"id": ident, "method": "tools/call", "params": params}, "response": response}
+            if profile.tool == "ui_file_dialog":
+                install.require(not path.is_symlink() and path.read_bytes() == UI_FILE_CONTENT,
+                                "dialog changed its owned input file")
             if history is not None:
                 remember_ui(history, profile, decision, exchange)
     finally:
@@ -534,13 +550,23 @@ def advertised_ui(frames):
 
 
 def ui_exchanges(folder, record):
+    inputs = load(folder.parent.parent / "inputs.json")
+    platform = inputs["platform"]
+    install.require(platform in PLATFORMS and isinstance(inputs["packageMembers"], dict)
+                    and not any("flaui" in member.lower() for member in inputs["packageMembers"]),
+                    "UI profiles require a POSIX package without a Windows bridge")
+    version = record.get("uiCaptureVersion", 1)
+    install.require(type(version) is int and version in (1, 2), "unrecognized POSIX UI capture version")
+    headless = version == 2
     calls, output, receipt = replay_fixture(folder, record)
     target = record["target"]
     facts = [json.loads(line.removeprefix(FACTS_PREFIX)) for line in output["output"].splitlines()
              if line.startswith(FACTS_PREFIX)]
     install.require(any(fact.get("pid") == target["pid"] and fact.get("generation") == receipt["token"]
                         for fact in facts), "original fixture output does not match the entry receipt")
-    install.require((folder / UI_FILE).read_bytes() == UI_FILE_CONTENT, "original file-dialog input differs")
+    owned_file = folder / UI_FILE
+    install.require(not owned_file.is_symlink() and owned_file.read_bytes() == UI_FILE_CONTENT,
+                    "original file-dialog input differs")
     before = record["beforeUi"]["requestId"]
     _, baseline = application(correlate(calls, before, STATE, {}))
     state_value = baseline.get("state")
@@ -553,14 +579,14 @@ def ui_exchanges(folder, record):
     profiles = ui_profiles.build_profiles(PurePosixPath(record["project"]) / UI_FILE)
     advertised = advertised_ui(load(folder / "frames.json"))
     install.require(sorted(advertised) == record["advertisedUiTools"], "original UI catalog differs")
-    history = ui_profiles.ActiveHistory(record["side"], target["pid"])
+    history = ui_profiles.ActiveHistory(record["side"], target["pid"], headless=headless)
     exchanges, request_ids = {}, set()
     for phase, (first, last) in phases.items():
         if phase == "afterStop" and history.stop_after is not None:
             install.require(phase not in record["uiCalls"], "observation continued after uncertain action")
             break
         captures = record["uiCalls"][phase]
-        expected = ui_profiles.phase_profiles(profiles, phase)
+        expected = ui_profiles.phase_profiles(profiles, phase, headless=headless)
         install.require(captures.keys() == {ui_profiles.identity(profile) for profile in expected},
                         "missing or foreign UI profile")
         rows = exchanges[phase] = {}
@@ -584,12 +610,17 @@ def ui_exchanges(folder, record):
                 outcome = ui_profiles.classify(profile, exchange, bindings={}, side=history.side,
                                                phase=phase, target_pid=None)
             rows[key] = {**submitted, "status": outcome, "wireOutcome": wire_outcome(exchange)}
+            if phase == "active":
+                platform_route = ui_profiles.platform_refusal(profile, exchange, history.side, outcome)
+                if platform_route is not None:
+                    rows[key]["platformRefusal"] = platform_route
             if outcome == "CANDIDATE_INVOKE_CACHE_PRECONDITION":
                 rows[key]["failedFindRequestId"] = history.failed_find_request_id
     install.require(request_ids == {ident for ident, call in calls.items()
                     if call["request"]["params"]["name"].startswith("ui_")}, "unattributed original UI request")
     install.require(record["uiPrerequisites"] == history.facts, "replayed live prerequisite values differ")
-    return {"phases": exchanges, "prerequisites": history.facts, "stoppedAfterRequestId": history.stop_after}
+    return {"platform": platform, "captureVersion": version, "phases": exchanges,
+            "prerequisites": history.facts, "stoppedAfterRequestId": history.stop_after}
 
 
 def output_replay(folder, record):
@@ -728,6 +759,11 @@ def ui_workbook(catalog, captures):
     guarded = set()
     correlated = Counter()
     active_membership = {}
+    deltas = {"CANDIDATE_EMPTY_MODIFIER_LEDGER", "CANDIDATE_INVOKE_CACHE_PRECONDITION",
+              "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT"}
+    resolved = {"PAIRED_ACTIVE_GUARD_OBSERVED", "PAIRED_PLATFORM_REFUSALS_OBSERVED"}
+    platforms = {cell["calls"]["platform"] for cell in captures.values() if "platform" in cell["calls"]}
+    install.require(len(platforms) <= 1, "cannot pair POSIX UI cells from different platforms")
     for profile in profiles:
         key = ui_profiles.identity(profile)
         originals, active_status = {}, {}
@@ -750,26 +786,32 @@ def ui_workbook(catalog, captures):
         sides = set(active_status.values())
         if delivered == set(SIDES):
             active_pairs.add(key)
+        active_rows = {side: original["phases"]["active"] for side, original in originals.items()}
         if key in active_pairs and len(sides) == 1 and sides <= ui_profiles.ACTIVE_GUARDS:
             status = "PAIRED_ACTIVE_GUARD_OBSERVED"
             guarded.add(key)
-        elif key in active_pairs and "REFERENCE_WINDOWS_BACKEND_MISSING" in sides and sides & {
-                "CANDIDATE_EMPTY_MODIFIER_LEDGER", "CANDIDATE_INVOKE_CACHE_PRECONDITION",
-        }:
+        elif key in active_pairs and sides & deltas:
             status = "PAIRED_REQUESTS_UI_DELTA_OBSERVED"
-        elif key in active_pairs and sides <= ui_profiles.BACKEND_OBSERVATIONS:
-            status = "DISTINCT_ACTIVE_BACKEND_REFUSALS_OBSERVED"
+        elif key in active_pairs and all(row.get("platformRefusal") for row in active_rows.values()):
+            status = "PAIRED_PLATFORM_REFUSALS_OBSERVED"
         elif key in active_pairs and "PROTOCOL_OR_TOOL_ERROR" in sides:
             status = "PAIRED_REQUESTS_PROTOCOL_OR_TOOL_FAILURE"
         elif key in active_pairs:
             status = "PAIRED_REQUESTS_EFFECT_UNVERIFIED"
+        elif sides & deltas:
+            status = "ONE_SIDED_UI_DELTA_OBSERVED"
         else:
             status = "NO_PAIRED_ACTIVE_REQUEST"
         active_membership.setdefault(status, []).append(key)
+        phase_guards = {}
+        for phase in ("idle", "afterStop"):
+            guards = {side: originals.get(side, {}).get("phases", {}).get(phase, {}).get("status") for side in SIDES}
+            if any(value is not None for value in guards.values()):
+                phase_guards[phase] = guards
         rows[key] = {"tool": profile.tool, "route": profile.route,
                      "operands": sorted(profile.arguments.keys() | set(profile.bound_fields)),
                      "preconditions": list(profile.prerequisites), "status": status,
-                     "activeStatus": active_status, "originals": originals}
+                     "activeStatus": active_status, "lifetimeGuards": phase_guards, "originals": originals}
     return {
         "uiCases": rows,
         "uiProfileAccounting": {
@@ -782,17 +824,77 @@ def ui_workbook(catalog, captures):
             "correlatedActiveRequestsBySide": {side: correlated[side] for side in SIDES},
             "pairedActiveRequests": len(active_pairs), "pairedActiveGuardObservations": len(guarded),
             "activeMembership": {status: sorted(keys) for status, keys in active_membership.items()},
+            "pairedPlatformRefusals": len(active_membership.get("PAIRED_PLATFORM_REFUSALS_OBSERVED", ())),
+            "captureVersions": {side: cell["calls"].get("captureVersion") for side, cell in captures.items()},
             "verifiedUiEffects": 0,
         },
+        "unresolvedUiProfiles": sorted(key for key, row in rows.items() if row["status"] not in resolved),
         "untestedUiTools": sorted(tools),
         "uiLivePrerequisites": {side: {"wire": row["wire"], "observations": row["calls"]["prerequisites"],
                                        "stoppedAfterRequestId": row["calls"]["stoppedAfterRequestId"]}
                                 for side, row in captures.items()},
-        "remainingUiScope": ("This is an observation-only profile of the installed POSIX console fixture. "
-                             "Catalog shape, idle refusals, active request delivery and backend failures "
-                             "do not verify option behavior, UI effects, or POSIX parity. Physical input needs "
-                             "an independently verified owned display and receiver."),
+        "remainingUiScope": ("The paired guards and platform refusals prove those contracts only. An unsent request, "
+                             "unclassified failure, or successful reply does not prove a UI effect. Global, focused, "
+                             "coordinate and generated input need an independently verified display and receiver."),
     }
+
+
+def replay_ui_archive(archive: Path) -> dict:
+    """Recompute UI coverage from a retained installed pair without starting either peer."""
+    from hashlib import sha256
+    from stat import S_ISLNK
+    from zipfile import Path as ArchivePath
+
+    from .native_posix_qualification import INTEL_COMPANION
+
+    with ZipFile(archive) as zipped:
+        names = zipped.namelist()
+        install.require(len(names) == len(set(names)), "duplicate evidence member")
+        evidence = ArchivePath(zipped, "behavior/")
+        inputs = load(evidence / "inputs.json")
+        report = load(evidence / "comparison.json")
+        binding = {key: inputs[key] for key in BINDING}
+        install.require(report["binding"] == binding and binding["platform"] in PLATFORMS
+                        and inputs["wheelSha256"] == report["wheelSha256"] == DIGEST
+                        and report["referenceRelease"] == RELEASE,
+                        "retained UI evidence does not bind to the installed pair")
+        captures = {}
+        for side in SIDES:
+            member = f"{UI}/{side}"
+            folder = evidence / UI / side
+            hashes = report["replayedCells"][member]
+            original = report["uiOriginals"][side]["retained"]
+            record = load(folder / "observations.json")
+            expected_files = {"frames.json", "observations.json", "stderr.txt", UI_FILE, record["target"]["receipt"]}
+            install.require(expected_files <= hashes.keys(), f"{member}: retained UI evidence incomplete")
+            for name in sorted(expected_files):
+                path = folder / name
+                mode = zipped.getinfo(f"behavior/{member}/{name}").external_attr >> 16
+                install.require(PurePosixPath(name).name == name and not S_ISLNK(mode)
+                                and sha256(path.read_bytes()).hexdigest() == hashes[name],
+                                f"{member}: substituted evidence member {name}")
+                if name in ("frames.json", "observations.json", "stderr.txt"):
+                    install.require(original[name] == {"member": f"{member}/{name}", "sha256": hashes[name]},
+                                    f"{member}: mismatched original member identity")
+            native = side == "candidate"
+            expected_entry = inputs["hostSha256"] if native else report["referenceEntrySha256"]
+            adapter = inputs["stockAdapterSha256"]
+            if native and binding["platform"] == "macos-x64":
+                adapter = inputs["packageMembers"][f"{INTEL_COMPANION}/netcoredbg"]
+            fixture = PurePosixPath(inputs["project"]).parent / "bin/Debug/net8.0/NativePauseApp.dll"
+            expected_command = [inputs["reference"] if side == "reference" else inputs["host"],
+                                *(["--legacy-compat"] if side == "candidate" else []), "--project", record["project"]]
+            install.require((record["side"], record["scenario"]) == (side, UI) and not record["issues"]
+                            and record["entrySha256"] == expected_entry and record["command"] == expected_command
+                            and record["adapterSha256"] == adapter and record["target"]["program"] == str(fixture)
+                            and (not native or record["installedProcess"]["imageSha256"] == expected_entry)
+                            and record["installedProcess"]["parentPid"] == record["observerPid"]
+                            and record["installedProcess"]["cwd"] == record["cwd"],
+                            f"{member}: substituted or incomplete installed process")
+            validate_cleanup(record, binding["platform"].startswith("linux-"))
+            captures[side] = {"wire": original["frames.json"], "calls": ui_exchanges(folder, record)}
+        catalog = load(REFERENCE / "catalog.json")["catalog"]["tools"]
+        return {"binding": binding, "archiveSha256": install.sha256(archive), **ui_workbook(catalog, captures)}
 
 
 def worker(root, evidence, scenario, side):
