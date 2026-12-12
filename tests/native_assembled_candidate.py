@@ -196,11 +196,26 @@ def download_registered(root, origin):
     return install_upload(root, upload, origin, record)
 
 
-def receive(root, origin):
+def producer_origin(current, replay, mode):
+    if not replay:
+        return current
+    require(mode == 'diagnostic' and re.fullmatch(r'[1-9][0-9]*/[1-9][0-9]*', replay),
+            'a prior run/attempt is only valid for a diagnostic')
+    run, attempt = map(int, replay.split('/'))
+    info = json.loads(subprocess.check_output(api(f'runs/{run}/attempts/{attempt}')))
+    require(info['id'] == run and info['run_attempt'] == attempt and info['status'] == 'completed'
+            and info['path'] == '.github/workflows/native-replacement.yml'
+            and info['event'] == 'workflow_dispatch' and info['head_branch'] == 'task/NCD-047'
+            and info['head_repository']['full_name'] == REPOSITORY, 'unexpected package producer')
+    return Origin(current.platform, info['head_sha'], run, attempt)
+
+
+def receive(root, current):
+    origin = producer_origin(current, os.environ.get('CANDIDATE_RUN'), os.environ['CANDIDATE_MODE'])
     inputs = download_registered(root, origin)
-    consumer = hosted_job(origin, f'Installed client / {origin.platform}')
+    consumer = hosted_job(current, f'Installed client / {current.platform}')
     require(consumer['status'] == 'in_progress', 'consumer is not running')
-    inputs.update(jobId=consumer['id'], buildSdk=shutil.which('dotnet'),
+    inputs.update(observer=current.stamp(), jobId=consumer['id'], buildSdk=shutil.which('dotnet'),
                   runnerImage=f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}")
     if origin.platform in posix.PLATFORMS:
         latest = subprocess.check_output(['gh', 'api', 'repos/samsung/netcoredbg/releases/latest'])
@@ -210,7 +225,10 @@ def receive(root, origin):
 
 def observe(root, origin):
     inputs = json.loads((root / 'received.json').read_bytes())
-    require(all(inputs[k] == v for k, v in origin.stamp().items()), 'foreign received installation')
+    require(inputs['observer'] == origin.stamp() and inputs['platform'] == origin.platform,
+            'foreign observation reservation')
+    if os.environ['CANDIDATE_MODE'] != 'diagnostic':
+        require(all(inputs[k] == v for k, v in origin.stamp().items()), 'foreign received installation')
     verify_install(inputs)
     inputs = installer.prepare_observers(root, inputs)
     evidence = root / 'evidence'

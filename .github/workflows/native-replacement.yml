@@ -315,6 +315,10 @@ on:
           ]
         default: qualification
         required: true
+      candidate_run:
+        description: NCD-047 diagnostic only. Prior candidate run/attempt, or blank to build.
+        type: string
+        required: false
       smoke_evidence_recipient:
         description: Public age recipient for private NCD-009 originals
         type: string
@@ -2326,7 +2330,7 @@ jobs:
 
   candidate-package:
     name: Build candidate / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-047' && inputs.scope == 'candidate-install' && inputs.mode == 'diagnostic'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-047' && inputs.scope == 'candidate-install' && inputs.mode == 'diagnostic' && !inputs.candidate_run
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 30
     strategy: &candidate-strategy
@@ -2334,6 +2338,8 @@ jobs:
       matrix:
         platform: ${{ fromJSON((!inputs.install_platform || inputs.install_platform == 'all') && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || format('[{0}]', toJSON(inputs.install_platform))) }}
     env: &candidate-environment
+      CANDIDATE_MODE: ${{ inputs.mode }}
+      CANDIDATE_RUN: ${{ inputs.candidate_run }}
       INSTALL_PLATFORM: ${{ matrix.platform }}
       NCD_INTEL_RUNTIME_OBSERVE: ${{ matrix.platform == 'macos-x64' && '1' || '0' }}
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"

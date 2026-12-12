@@ -92,6 +92,28 @@ def test_ambiguous_or_unusable_package_never_reaches_an_observer(tmp_path, platf
         candidate.install_upload(tmp_path, archive, origin, record)
 
 
+@pytest.mark.parametrize('mismatch', ['head_branch', 'path', 'run_attempt', 'id', 'status', 'event', 'head_repository'])
+def test_diagnostic_rejects_foreign_producers_before_downloading(mismatch, monkeypatch):
+    job = candidate.Origin('windows-x64', 'a' * 40, 111, 2)
+    run = {'id': 110, 'run_attempt': 3, 'head_sha': 'b' * 40, 'status': 'completed',
+           'path': '.github/workflows/native-replacement.yml', 'event': 'workflow_dispatch',
+           'head_branch': 'task/NCD-047', 'head_repository': {'full_name': candidate.REPOSITORY}}
+    monkeypatch.setattr(candidate.subprocess, 'check_output', lambda _: json.dumps(run))
+    target = candidate.producer_origin(job, '110/3', 'diagnostic')
+    assert target == candidate.Origin('windows-x64', 'b' * 40, 110, 3)
+    run[mismatch] = {'full_name': 'fork/other'} if mismatch == 'head_repository' else 'foreign'
+    with pytest.raises(ValueError, match='producer'):
+        candidate.producer_origin(job, '110/3', 'diagnostic')
+
+
+def test_replay_cannot_become_qualification():
+    job = candidate.Origin('linux-arm64', 'a' * 40, 111, 2)
+    assert candidate.producer_origin(job, '', 'qualification') == job
+    for value, mode in (('110/3', 'qualification'), ('110', 'diagnostic'), ('110/0', 'diagnostic')):
+        with pytest.raises(ValueError):
+            candidate.producer_origin(job, value, mode)
+
+
 def test_job_log_and_action_upload_must_agree_on_the_exact_producer(tmp_path):
     origin, record, archive = fixture(tmp_path, 'windows-x64')
     job = {'id': 211, 'name': origin.producer, 'head_sha': origin.source, 'run_id': 111,
