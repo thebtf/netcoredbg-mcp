@@ -2,9 +2,11 @@
 
 import asyncio
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, patch
 
 from . import native_linux_guest_plans as plans
 from .native_clean_linux_transport import verify_exec
@@ -149,6 +151,34 @@ class GuestFilePlanControls(IsolatedAsyncioTestCase):
         record = await self.exercise()
         self.assertEqual((record["heldRunId"], record["effectRunId"]), ("held", "effect"))
         self.assertEqual(record["heldRootsCallback"], f"roots-{record['cancelledRequest']}")
+
+    async def test_stalled_eof_retires_connector_and_keeps_original_wire(self):
+        root = PurePosixPath('/tmp/owned-work')
+        inputs = plans._inputs(root, 'control')
+        guest = Replay(root, inputs)
+        guest.close = lambda: None
+        guest.returncode = None
+
+        def kill():
+            guest.returncode = -1
+            guest.stdout.feed_eof()
+
+        async def wait():
+            return guest.returncode
+
+        guest.kill, guest.wait = kill, wait
+        record = {}
+        deadline = plans._timeout
+        with TemporaryDirectory() as folder:
+            output = Path(folder)
+            with patch.object(asyncio, 'create_subprocess_exec', new=AsyncMock(return_value=guest)), patch.object(
+                    plans, '_timeout', side_effect=lambda seconds: deadline(0 if seconds == 12 else seconds)):
+                with self.assertRaises(TimeoutError):
+                    await plans._session([], output, root, inputs, lambda _, name: guest.files.get(name), record)
+            self.assertIn('notifications/cancelled', (output / 'stdio.jsonl').read_text(encoding='utf-8'))
+        self.assertTrue(record['eofTimedOut'])
+        self.assertNotIn('peerExit', record)
+        self.assertEqual(guest.returncode, -1)
 
     async def test_pass_reply_cannot_replace_the_real_file_effect(self):
         with self.assertRaisesRegex(ValueError, "restore the real file bytes"):

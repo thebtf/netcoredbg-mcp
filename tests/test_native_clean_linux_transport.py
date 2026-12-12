@@ -1,11 +1,19 @@
 import io
+import json
 import os
 import tarfile
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, patch
 
+from anyio import create_memory_object_stream, create_task_group
+from mcp.shared.message import SessionMessage
+from mcp.types import JSONRPCMessage
+
+from tests import native_clean_linux_transport as linux
 from tests.native_assembled_candidate import installed_identity
 from tests.native_clean_linux_transport import (
     CARD,
@@ -55,6 +63,66 @@ class CleanLinuxAttachEvidenceTests(TestCase):
         self.assertEqual(guest_journeys('full', registered=True), ('transport', 'debug', 'files'))
         with self.assertRaisesRegex(ValueError, 'Unsupported clean Linux disposition'):
             guest_journeys('debug-only', registered=False)
+
+
+class CleanLinuxDebugCatalogTests(IsolatedAsyncioTestCase):
+    async def capture(self, output, names, cursor=None):
+        @asynccontextmanager
+        async def replay_stdio(*_args, **_kwargs):
+            client_tx, server_rx = create_memory_object_stream(1)
+            server_tx, client_rx = create_memory_object_stream(1)
+
+            async def reply():
+                async with server_rx, server_tx:
+                    async for item in server_rx:
+                        request = item.message.model_dump(by_alias=True, exclude_none=True)
+                        method = request['method']
+                        if method == 'initialize':
+                            result = {'protocolVersion': request['params']['protocolVersion'],
+                                      'capabilities': {'tools': {}},
+                                      'serverInfo': {'name': 'netcoredbg-mcp-stateless', 'version': '1'}}
+                        elif method == 'tools/list':
+                            result = {'tools': [{'name': name, 'inputSchema': {'type': 'object'}} for name in names]}
+                            if cursor is not None:
+                                result['nextCursor'] = cursor
+                        elif method == 'tools/call':
+                            result = {'content': [{'type': 'text', 'text': '{"data":{"success":false}}'}]}
+                        else:
+                            continue
+                        await server_tx.send(SessionMessage(JSONRPCMessage.model_validate({
+                            'jsonrpc': '2.0', 'id': request['id'], 'result': result,
+                        })))
+
+            async with create_task_group() as tasks:
+                tasks.start_soon(reply)
+                async with client_rx, client_tx:
+                    yield client_rx, client_tx
+
+        with patch.object(linux, 'stdio_client', replay_stdio), patch.object(
+                linux, 'owned_original', new=AsyncMock(return_value={'pid': 12})):
+            with self.assertRaises(Exception) as failed:
+                await linux.debug_session('guest', output, {'adapter': '/opt/stock/netcoredbg',
+                                          'stock': {'adapterSha256': 'digest'}}, {}, {}, '/tmp/work', [])
+        path = output / 'stdio.jsonl'
+        messages = [json.loads(row) for row in path.read_text(encoding='utf-8').splitlines()]
+        return linux.describe_failure(failed.exception), messages
+
+    async def test_sdk_records_one_catalog_before_the_first_debug_call(self):
+        names = ('start_debug', 'get_output_tail', 'stop_debug', 'attach_debug')
+        with TemporaryDirectory() as folder:
+            error, messages = await self.capture(Path(folder), names)
+        self.assertIn('did not start a launch', error)
+        self.assertEqual([row['message']['method'] for row in messages if row['direction'] == 'client'],
+                         ['initialize', 'notifications/initialized', 'tools/list', 'tools/call'])
+        self.assertEqual([tool['name'] for tool in messages[4]['message']['result']['tools']], list(names))
+
+    async def test_incomplete_or_ambiguous_catalog_stops_before_debug_call(self):
+        names = ('start_debug', 'get_output_tail', 'stop_debug', 'attach_debug')
+        for listed, cursor in ((names[:-1], None), (names + ('start_debug',), None), (names, 'next-page')):
+            with self.subTest(listed=listed, cursor=cursor), TemporaryDirectory() as folder:
+                error, messages = await self.capture(Path(folder), listed, cursor)
+                self.assertIn('debugger catalog', error)
+                self.assertNotIn('tools/call', [row['message'].get('method') for row in messages])
 
 
 class CleanLinuxTransportTests(TestCase):
@@ -360,13 +428,19 @@ class ProcessFamilyTraceTests(TestCase):
 
     def test_lost_cleanup_evidence_cannot_replace_the_first_failure(self):
         record = {}
-        with self.assertRaisesRegex(ValueError, 'original request'):
+        original = ValueError('original request')
+        original.__notes__ = ['earlier evidence']
+        error = linux.BaseExceptionGroup('SDK task group', [OSError('capture unavailable'), ValueError('bad trace')])
+        with self.assertRaisesRegex(ValueError, 'original request') as failed:
             try:
-                raise ValueError('original request')
+                raise original
             finally:
                 with collect_after(record, 'trace'):
-                    raise OSError('capture unavailable')
-        self.assertEqual(record['secondaryErrors'], {'trace': 'OSError: capture unavailable'})
+                    raise error
+        note = 'OSError: capture unavailable; ValueError: bad trace'
+        self.assertIs(failed.exception, original)
+        self.assertEqual(record['secondaryErrors'], {'trace': note})
+        self.assertEqual(original.__notes__, ['earlier evidence', 'trace: ' + note])
 
     def test_ptrace_control_requires_denial_from_stock_for_an_active_traced_target(self):
         tail = '43 +++ killed by SIGKILL +++\n' + self.CHILD_EXIT + EXIT

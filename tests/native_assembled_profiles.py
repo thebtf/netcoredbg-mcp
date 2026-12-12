@@ -369,6 +369,101 @@ def proves_request(req, ident):
     )
 
 
+def render_reply_matches(request, reply, kind):
+    if not exchange_matches(request, reply) or "method" in reply or reply.get("jsonrpc") != "2.0":
+        return False
+    if "error" in reply:
+        error = reply["error"]
+        return (
+            isinstance(error, dict)
+            and type(error.get("code")) is int
+            and isinstance(error.get("message"), str)
+        )
+    result = reply["result"]
+    if not isinstance(result, dict):
+        return False
+    if kind == "prompt":
+        messages = result.get("messages")
+        return (
+            isinstance(messages, list)
+            and bool(messages)
+            and all(
+                isinstance(item, dict)
+                and item.get("role") in ("user", "assistant")
+                and isinstance(content := item.get("content"), dict)
+                and content.get("type") == "text"
+                and isinstance(content.get("text"), str)
+                for item in messages
+            )
+        )
+    contents = result.get("contents")
+    return (
+        isinstance(contents, list)
+        and bool(contents)
+        and all(
+            isinstance(item, dict)
+            and item.get("uri") == request["params"]["uri"]
+            and isinstance(item.get("text"), str)
+            for item in contents
+        )
+    )
+
+
+def debugger_renders(capture, wire, side):
+    sent, received = {}, {}
+    for index, (direction, msg) in enumerate(wire):
+        request_id = msg.get("id")
+        if request_id is None:
+            continue
+        if direction == "received" and "method" in msg and not ({"result", "error"} & msg.keys()):
+            continue  # Server-initiated requests do not use the client's request IDs.
+        need(
+            direction in ("sent", "received") and positive(request_id),
+            f"invalid {side} render frame ID or direction",
+        )
+        by_id = sent if direction == "sent" else received
+        need(request_id not in by_id, f"duplicate {side} render frame ID: {request_id}")
+        by_id[request_id] = index, msg
+
+    renders = defaultdict(dict)
+    last_reply = -1
+    for kind, family, method, operand in (
+        ("prompt", "prompts", "prompts/get", "name"),
+        ("resource", "resources", "resources/read", "uri"),
+    ):
+        for call in capture["capture"][family]:
+            request, reply = call["request"], call["response"]
+            request_id = request.get("id")
+            params = request.get("params")
+            need(
+                positive(request_id)
+                and request_id in sent
+                and request_id in received
+                and request.get("jsonrpc") == "2.0"
+                and request.get("method") == method
+                and "result" not in request
+                and "error" not in request
+                and isinstance(params, dict)
+                and isinstance(params.get(operand), str)
+                and (kind != "prompt" or isinstance(params.get("arguments", {}), dict)),
+                f"invalid or missing {side} {kind} render frames: {request_id}",
+            )
+            sent_at, wire_request = sent[request_id]
+            received_at, wire_reply = received[request_id]
+            exchange = {"request": wire_request, "response": wire_reply}
+            need(
+                last_reply < sent_at < received_at
+                and json_bytes(wire_request) == json_bytes(request)
+                and json_bytes(wire_reply) == json_bytes(reply)
+                and render_reply_matches(wire_request, wire_reply, kind)
+                and exchange in capture["exchanges"],
+                f"unbound {side} {kind} render frames: {request_id}",
+            )
+            renders[f"{kind}:{params[operand]}"][str(request_id)] = exchange
+            last_reply = received_at
+    return renders
+
+
 def debugger_protocol(archive, origin, catalog):
     captures = {}
     for side in ("candidate", "reference"):
@@ -377,6 +472,11 @@ def debugger_protocol(archive, origin, catalog):
         need(raw["origin"] == origin, "debugger MCP originals belong to another pair")
         capture = raw["capture"]
         installed = capture["catalog"]
+        need(
+            capture["command"][:1] == [origin[f"{side}Entry"]]
+            and all(isinstance(frame.get("text"), str) for frame in capture["frames"]),
+            f"foreign {side} render connection or missing frame text",
+        )
         wire = wire_messages(capture["frames"])
         exchanges = capture["exchanges"]
         for key, (method, identity, _) in LISTS.items():
@@ -409,7 +509,7 @@ def debugger_protocol(archive, origin, catalog):
             all(expected[family] <= actual[family] for family in FAMILIES),
             f"{side} catalog omitted a released option",
         )
-        captures[side] = exchanges
+        captures[side] = debugger_renders(capture, wire, side)
     return captures
 
 
@@ -440,21 +540,28 @@ def debugger_record(archive, row, protocol):
             row["request"].keys() == {"candidate", "reference"},
             f"missing paired MCP requests: {ident}",
         )
+        profile, _, field = ident.partition("/") if ident.startswith("prompt:") else (ident, "", "")
         for side, arm in (("actual", "candidate"), ("reference", "reference")):
             part = row[side]
             member = f"raw/{arm}.json"
-            calls = list(part["renders"].values())
+            renders = protocol[arm].get(profile, {})
+            requests = [call["request"] for call in renders.values()]
             need(
                 part["originals"][member] == archive.digests[member]
-                and calls
-                and all(
-                    call in protocol[arm] and exchange_matches(call["request"], call["response"])
-                    for call in calls
-                )
-                and [call["request"] for call in calls] == row["request"][arm]
-                and any(proves_request(call["request"], ident) for call in calls),
-                f"unbound MCP render: {ident}",
+                and renders
+                and json_bytes(part["renders"]) == json_bytes(renders)
+                and json_bytes(row["request"][arm]) == json_bytes(requests),
+                f"unbound {arm} MCP render: {ident}",
             )
+            if ident.startswith("prompt:"):
+                need(
+                    any(
+                        "result" in call["response"] and proves_request(call["request"], ident)
+                        for call in renders.values()
+                    )
+                    and (not field or any(not proves_request(request, ident) for request in requests)),
+                    f"missing {arm} MCP render variant: {ident}",
+                )
             originals.add(member)
         return originals
     for side, arm in (("actual", "candidate"), ("reference", "reference")):

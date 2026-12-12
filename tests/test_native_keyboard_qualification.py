@@ -13,23 +13,30 @@ from .native_scoped_keys_consumer import SIGNATURE
 
 
 @pytest.mark.parametrize('changed', [None, 'exitRequested', 'visible', 'sampledSeq', 'seq', 'pid', 'handle',
-                                     'processStartTicks', 'events', 'childEvents', 'packets'])
+                                     'processStartTicks', 'events', 'childEvents', 'packets',
+                                     'activation', 'focus-loss', 'bad-counter', 'unknown-counter'])
 def test_terminal_decoy_needs_the_original_clean_input_history(changed):
     last = dict(role='decoy', exitRequested=False, visible=True, sampledSeq=12, seq=12, pid=79,
                 processStartTicks='1234', handle='123', keyboard={'packets': []},
-                events=dict(key=0, mouse=0, invoke=0), childEvents=dict(mouse=0, focus=0))
+                events=dict(key=0, mouse=0, invoke=0, activated=1, focus=1), childEvents=dict(mouse=0, focus=1))
     final = {key: value for key, value in last.items() if key != 'keyboard'}
     final.update(exitRequested=True, visible=False, seq=2147483648,
                  events={**last['events'], 'activated': 2, 'focus': 2})
-    if changed is None:
+    if changed in (None, 'activation'):
+        if changed == 'activation':
+            final['childEvents'] = dict(mouse=0, focus=2)
         qualification.check_decoy_exit(last, final)
         return
-    if changed == 'packets':
+    if changed in ('focus-loss', 'bad-counter', 'unknown-counter'):
+        final['childEvents'] = dict(mouse=0, focus={'focus-loss': 0, 'bad-counter': True, 'unknown-counter': 2}[changed])
+        if changed == 'unknown-counter':
+            final['childEvents']['other'] = 0
+    elif changed == 'packets':
         last['keyboard']['packets'].append({'key': 'r'})
     else:
         final[changed] = dict(exitRequested=False, visible=True, sampledSeq=11, seq=12, pid=78, handle='456',
                               processStartTicks='1245', events=dict(key=1, mouse=0, invoke=0),
-                              childEvents=dict(mouse=1, focus=0))[changed]
+                              childEvents=dict(mouse=1, focus=1))[changed]
     with pytest.raises(ValueError, match='decoy at exit'):
         qualification.check_decoy_exit(last, final)
 

@@ -287,36 +287,156 @@ def test_full_retained_debugger_family_uses_the_same_claim_table():
     assert sum(row["state"] == "OBSERVED" for row in claims.values()) == 212
 
 
-def windows_monitor_original():
+WINDOWS_UI_ORIGINALS = {
+    "grid-dialog": (49014807735, 16634955458, 150762300117,
+                    "bbde71f46d508f55b38918a396d472c37cf1162e",
+                    "767b8f364ff25ad14997a9c78f489d69047c058818c3cd2345d43ac09600213f"),
+    "keyboard": (49019146258, 16636241194, 150776334723,
+                 "4863bfa38c65207b80fa4c61d073583f6efafbb2",
+                 "14e084e507738bd97a38cb79bf97c218f2931405b372f4c6ff1137ef2a30db86"),
+    "monitor": (49014811017, 16633967087, 150762310035,
+                "bbde71f46d508f55b38918a396d472c37cf1162e",
+                "6b0c09e0fd1b51bb74426104b75f388bdc2071057fa174e995de1aa7e71ea181"),
+}
+
+
+def windows_ui_original(family="monitor"):
     root = os.environ.get("NCD047_ARCHIVE_ROOT")
     if not root:
         pytest.skip("NCD047_ARCHIVE_ROOT is required for retained archive controls")
-    path = Path(root) / "49014811017/16633967087.zip"
+    run, artifact, job, source, digest = WINDOWS_UI_ORIGINALS[family]
+    path = Path(root) / str(run) / f"{artifact}.zip"
     with ZipFile(path) as archive:
         inputs = json.loads(archive.read("candidate.json"))
-    assert inputs["runId"] == 49013923248 and inputs["packageArtifactId"] == 16632838722
+    if family == "monitor":
+        assert inputs["runId"] == 49013923248 and inputs["packageArtifactId"] == 16632838722
     registration = {key: inputs[key] for key in indexed.REGISTRATION}
     upload = FamilyUpload(
-        "ui",
-        path,
-        16633967087,
-        "diagnostic-ui-NCD-047-windows-x64-49014811017-1",
-        "6b0c09e0fd1b51bb74426104b75f388bdc2071057fa174e995de1aa7e71ea181",
+        "ui", path, artifact, f"diagnostic-ui-NCD-047-windows-x64-{run}-1", digest,
         {
-            "id": 150762310035,
-            "name": "Installed UI / windows-x64",
-            "run_id": 49014811017,
-            "head_sha": "bbde71f46d508f55b38918a396d472c37cf1162e",
-            "run_attempt": 1,
-            "status": "completed",
-            "conclusion": "success",
+            "id": job, "name": "Installed UI / windows-x64", "run_id": run,
+            "head_sha": source, "run_attempt": 1, "status": "completed", "conclusion": "success",
         },
     )
     return registration, upload
 
 
+def test_original_windows_grid_summary_cannot_replace_the_observation():
+    registration, upload = windows_ui_original("grid-dialog")
+    ident = "tool:ui_grid/end_index"
+    assert asyncio.run(grade_platform(registration, upload))["claims"][ident]["state"] == "OBSERVED"
+
+    def substitute(document):
+        row = next(row for row in document["observations"]["ui_grid"] if row["id"] == ident)
+        row.update({field: {"profile": "primary"} for field in ("request", "actual", "reference")})
+
+    forged = mutate(upload, "partial-ui.json", substitute)
+    assert asyncio.run(grade_platform(registration, forged))["claims"][ident]["state"] == "MISSING"
+
+
+@pytest.mark.parametrize(
+    "substitution", ["ambiguous-summary", "primary-locator", "fallback-locator"]
+)
+def test_original_windows_keyboard_does_not_bind_fallback_to_a_primary_exchange(substitution):
+    registration, upload = windows_ui_original("keyboard")
+    tool, ident = "ui_send_keys_batch", "tool:ui_send_keys_batch"
+    primary, fallback = "editor-long-primary", "editor-long-fallback"
+    with ZipFile(upload.archive) as source:
+        document = json.loads(source.read("partial-ui.json"))
+        original = next(row for row in document["observations"][tool] if row["id"] == ident)
+        first = original["request"][fallback][0]
+        assert first in original["request"][primary]
+
+        def reply(stage):
+            member = "keyboard/" + original["actual"][stage]["files"]["wire"]
+            messages = [(frame["direction"], json.loads(frame["text"]))
+                        for frame in json.loads(source.read(member))]
+            return next(message for direction, message in messages
+                        if direction == "received" and message.get("id") == first["id"])
+
+        assert reply(fallback) == reply(primary)
+
+    assert asyncio.run(grade_platform(registration, upload))["claims"][ident]["state"] == "OBSERVED"
+
+    def substitute(document):
+        row = next(row for row in document["observations"][tool] if row["id"] == ident)
+        if substitution == "ambiguous-summary":
+            row["actual"] = {fallback: {"request": first}}
+            row["request"] = {fallback: [first]}
+        elif substitution == "primary-locator":
+            row["actual"][fallback] = row["actual"][primary]
+        else:
+            row["actual"][primary] = row["actual"][fallback]
+
+    forged = mutate(upload, "partial-ui.json", substitute)
+    assert asyncio.run(grade_platform(registration, forged))["claims"][ident]["state"] == "MISSING"
+
+
+def test_original_windows_keyboard_rejects_replaced_fallback_response():
+    registration, upload = windows_ui_original("keyboard")
+    member = "keyboard/keyboard/raw/editor-long-fallback/fallback-wpf-candidate-wire.json"
+
+    def substitute(frames):
+        reply = next(frame for frame in frames if frame["direction"] == "received"
+                     and json.loads(frame["text"]).get("id") == 5)
+        message = json.loads(reply["text"])
+        message["result"]["content"][0]["text"] = '{"data": {"substituted": true}}'
+        reply["text"] = json.dumps(message)
+
+    forged = mutate(upload, member, substitute)
+    with pytest.raises(ValueError):
+        asyncio.run(grade_platform(registration, forged))
+
+
+def test_original_windows_diagnostic_derives_pointer_from_observer():
+    registration, upload = windows_ui_original("keyboard")
+    tool = "ui_send_system_event"
+
+    def substitute(document):
+        for row in document["observations"][tool]:
+            row["sourceEvidence"] = {"observer": {"jobId": 1}, "members": {}}
+
+    forged = mutate(upload, "partial-ui.json", substitute)
+    claim = asyncio.run(grade_platform(registration, forged))["claims"][f"tool:{tool}"]
+    assert claim["state"] == "OBSERVED"
+    assert claim["sourceEvidence"]["observer"]["jobId"] == upload.job["id"]
+
+
+@pytest.mark.parametrize("roots,run,artifact,digest", [
+    (("discovery", "provider", "window-life"), 49002787973, 16630230979,
+     "868f715c028a3ee6a3359f79c8fb3e4a0a5290679e27c832ef67dda722fd7faa"),
+    (("clipboard",), 49010626916, 16631889211,
+     "0a6e850a687429def5d71e97bfcb454ad7f03736d4d268ce7f4ce4be38b8f004"),
+    (("raster",), 49010627330, 16631639924,
+     "12049f626a39103a6865640d448fc2497f87a1ff4e3fbbf27823a3d9dd287978"),
+])
+def test_original_windows_prepared_families_reconstruct_frozen_rows(roots, run, artifact, digest):
+    from . import native_assembled_contract as assembly
+    from .native_ui_qualification_job import catalog_owners
+
+    directory = os.environ.get("NCD047_ARCHIVE_ROOT")
+    if not directory:
+        pytest.skip("NCD047_ARCHIVE_ROOT is required for retained archive controls")
+    path = Path(directory) / str(run) / f"{artifact}.zip"
+    with path.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == digest
+    owners = catalog_owners()
+    _, expected = indexed.frozen_catalog(indexed.CATALOG)
+    with ZipFile(path) as source:
+        archive = indexed.Archive(source)
+        prepared = archive.json("prepared-pair.json")
+        bound = {key: prepared[key] for key in (*indexed.STAMP, "jobId")}
+        bound["packageSha256"] = prepared["package"]["sha256"]
+        for family in roots:
+            rows, _ = assembly._replay_windows_root(archive, family, bound)
+            assert rows.keys() == {
+                ident for ident in expected["ui"]
+                if owners[ident.removeprefix("tool:").partition("/")[0]] == family
+            }
+
+
 def test_original_windows_monitor_needs_reference_and_candidate_wires():
-    registration, upload = windows_monitor_original()
+    registration, upload = windows_ui_original()
     ident = "tool:ui_diff/fields"
     assert asyncio.run(grade_platform(registration, upload))["claims"][ident]["state"] == "OBSERVED"
     missing = mutate(
@@ -478,7 +598,7 @@ def test_original_windows_monitor_positive_is_the_called_action(route, action):
     from . import native_assembled_contract as assembly
     from . import native_posix_ui_profiles as profiles
 
-    registration, upload = windows_monitor_original()
+    registration, upload = windows_ui_original()
     plan, = (profile for profile in profiles.build_profiles(Path("unused"))
              if profiles.identity(profile) == f"ui_events/{route}")
     catalog, expected = indexed.frozen_catalog(indexed.CATALOG)
@@ -501,7 +621,7 @@ def test_successful_windows_options_do_not_establish_omitted_options(tool):
     from . import native_assembled_contract as assembly
     from . import native_posix_ui_profiles as profiles
 
-    registration, upload = windows_monitor_original()
+    registration, upload = windows_ui_original()
     plans = {p.key: p for p in profiles.build_profiles(Path("unused")) if p.tool == tool}
     catalog, expected = indexed.frozen_catalog(indexed.CATALOG)
     observer = assembly._observer(upload, registration, diagnostic=True)

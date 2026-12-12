@@ -101,7 +101,8 @@ def retained(key):
 
 def rewrite(upload, member, change):
     target = BytesIO()
-    with ZipFile(upload.archive) as source, ZipFile(target, "w") as altered:
+    original = BytesIO(upload.archive) if isinstance(upload.archive, bytes) else upload.archive
+    with ZipFile(original) as source, ZipFile(target, "w") as altered:
         for entry in source.infolist():
             raw = source.read(entry)
             if entry.filename == member:
@@ -189,6 +190,115 @@ def test_debugger_rejects_nonempty_but_substituted_request():
         ].update(line=65535),
     )
     with pytest.raises(ValueError, match="request differs from the observed exchange"):
+        read_diagnostic_family(registration, altered)
+
+
+def rewrite_render_capture(upload, arm, change, update_trace=None):
+    member = f"raw/{arm}.json"
+    altered = rewrite(upload, member, lambda value: change(value["capture"]))
+    with ZipFile(BytesIO(altered.archive)) as archive:
+        digest = hashlib.sha256(archive.read(member)).hexdigest()
+
+    def seal(trace):
+        side = "actual" if arm == "candidate" else "reference"
+        for row in trace["records"]:
+            row[side]["originals"][member] = digest
+        if update_trace is not None:
+            update_trace(trace)
+
+    return rewrite(altered, "traces/mcp.json", seal)
+
+
+@pytest.mark.parametrize("key", ["windows-debugger", "linux-debugger"])
+@pytest.mark.parametrize(
+    "arm,method,mutation",
+    [
+        ("candidate", "prompts/get", "missing"),
+        ("reference", "resources/read", "altered"),
+        ("reference", "prompts/get", "before_request"),
+        ("candidate", "resources/read", "duplicate"),
+        ("candidate", "prompts/get", "wrong_id_type"),
+        ("reference", "resources/read", "wrong_entry"),
+    ],
+)
+def test_debugger_rejects_unbound_render_frames(key, arm, method, mutation):
+    registration, upload = retained(key)
+
+    def change(capture):
+        family = "prompts" if method == "prompts/get" else "resources"
+        request = capture["capture"][family][0]["request"]
+        frames = capture["frames"]
+        sent, received = [
+            index
+            for index, frame in enumerate(frames)
+            if json.loads(frame["text"]).get("id") == request["id"]
+        ]
+        if mutation == "missing":
+            frames.pop(received)
+        elif mutation == "altered":
+            reply = json.loads(frames[received]["text"])
+            reply["result"]["contents"][0]["text"] = "substituted resource response"
+            frames[received]["text"] = json.dumps(reply) + "\n"
+        elif mutation == "before_request":
+            frames[sent], frames[received] = frames[received], frames[sent]
+        elif mutation == "duplicate":
+            frames.insert(received, frames[received])
+        elif mutation == "wrong_id_type":
+            reply = json.loads(frames[received]["text"])
+            reply["id"] = float(reply["id"])
+            frames[received]["text"] = json.dumps(reply) + "\n"
+        else:
+            capture["command"][0] += ".foreign"
+
+    altered = rewrite_render_capture(upload, arm, change)
+    with pytest.raises(ValueError, match="render"):
+        read_diagnostic_family(registration, altered)
+
+
+@pytest.mark.parametrize("profile", ["prompt:debug-scenario/problem", "resource:debug://state"])
+def test_debugger_rejects_misattributed_render_variants(profile):
+    registration, upload = retained("linux-debugger")
+
+    def change(trace):
+        rows = {row["id"]: row for row in trace["records"]}
+        row = rows[profile]
+        renders = row["actual"]["renders"]
+        if profile == "prompt:debug-scenario/problem":
+            for call_id in list(renders):
+                if "problem" not in renders[call_id]["request"]["params"].get("arguments", {}):
+                    del renders[call_id]
+        else:
+            renders.update(rows["resource:debug://threads"]["actual"]["renders"])
+        row["request"]["candidate"] = [call["request"] for _, call in sorted(renders.items())]
+
+    altered = rewrite(upload, "traces/mcp.json", change)
+    with pytest.raises(ValueError, match="render"):
+        read_diagnostic_family(registration, altered)
+
+
+def test_debugger_rejects_malformed_render_even_when_wire_and_summaries_agree():
+    registration, upload = retained("linux-debugger")
+    request_id = 21
+
+    def corrupt(reply):
+        reply["result"]["messages"] = []
+
+    def change(capture):
+        for call in capture["exchanges"] + capture["capture"]["prompts"]:
+            if call["request"]["id"] == request_id:
+                corrupt(call["response"])
+        for frame in capture["frames"]:
+            reply = json.loads(frame["text"])
+            if frame["direction"] == "received" and reply.get("id") == request_id:
+                corrupt(reply)
+                frame["text"] = json.dumps(reply) + "\n"
+
+    def change_trace(trace):
+        row = next(row for row in trace["records"] if row["id"] == "prompt:dap-escape-hatch")
+        corrupt(row["actual"]["renders"][str(request_id)]["response"])
+
+    altered = rewrite_render_capture(upload, "candidate", change, change_trace)
+    with pytest.raises(ValueError, match="render"):
         read_diagnostic_family(registration, altered)
 
 

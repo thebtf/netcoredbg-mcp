@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath, PureWindowsPath
+from types import SimpleNamespace
 from zipfile import Path as ZipPath
 
 from . import native_assembled_profiles as indexed
@@ -115,22 +116,6 @@ def _pointer(upload, archive, members):
     }
 
 
-def _literal_exchanges(node):
-    if isinstance(node, dict):
-        if node.get("method") == "tools/call" and "id" in node:
-            yield node, None
-        elif (
-            isinstance(node.get("request"), dict) and node["request"].get("method") == "tools/call"
-        ):
-            yield node["request"], node.get("response")
-        else:
-            for value in node.values():
-                yield from _literal_exchanges(value)
-    elif isinstance(node, list):
-        for value in node:
-            yield from _literal_exchanges(value)
-
-
 def _ui_wires(archive, root):
     wires = {"candidate": defaultdict(list), "reference": defaultdict(list)}
     for member in archive.entries:
@@ -161,6 +146,55 @@ def _ui_wires(archive, root):
     return wires
 
 
+class _ReplayPath(ZipPath):
+    def relative_to(self, other):
+        return PurePosixPath(self.at).relative_to(other.at)
+
+    def stat(self):
+        return SimpleNamespace(st_size=self.root.getinfo(self.at).file_size)
+
+
+def _replay_window_life(archive, folder, bound, fixtures):
+    from . import native_window_life_qualification as life
+
+    stamp = dict(archive.json("window-life/raw/reads/identity.json"))
+    indexed.check_header(stamp, {**bound, "journey": "reads"}, "window-life origin")
+    del stamp["journey"]
+    maintained = archive.json("window-life/raw/foreground/identity.json")["activeReference"]
+    cells = {profile: {} for profile in life.BACKENDS}
+    for stage in life.FRAMEWORK_JOURNEYS:
+        for framework in life.FRAMEWORK_FIXTURES:
+            raw = f"raw/{stage}/{framework}"
+            fixture = fixtures[framework]
+            identity = {**stamp, "journey": stage, "framework": framework,
+                        "fixture": fixture, "fixtureSha256": fixture["dllSha256"]}
+            if stage == "framework-foreground":
+                identity["activeReference"] = maintained
+            indexed.check_header(archive.json(f"window-life/{raw}/identity.json"), identity,
+                                 "framework window origin")
+            for profile in life.BACKENDS:
+                rows = archive.json(f"window-life/{raw}/{profile}-comparison.json")
+                for field, side in (("actual", "candidate"), ("reference", "reference")):
+                    label = life._cell_label(profile, side, framework)
+                    member = f"{raw}/{label}-wire.json"
+                    originals = life.wire_pairs(archive.json(f"window-life/{member}"))
+                    for group in rows.values():
+                        for row in group:
+                            cell = row[field]
+                            receiver = cell["receiver"]
+                            indexed.need(
+                                receiver["wire"] == member and all(
+                                    name.startswith(f"{raw}/{label}-")
+                                    and f"window-life/{name}" in archive.entries
+                                    for name in receiver.values()
+                                ),
+                                f"wrong framework originals: {framework}/{profile}/{side}",
+                            )
+                            life.bind_pairs(cell["calls"], originals)
+                cells[profile][f"{stage}/{framework}"] = rows
+    return life._prepared_groups(folder, stamp, maintained, framework_cells=cells)
+
+
 def _replay_windows_root(archive, root, bound):
     import hashlib
 
@@ -169,16 +203,15 @@ def _replay_windows_root(archive, root, bound):
         sum(archive.entries[name].file_size for name in members) <= indexed.ARCHIVE_LIMIT,
         f"Windows original tree exceeds archive budget: {root}",
     )
-    folder = ZipPath(archive.zip, root + "/")
+    folder = _ReplayPath(archive.zip, root + "/")
+    prepared = archive.json("prepared-pair.json")
+    package_members = prepared["package"]["members"]
     if root == "clipboard":
         from .native_ui_text_clipboard_qualification import RAW, replay_prepared_text_clipboard
 
         stamp = archive.json(f"{root}/{RAW}/identity.json")
-        indexed.check_header(
-            stamp,
-            {**bound, "members": archive.json("prepared-pair.json")["package"]["members"]},
-            "text and clipboard origin",
-        )
+        indexed.check_header(stamp, {**bound, "members": prepared["package"]["members"]},
+                             "text and clipboard origin")
         groups = replay_prepared_text_clipboard(folder, stamp)
     elif root == "monitor":
         from .native_monitor_receipt import Capture, replay_groups, verify_runtime
@@ -195,30 +228,100 @@ def _replay_windows_root(archive, root, bound):
                 return path
 
         stamp = archive.json(f"{root}/identity.json")
-        indexed.check_header(
-            stamp,
-            {**bound, "packageMembers": archive.json("prepared-pair.json")["package"]["members"]},
-            "monitor origin",
-        )
+        indexed.check_header(stamp, {**bound, "packageMembers": prepared["package"]["members"]},
+                             "monitor origin")
         capture = ArchiveCapture(folder, stamp, expected_card="NCD-006")
         groups = replay_groups(capture)
         verify_runtime(capture)
-    else:
+    elif root == "raster":
         from .native_raster_receipt import replay_prepared_raster
 
         stamp = archive.json(f"{root}/raw/identity.json")
-        installed = archive.json("candidate.json")
         indexed.check_header(
             stamp,
             {
                 **bound,
-                "hostSha256": installed["hostSha256"],
-                "bridgeSha256": installed["packageMembers"][indexed.BRIDGE],
+                "hostSha256": package_members[indexed.HOST],
+                "bridgeSha256": package_members[indexed.BRIDGE],
             },
             "raster origin",
         )
         displays = archive.json(f"{root}/raw/displays.json")
         groups = replay_prepared_raster(folder, stamp, displays)
+    elif root == "keyboard":
+        from .native_keyboard_qualification import paired_groups
+
+        stamp = archive.json("keyboard/keyboard/raw/editor-primary/identity.json")
+        indexed.check_header(stamp, {
+            **bound, "hostSha256": package_members[indexed.HOST],
+            "installations": {name: {"host": cell["host"], "bridge": cell["bridge"]}
+                              for name, cell in prepared["profiles"].items()},
+            "packageMembers": {key: value for key, value in package_members.items()
+                               if key != indexed.HOST},
+            "releasedEntry": prepared["wheel"]["entry"],
+            "releasedEntrySha256": prepared["wheel"]["entrySha256"],
+            "releasedBridge": prepared["referenceBridge"]["path"],
+            "releasedBridgeSha256": prepared["referenceBridge"]["sha256"],
+        }, "keyboard origin")
+        groups = paired_groups(folder / "keyboard", stamp, relative_to=folder)
+    elif root == "grid-dialog":
+        from .native_grid_qualification import PAIRED_RAW, records
+
+        stamp = archive.json(f"{root}/{PAIRED_RAW}/reads/identity.json")
+        primary = prepared["profiles"]["primary"]
+        indexed.check_header(stamp, {
+            **bound, "hostSha256": package_members[indexed.HOST],
+            "packageMembers": package_members,
+            "installedHost": primary["host"], "installedBridge": primary["bridge"],
+            "referenceCommit": indexed.RELEASE, "wheelSha256": indexed.WHEEL_SHA,
+            "referenceEntry": prepared["wheel"]["entry"],
+            "referenceEntrySha256": prepared["wheel"]["entrySha256"],
+            "referenceBridge": prepared["referenceBridge"]["path"],
+            "referenceBridgeSha256": prepared["referenceBridge"]["sha256"],
+        }, "Grid and dialog origin")
+        groups = {root: records(folder, stamp, prepared=True).values()}
+    elif root == "discovery":
+        from .native_window_discovery_receipt import verify_evidence
+
+        origin = archive.json("discovery/raw/identity.json")
+        stamp = {
+            **bound, "hostSha256": package_members[indexed.HOST],
+            "runnerImage": prepared["runnerImage"],
+        }
+        indexed.check_header(origin, {
+            **stamp, "candidateBridgeSha256": package_members[indexed.BRIDGE],
+            "referenceBridgeSha256": prepared["referenceBridge"]["sha256"],
+        }, "discovery origin")
+        verify_evidence(folder, stamp)
+        groups = {root: [row for profile in archive.json("discovery/profiles.json")["rows"]
+                         for row in archive.json(f"discovery/{profile['source']}")["records"]]}
+    elif root == "provider":
+        from . import native_provider_qualification_matrix as provider
+
+        stamp = archive.json("provider/identity.json")
+        indexed.check_header(stamp, {
+            **bound, "hostSha256": package_members[indexed.HOST],
+            "candidateBridgeSha256": package_members[indexed.BRIDGE],
+            "referenceBridgeSha256": prepared["referenceBridge"]["sha256"],
+        }, "provider origin")
+        report = provider.assembled_report(folder, stamp, card=bound["card"])
+        winforms10 = provider._winforms10_evidence(folder, stamp)
+        groups = provider._prepared_anchor_groups(folder, report, winforms10)
+    elif root == "window-life":
+        groups = _replay_window_life(archive, folder, {
+            **bound, "hostSha256": package_members[indexed.HOST],
+            "candidateBridgeSha256": package_members[indexed.BRIDGE],
+            "referenceBridgeSha256": prepared["referenceBridge"]["sha256"],
+            "wheelSha256": indexed.WHEEL_SHA, "referenceCommit": indexed.RELEASE,
+        }, prepared["fixtures"])
+    else:
+        from .native_pointer_qualification import replay_prepared_pointer
+
+        indexed.need(root == "pointer", f"unknown Windows UI evidence root: {root}")
+        stamp = _windows_pointer_origin(archive, prepared)
+        indexed.check_header(stamp, bound, "pointer observer")
+        display = archive.json("pointer/display-topology.json")
+        groups = replay_prepared_pointer(folder, stamp, display)
     for member in members - archive.digests.keys():
         with archive.zip.open(archive.entries[member]) as stream:
             archive.digests[member] = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -226,9 +329,10 @@ def _replay_windows_root(archive, root, bound):
 
 
 def _windows_ui(archive, upload, rows, expected, observer):
+    from .native_provider_evidence import exact_json
     from .native_ui_qualification_job import catalog_owners
 
-    owners, wires_by_root, replayed, seen, observations = catalog_owners(), {}, {}, set(), {}
+    owners, replayed, seen, observations = catalog_owners(), {}, set(), {}
     bound = {
         **{key: observer[key] for key in indexed.STAMP},
         "card": "NCD-006",
@@ -244,78 +348,27 @@ def _windows_ui(archive, upload, rows, expected, observer):
         seen.add(ident)
         root = owners[tool]
         indexed.need(row.get("evidenceRoot") == root, f"foreign Windows UI root for {ident}")
-        pointer = dict(
-            row.get("sourceEvidence")
-            or _pointer(
-                upload,
-                archive,
-                {
-                    "candidate.json",
-                    "partial-ui.json",
-                    "prepared-pair.json",
-                },
-            )
-        )
-        if root in {"clipboard", "monitor", "raster"}:
-            if root not in replayed:
+        if root not in replayed:
+            try:
                 replayed[root] = _replay_windows_root(archive, root, bound)
-            originals, sources = replayed[root]
-            expected_row = originals.get(ident, {})
-            if expected_row and all(
-                row.get(key) == value for key, value in expected_row.items() if key != "status"
-            ):
-                pointer["members"] = {
-                    **pointer["members"],
-                    **{name: archive.digests[name] for name in sorted(sources)},
-                }
-                observations[ident] = {**row, "sourceEvidence": pointer}
-            continue
-        if root not in wires_by_root:
-            wires_by_root[root] = _ui_wires(archive, root)
-        wires = wires_by_root[root]
-        sources = {}
-        for side, field in (("candidate", "actual"), ("reference", "reference")):
-            recorded = [
-                (req, reply)
-                for req, reply in _literal_exchanges(row[field])
-                if indexed.proves_request(req, ident)
-            ]
-            requests = (
-                [
-                    req
-                    for req, _ in _literal_exchanges(row["request"])
-                    if indexed.proves_request(req, ident)
-                ]
-                if side == "candidate"
-                else []
-            )
-            sources[side] = {
-                member
-                for member, req, reply in wires[side][tool]
-                if indexed.proves_request(req, ident)
-                and (not requests or req in requests)
-                and (
-                    not recorded
-                    or any(
-                        req == saved and (response is None or response == reply)
-                        for saved, response in recorded
-                    )
-                )
-            }
-        paired = all(sources.values())
-        if (
-            paired
-            and isinstance(row.get("observed"), str)
-            and row["observed"].strip()
-            and all(
-                isinstance(row.get(k), dict) and row[k] for k in ("request", "actual", "reference")
-            )
+            except FileNotFoundError as error:
+                raise ValueError(f"missing Windows {root} original: {error}") from error
+        originals, members = replayed[root]
+        expected_row = originals.get(ident)
+        if expected_row is None or not exact_json(
+            {k: v for k, v in row.items() if k not in ("status", "evidenceRoot", "sourceEvidence")},
+            {k: v for k, v in expected_row.items() if k != "status"},
         ):
-            pointer["members"] = {
+            continue
+        pointer = row.get("sourceEvidence") or _pointer(
+            upload, archive, {"candidate.json", "partial-ui.json", "prepared-pair.json"}
+        )
+        observations[ident] = {**row, "sourceEvidence": {
+            **pointer, "members": {
                 **pointer["members"],
-                **{name: archive.digests[name] for name in sorted(set.union(*sources.values()))},
-            }
-            observations[ident] = {**row, "sourceEvidence": pointer}
+                **{name: archive.digests[name] for name in sorted(members)},
+            },
+        }}
     return observations
 
 
@@ -346,7 +399,7 @@ def _indexed(archive, upload, registration, observer, catalog, expected, diagnos
         )
         partial = archive.json("partial-ui.json")["observations"]
         rows = [
-            row
+            {key: value for key, value in row.items() if key != "sourceEvidence"}
             for group in partial.values()
             for row in group
             if row.get("status") == "PRODUCT_WORKS"
@@ -635,11 +688,8 @@ async def _posix(archive, upload, registration, observer, catalog, expected, dia
     return observations, gaps
 
 
-def _windows_drag_attempts(archive, prepared):
-    from .native_pointer_qualification_replay import prepared_records
-
-    root = "pointer/pointer/raw"
-    stamp = archive.json(f"{root}/drag/identity.json")
+def _windows_pointer_origin(archive, prepared):
+    stamp = archive.json("pointer/pointer/raw/drag/identity.json")
     wheel, bridge = prepared["wheel"], prepared["referenceBridge"]
     indexed.check_header(stamp, {
         **{key: prepared[key] for key in (*indexed.STAMP, "jobId")},
@@ -650,7 +700,15 @@ def _windows_drag_attempts(archive, prepared):
         "released": {"entry": wheel["entry"], "entrySha256": wheel["entrySha256"],
                      "bridge": bridge["path"], "bridgeSha256": bridge["sha256"],
                      "wheelSha256": indexed.WHEEL_SHA, "sourceSha": indexed.RELEASE},
-    }, "cached drag origin")
+    }, "prepared pointer origin")
+    return stamp
+
+
+def _windows_drag_attempts(archive, prepared):
+    from .native_pointer_qualification_replay import prepared_records
+
+    root = "pointer/pointer/raw"
+    stamp = _windows_pointer_origin(archive, prepared)
     folder = ZipPath(archive.zip, "pointer/")
     outcomes = {"candidate": "signed-drag-with-drop", "reference": "released-observed-drag-with-drop"}
     by_side, sources = {}, set()

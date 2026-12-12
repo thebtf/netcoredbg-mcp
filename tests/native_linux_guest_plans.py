@@ -6,8 +6,9 @@ import asyncio
 import hashlib
 import json
 import subprocess
+import sys
 import uuid
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path, PurePosixPath
 
 from .installed_reference_consumer import PROTOCOL, require
@@ -18,6 +19,16 @@ from .native_clean_linux_transport import (
 from .native_expression_consumer import file_json_plan, tool_envelope
 from .native_protocol_subscriptions import NotificationWire
 from .native_smoke_plan_files import EXPRESSION, plan_source, restore_v2_result_error, validation_error
+
+if sys.version_info < (3, 11):
+    from anyio import fail_after
+
+    @asynccontextmanager
+    async def _timeout(seconds):
+        with fail_after(seconds):
+            yield
+else:
+    from asyncio import timeout as _timeout
 
 MARKER = "Marker.cs"
 DESTINATION = "restored.json"
@@ -137,7 +148,7 @@ async def _exercise(wire, root, inputs, snapshot, record):
 
     held = await start(HELD)
     record["heldRunId"] = held
-    async with asyncio.timeout(7):
+    async with _timeout(7):
         while True:
             active = await call(EVIDENCE, run_id=held)
             require(active["run_id"] == held and active["final"] is False, "The original run did not remain pending")
@@ -212,7 +223,7 @@ async def _session(command, output, root, inputs, snapshot, record):
             stdout=asyncio.subprocess.PIPE, stderr=stderr, limit=4 * 1024 * 1024)
         wire = NotificationWire(proc)
         try:
-            async with asyncio.timeout(45):
+            async with _timeout(45):
                 await _exercise(wire, root, inputs, snapshot, record)
         finally:
             try:
@@ -220,7 +231,7 @@ async def _session(command, output, root, inputs, snapshot, record):
                     try:
                         proc.stdin.close()
                         with (output / "after-eof.stdout").open("xb") as raw:
-                            async with asyncio.timeout(12):
+                            async with _timeout(12):
                                 while chunk := await proc.stdout.read(4096):
                                     raw.write(chunk)
                                 record["stdoutEof"] = True

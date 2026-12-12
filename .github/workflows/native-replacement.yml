@@ -2388,9 +2388,18 @@ jobs:
     name: Check clean guest allocation
     if: >-
       github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
-      inputs.card == 'NCD-047' && inputs.scope == 'candidate-assembled'
+      inputs.scope == 'candidate-assembled'
     runs-on: ubuntu-24.04
     steps:
+      - name: Reject partial, diagnostic or replayed assembly requests
+        if: >-
+          inputs.card != 'NCD-047' || inputs.mode != 'qualification' ||
+          github.ref != 'refs/heads/task/NCD-047' || github.run_attempt != '1' || inputs.candidate_run != '' ||
+          inputs.install_platform != 'all' || inputs.ui_batch != 'all' || inputs.read_profile != 'both' ||
+          inputs.pointer_case != 'scroll' || inputs.provider_slice != 'all' || inputs.snapshot_case != 'normal'
+        run: |
+          echo '::error::candidate-assembled requires NCD-047 on task/NCD-047, mode=qualification, install_platform=all, ui_batch=all, read_profile=both, default selectors and a fresh attempt without candidate_run.'
+          exit 1
       - name: Require a reservation for both native Mac architectures before any build
         env:
           MAC_CONTROLLER_SHA: ${{ vars.NCD047_MAC_CONTROLLER_SHA }}
@@ -2405,8 +2414,7 @@ jobs:
     name: Build candidate / ${{ matrix.platform }}
     if: >-
       !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
-      ((needs.candidate-capacity.result == 'success' && inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' && inputs.card == 'NCD-047' && github.ref == 'refs/heads/task/NCD-047' && github.run_attempt == '1' && !inputs.candidate_run &&
-        inputs.install_platform == 'all' && inputs.ui_batch == 'all' && inputs.read_profile == 'both') ||
+      ((needs.candidate-capacity.result == 'success' && inputs.scope == 'candidate-assembled') ||
        (inputs.card == 'NCD-047' && (inputs.scope == 'candidate-install' ||
         (inputs.scope == 'candidate-ui-refusals' && contains(fromJSON('["all","macos-x64","macos-arm64","linux-x64","linux-arm64"]'), inputs.install_platform)) || (inputs.scope == 'candidate-darwin' && contains(fromJSON('["all","macos-x64","macos-arm64"]'), inputs.install_platform))) && inputs.mode == 'diagnostic' && !inputs.candidate_run))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}

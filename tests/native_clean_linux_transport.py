@@ -18,7 +18,6 @@ import tarfile
 import tempfile
 import time
 import uuid
-from builtins import BaseExceptionGroup
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -26,6 +25,11 @@ from zipfile import ZipFile
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+
+if sys.version_info < (3, 11):
+    from exceptiongroup import BaseExceptionGroup
+else:
+    from builtins import BaseExceptionGroup
 
 UPLOAD_SHA = "386e92ef1339e3c2c6ad0781d3d5b0d9fc990aa92cae96698a88eb61ff26f2bc"
 PACKAGE_SHA = "2fab0b7671af913fc9aacc857a3341abdfb18c1316abfed61839be91553f8430"
@@ -366,9 +370,17 @@ def describe_failure(error):
     return f'{type(error).__name__}: {error}'
 
 
+def _add_error_note(error, note):
+    add_note = getattr(error, 'add_note', None)
+    if add_note is not None:
+        add_note(note)
+    else:
+        error.__notes__ = [*getattr(error, '__notes__', ()), note]
+
+
 @contextmanager
 def collect_after(record, phase):
-    first = sys.exception()
+    first = sys.exc_info()[1]
     try:
         yield
     except Exception as error:
@@ -376,7 +388,7 @@ def collect_after(record, phase):
             raise
         failure = describe_failure(error)
         record.setdefault('secondaryErrors', {})[phase] = failure
-        first.add_note(f'{phase}: {failure}')
+        _add_error_note(first, f'{phase}: {failure}')
 
 
 class ObservedStream:
@@ -846,6 +858,13 @@ async def debug_session(container, output, debug, files, record, work, argv):
             async with ClientSession(ObservedStream(rx, 'server', wire),
                                      ObservedStream(tx, 'client', wire)) as peer:
                 await asyncio.wait_for(peer.initialize(), 10)
+                record['phase'] = 'debugger-catalog'
+                # Explicit discovery primes the SDK schema cache before its first tool call.
+                catalog = await asyncio.wait_for(peer.list_tools(), 10)
+                names = {tool.name for tool in catalog.tools}
+                required = {'start_debug', 'get_output_tail', 'stop_debug', 'attach_debug'}
+                if catalog.nextCursor or len(names) != len(catalog.tools) or not required <= names:
+                    raise ValueError('The installed debugger catalog is incomplete or ambiguous')
 
                 async def call(tool, **args):
                     result = await asyncio.wait_for(peer.call_tool(tool, args), 50)
@@ -1221,7 +1240,7 @@ def run(archive, image, base_image, output, *, registered=None, disposition='ful
                         failures.append(error)
                 if failures:
                     for error in failures[1:]:
-                        failures[0].add_note('File-plan journey: ' + describe_failure(error))
+                        _add_error_note(failures[0], 'File-plan journey: ' + describe_failure(error))
                     raise failures[0]
         finally:
             removal = {'container': container}
