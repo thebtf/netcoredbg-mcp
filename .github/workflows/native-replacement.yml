@@ -339,6 +339,7 @@ on:
             all,
             controls,
             display,
+            keyboard,
             grid-dialog,
             monitor,
             composed,

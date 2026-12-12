@@ -128,7 +128,7 @@ def selected_families(boundary: dict, selection: str) -> frozenset[str] | None:
     batches = {
         "controls": ("clipboard", "grid-dialog", "monitor"),
         "display": ("pointer", "raster", "composed"),
-        "grid-dialog": ("grid-dialog",), "monitor": ("monitor",), "composed": ("composed",),
+        "keyboard": ("keyboard",), "grid-dialog": ("grid-dialog",), "monitor": ("monitor",), "composed": ("composed",),
         "click-reference": ("click-reference",), "click-candidate": ("click-candidate",),
     }
     require(selection in batches, "unknown UI batch")
