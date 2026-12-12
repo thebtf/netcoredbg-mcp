@@ -23,7 +23,7 @@ because it is a future migration path for the UI automation surface.
 
 ## UXDD Release Criterion
 
-This playbook is the primary release gate, not a supplementary demonstration. The release report must enumerate the user journeys it claims as shipped and exercise each one through the same built-wheel installation and public CLI/MCP entry point a consumer receives.
+The release verdict covers the user journeys claimed for the installed package through its public CLI and MCP interfaces.
 
 - `PRODUCT_WORKS` is required for every claimed journey.
 - `PARTIALLY_WORKS` and `BROKEN` both mean `BLOCK_RELEASE` for a claimed journey.
