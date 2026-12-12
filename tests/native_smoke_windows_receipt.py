@@ -588,8 +588,6 @@ def replacement_teardown(matched, project, private, report, *, launch, measured)
 
 
 def media_originals(evidence, private, candidate, reservation):
-    from .native_media_publication import validate_publication
-
     root = evidence / "media"
     report = load(root / "media-observations.json")
     project = private.parent / "project"
@@ -603,6 +601,17 @@ def media_originals(evidence, private, candidate, reservation):
         path = Path(report["inputs"][name]["path"])
         require(pair.sha256(path) == report["inputs"][name]["sha256"] == reservation[key],
                 f"media observer used foreign {name}")
+    requests, records = replay_media(root, private, project, report)
+    pair.save(root / "public-requests.json", requests)
+    return birth, {"report": source_member(evidence, root / "media-observations.json"),
+                   "setup": source_member(evidence, setup), "requests": source_member(evidence, root / "public-requests.json"),
+                   "replies": source_member(evidence, root / "public-replies.json"), "cases": records,
+                   "privateMemberSha256": replay.members(private)}
+
+
+def replay_media(root, private, project, report):
+    from .native_media_publication import validate_publication
+
     require(report["cases"].keys() == set(MEDIA_CASES), "missing or foreign media cases")
     frames = load(private / "frames.json")
     calls = {int(key): item for key, item in load(private / "requests.json").items()}
@@ -653,9 +662,9 @@ def media_originals(evidence, private, candidate, reservation):
     require(replies == load(root / "public-replies.json"), "published media replies differ from the private originals")
     requests = []
     records = {}
-    for index, (direction, request) in enumerate(wire.frames):
+    for index, request in wire.tool_requests():
         ident = request.get("id")
-        if direction == "sent" and ident in calls and calls[ident]["tool"] in media.PUBLIC:
+        if ident in calls and calls[ident]["tool"] in media.PUBLIC:
             media.check_public_text(frames[index]["text"], tokens)
             requests.append({"frameIndex": index, "requestId": ident, **frames[index]})
     def matched(case, phase, tool):
@@ -665,8 +674,7 @@ def media_originals(evidence, private, candidate, reservation):
     def foreign_refusal(case, phase, tool, run):
         (reply,) = [row for row in replies if row["case"] == case and row["phase"] == phase]
         ident = reply["requestId"]
-        (sent,) = [(index, msg) for index, (direction, msg) in enumerate(wire.frames)
-                   if direction == "sent" and msg.get("id") == ident]
+        (sent,) = [(index, msg) for index, msg in wire.tool_requests() if msg.get("id") == ident]
         params = sent[1]["params"]
         envelope = media.tool_body(wire.frames[reply["frameIndex"]][1])
         require(sent[0] < reply["frameIndex"] and reply["runId"] == run
@@ -823,11 +831,7 @@ def media_originals(evidence, private, candidate, reservation):
             "original and replacement media owner retirement was not observed")
     for path in root.glob("*.json"):
         media.check_public_text(path.read_text(encoding="utf-8"), tokens)
-    pair.save(root / "public-requests.json", requests)
-    return birth, {"report": source_member(evidence, root / "media-observations.json"),
-                   "setup": source_member(evidence, setup), "requests": source_member(evidence, root / "public-requests.json"),
-                   "replies": source_member(evidence, root / "public-replies.json"), "cases": records,
-                   "privateMemberSha256": replay.members(private)}
+    return requests, records
 
 
 def verify_profile_inputs(root):

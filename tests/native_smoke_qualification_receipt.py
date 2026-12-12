@@ -90,10 +90,13 @@ class Connection:
     def __init__(self, frames):
         self.frames = [capture.wire_message(frame) for frame in frames]
 
+    def tool_requests(self):
+        return ((index, msg) for index, (direction, msg) in enumerate(self.frames)
+                if direction == "sent" and msg.get("method") == "tools/call")
+
     def take(self, ident, tool, arguments=None):
         require(type(ident) is int, f"{tool}: missing original numeric call ID")
-        sent = [(i, msg) for i, (direction, msg) in enumerate(self.frames)
-                if direction == "sent" and msg.get("id") == ident]
+        sent = [(i, msg) for i, msg in self.tool_requests() if msg.get("id") == ident]
         replies = [(i, msg) for i, (direction, msg) in enumerate(self.frames)
                    if direction == "received" and msg.get("id") == ident and "method" not in msg]
         require(len(sent) == len(replies) == 1 and sent[0][0] < replies[0][0], f"{tool}: ambiguous wire exchange")

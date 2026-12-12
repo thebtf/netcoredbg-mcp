@@ -27,6 +27,31 @@ def wire_pair(ident, tool, args, data):
     ]
 
 
+@pytest.mark.parametrize("when", ["during", "after"])
+def test_peer_callback_id_does_not_replace_the_clients_call(when):
+    request, response = wire_pair(3, "start_debug", {"program": "WpfSmokeApp.dll"}, {"success": True})
+    callback = {"direction": "received", "jsonrpc": "2.0", "id": 3, "method": "roots/list"}
+    answer = {"direction": "sent", "jsonrpc": "2.0", "id": 3, "result": {"roots": []}}
+    frames = [request, response, callback, answer] if when == "after" else [request, callback, answer, response]
+    connection = receipt.Connection(frames)
+    args, data, _, location = connection.take(3, "start_debug")
+    assert args == {"program": "WpfSmokeApp.dll"} and data == {"success": True}
+    assert location == {"id": 3, "sent": 0, "received": frames.index(response)}
+    assert list(connection.tool_requests()) == [(0, connection.frames[0][1])]
+
+
+@pytest.mark.parametrize("defect", ["duplicate", "duplicate-reply", "foreign", "reordered", "no-call"])
+def test_client_exchange_still_requires_one_ordered_original(defect):
+    request, response = wire_pair(3, "start_debug", {}, {"success": True})
+    frames = {
+        "duplicate": [request, request, response], "duplicate-reply": [request, response, response],
+        "foreign": [request, {**request, "method": "initialize", "id": 1}, response],
+        "reordered": [response, request], "no-call": [{**response, "direction": "sent"}, response],
+    }[defect]
+    with pytest.raises(ValueError):
+        receipt.Connection(frames).take(3, "start_debug")
+
+
 @pytest.mark.parametrize("subroot, expected", [("", "work"), ("profile-capture/work", "profile-capture/work")])
 def test_installed_peer_cwd_stays_in_its_bound_scenario_root(subroot, expected):
     root = PureWindowsPath("C:/hosted-reservation")
