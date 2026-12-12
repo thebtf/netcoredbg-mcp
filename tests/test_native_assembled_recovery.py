@@ -40,6 +40,26 @@ async def test_client_handles_roots_while_search_is_outstanding(tmp_path, server
     assert result == {'marker': 'owned'}
 
 
+def test_registration_requires_both_original_client_files_and_the_same_install(tmp_path):
+    from .native_assembled_recovery import installation_record
+
+    identity = dict(platform='linux-arm64', packageSha256='a' * 64, sourceSha='b' * 40)
+    record = {}
+    for side in ('actual', 'reference'):
+        client = tmp_path / (side + '.json')
+        entry = {'command': str(tmp_path / side)}
+        client.write_text(json.dumps({'mcpServers': {'netcoredbg': entry}}), encoding='utf-8')
+        record[side] = dict(clientStore=str(client), emitted=entry)
+    trace = dict(identity, records=[record])
+    pair = installation_record(tmp_path, identity, trace)
+    assert pair['reference']['emitted']['command'] == str(tmp_path / 'reference')
+    with pytest.raises(ValueError, match='foreign installation'):
+        installation_record(tmp_path, identity, dict(trace, packageSha256='e' * 64))
+    Path(record['actual']['clientStore']).write_bytes(Path(record['reference']['clientStore']).read_bytes())
+    with pytest.raises(ValueError, match='differs from its installed setup'):
+        installation_record(tmp_path, identity, trace)
+
+
 def test_exact_client_bytes_are_restored_even_when_candidate_fails(tmp_path):
     store = tmp_path / 'client.json'
     store.write_bytes(ORIGINAL)

@@ -308,11 +308,12 @@ def observe(root, origin):
         return
     verify_install(inputs)
     if os.environ['CANDIDATE_SCOPE'] in ('candidate-recovery', 'candidate-portability'):
-        from .native_assembled_recovery import observe_recovery
+        from .native_assembled_recovery import observe_recovery, recovery_registration
 
         include_behavior = origin.platform in posix.PLATFORMS and os.environ['CANDIDATE_SCOPE'] == 'candidate-portability'
         inputs = installer.prepare_observers(root, inputs, fixture='NativePauseApp' if include_behavior else None)
-        asyncio.run(observe_recovery(root, inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE']))
+        setup = asyncio.run(recovery_registration(root, inputs))
+        asyncio.run(observe_recovery(root, inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE'], setup))
         if include_behavior:
             observe_posix_families(root, inputs)
         return
@@ -335,7 +336,8 @@ def observe(root, origin):
     if os.environ['CANDIDATE_MODE'] == 'qualification':
         from .native_assembled_recovery import observe_recovery
 
-        asyncio.run(observe_recovery(root, inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE']))
+        setup = json.loads((evidence / 'traces/AC-046-1.json').read_bytes())
+        asyncio.run(observe_recovery(root, inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE'], setup))
     verify_install(inputs)
     save(evidence / 'candidate.json', inputs)
 

@@ -212,11 +212,26 @@ async def recovery_registration(root, inputs):
     actual = await install_client(setup, evidence, inputs['platform'], host, sdk, 'candidate', host, None)
     reference = await install_client(setup, evidence, inputs['platform'], host, sdk, 'reference',
                                      Path(inputs['reference']), Path(actual['adapter']))
-    save(evidence / 'setup.json', {'actual': actual, 'reference': reference})
-    return {'actual': actual, 'reference': reference}
+    trace = {key: inputs[key] for key in ('sourceSha', 'platform', 'packageSha256')}
+    trace['records'] = [{'actual': actual, 'reference': reference}]
+    save(evidence / 'setup.json', trace)
+    return trace
 
 
-async def observe_recovery(root, inputs, observation, mode):
+def installation_record(root, inputs, trace):
+    require(all(trace[key] == inputs[key] for key in ('sourceSha', 'platform', 'packageSha256')),
+            'foreign installation evidence')
+    record, = trace['records']
+    for side in ('reference', 'actual'):
+        store = Path(record[side]['clientStore'])
+        require(store.resolve(strict=True).is_relative_to(root) and not store.is_symlink(),
+                'foreign client store')
+        require(json.loads(store.read_bytes())['mcpServers']['netcoredbg'] == record[side]['emitted'],
+                'client file differs from its installed setup observation')
+    return record
+
+
+async def observe_recovery(root, inputs, observation, mode, setup):
     """Run on the isolated hosted observer after its prepared NCD-046 installation journey."""
     platform = observation['platform']
     root = Path(root)
@@ -224,19 +239,10 @@ async def observe_recovery(root, inputs, observation, mode):
     require_consumer(inputs, observation, mode)
     verify_install(inputs)
     history = wheel_installation(root, inputs)
-    if mode == 'diagnostic' and os.environ['CANDIDATE_SCOPE'] == 'candidate-recovery':
-        record = await recovery_registration(root, inputs)
-    else:
-        trace = json.loads((root / 'evidence/traces/AC-046-1.json').read_bytes())
-        require(all(trace[key] == inputs[key] for key in ('sourceSha', 'platform', 'packageSha256')),
-                'foreign NCD-046 client evidence')
-        record, = trace['records']
+    record = installation_record(root, inputs, setup)
     candidate = record['actual']['emitted']
     previous = Path(record['reference']['clientStore'])
-    require(previous.resolve(strict=True).is_relative_to(root), 'foreign historical client store')
     original = previous.read_bytes()
-    require(json.loads(original)['mcpServers']['netcoredbg'] == record['reference']['emitted'],
-            'historical client file differs from its installed setup observation')
 
     work = root / 'rollback'
     evidence = root / 'evidence/rollback'
