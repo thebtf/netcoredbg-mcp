@@ -21,7 +21,8 @@ internal sealed class LegacyFixtureBaselineSpool : IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         var staged = new LegacyFixtureBaselineSpool(OperatingSystem.IsWindows()
-            ? NativeShimStage.CreateFixtureSpool() : LinuxRegularJsonFile.CreateFixtureSpool());
+            ? NativeShimStage.CreateFixtureSpool()
+            : OperatingSystem.IsMacOS() ? CreateDarwinSpool() : LinuxRegularJsonFile.CreateFixtureSpool());
         try
         {
             await staged.ReadAsync(source, cancellationToken).ConfigureAwait(false);
@@ -35,6 +36,15 @@ internal sealed class LegacyFixtureBaselineSpool : IDisposable
             throw;
         }
     }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("macos")]
+    private static FileStream CreateDarwinSpool() => new(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+        new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None,
+            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+            Options = FileOptions.DeleteOnClose,
+        });
 
     private async Task ReadAsync(FileStream source, CancellationToken cancellationToken)
     {

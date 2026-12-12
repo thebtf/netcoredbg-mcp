@@ -206,6 +206,32 @@ public sealed class DarwinFilePlanContractTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RestoreStagesTheBaselineBeforeChangingTheFixture(bool existing)
+    {
+        if (!OperatingSystem.IsMacOSVersionAtLeast(15, 5)) return;
+        using var files = new FilePlanFixture();
+        var source = Path.Combine(files.Project, "seed.json");
+        var target = Path.Combine(files.Project, "fixture.json");
+        const string expected = "restored-é";
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { run_id = expected });
+        await File.WriteAllBytesAsync(source, bytes);
+        if (existing) await File.WriteAllTextAsync(target, "longer original contents to truncate");
+        var plan = Plan(target, expected);
+        plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject
+        {
+            ["id"] = "restore", ["kind"] = "fixture.restore", ["path"] = target, ["baseline_file"] = source,
+        }) };
+        await using var driver = await files.StartAsync();
+        var result = ReadData(await driver.CallToolAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }));
+        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.Equal(expected, (string?)AfterProbe(result)["value"]);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(target));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(source));
+    }
+
     private static JsonObject Plan(string path, string expected) => new()
     {
         ["schema"] = "netcoredbg.runtime_smoke.v2",

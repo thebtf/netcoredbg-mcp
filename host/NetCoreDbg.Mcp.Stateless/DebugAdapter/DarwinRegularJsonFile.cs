@@ -184,6 +184,94 @@ internal static class DarwinRegularJsonFile
         return bytes[..^1];
     }
 
+    internal static SafeFileHandle OpenFixtureDirectory(SafeFileHandle? root, string path)
+    {
+        var fd = root?.DangerousGetHandle().ToInt32() ?? CurrentDirectory;
+        var directory = OpenDescriptor(fd, path, root is null ? OpenDirectory : OpenDirectory | OpenBeneath);
+        try
+        {
+            var metadata = DescriptorMetadata(directory, path);
+            if (metadata.Type != Directory || root is not null && DescriptorMetadata(root, path).Device != metadata.Device)
+                throw new IOException("Fixture directory is not on the project volume.");
+            RequireLocalApfs(directory, new byte[12 + MaximumPathBytes]);
+            return directory;
+        }
+        catch { directory.Dispose(); throw; }
+    }
+
+    internal static SafeFileHandle? PinFixture(SafeFileHandle parent, string name)
+    {
+        int fd = parent.DangerousGetHandle().ToInt32();
+        Identity first;
+        try { first = MetadataAt(fd, name, NoFollow | NoFollowAny); }
+        catch (FileNotFoundException) { return null; }
+        RequireRegular(first);
+        var pin = OpenDescriptor(fd, name, OpenBeneath);
+        try
+        {
+            VerifyFixture(parent, name, pin, first);
+            return pin;
+        }
+        catch { pin.Dispose(); throw; }
+    }
+
+    private static void VerifyFixture(SafeFileHandle parent, string name, SafeFileHandle file, Identity expected)
+    {
+        RequireRegular(expected);
+        if (expected.Device != DescriptorMetadata(parent, name).Device ||
+            !SameObject(expected, DescriptorMetadata(file, name)) || ReadVersion(file, name).Links != 1 ||
+            !SameObject(expected, MetadataAt(parent.DangerousGetHandle().ToInt32(), name, NoFollow | NoFollowAny)))
+            throw new IOException("Fixture file identity or link count changed.");
+    }
+
+    internal static FileStream OpenFixtureDestination(SafeFileHandle parent, string name, ref SafeFileHandle? pin)
+    {
+        const int write = 1, createExclusive = 0x0200 | 0x0800;
+        int fd = parent.DangerousGetHandle().ToInt32();
+        if (pin is not null)
+        {
+            var expected = DescriptorMetadata(pin, name);
+            VerifyFixture(parent, name, pin, expected);
+            var file = OpenDescriptor(fd, name, OpenBeneath | write);
+            try
+            {
+                VerifyFixture(parent, name, file, expected);
+                return new FileStream(file, FileAccess.Write);
+            }
+            catch { file.Dispose(); throw; }
+        }
+
+        const int flags = OpenFlags | OpenBeneath | write | createExclusive;
+        const int mode = 0x180; // 0600 before umask
+        // Darwin arm64 passes the variadic mode on the stack, not in the fourth register.
+        int created = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+            ? CreateAtArm64(fd, name, flags, 0, 0, 0, 0, 0, mode)
+            : CreateAt(fd, name, flags, mode);
+        if (created < 0) throw IoError(name);
+        var writer = new SafeFileHandle(created, ownsHandle: true);
+        try
+        {
+            var expected = DescriptorMetadata(writer, name);
+            pin = PinFixture(parent, name) ?? throw new IOException("New fixture disappeared before writing.");
+            VerifyFixture(parent, name, pin, expected);
+            return new FileStream(writer, FileAccess.Write);
+        }
+        catch (Exception error)
+        {
+            writer.Dispose();
+            pin?.Dispose();
+            pin = null;
+            throw new LegacyFixtureWriteUnconfirmedException("Fixture creation could not be confirmed; do not retry automatically.", error);
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int CreateAt(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, int mode);
+
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int CreateAtArm64(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags,
+        nint x3, nint x4, nint x5, nint x6, nint x7, int mode);
+
     private static SafeFileHandle OpenDescriptor(int directory, string path, int flags)
     {
         int fd = OpenAt(directory, path, OpenFlags | flags);
