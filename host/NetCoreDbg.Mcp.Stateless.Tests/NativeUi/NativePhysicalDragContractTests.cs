@@ -260,6 +260,14 @@ public sealed class NativePhysicalDragContractTests
     }
 
     [Theory]
+    [InlineData("[4,8]", " Dispatch: Foreground. Release: Cover.")]
+    [InlineData("[5000,9]", null)]
+    [InlineData("[5,9,4]", null)]
+    [InlineData("[5,\"foreign\"]", null)]
+    public void UncertainGestureOnlyNamesKnownFailedChecks(string input, string? expected) =>
+        Assert.Equal(expected, (string?)Invoke("DragRejection", JsonNode.Parse(input)));
+
+    [Theory]
     [InlineData("owned-abort", "complete", true)]
     [InlineData("cancelled", "unknown", true)]
     [InlineData("takeover-on-escape", "unknown", false)]

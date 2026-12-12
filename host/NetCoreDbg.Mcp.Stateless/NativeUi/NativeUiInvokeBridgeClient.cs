@@ -214,7 +214,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 (string?)reply["message"] is NativePhysicalClick.PriorForegroundUnconfirmed or NativePhysicalClick.TargetForegroundUnconfirmed) return reply;
             if (textKeys && reply.Count == 2 && (string?)reply["status"] == "unknown" && (string?)reply["message"] is { Length: > 0 })
                 return reply;
-            if ((physical || selectorClick) && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
+            var rejection = tool == NativePhysicalClick.DragTool ? NativePhysicalClick.DragRejection(reply["guard"]) : null;
+            if ((physical || selectorClick) && reply.Count == (rejection is null ? 2 : 3) && (string?)reply["status"] == "unknown" &&
                 reply["releaseAccepted"] is JsonValue release && release.TryGetValue<bool>(out var released))
             {
                 if (tool != NativePhysicalClick.DragTool) return WithRestoreContext(PhysicalUncertain(released));
@@ -223,7 +224,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                     ["status"] = "unknown",
                     ["message"] = NativePhysicalClick.DragUnknown + (released
                         ? " No accepted button or modifier down remains owed by the helper."
-                        : " The helper could not safely finish all owed releases."),
+                        : " The helper could not safely finish all owed releases.") + rejection,
                 };
                 if (observeGrid is not null) uncertain["releaseAccepted"] = released;
                 return uncertain;

@@ -507,12 +507,37 @@ internal static partial class NativePhysicalClick
         }
     }
 
+    internal enum DragVeto { None, Connection, Session, Geometry, Foreground, GuiState, Cursor, Hit, Cover, Client, Focus, Button, Active, WindowOwner, CaptureWindow, CaptureThread, CaptureProcess, Visibility, CaptureClass, Endpoint, Inputs, ButtonUp, KeyUp, Readback }
+
+    internal static string? DragRejection(JsonNode? value)
+    {
+        if (value is not JsonArray { Count: 2 } pair || pair[0] is not JsonValue first || pair[1] is not JsonValue last ||
+            !first.TryGetValue<int>(out var dispatch) || !last.TryGetValue<int>(out var release) ||
+            !Enum.IsDefined((DragVeto)dispatch) || !Enum.IsDefined((DragVeto)release)) return null;
+        return $" Dispatch: {(DragVeto)dispatch}. Release: {(DragVeto)release}.";
+    }
+
     private static int ExchangeDrag(Drag drag, Func<string?, CachePin?, PinnedElement?> pinElement, nint hwnd, int pid,
         JsonObject window, Func<bool> holds, Func<bool> prepareActivation, Action<JsonObject> send, Func<JsonObject?> readCommit,
         Func<bool> connected, Func<ShapedDragEndpoint, PinnedElement?>? pinShapedEndpoint,
         Func<PhysicalClick, ShapedDragElement, bool>? gridReceives,
         Func<ShapedDragEndpoint, ShapedDragElement, PinnedElement?>? pinGridRow, Func<JsonObject?>? observeGrid)
     {
+        var veto = DragVeto.None;
+        var releaseVeto = DragVeto.None;
+        var releasing = false;
+        bool Guard(bool accepted, DragVeto reason)
+        {
+            if (accepted) return true;
+            if (!releasing && veto == DragVeto.None) veto = reason;
+            if (releasing && releaseVeto == DragVeto.None) releaseVeto = reason;
+            return false;
+        }
+        JsonObject Uncertain(bool accepted) => new()
+        {
+            ["status"] = "unknown", ["releaseAccepted"] = accepted,
+            ["guard"] = new JsonArray((int)veto, (int)releaseVeto),
+        };
         int Fail(string reason = DragRefused) { send(Failed(reason)); return 0; }
         var shape = drag.Shape;
         var grid = drag.HeldGrid;
@@ -550,8 +575,9 @@ internal static partial class NativePhysicalClick
         bool Receives(PhysicalClick point)
         {
             var local = point;
-            return MonitorFromPoint(point, 0) != 0 && OwnedHit(hwnd, pid, point) == receiver && Uncovered(hwnd, point) &&
-                ScreenToClient(receiver, ref local) && client.Contains(local);
+            return Guard(MonitorFromPoint(point, 0) != 0 && OwnedHit(hwnd, pid, point) == receiver, DragVeto.Hit) &&
+                Guard(Uncovered(hwnd, point), DragVeto.Cover) &&
+                Guard(ScreenToClient(receiver, ref local) && client.Contains(local), DragVeto.Client);
         }
         bool GridCurrent(PhysicalClick point) => grid is null || grid.Grid.Bounds.Contains(point) && gridReceives!(point, grid.Grid);
         bool DestinationAllowed(PhysicalClick point) => bounds.Contains(point) && clip.Contains(point) && desktop.Move(point) is not null;
@@ -572,7 +598,7 @@ internal static partial class NativePhysicalClick
             GetClientRect(receiver, out var area) && area == client && GetClipCursor(out var restriction) && restriction == clip &&
             (!requireDpi || windowDpi != 0 && receiverDpi != 0 && GetDpiForWindow(hwnd) == windowDpi && GetDpiForWindow(receiver) == receiverDpi);
         bool EndpointsHold() => from?.StillReceives() != false && to?.StillReceives() != false;
-        bool Live() => connected() && InBudget() && SameWindow();
+        bool Live() => Guard(connected() && InBudget(), DragVeto.Connection) && Guard(SameWindow(), DragVeto.Geometry);
         JsonObject? ObserveGrid() => Live() && observeGrid!() is { Count: 3 } scan && scan.ContainsKey("target") &&
             scan.ContainsKey("scroll_percent") && JsonNode.DeepEquals(scan["grid"], grid!.Observation["grid"]) && Live() ? scan : null;
         var initialScan = grid is null ? null : ObserveGrid();
@@ -634,7 +660,7 @@ internal static partial class NativePhysicalClick
         bool Gui(out GuiThreadInfo gui)
         {
             gui = new() { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
-            return InFront() && GetGUIThreadInfo(0, ref gui) && (gui.Flags & 0x1e) == 0;
+            return Guard(InFront(), DragVeto.Foreground) && Guard(GetGUIThreadInfo(0, ref gui) && (gui.Flags & 0x1e) == 0, DragVeto.GuiState);
         }
         bool KeysOwned(GuiThreadInfo gui) => gui.Focus != 0 && GetAncestor(gui.Focus, 2) == hwnd &&
             GetWindowThreadProcessId(gui.Focus, out var owner) != 0 && owner == (uint)pid;
@@ -647,20 +673,23 @@ internal static partial class NativePhysicalClick
         bool OwnsCapture(GuiThreadInfo gui)
         {
             if (gui.Capture == 0) return true;
-            if (!edges.ButtonOwed) return false;
+            if (!Guard(edges.ButtonOwed, DragVeto.Button)) return false;
             if (gui.Capture == receiver) return true;
-            if (gui.Active != hwnd || !KeysOwned(gui)) return false;
+            if (!Guard(gui.Active == hwnd, DragVeto.Active) || !Guard(KeysOwned(gui), DragVeto.Focus)) return false;
             var windowThread = GetWindowThreadProcessId(hwnd, out var windowProcess);
             var helperThread = GetWindowThreadProcessId(gui.Capture, out var helperProcess);
-            if (windowProcess != (uint)pid) return false;
+            if (!Guard(windowProcess == (uint)pid, DragVeto.WindowOwner)) return false;
             className ??= new char[64];
             int length = GetClassNameW(gui.Capture, className, className.Length);
             if (!IsOwnedDragLoop(dragLoop, gui.Capture, windowThread, windowProcess, helperThread, helperProcess,
-                IsWindowVisible(gui.Capture), className, length)) return false;
+                IsWindowVisible(gui.Capture), className, length))
+                return Guard(false, dragLoop != 0 && dragLoop != gui.Capture ? DragVeto.CaptureWindow :
+                    windowThread != helperThread ? DragVeto.CaptureThread : windowProcess != helperProcess ? DragVeto.CaptureProcess :
+                    IsWindowVisible(gui.Capture) ? DragVeto.Visibility : DragVeto.CaptureClass);
             dragLoop = gui.Capture;
             return true;
         }
-        bool MouseOwned(GuiThreadInfo gui) => CursorAt(expected) && Receives(expected) && OwnsCapture(gui);
+        bool MouseOwned(GuiThreadInfo gui) => Guard(CursorAt(expected), DragVeto.Cursor) && Receives(expected) && OwnsCapture(gui);
         bool Move(PhysicalClick point)
         {
             if (!connected() || !InBudget() || !Emit(desktop.Move(point)!.Value)) return false;
@@ -677,7 +706,7 @@ internal static partial class NativePhysicalClick
             }
             return safe();
         }
-        bool HeldInputsMatch() => GetAsyncKeyState(1) < 0 && OtherButtonsFree() && ModifiersMatch();
+        bool HeldInputsMatch() => Guard(GetAsyncKeyState(1) < 0 && OtherButtonsFree() && ModifiersMatch(), DragVeto.Inputs);
         bool MoveAlongSegment(PhysicalClick next, bool last) => Segment(expected, next) &&
             (!last || to?.StillReceives() != false) && Live() && Gui(out var info) && MouseOwned(info) && HeldInputsMatch() && Move(next);
         bool OwnedHold() => Live() && Gui(out var info) && MouseOwned(info) && HeldInputsMatch() &&
@@ -786,7 +815,7 @@ internal static partial class NativePhysicalClick
                 measured.Holds[i] = clock.ElapsedMilliseconds - holdStart;
             }
             var final = clock.ElapsedMilliseconds;
-            if (!PauseUntil(final + gesture.FinalDelayMs, OwnedHold) || to?.StillReceives() == false) return false;
+            if (!PauseUntil(final + gesture.FinalDelayMs, OwnedHold) || !Guard(to?.StillReceives() != false, DragVeto.Endpoint)) return false;
             measured.FinalDelay = clock.ElapsedMilliseconds - final;
             if (gesture.Escape && !DispatchEscape(edges, OwnsEscape, () => GetAsyncKeyState(EscapeKey) < 0)) return false;
             var settle = clock.ElapsedMilliseconds;
@@ -822,19 +851,24 @@ internal static partial class NativePhysicalClick
         {
             try
             {
-                return holds() && Gui(out var info) && (mouse
+                releasing = true;
+                return Guard(holds(), DragVeto.Session) && Gui(out var info) && (mouse
                     ? info.Capture == receiver || (info.Capture == 0
                         ? GetPhysicalCursorPos(out var point) && Receives(point)
                         : MouseOwned(info))
-                    : KeysOwned(info));
+                    : Guard(KeysOwned(info), DragVeto.Focus));
             }
             catch (Exception error) when (error is COMException or InvalidOperationException or Win32Exception) { return false; }
         }
         bool OwnsHeldAbort() => SameWindow() && Gui(out var info) && MouseOwned(info) && KeysOwned(info) &&
             HeldInputsMatch() && GridCurrent(expected) && SameWindow() && Gui(out info) && MouseOwned(info) && KeysOwned(info) && HeldInputsMatch();
         bool EscapeDown() => GetAsyncKeyState(EscapeKey) < 0;
-        bool ReleaseHeldButton() => PermitHeldButtonRelease(edges, () => finalTarget is not null && CanDropHeldGrid(),
-            OwnsHeldAbort, EscapeDown, out dropped);
+        bool ReleaseHeldButton()
+        {
+            releasing = true;
+            return PermitHeldButtonRelease(edges, () => finalTarget is not null && CanDropHeldGrid(),
+                OwnsHeldAbort, EscapeDown, out dropped);
+        }
         bool ReleaseReadback() => !requireDpi || AwaitState(() => GetAsyncKeyState(1) >= 0 && OtherButtonsFree() &&
             PhysicalModifiers.All(key => GetAsyncKeyState((ushort)key) >= 0) &&
             (shape?.Escape != true && grid is null || !EscapeDown()), () => holds() && InFront());
@@ -849,7 +883,7 @@ internal static partial class NativePhysicalClick
                 CaptureReleased() && CursorAt(expected) && Receives(expected))
                 send(new JsonObject { ["status"] = "complete", ["data"] = CompleteHeldGridDrag(drag, heldRoute!, final.Witness,
                     initialTarget is not null, resolvedDown, edgeReads!, clock.ElapsedMilliseconds) });
-            else send(new JsonObject { ["status"] = "unknown", ["releaseAccepted"] = released });
+            else send(Uncertain(released));
             return 0;
         }
         if (status == "complete" && shape is null)
@@ -868,7 +902,7 @@ internal static partial class NativePhysicalClick
             };
             send(new JsonObject { ["status"] = "complete", ["data"] = ShapedDragCompleted(drag, shape, execution, pointer, clock.ElapsedMilliseconds) });
         }
-        else send(new JsonObject { ["status"] = "unknown", ["releaseAccepted"] = released });
+        else send(Uncertain(released));
         return 0;
     }
 }
