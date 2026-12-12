@@ -26,7 +26,7 @@ from . import native_smoke_probe_profiles as probes
 from . import native_smoke_qualification_receipt as replay
 from . import native_smoke_state_matrix as state
 from .installed_python_reference import DIGEST, REFERENCE, RELEASE
-from .native_expression_consumer import Owned, Peer, spawn_options, tool_envelope
+from .native_expression_consumer import Owned, Peer, spawn_options
 from .native_expression_family import consumer_family
 from .native_expression_receipt import transactions
 from .native_install_journey import ENTRY_RECEIPT, installed_intel_companion, private_env
@@ -53,7 +53,8 @@ REFERENCE_FIRST_UI_REPLY = 145
 ACTIVE = {"running", "launch", "continued"}
 HEADLESS_VERSION = 5
 RECEIVER_VERSIONS = (4, HEADLESS_VERSION)
-HEADLESS_JOBS = {("candidate-install", "candidate-ui-refusals"), ("candidate-behavior", "candidate-assembled")}
+RECEIVER_JOB_SCOPES = {"diagnostic": ("candidate-install", "candidate-ui-refusals"),
+                       "qualification": ("candidate-behavior", "candidate-assembled")}
 DISPLAY_ENV = {"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "MIR_SOCKET",
                "DBUS_SESSION_BUS_ADDRESS", "FLAUI_BRIDGE_PATH", "PYTHONPATH", "PYTHONHOME"}
 BINDING = ("card", "platform", "sourceSha", "runId", "attempt", "producerJobId", "packageArtifactId",
@@ -69,8 +70,10 @@ def receiver_reservation(root, inputs, env):
     from .native_assembled_candidate import Origin
 
     job, scope = env.get("GITHUB_JOB"), env.get("CANDIDATE_SCOPE")
-    if (job, scope) not in HEADLESS_JOBS:
+    if (job, scope) not in RECEIVER_JOB_SCOPES.values():
         return None
+    install.require(RECEIVER_JOB_SCOPES.get(env.get("CANDIDATE_MODE")) == (job, scope),
+                    "receiver job and scope do not match the workflow mode")
     platform = inputs["platform"]
     install.require(platform in PLATFORMS and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
                     and install.admit(platform) == root and not DISPLAY_ENV.intersection(env),
@@ -89,11 +92,10 @@ def receiver_binding(inputs, record, job, scope):
             "serverStart": server["create_time"], "home": str(PurePosixPath(record["cwd"]) / "home")}
 
 
-def validate_receiver_binding(inputs, record):
+def validate_receiver_binding(inputs, record, job_scope):
     binding = record.get("headlessReceiver", {})
     observer = inputs["observer"]
-    job_scope = (binding.get("job"), binding.get("scope"))
-    install.require(job_scope in HEADLESS_JOBS
+    install.require(job_scope in RECEIVER_JOB_SCOPES.values()
                     and observer["platform"] == inputs["platform"] and observer["card"] == "NCD-047"
                     and inputs["wheelSha256"] == DIGEST
                     and binding == receiver_binding(inputs, record, *job_scope),
@@ -147,7 +149,11 @@ def application(exchange):
     reply = response.get("result")
     if not isinstance(reply, dict) or reply.get("isError", False) is not False:
         return {}, {}
-    return tool_envelope(reply)
+    envelope = ui_profiles.reply_payload(reply)
+    if envelope is None:
+        return {}, {}
+    data = envelope.get("data")
+    return (data if isinstance(data, dict) else envelope), envelope
 
 
 def refusal(exchange):
@@ -607,6 +613,18 @@ def retained_fixture_receipt(folder, name, token):
     return proof
 
 
+def state_event(value):
+    return value.get("event") if isinstance(value, dict) else value
+
+
+def idle_witness(calls, witness):
+    data, envelope = application(correlate(calls, witness["requestId"], STATE, {}))
+    state = state_event(envelope.get("state"))
+    return (witness.get("state") == state == "idle" and state_event(data.get("state", state)) == state
+            and data.get("debuggeePid") is None and data.get("debuggeeAlive", False) is False
+            and not (data.get("error") or envelope.get("error")))
+
+
 def replay_fixture(folder, record):
     frames = load(folder / "frames.json")
     original = transactions(frames, single_session=True)
@@ -639,9 +657,13 @@ def replay_fixture(folder, record):
     before = target["stateRequestId"]
     after = target.get("lastStateRequestId")
     for ident in (before,) if halt is not None else (before, after):
-        snapshot, _ = application(correlate(calls, ident, STATE, {}))
-        install.require(snapshot.get("debuggeePid") == target["pid"] and snapshot.get("debuggeeAlive") is True
-                        and snapshot.get("state") in ACTIVE, "raw state does not identify a live owned fixture")
+        snapshot, envelope = application(correlate(calls, ident, STATE, {}))
+        status = snapshot.get("state")
+        reported = state_event(envelope.get("state", status))
+        install.require(not (snapshot.get("error") or envelope.get("error"))
+                        and type(snapshot.get("debuggeePid")) is int and snapshot["debuggeePid"] == target["pid"]
+                        and snapshot.get("debuggeeAlive") is True and status == reported and status in ACTIVE,
+                        "raw state does not identify a live owned fixture")
     output, _ = application(correlate(calls, target["outputRequestId"], "get_output_tail", {"lines": 30}))
     install.require(start < before < target["outputRequestId"]
                     and "NATIVE_PAUSE_READY" in output.get("output", "").splitlines(), "raw fixture window differs")
@@ -652,11 +674,9 @@ def replay_fixture(folder, record):
     install.require(target["outputRequestId"] < after < stop
                     and application(correlate(calls, stop, "stop_debug", {}))[0].get("success") is True,
                     "raw fixture window differs")
-    _, final = application(correlate(calls, record["after"]["requestId"], STATE, {}))
-    final_state = final.get("state")
-    if isinstance(final_state, dict):
-        final_state = final_state.get("event")
-    install.require(stop < record["after"]["requestId"] and final_state == "idle", "raw fixture stop not idle")
+    final = record["after"]
+    install.require(type(final["requestId"]) is int and stop < final["requestId"] and idle_witness(calls, final),
+                    "raw fixture stop not idle")
     return calls, output, receipt
 
 
@@ -676,7 +696,7 @@ def advertised_ui(frames):
     return {name for name in tools if name.startswith("ui_")}
 
 
-def ui_exchanges(folder, record):
+def ui_exchanges(folder, record, *, receiver_job_scope=None):
     inputs = load(folder.parent.parent / "inputs.json")
     platform = inputs["platform"]
     install.require(platform in PLATFORMS and isinstance(inputs["packageMembers"], dict)
@@ -688,7 +708,7 @@ def ui_exchanges(folder, record):
     receiver = version in RECEIVER_VERSIONS
     headless = version in (2, 3, *RECEIVER_VERSIONS)
     if receiver:
-        validate_receiver_binding(inputs, record)
+        validate_receiver_binding(inputs, record, receiver_job_scope)
     else:
         install.require("headlessReceiver" not in record and "uiRefusalHaltRequestId" not in record,
                         "receiver proof belongs to a different capture version")
@@ -701,13 +721,21 @@ def ui_exchanges(folder, record):
     owned_file = folder / UI_FILE
     install.require(not owned_file.is_symlink() and owned_file.read_bytes() == UI_FILE_CONTENT,
                     "original file-dialog input differs")
-    before = record["beforeUi"]["requestId"]
-    _, baseline = application(correlate(calls, before, STATE, {}))
-    state_value = baseline.get("state")
-    if isinstance(state_value, dict):
-        state_value = state_value.get("event")
-    install.require(state_value == "idle", "original UI history did not start idle")
+    baseline = record["beforeUi"]
+    before, launch = baseline["requestId"], record["launchRequestId"]
+    install.require(type(before) is int and before < launch and idle_witness(calls, baseline),
+                    "original UI history did not start idle")
     halt = record.get("uiRefusalHaltRequestId")
+    if receiver:
+        ready = target["stateRequestId"]
+        witness_ids = {before, launch, ready, target["outputRequestId"]}
+        if halt is None:
+            witness_ids.update((target["lastStateRequestId"], record["stopRequestId"], record["after"]["requestId"]))
+        for ident, call in calls.items():
+            tool = call["request"]["params"]["name"]
+            install.require(tool.startswith("ui_") or ident in witness_ids
+                            or launch < ident < ready and tool in {STATE, "get_output_tail"},
+                            "foreign receiver operation outside the original UI fixture sequence")
     phases = {"idle": (before, record["launchRequestId"]),
               "active": (target["outputRequestId"], halt + 1 if halt is not None else target["lastStateRequestId"])}
     if halt is None:
@@ -1125,8 +1153,8 @@ def ui_workbook(catalog, captures):
     }
 
 
-def replay_ui_archive(archive: Path) -> dict:
-    """Recompute UI coverage from a retained installed pair without starting either peer."""
+def replay_ui_archive(archive: Path, *, diagnostic: bool) -> dict:
+    """Recompute UI coverage using the independently known observer mode."""
     from hashlib import sha256
     from stat import S_ISLNK
     from zipfile import Path as ArchivePath
@@ -1139,8 +1167,9 @@ def replay_ui_archive(archive: Path) -> dict:
         evidence = ArchivePath(zipped, "behavior/")
         inputs = load(evidence / "inputs.json")
         report = load(evidence / "comparison.json")
+        observer_mode = "diagnostic" if diagnostic else "qualification"
         binding = {key: inputs[key] for key in BINDING}
-        install.require(report["binding"] == binding and binding["platform"] in PLATFORMS
+        install.require(report["mode"] == observer_mode and report["binding"] == binding and binding["platform"] in PLATFORMS
                         and inputs["wheelSha256"] == report["wheelSha256"] == DIGEST
                         and report["referenceRelease"] == RELEASE,
                         "retained UI evidence does not bind to the installed pair")
@@ -1178,7 +1207,8 @@ def replay_ui_archive(archive: Path) -> dict:
                             and record["installedProcess"]["cwd"] == record["cwd"],
                             f"{member}: substituted or incomplete installed process")
             validate_cleanup(record, binding["platform"].startswith("linux-"))
-            captures[side] = {"wire": original["frames.json"], "calls": ui_exchanges(folder, record)}
+            calls = ui_exchanges(folder, record, receiver_job_scope=RECEIVER_JOB_SCOPES[observer_mode])
+            captures[side] = {"wire": original["frames.json"], "calls": calls}
         catalog = load(REFERENCE / "catalog.json")["catalog"]["tools"]
         return {"binding": binding, "archiveSha256": install.sha256(archive), **ui_workbook(catalog, captures)}
 
@@ -1225,6 +1255,7 @@ async def capture_installed(root: Path, inputs: dict, evidence: Path) -> dict:
               "stockAdapterSha256": inputs["stockAdapterSha256"], "status": "PARTIAL",
               "mode": os.environ["CANDIDATE_MODE"], "qualificationCredit": False, "cells": {}, "issues": {}}
     scope = os.environ["CANDIDATE_SCOPE"] if result["mode"] == "diagnostic" else None
+    receiver_job_scope = (os.environ.get("GITHUB_JOB"), os.environ.get("CANDIDATE_SCOPE"))
     captures = {scenario: {} for scenario in scenarios(platform, scope)}
     outcomes = {}
     collection_failures = []
@@ -1276,7 +1307,7 @@ async def capture_installed(root: Path, inputs: dict, evidence: Path) -> dict:
                         outcomes[selected]["diagnostics"] = record["diagnosticOutcomes"]
                         continue
                     if scenario == UI:
-                        calls = ui_exchanges(folder, record)
+                        calls = ui_exchanges(folder, record, receiver_job_scope=receiver_job_scope)
                     elif scenario == ACTIVE_SMOKE:
                         calls = await active_smoke.replay_cell(folder, record, platform)
                     elif scenario in controls.TOOLS:

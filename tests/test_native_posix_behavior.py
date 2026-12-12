@@ -111,7 +111,7 @@ def test_entry_witness_cannot_be_omitted_or_substituted(tmp_path):
               "program": "/owned/NativePauseApp.dll", "stateRequestId": 3,
               "outputRequestId": 4, "lastStateRequestId": 5}
     record = {"target": target, "project": "/owned", "targetPath": "/bin",
-              "launchRequestId": 2, "stopRequestId": 6, "after": {"requestId": 7}, "launchEpochMs": 1000,
+              "launchRequestId": 2, "stopRequestId": 6, "after": {"requestId": 7, "state": "idle"}, "launchEpochMs": 1000,
               "cleanup": {"observed": [{"role": "debuggee", "pid": 812, "create_time": 1}]}}
     calls = [("start_debug", behavior.fixture_launch(target["program"], "/owned", token, "/bin"),
               {"data": {"success": True}}),
@@ -283,7 +283,8 @@ def test_text_delta_needs_both_original_candidate_guards(mutation, expected):
     assert behavior.console_text_delta({"reference": reference, "candidate": candidate}) is expected
 
 
-@pytest.mark.parametrize("mutation", [None, "missing", "wrong-request", "wrong-source", "extra-v2"])
+@pytest.mark.parametrize("mutation", [None, "missing", "wrong-request", "wrong-source", "extra-v2",
+                                     "late-baseline", "wrong-baseline-state"])
 def test_console_replay_correlates_failed_snapshot_lookup(tmp_path, monkeypatch, mutation):
     profiles = {behavior.ui_profiles.identity(p): p for p in behavior.ui_profiles.build_profiles(tmp_path)}
     before, after, diff = (profiles[key] for key in ("ui_snapshot/id", "ui_snapshot/limited", "ui_diff/captured"))
@@ -307,7 +308,8 @@ def test_console_replay_correlates_failed_snapshot_lookup(tmp_path, monkeypatch,
         control["sources"] = [13, 12]
     active["ui_diff/captured"] = missing if mutation == "missing" else missing | {"consoleControl": control}
     record = {"side": "candidate", "target": {"pid": 812, "outputRequestId": 11, "lastStateRequestId": 20},
-              "project": "/owned", "launchRequestId": 10, "beforeUi": {"requestId": 2}, "after": {"requestId": 30},
+              "project": "/owned", "launchRequestId": 10, "beforeUi": {"requestId": 2, "state": "idle"},
+              "after": {"requestId": 30, "state": "idle"},
               "uiCalls": {"idle": {}, "active": active, "afterStop": {}}, "uiPrerequisites": {},
               "uiCaptureVersion": 2 if mutation == "extra-v2" else 3,
               "advertisedUiTools": sorted({before.tool, diff.tool})}
@@ -326,13 +328,18 @@ def test_console_replay_correlates_failed_snapshot_lookup(tmp_path, monkeypatch,
     facts = {"pid": 812, "generation": "original-token"}
     output = {"output": behavior.FACTS_PREFIX + json.dumps(facts)}
     monkeypatch.setattr(behavior, "replay_fixture", lambda *_: (calls, output, {"token": "original-token"}))
+    if mutation == "late-baseline":
+        record["beforeUi"] = record["after"]
+        calls[30] = exchange(30, behavior.STATE, {}, {"state": "idle"})
+    elif mutation == "wrong-baseline-state":
+        record["beforeUi"]["state"] = "running"
     if mutation is None:
         row = behavior.ui_exchanges(folder, record)["phases"]["active"]["ui_diff/captured"]
         assert row["status"] == "UNMET_PREREQUISITES"
         assert "requestId" not in row
         assert row["consoleControl"]["status"] == "EMPTY_SNAPSHOT_STORE_OBSERVED"
     else:
-        mismatch = "console control admission differs|its provenance differs|foreign or incomplete"
+        mismatch = "console control admission differs|its provenance differs|foreign or incomplete|did not start idle"
         with pytest.raises(ValueError, match=mismatch):
             behavior.ui_exchanges(folder, record)
 
@@ -420,6 +427,8 @@ class ReceiverPeer:
     ("candidate", "effect"), ("candidate", "ambiguous"),
     ("candidate", "cross-job"), ("candidate", "stale-source"), ("candidate", "post-halt-call"),
     ("candidate", "late-reply"), ("reference", "point-effect"), ("candidate", "changed-point"),
+    ("candidate", "swapped-job-scope"), ("candidate", "wrong-final-state"),
+    ("candidate", "foreign-operation"), ("candidate", "reused-pid"), ("candidate", "qualification"),
 ])
 def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path, monkeypatch, side, failure):
     project = tmp_path / "project"
@@ -433,7 +442,8 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
                            "ui_drag/paced-points", "ui_get_window_tree/default")
         or p.tool in RECEIVER_TOOLS and ui.requires_input_receiver(p) and not ui.headless_receiver_probe(p)))
     monkeypatch.setattr(ui, "build_profiles", lambda _: profiles)
-    monkeypatch.setattr(behavior.Owned, "live", lambda identity: identity == (812, 20))
+    live_process = object()
+    monkeypatch.setattr(behavior.Owned, "live", lambda identity: live_process if identity == (812, 20) else None)
     inputs = {"platform": "linux-x64", "packageMembers": {}, "wheelSha256": behavior.DIGEST,
               "jobId": 301, "observer": {"platform": "linux-x64", "card": "NCD-047", "runId": 601}}
     observer = {"role": "server", "pid": 810, "create_time": 10}
@@ -442,7 +452,10 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
               "project": str(project), "installedProcess": {**observer, "parentPid": 809, "cwd": str(tmp_path)},
               "observerPid": 809, "targetPath": "/usr/bin", "cleanup": {"observed": [observer, target]},
               "advertisedUiTools": sorted({p.tool for p in profiles})}
-    record["headlessReceiver"] = behavior.receiver_binding(inputs, record, "candidate-install", "candidate-ui-refusals")
+    job_scope = ("candidate-install", "candidate-ui-refusals")
+    if failure == "qualification":
+        job_scope, failure = ("candidate-behavior", "candidate-assembled"), None
+    record["headlessReceiver"] = behavior.receiver_binding(inputs, record, *job_scope)
     behavior.install.save(tmp_path / "inputs.json", inputs)
     peer = ReceiverPeer(record["advertisedUiTools"], side, "effect" if failure == "post-halt-call" else failure)
 
@@ -454,10 +467,25 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
                                                     "utcUnixMs": record["launchEpochMs"]})
         record["target"] = {**target, "program": str(program), "receipt": receipt,
                             "stateRequestId": state_id, "outputRequestId": output_id}
+        if failure == "foreign-operation":
+            await peer.call_raw("attach_debug", {"pid": 813})
+        if failure == "reused-pid":
+            record["target"]["create_time"] += 1
 
     monkeypatch.setattr(behavior, "active_fixture", active_fixture)
-    asyncio.run(behavior.observe_fixture(peer, None, project, folder, record, tmp_path / "fixture.dll", "/usr/bin", behavior.UI))
-    if failure == "cross-job":
+    observation = behavior.observe_fixture(peer, None, project, folder, record, tmp_path / "fixture.dll", "/usr/bin", behavior.UI)
+    if failure == "reused-pid":
+        with pytest.raises(ValueError, match="disappeared before action"):
+            asyncio.run(observation)
+        assert peer.requests[-2:] == [{"name": "get_output_tail", "arguments": {"lines": 30}},
+                                      {"name": "stop_debug", "arguments": {}}]
+        return
+    asyncio.run(observation)
+    if failure == "swapped-job-scope":
+        record["headlessReceiver"].update(job="candidate-behavior", scope="candidate-assembled")
+    elif failure == "wrong-final-state":
+        record["after"]["state"] = "running"
+    elif failure == "cross-job":
         record["headlessReceiver"]["observer"] = inputs["observer"] | {"runId": 599}
     elif failure == "changed-point":
         record["uiCalls"]["active"]["ui_drag/paced-points"]["arguments"]["to_x"] = 12
@@ -472,11 +500,13 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
                       and json.loads(frame["text"]).get("id") == source)
         peer.frames.insert(peer.frames.index(duplicate) + 1, duplicate)
     behavior.install.save(folder / "frames.json", peer.frames)
-    if failure in {"cross-job", "stale-source", "post-halt-call", "late-reply", "changed-point"}:
-        with pytest.raises(ValueError, match="proof does not identify|provenance differs|followed the recorded receiver halt|late receiver reply"):
-            behavior.ui_exchanges(folder, record)
+    if failure in {"cross-job", "stale-source", "post-halt-call", "late-reply", "changed-point",
+                   "swapped-job-scope", "wrong-final-state", "foreign-operation"}:
+        with pytest.raises(ValueError, match="proof does not identify|provenance differs|followed the recorded receiver halt|"
+                                             "late receiver reply|fixture stop not idle|foreign receiver operation"):
+            behavior.ui_exchanges(folder, record, receiver_job_scope=job_scope)
         return
-    replayed = behavior.ui_exchanges(folder, record)
+    replayed = behavior.ui_exchanges(folder, record, receiver_job_scope=job_scope)
     rows = replayed["phases"]["active"]
     if failure:
         last, = (r for r in rows.values() if r["status"] == "UNEXPECTED_HEADLESS_RECEIVER_REPLY")
@@ -525,7 +555,7 @@ def test_headless_receiver_never_substitutes_a_hotkey_for_the_literal_payload():
 def test_headless_receiver_refuses_even_an_empty_inherited_endpoint(tmp_path, monkeypatch, ambient):
     monkeypatch.setattr(behavior.install, "admit", lambda platform: tmp_path)
     env = {"GITHUB_JOB": "candidate-install", "CANDIDATE_SCOPE": "candidate-ui-refusals",
-           "GITHUB_EVENT_NAME": "workflow_dispatch", ambient: ""}
+           "GITHUB_EVENT_NAME": "workflow_dispatch", "CANDIDATE_MODE": "diagnostic", ambient: ""}
     with pytest.raises(ValueError, match="without an inherited desktop or bridge"):
         behavior.receiver_reservation(tmp_path, {"platform": "linux-x64"}, env)
 

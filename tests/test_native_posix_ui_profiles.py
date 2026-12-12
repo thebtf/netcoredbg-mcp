@@ -220,7 +220,7 @@ def test_live_tree_and_annotation_are_retained_without_dispatching_physical_inpu
     capture = inputs("ui_take_annotated_screenshot", "expanded-jpeg")
     wire = exchange(capture, {})
     wire["response"]["result"] = {"content": [
-        {"type": "image", "data": "c2FtcGxl"},
+        {"type": "image", "data": "c2FtcGxl", "mimeType": "image/jpeg"},
         {"type": "text", "text": json.dumps({"generation": 3, "process_id": 812,
                                              "elements": [{"id": 7, "automationId": "Ncd047Control"}]})},
     ]}
@@ -363,6 +363,45 @@ def test_same_predispatch_text_from_an_unrelated_tool_does_not_clear_uncertainty
     assert history.decision(action, {action.tool}) == {
         "status": "NOT_SENT_AFTER_UNCERTAIN_ACTION", "requestId": 106,
     }
+
+
+@pytest.mark.parametrize("shape", ["extra-text", "conflicting-structured", "duplicate-json-key", "image-and-error"])
+def test_ambiguous_selected_batch_cannot_claim_a_denial_or_admit_the_next_call(shape):
+    from .native_posix_ui_profiles import platform_refusal
+
+    profile = inputs("ui_send_keys_batch", "selected-paced")
+    history = ActiveHistory("reference", 812, headless=True, receiver_refusals=True)
+    tree = inputs("ui_get_window_tree", "bounded")
+    denied = {"error": "Cannot connect to process 812: No module named 'pywinauto'", "state": "running"}
+    remember(history, tree, 5, denied)
+    decision = history.decision(profile, {profile.tool})
+    assert decision["sources"] == [5]
+    wire = exchange(profile, denied, text=True)
+    result = wire["response"]["result"]
+    if shape == "extra-text":
+        result["content"].append({"type": "text", "text": '{"success":true}'})
+    elif shape == "conflicting-structured":
+        result["structuredContent"] = {"success": True}
+    elif shape == "duplicate-json-key":
+        result["content"][0]["text"] = '{"error":"a different diagnostic",' + result["content"][0]["text"][1:]
+    else:
+        result["content"].append({"type": "image", "data": "c2FtcGxl", "mimeType": "image/png"})
+    outcome = observe(profile, wire)
+    assert platform_refusal(profile, wire, "reference", outcome) is None
+    history.remember(profile, decision, wire, outcome)
+    assert history.decision(profile, {profile.tool}) == {
+        "status": "NOT_SENT_AFTER_UNCERTAIN_ACTION", "requestId": 7,
+    }
+
+
+def test_matching_text_and_structured_refusal_is_one_application_response():
+    from .native_posix_ui_profiles import platform_refusal
+
+    profile = inputs("ui_send_keys_batch", "selected-paced")
+    denied = {"error": "Cannot connect to process 812: No module named 'pywinauto'", "state": "running"}
+    wire = exchange(profile, denied, text=True)
+    wire["response"]["result"]["structuredContent"] = denied
+    assert platform_refusal(profile, wire, "reference", observe(profile, wire)) == "windows-backend"
 
 
 def test_platform_route_requires_a_correlated_running_application_refusal():

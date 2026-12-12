@@ -125,7 +125,7 @@ async def test_recovery_never_depends_on_when_or_whether_a_cancel_reply_arrives(
 
 
 @pytest.mark.asyncio
-async def test_retained_defaults_send_only_the_monitor_id_on_the_wire():
+async def test_retained_history_distinguishes_defaults_from_explicit_wait():
     from .native_replacement_probe import RecordingWire
 
     class Writer(io.BytesIO):
@@ -135,15 +135,19 @@ async def test_retained_defaults_send_only_the_monitor_id_on_the_wire():
     reader = asyncio.StreamReader()
     writer = Writer()
     wire = RecordingWire(SimpleNamespace(stdin=writer, stdout=reader))
-    tools = ("ui_monitor_poll", "ui_monitor_events", "ui_monitor_wait")
+    monitor_id = {"monitor_id": "monitor"}
+    requests = [
+        ("ui_monitor_poll", monitor_id), ("ui_monitor_events", monitor_id), ("ui_monitor_wait", monitor_id),
+        ("ui_monitor_wait", {**monitor_id, "after_cursor": 0, "timeout_ms": 600, "poll_interval_ms": 50}),
+    ]
     replies = [
         {"jsonrpc": "2.0", "id": request_id, "result": {"structuredContent": {"data": monitor()}}}
-        for request_id in range(1, len(tools) + 1)
+        for request_id in range(1, len(requests) + 1)
     ]
     reader.feed_data(b"".join(json.dumps(reply).encode() + b"\n" for reply in replies))
     reader.feed_eof()
 
-    calls = await observer.read_retained_defaults(wire)
+    calls = await observer.read_retained_history(wire)
 
     assert [
         {"request": json.loads(line), "response": call.response}
@@ -152,11 +156,11 @@ async def test_retained_defaults_send_only_the_monitor_id_on_the_wire():
         {
             "request": {
                 "jsonrpc": "2.0", "id": reply["id"], "method": "tools/call",
-                "params": {"name": tool, "arguments": {"monitor_id": "monitor"}},
+                "params": {"name": tool, "arguments": arguments},
             },
             "response": reply,
         }
-        for tool, reply in zip(tools, replies, strict=True)
+        for (tool, arguments), reply in zip(requests, replies, strict=True)
     ]
 
 

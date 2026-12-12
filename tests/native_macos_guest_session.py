@@ -4,13 +4,14 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from uuid import UUID, uuid4
 
 from mcp import ClientSession, types
 from mcp.shared.message import SessionMessage
+from mcp.shared.version import SUPPORTED_PROTOCOL_VERSIONS
 
 from .native_expression_consumer import file_json_plan, tool_envelope
 from .native_install_runner import require
@@ -63,7 +64,7 @@ class LifecycleHooks:
 
     launch(pid, live) samples the launched process and its adapter. After stop,
     both identities must have retired. Each JSON sample has pid, startedUnixMs,
-    alive, adapterPid, adapterStartedUnixMs and adapterAlive.
+    alive, serverPid, adapterPid, adapterStartedUnixMs and adapterAlive.
 
     attach(sequence) returns the original NativePauseApp sample-N.json bytes.
     Sequence 1 is before admission, 2 while attached and 3 after passive stop
@@ -71,7 +72,7 @@ class LifecycleHooks:
     target_exit(pid) releases only that original target by its normal fixture
     signal and returns its observed pid, startedUnixMs, code and forced fields.
     peer_exit() waits for the receiver's own exit after stdin EOF and returns
-    original JSON with code, forced and remaining (the surviving owned PIDs).
+    original JSON with pid, code, forced and remaining (the surviving owned PIDs).
     The caller owns cleanup if a hook or a product request fails.
     """
 
@@ -161,22 +162,68 @@ class _Wire:
         self.event("stdout-eof")
 
 
+class _Cleanup:
+    def __init__(self):
+        self.errors = []
+
+    @contextmanager
+    def step(self, description):
+        try:
+            yield
+        except BaseException as error:
+            self.errors.append((description, error))
+
+    def finish(self, primary):
+        first = primary
+        for description, error in self.errors:
+            if first is None:
+                first = error
+                first.add_note(description)
+            else:
+                first.add_note(f"{description}: {error!r}")
+        if primary is None and first is not None:
+            raise first
+
+
+async def _drain_connector(stdout):
+    # A blocked pipe can delay asyncio's subprocess exit notification.
+    while await stdout.read(65536):
+        pass
+
+
+async def _kill_connector(process, cleanup, label):
+    if process.returncode is not None:
+        return process.returncode
+    with cleanup.step(f"{label} local kill failed"):
+        with suppress(ProcessLookupError):
+            process.kill()
+    with cleanup.step(f"{label} exit after kill was not confirmed"):
+        async with asyncio.timeout(5):
+            if process.stdout is None:
+                return await process.wait()
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(_drain_connector(process.stdout))
+                return await process.wait()
+    return None
+
+
 def _positive(value):
     return type(value) is int and value > 0
 
 
-def _launch_witness(raw, pid, started, live, original_adapter=None):
+def _launch_witness(raw, pid, started, live, original=None):
     record = json.loads(raw)
-    adapter = record["adapterPid"], record["adapterStartedUnixMs"]
+    identity = record.get("serverPid"), record["adapterPid"], record["adapterStartedUnixMs"]
+    server, adapter, _ = identity
     resolution = record.get("birthResolutionMs", 1)
     require(type(resolution) is int and resolution in (1, 1000)
             and type(record["pid"]) is int and record["pid"] == pid
             and record["startedUnixMs"] == started // resolution * resolution
             and record["alive"] is live and record["adapterAlive"] is live
-            and all(map(_positive, adapter)) and adapter[0] != pid,
-            "Launch witness did not identify the live or retired fixture and adapter")
-    require(original_adapter is None or adapter == original_adapter, "Launch adapter changed to a different lifetime")
-    return adapter
+            and all(map(_positive, identity)) and len({pid, server, adapter}) == 3,
+            "Launch witness did not identify the live or retired fixture, adapter and peer")
+    require(original is None or identity == original, "Launch adapter or peer changed to a different lifetime")
+    return identity
 
 
 def _attach_sample(raw, sequence, attached, original=None):
@@ -189,13 +236,15 @@ def _attach_sample(raw, sequence, attached, original=None):
     return identity
 
 
-def _natural_exit(raw, original=None):
+def _natural_exit(raw, pid, *, started=None):
     row = json.loads(raw)
+    role = "peer" if started is None else "target"
+    require(type(row.get("pid")) is int and row["pid"] == pid, f"Different original {role} retired")
     require(type(row["code"]) is int and row["code"] == 0 and row["forced"] is False, "Process did not exit naturally")
-    if original is None:
+    if started is None:
         require(row["remaining"] == [], "Owned guest processes survived EOF")
     else:
-        require((row["pid"], row["startedUnixMs"]) == original, "Different original target retired")
+        require(row["startedUnixMs"] == started, "Different original target retired")
 
 
 def _state(data, pid=None):
@@ -320,13 +369,14 @@ async def _exercise(wire, project, console, evidence, hooks, marker, nonce, inpu
                 await asyncio.sleep(.2)
         pid, birth = _console_sample(lines, marker, nonce, program=str(console.program), cwd=str(console.cwd))
         _state(await call(STATE), pid)
-        adapter = _launch_witness(retain("launch-live.json", await hooks.launch(pid, True)), pid, birth, True)
+        launch = _launch_witness(retain("launch-live.json", await hooks.launch(pid, True)), pid, birth, True)
+        server_pid = launch[0]
         require((await call(STOP_DEBUG))["success"] is True, "Installed host did not stop its own launch")
-        _launch_witness(retain("launch-stopped.json", await hooks.launch(pid, False)), pid, birth, False, adapter)
+        _launch_witness(retain("launch-stopped.json", await hooks.launch(pid, False)), pid, birth, False, launch)
         _state(await call(STATE))
 
         original = _attach_sample(retain("attach-before.json", await hooks.attach(1)), 1, False)
-        require(original[0] != pid, "Attach fixture reused the launch PID")
+        require(original[0] not in (pid, server_pid), "Attach fixture reused the launch or peer PID")
         admitted = await call(ATTACH, process_id=original[0])
         require(admitted["success"] is True and type(admitted["processId"]) is int and admitted["processId"] == original[0],
                 "MCP attach did not bind the independent fixture")
@@ -335,7 +385,7 @@ async def _exercise(wire, project, console, evidence, hooks, marker, nonce, inpu
         require((await call(STOP_DEBUG))["success"] is True, "Installed host did not passively stop the attach")
         _attach_sample(retain("attach-after.json", await hooks.attach(3)), 3, False, original)
         _state(await call(STATE))
-        _natural_exit(retain("target-exit.json", await hooks.target_exit(original[0])), original)
+        _natural_exit(retain("target-exit.json", await hooks.target_exit(original[0])), original[0], started=original[1])
 
         async def begin(name):
             path = root / name
@@ -366,6 +416,7 @@ async def _exercise(wire, project, console, evidence, hooks, marker, nonce, inpu
         absent("held-after-publication")
         require(stopped_result(await call(RESULT, run_id=first), first), "Publication changed the retained stopped plan")
         _state(await call(STATE))
+        return server_pid
 
 
 def _replay_wire(evidence, project):
@@ -404,13 +455,21 @@ def _replay_wire(evidence, project):
     answered = {}
     calls = []
     sent_methods = []
+    initialize = initialized = catalog_key = None
     cancellation = None
     root_uri = project.as_uri()
     for index, direction, frame in frames:
         method, key = frame.get("method"), frame.get("id")
         if method is not None and direction == "tx":
             sent_methods.append(method)
-            if method == "notifications/cancelled":
+            if method == "initialize":
+                initialize = index, key, frame.get("params")
+            elif method == "notifications/initialized":
+                require("id" not in frame, "Original initialized notification carried a request ID")
+                initialized = index
+            elif method == "tools/list":
+                catalog_key = key
+            elif method == "notifications/cancelled":
                 require(key is None and cancellation is None and frame["params"]["reason"] == CANCEL_REASON,
                         "Unexpected SDK cancellation notification")
                 cancellation = index, frame["params"]["requestId"]
@@ -459,6 +518,20 @@ def _replay_wire(evidence, project):
             and sent_methods.count("notifications/initialized") == 1
             and set(sent_methods) <= {"initialize", "notifications/initialized", "tools/list", "tools/call", "notifications/cancelled"}
             and all(name in TOOLS for _, name, _ in calls), "Extra SDK request in the original journey")
+    offered_at, initialize_id, offered = initialize
+    require(initialize_id in replies and catalog_key in replies, "Missing original initialize or catalog reply")
+    accepted_at, acknowledgement = replies[initialize_id]
+    require(offered_at < accepted_at < initialized < requests[catalog_key][0] < replies[catalog_key][0]
+            < requests[first[0]][0], "Original initialize reply or catalog was out of order")
+    try:
+        request = types.InitializeRequestParams.model_validate(offered)
+        ready = types.InitializeResult.model_validate(acknowledgement["result"])
+    except ValueError as error:
+        raise ValueError("Invalid original initialize request or result") from error
+    require(request.protocolVersion in SUPPORTED_PROTOCOL_VERSIONS
+            and ready.protocolVersion in SUPPORTED_PROTOCOL_VERSIONS
+            and ready.serverInfo.name == "netcoredbg-mcp-stateless" and bool(ready.serverInfo.version),
+            "Invalid original initialize negotiation")
     return requests, replies, calls, facts, list(callbacks)
 
 
@@ -514,20 +587,22 @@ def replay_session(evidence: Path) -> dict:
     marker = config["launchMarker"]
     pid, birth = _console_sample(lines, marker, nonce, **console)
     _state(take(STATE), pid)
-    adapter = _launch_witness(fact("launch-live.json"), pid, birth, True)
+    launch = _launch_witness(fact("launch-live.json"), pid, birth, True)
+    server_pid = launch[0]
     require(take(STOP_DEBUG)["success"] is True, "Original launch stop failed")
-    _launch_witness(fact("launch-stopped.json"), pid, birth, False, adapter)
+    _launch_witness(fact("launch-stopped.json"), pid, birth, False, launch)
     _state(take(STATE))
 
     original = _attach_sample(fact("attach-before.json"), 1, False)
-    require(original[0] != pid and take(ATTACH, process_id=original[0]) == {"success": True, "processId": original[0]},
+    require(original[0] not in (pid, server_pid)
+            and take(ATTACH, process_id=original[0]) == {"success": True, "processId": original[0]},
             "Original attach did not bind the independent fixture")
     _state(take(STATE), original[0])
     _attach_sample(fact("attach-during.json"), 2, True, original)
     require(take(STOP_DEBUG)["success"] is True, "Original passive stop failed")
     _attach_sample(fact("attach-after.json"), 3, False, original)
     _state(take(STATE))
-    _natural_exit(fact("target-exit.json"), original)
+    _natural_exit(fact("target-exit.json"), original[0], started=original[1])
 
     def admission(name):
         path = root / name
@@ -556,9 +631,9 @@ def replay_session(evidence: Path) -> dict:
     absent("held-after-publication")
     require(stopped_result(take(RESULT, run_id=first), first), "Published run changed the retained stopped plan")
     _state(take(STATE))
-    _natural_exit(fact("peer-exit.json"))
+    _natural_exit(fact("peer-exit.json"), server_pid)
     require(pending is None and facts.keys() == expected_facts, "Extra SDK call or fact in the original journey")
-    return {"launchPid": pid, "originalPid": original[0], "heldRunId": first, "publishedRunId": second,
+    return {"serverPid": server_pid, "launchPid": pid, "originalPid": original[0], "heldRunId": first, "publishedRunId": second,
             "cancelRequestId": calls[0][0], "cancelReplyObserved": calls[0][0] in replies, "rootsCallbacks": roots}
 
 
@@ -568,10 +643,11 @@ async def run_session(
 ) -> dict:
     """Drive one installed peer, half-close its stdin and preserve the original exchange.
 
-    Pass either binary asyncio streams with a write_eof-capable writer, or the
-    exact stdio connector argv for the admitted guest. Startup must permit MCP
-    roots, and the caller must independently verify the guest and installed
-    files. A transport or product failure never resends a mutation.
+    Pass either borrowed binary asyncio streams with a write_eof-capable writer,
+    or the exact stdio connector argv for the admitted guest. The caller closes
+    borrowed streams and retires their connector. Startup must permit MCP roots,
+    and the caller must independently verify the guest and installed files.
+    A transport or product failure never resends a mutation.
     """
     require((streams is None) != (argv is None) and (argv is None or bool(argv)), "Provide one MCP transport")
     require(project.outside.is_absolute() and project.outside.is_dir() and not project.outside.is_symlink()
@@ -606,30 +682,30 @@ async def run_session(
         journey_error = None
         try:
             async with asyncio.timeout(90):
-                await _exercise(wire, project, console, evidence, hooks, launch_marker, nonce, inputs)
+                server_pid = await _exercise(wire, project, console, evidence, hooks, launch_marker, nonce, inputs)
         except BaseException as error:
             journey_error = error
             raise
         finally:
-            try:
+            cleanup, code = _Cleanup(), None
+            with cleanup.step("MCP EOF cleanup failed"):
                 async with asyncio.timeout(15):
                     await wire.finish()
                     if process is not None:
                         code = await process.wait()
+            if process is not None:
+                with cleanup.step("MCP stdin close failed"):
+                    wire.sink.close()
+                if code is None:
+                    code = await _kill_connector(process, cleanup, "MCP stdio connector")
+                if code is not None:
+                    with cleanup.step("MCP connector exit could not be retained"):
                         (evidence / "connector-exit.json").write_bytes(_json_bytes({"code": code}))
+                    with cleanup.step("MCP connector reported a failed exit"):
                         require(code == 0, "MCP stdio connector did not exit successfully")
-            except BaseException as error:
-                if process is not None and process.returncode is None:
-                    with suppress(ProcessLookupError):
-                        process.kill()
-                        wire.event("connector-killed")
-                    await asyncio.wait_for(process.wait(), 5)
-                if journey_error is None:
-                    raise
-                journey_error.add_note(f"MCP EOF cleanup failed: {error!r}")
-            finally:
-                wire.sink.close()
+            cleanup.finish(journey_error)
         raw_exit = await asyncio.wait_for(hooks.peer_exit(), 15)
         (evidence / "peer-exit.json").write_bytes(raw_exit)
         wire.event("fact", "peer-exit.json")
+        _natural_exit(raw_exit, server_pid)
     return replay_session(evidence)

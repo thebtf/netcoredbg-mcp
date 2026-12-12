@@ -8,15 +8,19 @@ from .native_macos_guest_session import _launch_witness
 
 
 @pytest.mark.parametrize('platform', ['macos-arm64', 'macos-x64'])
-@pytest.mark.parametrize('change', [None, 'foreign', 'dropped', 'missing-control', 'missing-end', 'python', 'forced', 'child', 'missing-clr', 'reused'])
+@pytest.mark.parametrize('change', [
+    None, 'foreign', 'dropped', 'missing-control', 'missing-end', 'python', 'forced', 'child', 'missing-clr', 'reused',
+    'other-server', 'before-late', 'positive-before-late', 'after-early', 'positive-after-early', 'duplicate-control',
+])
 def test_guest_audit_binds_every_native_lifetime_and_failed_attempt(tmp_path, platform, change):
     inputs = dict(platform=platform, sourceSha='a'*40, runId=1, attempt=1, jobId=2,
                   packageArtifactId=3, packageSha256='c'*64, hostSha256='b'*64)
     controls = dict(before='/private/tmp/ncd-mac.aaaaaaaaaa/python3', after='/private/tmp/ncd-mac.bbbbbbbbbb/python3',
                     positiveBefore='/usr/bin/true', positiveAfter='/usr/bin/true')
     header = dict(schema='mac-guest-executions-v1', binding=guest.reservation(inputs), controls=controls, dropped=0)
-    rows = [dict(event='control', name=name, pid=50+i, path=path, errno=2 if path.endswith('python3') else 0)
-            for i, (name, path) in enumerate(controls.items())]
+    rows = [dict(event='control', name=name, pid=50+i, path=controls[name],
+                 errno=2 if controls[name].endswith('python3') else 0)
+            for i, name in enumerate(('before', 'positiveBefore', 'after', 'positiveAfter'))]
     rows[2:2] = [dict(event='exec', pid=11, parent=1, path='/installed/host', sha256='b'*64, errno=0),
                  dict(event='module', pid=11, path='/installed/libcoreclr.dylib'),
                  dict(event='exec', pid=12, parent=1, path='/runtime/dotnet', errno=0),
@@ -42,9 +46,19 @@ def test_guest_audit_binds_every_native_lifetime_and_failed_attempt(tmp_path, pl
         rows[3]['path'] = '/somewhere/other.dylib'
     elif change == 'reused':
         rows.insert(9, dict(rows[6]))
+    elif change == 'before-late':
+        rows.insert(-1, rows.pop(0))
+    elif change == 'positive-before-late':
+        rows.insert(4, rows.pop(1))
+    elif change == 'after-early':
+        rows.insert(2, rows.pop(-3))
+    elif change == 'positive-after-early':
+        rows.insert(4, rows.pop(-2))
+    elif change == 'duplicate-control':
+        rows.insert(1, dict(rows[0]))
     record = tmp_path / 'events.jsonl'
     record.write_text('\n'.join([json.dumps(header), *(json.dumps(dict(row, sequence=n)) for n, row in enumerate(rows, 1))]))
-    session = {'launchPid': 14, 'originalPid': 12}
+    session = {'launchPid': 14, 'originalPid': 12, 'serverPid': 19 if change == 'other-server' else 11}
     if change is None:
         assert guest.verify_audit(record, inputs, session, 11, controls)['naturalExits'] == [11, 12, 13, 14]
     else:
@@ -54,8 +68,8 @@ def test_guest_audit_binds_every_native_lifetime_and_failed_attempt(tmp_path, pl
 
 def test_independent_second_clock_rejects_another_birth_or_unknown_resolution():
     row = dict(pid=8, startedUnixMs=12000, birthResolutionMs=1000, adapterPid=7,
-               adapterStartedUnixMs=11000, alive=True, adapterAlive=True)
-    assert _launch_witness(json.dumps(row), 8, 12345, True) == (7, 11000)
+               adapterStartedUnixMs=11000, alive=True, adapterAlive=True, serverPid=6)
+    assert _launch_witness(json.dumps(row), 8, 12345, True) == (6, 7, 11000)
     for birth, resolution in [(13000, 1000), (12345, 2000), (12345, 1)]:
         with pytest.raises(ValueError):
             _launch_witness(json.dumps(dict(row, birthResolutionMs=resolution)), 8, birth, True)

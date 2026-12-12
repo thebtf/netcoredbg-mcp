@@ -25,6 +25,8 @@ def reservation(inputs):
 
 def verify_audit(path, inputs, session, server_pid, controls):
     """Join the controller's independent ordered event export to observed lifetimes, not just the PID list."""
+    require(type(server_pid) is int and server_pid == session['serverPid'],
+            'independent audit names a different Mac session peer')
     require(set(controls) == {'before', 'after', 'positiveBefore', 'positiveAfter'}
             and controls['positiveBefore'] == controls['positiveAfter'] == '/usr/bin/true'
             and controls['before'] != controls['after']
@@ -39,7 +41,7 @@ def verify_audit(path, inputs, session, server_pid, controls):
                 'wrong or incomplete clean Mac audit reservation')
         pending, observed, retired = set(), set(), set()
         modules, failures, positives = set(), set(), set()
-        sealed = False
+        sealed = server_exec_seen = False
         for index, raw in enumerate(stream, 1):
             row = json.loads(raw)
             require(not sealed and row['sequence'] == index, 'unattributed or incomplete Mac audit chronology')
@@ -53,6 +55,10 @@ def verify_audit(path, inputs, session, server_pid, controls):
             if kind == 'control':
                 name = row['name']
                 require(name in controls and row['path'] == controls[name], 'unrelated process control')
+                require(name not in failures and name not in positives, 'repeated process control')
+                before = name in {'before', 'positiveBefore'}
+                require(not server_exec_seen if before else server_pid in retired,
+                        'process control outside its Mac session phase')
                 if row['errno'] == 2 and PurePosixPath(row['path']).name == 'python3':
                     failures.add(name)
                 elif row['errno'] == 0 and row['path'] == '/usr/bin/true':
@@ -73,6 +79,8 @@ def verify_audit(path, inputs, session, server_pid, controls):
                     modules.add(name)
                 continue
             require(kind == 'exec' and pid not in retired, 'unknown or reused execution identity')
+            if pid == server_pid:
+                server_exec_seen = True
             if row['errno']:
                 require(row['parent'] in pending or pid in pending, 'unowned failed execution')
                 continue

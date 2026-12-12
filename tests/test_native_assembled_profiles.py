@@ -12,6 +12,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from . import native_protocol_content as content
 from .native_assembled_profiles import (
     FamilyUpload,
     compose_current_profiles,
@@ -276,15 +277,36 @@ def test_debugger_rejects_misattributed_render_variants(profile):
         read_diagnostic_family(registration, altered)
 
 
-def test_debugger_rejects_malformed_render_even_when_wire_and_summaries_agree():
+@pytest.mark.parametrize(
+    "mutation,profile,family,request_id,error",
+    [
+        (
+            "empty-messages",
+            "prompt:dap-escape-hatch",
+            "prompts",
+            21,
+            "unbound candidate prompt render",
+        ),
+        ("prompt-body", "prompt:dap-escape-hatch", "prompts", 21, "rendered body differs"),
+        ("resource-type", "resource:debug://state", "resources", 48, "body type differs"),
+    ],
+)
+def test_debugger_rejects_changed_render_even_when_wire_and_summaries_agree(
+    mutation, profile, family, request_id, error
+):
     registration, upload = retained("linux-debugger")
-    request_id = 21
 
     def corrupt(reply):
-        reply["result"]["messages"] = []
+        result = reply["result"]
+        if mutation == "empty-messages":
+            result["messages"] = []
+        elif mutation == "prompt-body":
+            result["messages"][0]["content"]["text"] += "\nUnexpected instruction."
+        else:
+            result["contents"][0]["text"] = "[]"
 
     def change(capture):
-        for call in capture["exchanges"] + capture["capture"]["prompts"]:
+        for call in capture["exchanges"] + capture["capture"][family]:
             if call["request"]["id"] == request_id:
                 corrupt(call["response"])
         for frame in capture["frames"]:
@@ -292,13 +314,14 @@ def test_debugger_rejects_malformed_render_even_when_wire_and_summaries_agree():
             if frame["direction"] == "received" and reply.get("id") == request_id:
                 corrupt(reply)
                 frame["text"] = json.dumps(reply) + "\n"
+        capture["capture"]["binding"] = content.binding_of(capture["capture"])
 
     def change_trace(trace):
-        row = next(row for row in trace["records"] if row["id"] == "prompt:dap-escape-hatch")
+        row = next(row for row in trace["records"] if row["id"] == profile)
         corrupt(row["actual"]["renders"][str(request_id)]["response"])
 
     altered = rewrite_render_capture(upload, "candidate", change, change_trace)
-    with pytest.raises(ValueError, match="render"):
+    with pytest.raises(ValueError, match=error):
         read_diagnostic_family(registration, altered)
 
 

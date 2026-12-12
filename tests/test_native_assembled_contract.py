@@ -294,9 +294,9 @@ WINDOWS_UI_ORIGINALS = {
     "keyboard": (49019146258, 16636241194, 150776334723,
                  "4863bfa38c65207b80fa4c61d073583f6efafbb2",
                  "14e084e507738bd97a38cb79bf97c218f2931405b372f4c6ff1137ef2a30db86"),
-    "monitor": (49014811017, 16633967087, 150762310035,
-                "bbde71f46d508f55b38918a396d472c37cf1162e",
-                "6b0c09e0fd1b51bb74426104b75f388bdc2071057fa174e995de1aa7e71ea181"),
+    "monitor": (49027876316, 16639578911, 150804615022,
+                "8cc732fd7f5d552bf11450c01d0ac1f8be1cb928",
+                "0a29cf3ba8b1ad1fc3bc900b27c11668c678e32f9e5de3418d11cf58fa3652cf"),
 }
 
 
@@ -433,6 +433,52 @@ def test_original_windows_prepared_families_reconstruct_frozen_rows(roots, run, 
                 ident for ident in expected["ui"]
                 if owners[ident.removeprefix("tool:").partition("/")[0]] == family
             }
+
+
+@pytest.mark.parametrize(("mutation", "fixture", "stage", "diagnosis"), [
+    ("swap-fixture", "winforms", "controls", "session does not own the original fixture"),
+    ("edit-fixture", "winforms", "controls", "no witnessed Maximized state"),
+    ("edit-decoy", "avalonia", "foreground", "decoy samples differ"),
+    ("edit-comparison", "winforms", "controls", "framework comparison vs receiver replay"),
+])
+def test_original_framework_window_life_refuses_substituted_receiver_evidence(mutation, fixture, stage, diagnosis):
+    from . import native_assembled_contract as assembly
+
+    directory = os.environ.get("NCD047_ARCHIVE_ROOT")
+    if not directory:
+        pytest.skip("NCD047_ARCHIVE_ROOT is required for retained archive controls")
+    path = Path(directory) / "49002787973/16630230979.zip"
+    root = f"window-life/raw/framework-{stage}/{fixture}/"
+    suffix = "decoy" if mutation == "edit-decoy" else "fixture"
+    member = root + ("primary-comparison.json" if mutation == "edit-comparison" else
+                     f"{fixture}-candidate-{suffix}-witnesses.jsonl")
+    rewritten = BytesIO()
+    with ZipFile(path) as source, ZipFile(rewritten, "w") as target:
+        archive = indexed.Archive(source)
+        prepared = archive.json("prepared-pair.json")
+        bound = {key: prepared[key] for key in (*indexed.STAMP, "jobId")}
+        bound["packageSha256"] = prepared["package"]["sha256"]
+        raw = source.read(member)
+        if mutation == "swap-fixture":
+            raw = source.read(root + f"{fixture}-reference-fixture-witnesses.jsonl")
+        elif mutation == "edit-comparison":
+            rows = json.loads(raw)
+            rows["tool:ui_maximize_window"][0]["expectation"] = "forged-framework-outcome"
+            raw = json.dumps(rows).encode()
+        else:
+            journal = [json.loads(line) for line in raw.splitlines()]
+            label = "after-foreground" if mutation == "edit-decoy" else "tool:ui_maximize_window"
+            observed = next(row["observation"] for row in journal if row["label"] == label)
+            if mutation == "edit-fixture":
+                assert observed["windows"]["main"]["state"] == "Maximized"
+                observed["windows"]["main"]["state"] = "Normal"
+            else:
+                observed["fixture"]["events"]["mouse"] += 1
+            raw = "\n".join(json.dumps(row) for row in journal).encode()
+        for entry in source.infolist():
+            target.writestr(entry, raw if entry.filename == member else source.read(entry))
+    with ZipFile(rewritten) as source, pytest.raises(ValueError, match=diagnosis):
+        assembly._replay_windows_root(indexed.Archive(source), "window-life", bound)
 
 
 def test_original_windows_monitor_needs_reference_and_candidate_wires():
@@ -616,8 +662,10 @@ def test_original_windows_monitor_positive_is_the_called_action(route, action):
         assert assembly._windows_route_attempts(rows["tool:ui_events/max_events"], plan, wires, {}) is None
 
 
-@pytest.mark.parametrize("tool", ["ui_monitor_events", "ui_monitor_poll", "ui_monitor_wait"])
-def test_successful_windows_options_do_not_establish_omitted_options(tool):
+@pytest.mark.parametrize(("tool", "request_id"), [
+    ("ui_monitor_events", "46"), ("ui_monitor_poll", "45"), ("ui_monitor_wait", "47"),
+])
+def test_original_windows_defaults_require_the_omitted_options(tool, request_id):
     from . import native_assembled_contract as assembly
     from . import native_posix_ui_profiles as profiles
 
@@ -630,8 +678,45 @@ def test_successful_windows_options_do_not_establish_omitted_options(tool):
                                  expected["ui"], diagnostic=True)
         wires = assembly._ui_wires(archive, "monitor")
         base = rows[f"tool:{tool}"]
-        assert assembly._windows_route_attempts(base, plans["retained-options"], wires, {}) is not None
-        assert assembly._windows_route_attempts(base, plans["retained-defaults"], wires, {}) is None
+        proof = assembly._windows_route_attempts(base, plans["retained-defaults"], wires, {})
+        assert {side: set(calls) for side, calls in proof.items()} == {
+            "reference": {request_id}, "candidate": {request_id},
+        }
+        assert all(set(calls[request_id]["arguments"]) == {"monitor_id"} for calls in proof.values())
+
+
+@pytest.mark.parametrize("control", ["wait-profile", "diff-profile", "timeout_ms", "poll_interval_ms"])
+def test_original_windows_monitor_requires_the_fixed_profile_operands(control):
+    from . import native_assembled_contract as assembly
+    from . import native_posix_ui_profiles as profiles
+
+    registration, upload = windows_ui_original()
+    tool, key = ("ui_diff", "captured") if control == "diff-profile" else ("ui_monitor_wait", "retained-options")
+    plan, = (p for p in profiles.build_profiles(Path("unused")) if (p.tool, p.key) == (tool, key))
+    catalog, expected = indexed.frozen_catalog(indexed.CATALOG)
+    observer = assembly._observer(upload, registration, diagnostic=True)
+    with indexed.verified_archive(upload) as archive:
+        rows = assembly._indexed(archive, upload, registration, observer, catalog,
+                                 expected["ui"], diagnostic=True)
+        wires = assembly._ui_wires(archive, "monitor")
+        row = rows[f"tool:{tool}"]
+        if control in ("wait-profile", "diff-profile"):
+            assert assembly._windows_route_attempts(row, plan, wires, {}) is None
+            return
+
+        # Exercise the exact predicate with the retained PASS request's operands.
+        plan = replace(plan, arguments={"timeout_ms": 5000, "poll_interval_ms": 5})
+        proof = assembly._windows_route_attempts(row, plan, wires, {})
+        assert {side: set(calls) for side, calls in proof.items()} == {
+            "reference": {"70"}, "candidate": {"70"},
+        }
+        for side in proof:
+            request = next(req for _, req, _ in wires[side][tool] if req["id"] == 70)
+            args = request["params"]["arguments"]
+            original = args[control]
+            args[control] += 1
+            assert assembly._windows_route_attempts(row, plan, wires, {}) is None
+            args[control] = original
 
 
 def test_original_console_failed_producer_lookup_cannot_be_replaced_by_a_hash():
@@ -657,6 +742,28 @@ def test_original_console_failed_producer_lookup_cannot_be_replaced_by_a_hash():
         asyncio.run(grade_platform(registration, forged))
 
 
+def test_display_group_keeps_composed_case_separate_from_tool_claims():
+    root = os.environ.get("NCD047_ARCHIVE_ROOT")
+    if not root:
+        pytest.skip("NCD047_ARCHIVE_ROOT is required for retained archive controls")
+    path = Path(root) / "49031123705/16640903458.zip"
+    with ZipFile(path) as archive:
+        inputs = json.loads(archive.read("candidate.json"))
+        groups = json.loads(archive.read("partial-ui.json"))["observations"]
+    assert "AC-006-2" in groups
+    upload = FamilyUpload(
+        "ui", path, 16640903458, "diagnostic-ui-NCD-047-windows-x64-49031123705-1",
+        "08103722392ac8b777500eba3947447b68bed6f59b80fe8cb0e046a2da16b7c5",
+        dict(id=150815122629, name="Installed UI / windows-x64", run_id=49031123705, run_attempt=1,
+             head_sha="04f970ce69ddc97189d917852cf35d23b0f3be6d", status="completed", conclusion="success"),
+    )
+    registration = {key: inputs[key] for key in indexed.REGISTRATION}
+    claims = asyncio.run(grade_platform(registration, upload))["claims"]
+    assert {key for key, claim in claims.items() if claim["state"] == "OBSERVED"} == {
+        row["id"] for rows in groups.values() for row in rows if row["id"].startswith("tool:")
+    }
+
+
 def test_original_windows_pointer_and_raster_contain_the_dependent_positive_routes():
     from zipfile import Path as ZipPath
 
@@ -667,10 +774,10 @@ def test_original_windows_pointer_and_raster_contain_the_dependent_positive_rout
     root = os.environ.get("NCD047_ARCHIVE_ROOT")
     if not root:
         pytest.skip("NCD047_ARCHIVE_ROOT is required for retained archive controls")
-    path = Path(root) / "49010627330/16631639924.zip"
+    path = Path(root) / "49031123705/16640903458.zip"
     with path.open("rb") as stream:
         assert hashlib.file_digest(stream, "sha256").hexdigest() == (
-            "12049f626a39103a6865640d448fc2497f87a1ff4e3fbbf27823a3d9dd287978"
+            "08103722392ac8b777500eba3947447b68bed6f59b80fe8cb0e046a2da16b7c5"
         )
     with ZipFile(path) as source:
         archive = indexed.Archive(source)

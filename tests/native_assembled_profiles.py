@@ -14,6 +14,8 @@ from io import BytesIO
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
+from . import native_protocol_content as content
+
 CARD = "NCD-047"
 CATALOG = Path(__file__).parent / "fixtures/installed_python_0.23.17/catalog.json"
 CATALOG_SHA = "3c4fdba602662411ee264d4b885bf4ba187de27a8b0087a180c1b515969ed418"
@@ -466,6 +468,7 @@ def debugger_renders(capture, wire, side):
 
 def debugger_protocol(archive, origin, catalog):
     captures = {}
+    bound_captures = {}
     for side in ("candidate", "reference"):
         member = f"raw/{side}.json"
         raw = archive.json(member)
@@ -510,6 +513,10 @@ def debugger_protocol(archive, origin, catalog):
             f"{side} catalog omitted a released option",
         )
         captures[side] = debugger_renders(capture, wire, side)
+        bound_captures[side] = capture["capture"]
+        content.verify_capture(bound_captures[side], exchanges)
+    comparison = content.compare(bound_captures["reference"], bound_captures["candidate"])
+    need(not comparison["findings"], f"Installed render or resource differs: {comparison['findings']}")
     return captures
 
 

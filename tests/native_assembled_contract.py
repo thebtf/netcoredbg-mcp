@@ -7,6 +7,7 @@ of the observation ZIP. The offline judge still owns acceptance and receipt veri
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath, PureWindowsPath
@@ -154,45 +155,122 @@ class _ReplayPath(ZipPath):
         return SimpleNamespace(st_size=self.root.getinfo(self.at).file_size)
 
 
-def _replay_window_life(archive, folder, bound, fixtures):
+async def _framework_cell(archive, prefix, fixture, directory, framework, side, profile, *, front,
+                          entry, debugger, runtime):
+    from . import native_window_life_qualification as life
+    from .native_grid_qualification import require_process
+
+    def original(suffix):
+        return archive.json(f"{prefix}-{suffix}")
+
+    def witnesses(kind):
+        raw = archive.read(f"{prefix}-{kind}-witnesses.jsonl")
+        return [indexed.decode(line) for line in raw.splitlines()]
+
+    frames = original("wire.json")
+    replay = life.FrameworkReplay(life.wire_pairs(frames), witnesses("fixture"), witnesses("decoy"))
+    try:
+        recorder, (pid, birth, _), decoy = await life.framework_journey(
+            replay, fixture, directory, framework, side, profile, front=front,
+        )
+        await replay.finish()
+    except IndexError as error:
+        raise ValueError(f"incomplete framework MCP exchanges: {prefix}") from error
+    proof = original("processes.json")
+    indexed.need(life.drained(proof), f"framework peer or decoy did not drain: {prefix}")
+    peer, foreign = proof["peer"], proof["decoy"]
+    require_process(peer, peer["pid"], entry)
+    debugger_pids = {row["pid"] for row in peer["inventory"] if PureWindowsPath(row["imagePath"]) == debugger}
+    apphost = fixture.with_suffix(".exe")
+    receivers = [row for row in peer["inventory"] if row["pid"] == pid]
+    indexed.need(
+        len(receivers) == 1 and PureWindowsPath(receivers[0]["imagePath"]) in (apphost, runtime)
+        and foreign["pid"] == decoy["pid"] != pid,
+        f"wrong framework receiver or decoy process: {prefix}",
+    )
+    require_process(peer, pid, receivers[0]["imagePath"], birth_ticks=birth, parents=debugger_pids)
+    require_process(foreign, decoy["pid"], apphost, birth_ticks=decoy["processStartTicks"])
+    life.check_equal(original("retirement.json"), {"receiverOwner": 0, "decoyOwner": 0}, "framework HWND retirement")
+    if front and side == "candidate":
+        facts = recorder.rows["tool:" + life.FRONT[0]]["facts"]
+        stderr = archive.read(f"{prefix}-peer.stderr").decode("utf-8", errors="replace")
+        life.check_equal(life.native_receipt(frames, stderr, facts), original("foreground-execution.json"),
+                         "original framework foreground dispatch receipt")
+    return recorder
+
+
+def _replay_window_life(archive, folder, bound, prepared):
     from . import native_window_life_qualification as life
 
     stamp = dict(archive.json("window-life/raw/reads/identity.json"))
     indexed.check_header(stamp, {**bound, "journey": "reads"}, "window-life origin")
     del stamp["journey"]
     maintained = archive.json("window-life/raw/foreground/identity.json")["activeReference"]
+    cells = asyncio.run(_replay_frameworks(archive, stamp, maintained, prepared))
+    return life._prepared_groups(folder, stamp, maintained, framework_cells=cells)
+
+
+async def _replay_frameworks(archive, stamp, maintained, prepared):
+    from . import native_window_life_qualification as life
+
+    runtime = PureWindowsPath(prepared["fixtureRuntime"]["path"])
+    work = runtime.parent.parent / "window-life"
     cells = {profile: {} for profile in life.BACKENDS}
-    for stage in life.FRAMEWORK_JOURNEYS:
+    for stage, tools in life.FRAMEWORK_JOURNEYS.items():
+        front = tools == life.FRONT
         for framework in life.FRAMEWORK_FIXTURES:
             raw = f"raw/{stage}/{framework}"
-            fixture = fixtures[framework]
+            fixture = prepared["fixtures"][framework]
             identity = {**stamp, "journey": stage, "framework": framework,
                         "fixture": fixture, "fixtureSha256": fixture["dllSha256"]}
-            if stage == "framework-foreground":
+            if front:
                 identity["activeReference"] = maintained
             indexed.check_header(archive.json(f"window-life/{raw}/identity.json"), identity,
                                  "framework window origin")
             for profile in life.BACKENDS:
-                rows = archive.json(f"window-life/{raw}/{profile}-comparison.json")
-                for field, side in (("actual", "candidate"), ("reference", "reference")):
+                host = prepared["profiles"][profile]["host"]
+                candidate = life._cell_label(profile, "candidate", framework)
+                setup = archive.json(f"window-life/{raw}/{candidate}-setup.json")["mcpServers"]["netcoredbg"]
+                indexed.check_header(setup, {"command": host}, "framework candidate setup")
+                debugger = PureWindowsPath(setup["env"]["NETCOREDBG_PATH"])
+                entry = maintained["entry"] if front else prepared["wheel"]["entry"]
+                recorders, locators = {}, {}
+                for field, side, executable in (("reference", "reference", entry), ("actual", "candidate", host)):
                     label = life._cell_label(profile, side, framework)
-                    member = f"{raw}/{label}-wire.json"
-                    originals = life.wire_pairs(archive.json(f"window-life/{member}"))
-                    for group in rows.values():
-                        for row in group:
-                            cell = row[field]
-                            receiver = cell["receiver"]
-                            indexed.need(
-                                receiver["wire"] == member and all(
-                                    name.startswith(f"{raw}/{label}-")
-                                    and f"window-life/{name}" in archive.entries
-                                    for name in receiver.values()
-                                ),
-                                f"wrong framework originals: {framework}/{profile}/{side}",
-                            )
-                            life.bind_pairs(cell["calls"], originals)
+                    prefix = f"{raw}/{label}"
+                    recorders[field] = await _framework_cell(
+                        archive, f"window-life/{prefix}", PureWindowsPath(fixture["dll"]),
+                        work / stage / label / "fixture", framework, side, profile,
+                        front=front, entry=executable, debugger=debugger, runtime=runtime,
+                    )
+                    locators[field] = {name: f"{prefix}-{suffix}" for name, suffix in (
+                        ("wire", "wire.json"), ("fixture", "fixture-witnesses.jsonl"),
+                        ("decoy", "decoy-witnesses.jsonl"), ("processes", "processes.json"),
+                        ("retirement", "retirement.json"),
+                        *((('dispatch', 'foreground-execution.json'),) if front and side == "candidate" else ()),
+                    )}
+                reference, actual = recorders["reference"], recorders["actual"]
+                if front:
+                    comparison = life.compare_foreground(reference, actual)
+                    rows = {"tool:" + life.FRONT[0]: [{
+                        "framework": framework,
+                        "observed": "maintained foreground restored and activated the independently observed original HWND",
+                        **{field: {"calls": comparison[side]["raw"], "facts": comparison[side]["facts"]}
+                           for field, side in (("reference", "maintained"), ("actual", "candidate"))},
+                    }]}
+                else:
+                    rows = life._compare_framework_controls(reference, actual, tools, profile)
+                for key, records in rows.items():
+                    operation = key.removeprefix("tool:").partition("/")[0]
+                    for row in records:
+                        row["expectation"] = (life.SELECTED_CLOSE_EXPECTATION if key == life.SELECTED_MODAL_CLOSE else
+                                              life.FRAMEWORK_CASES[(framework, profile, stage, operation)])
+                        for field in locators:
+                            row[field]["receiver"] = locators[field]
+                life.check_equal(rows, archive.json(f"window-life/{raw}/{profile}-comparison.json"),
+                                 f"framework comparison vs receiver replay: {framework}/{profile}/{stage}")
                 cells[profile][f"{stage}/{framework}"] = rows
-    return life._prepared_groups(folder, stamp, maintained, framework_cells=cells)
+    return cells
 
 
 def _replay_windows_root(archive, root, bound):
@@ -313,7 +391,7 @@ def _replay_windows_root(archive, root, bound):
             "candidateBridgeSha256": package_members[indexed.BRIDGE],
             "referenceBridgeSha256": prepared["referenceBridge"]["sha256"],
             "wheelSha256": indexed.WHEEL_SHA, "referenceCommit": indexed.RELEASE,
-        }, prepared["fixtures"])
+        }, prepared)
     else:
         from .native_pointer_qualification import replay_prepared_pointer
 
@@ -400,7 +478,8 @@ def _indexed(archive, upload, registration, observer, catalog, expected, diagnos
         partial = archive.json("partial-ui.json")["observations"]
         rows = [
             {key: value for key, value in row.items() if key != "sourceEvidence"}
-            for group in partial.values()
+            for name, group in partial.items()
+            if name not in indexed.FAMILIES[upload.family][2]
             for row in group
             if row.get("status") == "PRODUCT_WORKS"
         ]
@@ -409,6 +488,11 @@ def _indexed(archive, upload, registration, observer, catalog, expected, diagnos
     if upload.family == "ui":
         return _windows_ui(archive, upload, rows, expected, observer)
     return {row["id"]: row for row in rows}
+
+
+def _read_indexed(upload, registration, observer, catalog, expected, diagnostic):
+    with indexed.verified_archive(upload) as archive:
+        return _indexed(archive, upload, registration, observer, catalog, expected, diagnostic)
 
 
 def _posix_cell(archive, report, inputs, scenario, side):
@@ -637,7 +721,8 @@ async def _posix(archive, upload, registration, observer, catalog, expected, dia
         folder, record, members = _posix_cell(archive, report, inputs, scenario, side)
         platform = inputs["platform"]
         if scenario == behavior.UI:
-            calls = behavior.ui_exchanges(folder, record)
+            mode = "diagnostic" if diagnostic else "qualification"
+            calls = behavior.ui_exchanges(folder, record, receiver_job_scope=behavior.RECEIVER_JOB_SCOPES[mode])
         elif scenario == behavior.ACTIVE_SMOKE:
             calls = await active.replay_cell(folder, record, platform)
         elif scenario in controls.TOOLS:
@@ -762,7 +847,7 @@ def _windows_route_attempts(row, profile, monitor_wires, drag):
                 continue
             args = req["params"]["arguments"]
             if (not required <= args.keys()
-                or ("action" in profile.arguments and args["action"] != profile.arguments["action"])
+                or not indexed.same_keys(args, profile.arguments, profile.arguments)
                 or (profile.key == "retained-defaults" and args.keys() != required)):
                 continue
             selected[label] = {"requestId": req["id"], "arguments": args, "wire": member}
@@ -847,7 +932,9 @@ async def _join(registration, uploads, current, *, diagnostic, windows_ui=None):
     windows_positive = {}
     if windows_ui is not None:
         indexed.need(not windows and not diagnostic, "Windows relay requires current console qualification")
-        windows_positive = _windows_ui_relay(registration, uploads, windows_ui, catalog, expected["ui"])
+        windows_positive = await asyncio.to_thread(
+            _windows_ui_relay, registration, uploads, windows_ui, catalog, expected["ui"],
+        )
     family_for = {ident: family for family, ids in expected.items() for ident in ids}
     claims = {
         ident: {
@@ -860,23 +947,19 @@ async def _join(registration, uploads, current, *, diagnostic, windows_ui=None):
     evidence = {}
     for upload in uploads:
         observer = _observer(upload, registration, diagnostic)
-        with indexed.verified_archive(upload) as archive:
-            if upload.family == "posix":
+        if upload.family == "posix":
+            with indexed.verified_archive(upload) as archive:
                 rows, gaps = await _posix(
                     archive, upload, registration, observer, catalog, expected, diagnostic, windows_positive
                 )
-                for ident, reasons in gaps.items():
-                    claims[ident].update(state="UNRESOLVED", reason=reasons)
-            else:
-                rows = _indexed(
-                    archive,
-                    upload,
-                    registration,
-                    observer,
-                    catalog,
-                    expected[upload.family],
-                    diagnostic,
-                )
+            for ident, reasons in gaps.items():
+                claims[ident].update(state="UNRESOLVED", reason=reasons)
+        elif upload.family == "ui":
+            rows = await asyncio.to_thread(
+                _read_indexed, upload, registration, observer, catalog, expected[upload.family], diagnostic,
+            )
+        else:
+            rows = _read_indexed(upload, registration, observer, catalog, expected[upload.family], diagnostic)
         indexed.need(
             not evidence.keys() & rows.keys() and rows.keys() <= claims.keys(),
             "duplicate or foreign profile",

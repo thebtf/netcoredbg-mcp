@@ -191,3 +191,127 @@ def test_owned_shell_forwards_stdin_and_preserves_a_nonzero_child_exit(tmp_path)
     assert parent > 1 and pid != parent
     assert observed.stdout == b"fixture request\n"
     assert observed.returncode == mac._row(base.with_suffix(".exit").read_bytes(), pid)[1] == 7
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_interrupted_observation_retires_its_local_ssh(tmp_path, monkeypatch, cancel):
+    g = guest(tmp_path)
+    observer = mac._Observer(g, tmp_path, tmp_path / "control", None, g.debugger)
+    timeout, wait_for = asyncio.timeout, asyncio.wait_for
+
+    async def drive():
+        waiting = asyncio.Event()
+
+        class Connector:
+            returncode = None
+            stdout = None
+
+            def kill(self):
+                self.returncode = -1
+
+            async def wait(self):
+                if self.returncode is None:
+                    waiting.set()
+                    await asyncio.Event().wait()
+                return self.returncode
+
+        connector = Connector()
+
+        async def spawn(*args, **kwargs):
+            return connector
+
+        monkeypatch.setattr(mac, "_start", spawn)
+        monkeypatch.setattr(mac.asyncio, "timeout", lambda seconds: timeout(0 if not cancel and seconds == 12 else seconds))
+        monkeypatch.setattr(mac.asyncio, "wait_for", lambda awaitable, seconds: wait_for(
+            awaitable, 0 if not cancel and seconds == 12 else seconds))
+        pending = asyncio.create_task(observer.command("admitted-files", mac._PREFLIGHT))
+        if cancel:
+            await waiting.wait()
+            pending.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else TimeoutError):
+            await pending
+        assert connector.returncode == -1
+        assert (tmp_path / "001-admitted-files.exit").read_bytes() == b"-1\n"
+
+    asyncio.run(drive())
+
+
+@pytest.mark.parametrize(("fault", "journey_fails"), [
+    ("finish", True), ("target.ssh-exit", True), ("target.ssh-exit", False), ("target-timeout", True),
+])
+def test_supervisor_cleanup_continues_after_target_error(tmp_path, monkeypatch, fault, journey_fails):
+    g, evidence = guest(tmp_path), tmp_path / "evidence"
+    primary = ValueError("original journey failed")
+    save = mac._save
+    timeout, wait_for = asyncio.timeout, asyncio.wait_for
+
+    async def prepare(observer, expected):
+        observer.environment = ()
+
+    async def bind(observer, role, argv):
+        return role
+
+    async def images(*args):
+        pass
+
+    async def drive():
+        class Process:
+            returncode = 0
+            closed = False
+            killed = False
+            stdout = None
+
+            def close(self):
+                self.closed = True
+
+            def kill(self):
+                self.killed = True
+
+            async def wait(self):
+                if self.returncode is None:
+                    await asyncio.Event().wait()
+                return self.returncode
+
+        target, peer = Process(), Process()
+        if fault == "target-timeout":
+            target.returncode = None
+            monkeypatch.setattr(mac.asyncio, "timeout", lambda seconds: timeout(0 if seconds in (5, 12) else seconds))
+            monkeypatch.setattr(mac.asyncio, "wait_for", lambda awaitable, seconds: wait_for(
+                awaitable, 0 if seconds in (5, 12) else seconds))
+        peer.stdout = asyncio.StreamReader()
+        peer.stdout.feed_eof()
+        peer.stdin = peer
+
+        async def start(*args, **kwargs):
+            return peer if kwargs.get("stdin") == asyncio.subprocess.PIPE else target
+
+        async def exercise(**kwargs):
+            if journey_fails:
+                raise primary
+            return {}
+
+        def save_with_error(path, raw):
+            if path.name == fault:
+                raise OSError(f"unwritable {fault}")
+            save(path, raw)
+
+        monkeypatch.setattr(mac, "_start", start)
+        monkeypatch.setattr(mac._Observer, "prepare", prepare)
+        monkeypatch.setattr(mac._Observer, "bind", bind)
+        monkeypatch.setattr(mac._Observer, "images", images)
+        monkeypatch.setattr(mac, "run_session", exercise)
+        monkeypatch.setattr(mac, "_save", save_with_error)
+        with pytest.raises(ValueError if journey_fails else OSError) as captured:
+            await mac.run_guest(guest=g, evidence=evidence, expected_host_sha256="a" * 64)
+        if journey_fails:
+            assert captured.value is primary
+            if fault == "target-timeout":
+                assert target.killed
+                assert any("target SSH supervisor exit" in note and "TimeoutError" in note for note in primary.__notes__)
+                assert any("after kill" in note and "TimeoutError" in note for note in primary.__notes__)
+            else:
+                assert any(f"unwritable {fault}" in note for note in primary.__notes__)
+        assert peer.closed
+        assert (evidence / "observer" / "peer.ssh-exit").read_bytes() == b"0\n"
+
+    asyncio.run(drive())

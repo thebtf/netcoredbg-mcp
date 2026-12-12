@@ -134,6 +134,23 @@ def capture_rows(result: Call, name: str, expected: dict, arguments: dict | None
     require(observed == expected, f"capture disagrees with effective WPF values: {observed}")
 
 
+def unchanged_focus(first: Call, second: Call, diff: Call) -> None:
+    def sample(capture, name):
+        data = checked(capture, "PASS")
+        require(data.get("snapshot") == name and data.get("fields") == ["enabled", "focus"],
+                "wrong focus capture")
+        return {row["element_id"]: row["focus"] for row in data["elements"]}
+
+    before = sample(first, "focus-a")
+    after = sample(second, "focus-b")
+    data = checked(diff, "PASS")
+    require(before and all(type(value) is bool for value in (*before.values(), *after.values()))
+            and before == after and data.get("fields") == ["focus"]
+            and data.get("before") == "focus-a" and data.get("after") == "focus-b"
+            and all(data.get(key) == [] for key in ("added", "removed", "changed")),
+            "focus diff did not match the unchanged snapshots")
+
+
 def changes(result: Call, baseline: str, later: str, *, changed: bool) -> None:
     data = checked(result, "PASS")
     require(
@@ -249,6 +266,15 @@ class Session:
                                {"before": "initial", "after": "same", "fields": FIELDS})
         calls.append(unchanged)
         changes(unchanged, "initial", "same", changed=False)
+
+        focus_fields = {"root_id": ROOT, "fields": ["enabled", "focus"]}
+        left = await self.capture("focus-a", focus_fields)
+        right = await self.capture("focus-b", focus_fields)
+        focus_diff = await call(self.wire, "ui_diff", {
+            "before": "focus-a", "after": "focus-b", "fields": ["focus"],
+        })
+        unchanged_focus(left, right, focus_diff)
+        calls.extend((left, right, focus_diff))
 
         # The one change this peer performs; both cases and every buffer refer to it.
         changed_fixture, updated = await self.oracle.observe("snapshot-change", self.wire.next_id)

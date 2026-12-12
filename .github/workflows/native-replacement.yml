@@ -354,7 +354,7 @@ on:
         type: string
         required: false
       smoke_evidence_recipient:
-        description: Public age recipient for private NCD-009 originals
+        description: Public age recipient required for NCD-009 and NCD-047 private smoke originals
         type: string
         required: false
       install_platform:
@@ -2400,6 +2400,12 @@ jobs:
         run: |
           echo '::error::candidate-assembled requires NCD-047 on task/NCD-047, mode=qualification, install_platform=all, ui_batch=all, read_profile=both, default selectors and a fresh attempt without candidate_run.'
           exit 1
+      - name: Validate the independent smoke evidence recipient before building
+        shell: pwsh
+        env:
+          NCD009_RECIPIENT: ${{ inputs.smoke_evidence_recipient }}
+        run: |
+          if ($env:NCD009_RECIPIENT -cnotmatch '^age1[a-z0-9]{50,3000}\z') { throw 'Expected the independent judge public age recipient' }
       - name: Require a reservation for both native Mac architectures before any build
         env:
           MAC_CONTROLLER_SHA: ${{ vars.NCD047_MAC_CONTROLLER_SHA }}

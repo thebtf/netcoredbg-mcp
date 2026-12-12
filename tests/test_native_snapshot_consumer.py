@@ -98,6 +98,23 @@ def test_a_capture_must_match_the_fixtures_own_fields_and_count():
         observer.capture_rows(answer("ui_snapshot", {**data, "element_count": 3}), "s", values)
 
 
+def test_retained_focus_diff_must_use_two_captures_of_the_same_focus():
+    def sample(name, focus):
+        return answer("ui_snapshot", {
+            "status": "PASS", "snapshot": name, "fields": ["enabled", "focus"],
+            "elements": [{"element_id": observer.ROOT, "enabled": True, "focus": focus}],
+        })
+
+    body = {"status": "PASS", "before": "focus-a", "after": "focus-b", "fields": ["focus"],
+            "added": [], "removed": [], "changed": []}
+    a, b = sample("focus-a", False), sample("focus-b", False)
+    observer.unchanged_focus(a, b, answer("ui_diff", body))
+    with pytest.raises(ObservationError, match="focus"):
+        observer.unchanged_focus(a, sample("focus-b", True), answer("ui_diff", body))
+    with pytest.raises(ObservationError, match="focus"):
+        observer.unchanged_focus(a, b, answer("ui_diff", {**body, "fields": ["enabled"]}))
+
+
 def test_unchanged_control_must_not_appear_as_the_changed_one():
     data = {
         "status": "PASS",

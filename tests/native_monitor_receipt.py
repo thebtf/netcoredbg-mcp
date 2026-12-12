@@ -935,6 +935,13 @@ def _case_effects(capture, cell, side):
         left = _state_at(base, states, captures[before]["request"])
         right = _state_at(base, states, captures[after]["request"])
         expected = _expected_diff(left, right)
+        if call.arguments.get("fields") == ["focus"]:
+            earlier = captures[before]["rows"]
+            later = captures[after]["rows"]
+            require(before != after and earlier and earlier.keys() == later.keys()
+                    and all("focus" in row and row["focus"] is later[key].get("focus")
+                            for key, row in earlier.items()),
+                    f"{cell}/{side}: the focus diff lacks the unchanged original focus values")
         require(
             item["added"] == expected["added"]
             and item["removed"] == expected["removed"]

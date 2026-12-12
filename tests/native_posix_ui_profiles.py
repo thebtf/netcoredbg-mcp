@@ -335,6 +335,45 @@ def _same_json(left, right) -> bool:
     return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
 
 
+def reply_payload(result: dict, *, images: bool = False) -> dict | None:
+    if result.keys() - {"content", "isError", "structuredContent"}:
+        return None
+    structured = result.get("structuredContent")
+    if "structuredContent" in result and not isinstance(structured, dict):
+        return None
+    if "content" not in result:
+        return structured
+    content = result["content"]
+    if not isinstance(content, list) or not content:
+        return None
+    if len(content) == 2 and images:
+        image = content[0]
+        if (not isinstance(image, dict) or image.get("type") != "image"
+                or not isinstance(image.get("data"), str) or not image["data"]
+                or not isinstance(image.get("mimeType"), str) or not image["mimeType"].startswith("image/")):
+            return None
+    elif len(content) != 1:
+        return None
+    text = content[-1]
+    if (not isinstance(text, dict) or text.keys() != {"type", "text"} or text["type"] != "text"
+            or not isinstance(text["text"], str)):
+        return None
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate application reply key")
+        return obj
+
+    try:
+        payload = json.loads(text["text"], object_pairs_hook=unique)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or structured is not None and not _same_json(payload, structured):
+        return None
+    return payload
+
+
 def classify(profile: Profile, exchange: dict, *, bindings: dict, side: str,
              phase: str, target_pid: int | None) -> str:
     """Classify one phase-pinned reply, without inferring an effect or claiming parity."""
@@ -349,13 +388,21 @@ def classify(profile: Profile, exchange: dict, *, bindings: dict, side: str,
     result = response.get("result")
     if "error" in response or not isinstance(result, dict) or result.get("isError", False) is not False:
         return "PROTOCOL_OR_TOOL_ERROR"
-    data, envelope = tool_envelope(result)
+    screenshot = profile.tool in ("ui_take_screenshot", "ui_take_annotated_screenshot")
+    envelope = reply_payload(result, images=screenshot)
+    if envelope is None:
+        return "AMBIGUOUS_APPLICATION_REPLY"
+    data = envelope.get("data")
+    if not isinstance(data, dict):
+        data = envelope
     error = envelope.get("error") or data.get("error")
     reported_state = envelope.get("state")
     if isinstance(reported_state, dict):
         reported_state = reported_state.get("event")
     if phase == "active" and reported_state in ("idle", "terminated", "stopped"):
         return "UNEXPECTED_TARGET_STATE"
+    if len(result.get("content", ())) == 2:
+        return "AMBIGUOUS_APPLICATION_REPLY" if error else "APPLICATION_REPLY_EFFECT_UNVERIFIED"
     if profile.route == "invalid-fields" and not error and data == {
         "status": "FAIL", "reason": "unknown UI fields", "invalid_fields": ["name"],
         "allowed_fields": list(UI_FIELDS),
@@ -444,8 +491,7 @@ def classify(profile: Profile, exchange: dict, *, bindings: dict, side: str,
         return "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT"
     if error or data.get("status") in ("FAIL", "BLOCKED", "ERROR", "INVALID_SETUP", "UNSUPPORTED") or data.get("success") is False:
         return "APPLICATION_FAILURE_UNCLASSIFIED"
-    if data or any(isinstance(item, dict) and item.get("type") == "image"
-                   for item in (result.get("content") or [])):
+    if data:
         return "APPLICATION_REPLY_EFFECT_UNVERIFIED"
     return "UNCLASSIFIED_REPLY"
 
@@ -468,17 +514,12 @@ def positive_application(exchange: dict) -> dict:
     result = response.get("result")
     if not isinstance(result, dict) or result.get("isError", False) is not False:
         return {}
-    data, envelope = tool_envelope(result)
-    if not envelope:
-        content = result.get("content") or []
-        if (len(content) == 2 and all(isinstance(item, dict) for item in content)
-                and content[0].get("type") == "image" and content[0].get("data")
-                and content[1].get("type") == "text" and isinstance(content[1].get("text"), str)):
-            try:
-                metadata = json.loads(content[1]["text"])
-            except json.JSONDecodeError:
-                return {}
-            data = metadata if isinstance(metadata, dict) else {}
+    envelope = reply_payload(result, images=True)
+    if envelope is None:
+        return {}
+    data = envelope.get("data")
+    if not isinstance(data, dict):
+        data = envelope
     if not (data.get("error") or envelope.get("error")) and data.get("status") in (None, "PASS") and (
             data.get("success") is not False and data.get("effect_state") not in ("unknown", "not_started")):
         return data
@@ -733,24 +774,7 @@ HEADLESS_TREE = "ui_get_window_tree/bounded"
 
 def exact_headless_refusal(profile, exchange, side, outcome):
     expected = "windows-backend" if side == "reference" else "windows-desktop-unavailable"
-    if platform_refusal(profile, exchange, side, outcome) != expected:
-        return False
-    result = exchange["response"]["result"]
-    # Neither a second success/image nor an inconsistent duplicate representation is a refusal.
-    if result.keys() - {"content", "isError", "structuredContent"}:
-        return False
-    if "content" not in result:
-        return isinstance(result.get("structuredContent"), dict)
-    content = result["content"]
-    if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
-            or content[0].keys() != {"type", "text"} or content[0]["type"] != "text"
-            or not isinstance(content[0]["text"], str)):
-        return False
-    try:
-        payload = json.loads(content[0]["text"])
-    except ValueError:
-        return False
-    return "structuredContent" not in result or _same_json(payload, result["structuredContent"])
+    return platform_refusal(profile, exchange, side, outcome) == expected
 
 
 def active_state(state):

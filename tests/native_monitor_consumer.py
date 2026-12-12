@@ -271,11 +271,15 @@ async def cancelled_wait(wire) -> list[Call]:
     return responses
 
 
-async def read_retained_defaults(wire) -> list[Call]:
-    return [
+async def read_retained_history(wire) -> list[Call]:
+    history = [
         await call(wire, name, {"monitor_id": "monitor"})
         for name in ("ui_monitor_poll", "ui_monitor_events", "ui_monitor_wait")
     ]
+    history.append(await call(wire, "ui_monitor_wait", {
+        "monitor_id": "monitor", "after_cursor": 0, "timeout_ms": 600, "poll_interval_ms": 50,
+    }))
+    return history
 
 
 class EventFlow:
@@ -334,9 +338,8 @@ class EventFlow:
         for action in ("read", "stop"):
             calls.append(await call(self.wire, "ui_events", {"action": action, "buffer_id": "type-only"}))
 
-        # Sample the witnessed change before the history-only read and the default wait.
-        defaults = await read_retained_defaults(self.wire)
-        calls.extend(defaults)
+        history = await read_retained_history(self.wire)
+        calls.extend(history)
 
         poll = await call(self.wire, "ui_monitor_poll",
                           {"monitor_id": "monitor", "after_cursor": 0})
@@ -353,9 +356,9 @@ class EventFlow:
             "the changed control did not report enabled true->false",
         )
 
-        for result in defaults:
+        for result in history:
             require(checked(result, "PASS") == body,
-                    f"{result.name} with omitted options did not deliver the forward history")
+                    f"{result.name} with {result.arguments} did not deliver the forward history")
 
         for name in ("mon-id", "mon-name", "mon-type", "mon-xpath"):
             result = await call(self.wire, "ui_monitor_poll",

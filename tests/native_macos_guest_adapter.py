@@ -11,7 +11,15 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-from .native_macos_guest_session import ConsolePaths, GuestProject, LifecycleHooks, run_session
+from .native_macos_guest_session import (
+    ConsolePaths,
+    GuestProject,
+    LifecycleHooks,
+    _Cleanup,
+    _drain_connector,
+    _kill_connector,
+    run_session,
+)
 
 _ARCH = {"macos-arm64": "arm64", "macos-x64": "x86_64"}
 _MANAGED = (".netcoredbg-mcp", "netcoredbg", "netcoredbg", "netcoredbg")
@@ -269,7 +277,17 @@ class _Observer:
             process = await _start(
                 self.guest.ssh_alias, script, *args, stdout=stdout, stderr=stderr
             )
-            code = await asyncio.wait_for(process.wait(), 12)
+            try:
+                async with asyncio.timeout(12):
+                    code = await process.wait()
+            except BaseException as failure:
+                cleanup = _Cleanup()
+                code = await _kill_connector(process, cleanup, f"Guest {label} SSH connector")
+                if code is not None:
+                    with cleanup.step(f"Guest {label} SSH exit could not be retained"):
+                        _save(self.audit / (stem + ".exit"), f"{code}\n".encode())
+                cleanup.finish(failure)
+                raise
         _save(self.audit / (stem + ".exit"), f"{code}\n".encode())
         _check(code in allowed, f"Guest {label} failed; see {stem}.stderr")
         raw = (self.audit / (stem + ".stdout")).read_bytes()
@@ -534,9 +552,9 @@ class _Observer:
         )
 
     async def peer_exit(self) -> bytes:
-        _, code = _row(await self.file("peer.exit"), self.peer.pid)
+        pid, code = _row(await self.file("peer.exit"), self.peer.pid)
         await self.retired(self.peer, self.target, *self.launch_family, self.attach_adapter)
-        return _json({"pid": self.peer.pid, "code": code, "forced": False, "remaining": []})
+        return _json({"pid": pid, "code": code, "forced": False, "remaining": []})
 
 
 async def run_guest(*, guest: MacGuest, evidence: Path, expected_host_sha256: str) -> dict:
@@ -615,18 +633,28 @@ async def run_guest(*, guest: MacGuest, evidence: Path, expected_host_sha256: st
         finally:
             # Never signal a guest or repeat a product mutation. On a failed journey, the fixture's
             # own fresh control and closure of the peer's input are the only retirement requests.
-            if target is not None and not (control / "finish").exists():
-                _save(control / "finish", b"")
-            if peer is not None:
-                peer.stdin.close()
+            cleanup = _Cleanup()
+            with cleanup.step("Target finish request failed"):
+                if target is not None and not (control / "finish").exists():
+                    _save(control / "finish", b"")
+            with cleanup.step("Peer stdin close failed"):
+                if peer is not None:
+                    peer.stdin.close()
             for role, process in (("target", target), ("peer", peer)):
-                if process is not None:
-                    try:
-                        code = await asyncio.wait_for(process.wait(), 12)
+                if process is None:
+                    continue
+                code = None
+                with cleanup.step(f"{role} SSH supervisor exit could not be confirmed"):
+                    async with asyncio.timeout(12):
+                        if process.stdout is not None:
+                            await _drain_connector(process.stdout)
+                        code = await process.wait()
+                if code is None:
+                    code = await _kill_connector(process, cleanup, f"{role} SSH supervisor")
+                if code is not None:
+                    with cleanup.step(f"{role} SSH exit could not be retained"):
                         _save(audit / f"{role}.ssh-exit", f"{code}\n".encode())
+                    with cleanup.step(f"{role} SSH supervisor reported a failed exit"):
                         _check(code == 0, f"{role} SSH supervisor failed")
-                    except (TimeoutError, ValueError) as error:
-                        if failure is None:
-                            raise
-                        failure.add_note(f"{role} supervisor exit could not be confirmed: {error}")
+            cleanup.finish(failure)
     return result
