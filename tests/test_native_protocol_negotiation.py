@@ -478,6 +478,7 @@ def qualification_route(request, monkeypatch, tmp_path):
         "GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "2", "RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_OS": "Windows" if windows else "Linux", "RUNNER_ARCH": "X64",
         "ImageOS": "test-image", "ImageVersion": "test-version", "RUNNER_TEMP": str(tmp_path),
+        "PROCESSOR_ARCHITECTURE": "AMD64" if windows else "x86_64",
         "GH_TOKEN": "must-not-cross-the-boundary",
     }
     routes = {
@@ -554,6 +555,7 @@ def test_qualification_route_reaches_peer_boundary(qualification_route, card, si
             "--", *arguments,
         ]
         assert "GH_TOKEN" not in env
+        assert env["PROCESSOR_ARCHITECTURE"] == os.environ["PROCESSOR_ARCHITECTURE"]
         with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", command[3:]):
             negotiation.main()
 
