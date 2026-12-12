@@ -29,6 +29,7 @@ from tests.native_clean_linux_transport import (
     ptrace_conflict,
     read_exec_trace,
     registered_receipt,
+    require_debug_stage_mount,
     require_descriptor,
     require_failed_python,
     verify_debug_family,
@@ -40,6 +41,15 @@ EXIT = '41 +++ exited with 0 +++\n'
 
 
 class CleanLinuxAttachEvidenceTests(TestCase):
+    def test_stock_debugger_requires_executable_private_tmpfs_not_host_storage(self):
+        mount = 'tmpfs /tmp tmpfs rw,nosuid,nodev,relatime,mode=1777 0 0'
+        self.assertEqual(require_debug_stage_mount('overlay / overlay ro 0 0\n' + mount), mount)
+        for invalid in (mount.replace('relatime', 'noexec'), mount.replace('rw', 'ro'),
+                        mount.replace('nosuid,', ''), mount.replace('nodev,', ''),
+                        mount.replace('tmpfs', 'ext4'), mount.replace('/tmp', '/tmp/other'), mount + '\n' + mount):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'passive debugger'):
+                require_debug_stage_mount(invalid)
+
     def test_isolated_debug_disposition_does_not_schedule_file_effects(self):
         self.assertEqual(guest_journeys('debug-only', registered=True), ('debug',))
         self.assertEqual(guest_journeys('full', registered=True), ('transport', 'debug', 'files'))

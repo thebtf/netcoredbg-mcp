@@ -417,9 +417,8 @@ def traced(executable, file, *args, family=False, attach_boundary=False):
     syscalls = TRACE_CALLS if family else ('execve', 'execveat')
     options = []
     if attach_boundary:
-        syscalls = (*syscalls, *ATTACH_TRACE_CALLS)
-        # Decode statx masks and mount IDs, never the contents of procfs reads or MCP stdin.
-        options = ['-ttt', '-e', 'abbrev=!statx,fstatfs,statfs', '-e', 'raw=read']
+        syscalls = (*syscalls, 'pidfd_open', 'linkat', 'unlinkat', '?access', 'faccessat', 'faccessat2', '?chmod', 'fchmod')
+        options = ['-ttt']
     return ['strace', '-f', '-yy', '-s', '4096', *options, '-e', 'trace=' + ','.join(syscalls), '-o', file,
             '--', executable, *args]
 
@@ -1023,11 +1022,23 @@ def run_debug_session(container, debug, files, output, record):
     record['roles'] = verify_debug_family(observed, record)
 
 
+def require_debug_stage_mount(mounts):
+    rows = [line for line in mounts.splitlines() if line.split()[1:2] == ['/tmp']]
+    if len(rows) == 1:
+        _, _, filesystem, options, *_ = rows[0].split()
+        flags = set(options.split(','))
+        if filesystem == 'tmpfs' and {'rw', 'nosuid', 'nodev'} <= flags and 'noexec' not in flags:
+            return rows[0]
+    raise ValueError('The passive debugger requires an executable, isolated /tmp tmpfs with nosuid and nodev')
+
+
 def observe_debug(container, debug, output, label, user):
     info = json.loads(docker('inspect', container).stdout)[0]
     host = info['HostConfig']
     mounts = {mount['Destination']: mount for mount in info['Mounts']}
+    mounts_text = docker('exec', container, 'cat', '/proc/self/mounts').stdout
     write_json(output / 'isolation.json', {
+        'stageMount': require_debug_stage_mount(mounts_text),
         'privileged': host['Privileged'], 'readonlyRootfs': host['ReadonlyRootfs'],
         'capDrop': host['CapDrop'], 'capAdd': host['CapAdd'], 'securityOpt': host['SecurityOpt'],
         'pidMode': host['PidMode'], 'network': host['NetworkMode'], 'user': info['Config']['User'],
@@ -1112,7 +1123,8 @@ def run(archive, image, base_image, output, *, registered=None, disposition='ful
         container = docker(
             "create", "--label", label, "--network", "none", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", user, "--env", "HOME=/tmp",
-            "--tmpfs", "/tmp:rw,nosuid,nodev", "--workdir", "/tmp",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,exec,mode=1777" if registered else "/tmp:rw,nosuid,nodev,noexec",
+            "--workdir", "/tmp",
             "--mount", f"type=bind,source={installed},target=/opt/installed,readonly",
             *extra, image, "/bin/sleep", "infinity",
         ).stdout.strip()
