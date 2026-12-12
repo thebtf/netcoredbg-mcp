@@ -325,6 +325,23 @@ public sealed class NativePhysicalDragContractTests
         Assert.Equal(loopExited, args[^1]);
     }
 
+    [Fact]
+    public void HeldGridObservationCanEnterTheCorrelatedReplyOnlyOnce()
+    {
+        var take = Drag.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeUiInvokeSession", true)!
+            .GetMethod("TakeData", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var provider = JsonNode.Parse("""{"window":{"hwnd":7},"data":{"grid":{"id":7},"target":null,"scroll_percent":12}}""")!.AsObject();
+        var frame = new JsonObject
+        {
+            ["operation"] = "observe_held_grid",
+            ["data"] = (JsonObject?)take.Invoke(null, [provider]),
+        };
+        Assert.Equal(7, (int?)frame["data"]?["grid"]?["id"]);
+        Assert.Equal(12, (int?)frame["data"]?["scroll_percent"]);
+        Assert.Equal(7, (int?)provider["window"]?["hwnd"]);
+        Assert.Null(take.Invoke(null, [provider]));
+    }
+
     [Theory]
     [InlineData("owned-abort", "complete", true)]
     [InlineData("cancelled", "unknown", true)]

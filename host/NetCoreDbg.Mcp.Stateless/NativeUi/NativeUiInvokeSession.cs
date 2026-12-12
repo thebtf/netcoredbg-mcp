@@ -10,6 +10,9 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
 internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
 {
+    internal static JsonObject? TakeData(JsonObject reply) =>
+        reply.Remove("data", out var payload) ? payload as JsonObject : null;
+
     private const uint SnapshotHelperMemoryLimit = 128 * 1024 * 1024;
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(2);
@@ -313,7 +316,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                         if (!CurrentGridWindow()) return null;
                         var read = await gridReader.ObserveReadOnlyAsync(heldGridBridge!, target, hwnd, NativeUiReadContract.SmokeDrag,
                             gridQuery, gridWindow, CurrentGridWindow, readToken, fallback: null).ConfigureAwait(false);
-                        return CurrentGridWindow() && JsonNode.DeepEquals(gridWindow, read["window"]) ? read["data"] as JsonObject : null;
+                        return CurrentGridWindow() && JsonNode.DeepEquals(gridWindow, read["window"]) ? TakeData(read) : null;
                     };
                 await using var client = new NativeUiInvokeBridgeClient(pipeName, operationTimeout);
                 result = action && NativeUiActionContract.IsGridGestureRequest(request)

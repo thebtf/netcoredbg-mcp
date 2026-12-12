@@ -61,6 +61,28 @@ public sealed class LegacySmokeV1UiTests
     }
 
     [Fact]
+    public async Task RefusedInvocationTransfersTheSingleFallbackReceiptAndContinues()
+    {
+        var envelope = JsonNode.Parse("""{"status":"complete","data":{"status":"PASS","sent":true}}""")!.AsObject();
+        var take = Host.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeUiInvokeSession", true)!.GetMethod("TakeData", Any)!;
+        var calls = new List<string>();
+        var result = await Run(Plan("""
+            "actions":[{"op":"ui.invoke","selector":{"automation_id":"Play"},"fallback_key_sequence":{"selector":{"automation_id":"Play"},"keys":["ENTER"]}},
+            {"op":"ui.invoke","selector":{"automation_id":"Next"}}]
+            """), (command, _) =>
+        {
+            calls.Add(command);
+            if (calls.Count == 1) return ("Refused", null, "invoke unavailable");
+            if (command == "InvokeFallback") return ("Completed", (JsonObject?)take.Invoke(null, [envelope]), null);
+            return ("Completed", new JsonObject { ["invoked"] = true }, null);
+        }, allowFallback: true);
+        Assert.Equal(new[] { "Invoke", "InvokeFallback", "Invoke" }, calls);
+        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.True((bool?)result["completed_steps"]?[0]?["result"]?["fallback"]?["sent"]);
+        Assert.Equal("PASS", (string?)result["completed_steps"]?[1]?["status"]);
+    }
+
+    [Fact]
     public async Task UnknownInvocationDoesNotSendFallbackKeysOrRunTheNextStep()
     {
         var calls = new List<string>();
@@ -94,7 +116,7 @@ public sealed class LegacySmokeV1UiTests
     private const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
     private static Type Resolve(string name) => Host.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter." + name, true)!;
 
-    private static Task<JsonObject> Run(JsonObject plan, Func<string, JsonObject, (string Delivery, JsonObject? Data, string? Reason)> observe)
+    private static Task<JsonObject> Run(JsonObject plan, Func<string, JsonObject, (string Delivery, JsonObject? Data, string? Reason)> observe, bool allowFallback = false)
     {
         var response = Resolve("LegacySmokeUiReply");
         var delivery = Resolve("LegacySmokeUiDelivery");
@@ -102,7 +124,9 @@ public sealed class LegacySmokeV1UiTests
         var dispatch = Adapt(Resolve("LegacySmokeUiDispatch"), args =>
         {
             var (outcome, data, reason) = observe(args[0].ToString()!, (JsonObject)args[1]);
-            return fromResponse.Invoke(null, [Activator.CreateInstance(response, [Enum.Parse(delivery, outcome), data, reason, null])])!;
+            var observed = Activator.CreateInstance(response, [Enum.Parse(delivery, outcome), data, reason, null])!;
+            if (allowFallback && outcome == "Refused") response.GetProperty("CanFallback", Any)!.SetValue(observed, true);
+            return fromResponse.Invoke(null, [observed])!;
         });
         var effect = Activator.CreateInstance(Resolve("LegacyRuntimeSmokeEffect"), nonPublic: true)!;
         effect.GetType().GetProperty("Ui", Any)!.SetValue(effect,

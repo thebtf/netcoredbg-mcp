@@ -90,7 +90,7 @@ internal static partial class Program
             if (status == "unknown" || status == "complete" && (!lease.Release.Known || cleanupUnconfirmed))
                 return LegacySmokeUiReply.Unknown((string?)reply["message"] ?? NativeKeySequence.Uncertain +
                     (cleanupUnconfirmed ? " The scoped key helper cleanup could not be confirmed." : " The terminal release frame was invalid."));
-            return reply["data"] is JsonObject body ? new(status == "blocked" ? LegacySmokeUiDelivery.Refused : LegacySmokeUiDelivery.Completed, body) :
+            return NativeUiInvokeSession.TakeData(reply) is { } body ? new(status == "blocked" ? LegacySmokeUiDelivery.Refused : LegacySmokeUiDelivery.Completed, body) :
                 LegacySmokeUiReply.Refused("Key sequence was not dispatched.", NativeKeySequence.NonDelivery((string?)reply["message"] ?? "Key sequence was not dispatched."));
         }
 

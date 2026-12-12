@@ -2694,7 +2694,7 @@ jobs:
         shell: pwsh
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter
-          'FullyQualifiedName~NativePhysicalDragContractTests|FullyQualifiedName~LegacySmokeDragPlanTests'
+          'FullyQualifiedName~NativePhysicalDragContractTests|FullyQualifiedName~LegacySmokeDragPlanTests|FullyQualifiedName~LegacySmokeV1UiTests'
       - name: Check the declared media publication boundary
         if: inputs.scope == 'smoke-installed-media'
         shell: pwsh
