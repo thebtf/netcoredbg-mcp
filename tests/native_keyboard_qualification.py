@@ -121,6 +121,19 @@ def compare_catalog(actual, expected, *, candidate):
         require(actual[name] == {**released, 'description': known_description}, f'keyboard descriptor drift: {name}')
 
 
+def check_decoy_exit(last, terminal):
+    if 'keyboard' in terminal:
+        text.unchanged_decoy(last, terminal)
+        return
+    # The discovery process writes a window-independent exit record after its editor is gone.
+    require(terminal['role'] == last['role'] == 'decoy' and terminal['exitRequested'] is True
+            and terminal['visible'] is False and terminal['sampledSeq'] == last['sampledSeq'] == last['seq']
+            and terminal['seq'] > last['seq'] and last['keyboard']['packets'] == []
+            and all(terminal[k] == last[k] for k in ('pid', 'processStartTicks', 'handle', 'childEvents'))
+            and all(terminal['events'][k] == last['events'][k] for k in ('key', 'mouse', 'invoke')),
+            'incomplete or changed decoy at exit')
+
+
 def stage_origin(root, stamp, stage, *, relative_to=None):
     folder = root / 'raw' / stage
     observed = load(folder / 'observations.json')
@@ -180,7 +193,7 @@ def stage_origin(root, stamp, stage, *, relative_to=None):
                 for row in decoy), f'{stage}: missing or substituted independent decoy')
     for row in decoy:
         text.unchanged_decoy(decoy[0]['observation'], row['observation'])
-    text.unchanged_decoy(decoy[-1]['observation'], foreign)
+    check_decoy_exit(decoy[-1]['observation'], foreign)
     for row in fixture:
         original = row['observation'].get('fixture', row['observation'])
         if stage.startswith('editor-') or 'pid' in original:

@@ -12,6 +12,28 @@ from . import native_keyboard_qualification_editor as editor
 from .native_scoped_keys_consumer import SIGNATURE
 
 
+@pytest.mark.parametrize('changed', [None, 'exitRequested', 'visible', 'sampledSeq', 'seq', 'pid', 'handle',
+                                     'processStartTicks', 'events', 'childEvents', 'packets'])
+def test_terminal_decoy_needs_the_original_clean_input_history(changed):
+    last = dict(role='decoy', exitRequested=False, visible=True, sampledSeq=12, seq=12, pid=79,
+                processStartTicks='1234', handle='123', keyboard={'packets': []},
+                events=dict(key=0, mouse=0, invoke=0), childEvents=dict(mouse=0, focus=0))
+    final = {key: value for key, value in last.items() if key != 'keyboard'}
+    final.update(exitRequested=True, visible=False, seq=2147483648,
+                 events={**last['events'], 'activated': 2, 'focus': 2})
+    if changed is None:
+        qualification.check_decoy_exit(last, final)
+        return
+    if changed == 'packets':
+        last['keyboard']['packets'].append({'key': 'r'})
+    else:
+        final[changed] = dict(exitRequested=False, visible=True, sampledSeq=11, seq=12, pid=78, handle='456',
+                              processStartTicks='1245', events=dict(key=1, mouse=0, invoke=0),
+                              childEvents=dict(mouse=1, focus=0))[changed]
+    with pytest.raises(ValueError, match='decoy at exit'):
+        qualification.check_decoy_exit(last, final)
+
+
 def test_prepared_keyboard_reaches_package_input_validation_without_digest_in_admission(tmp_path, monkeypatch):
     monkeypatch.setattr(qualification, 'require_runner', lambda _: None)
     admitted = SimpleNamespace(
