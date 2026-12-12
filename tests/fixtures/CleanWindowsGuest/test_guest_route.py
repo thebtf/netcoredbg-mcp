@@ -1551,6 +1551,26 @@ class GuestRouteTests(unittest.TestCase):
             self.assertIs(observed[name], True, name)
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell headless check")
+    def test_guest_launch_selects_the_product_session_without_changing_the_other_modes(self):
+        mode = r"""
+$ErrorActionPreference='Stop'
+$script = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'Invoke-GuestProbe.ps1'),[ref]$null,[ref]$null)
+$fn = $script.Find({param($item) $item -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $item.Name -eq 'Get-ProbeArguments'}, $false)
+. ([scriptblock]::Create($fn.Extent.Text))
+foreach ($variant in 0..7) {
+    try { Get-ProbeArguments 'E:payload' 'C:work area' 'C:out' ([bool]($variant -band 1)) ([bool]($variant -band 2)) ([bool]($variant -band 4)) }
+    catch { if ($_.Exception.Message -notmatch 'Conflicting') { throw }; 'refused' }
+}
+"""
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', mode],
+                                cwd=boot.GUEST_FILES, capture_output=True, text=True, timeout=10,
+                                creationflags=subprocess.CREATE_NO_WINDOW, check=True)
+        base = r'"E:payload" "C:work area" "C:out"'
+        self.assertEqual(result.stdout.splitlines(), [base, base + ' --stock-first', base + ' --guest-ordinary',
+                                                     'refused', 'refused', 'refused', base + ' --guest-product', 'refused'])
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell headless check")
     def test_windows_powershell_parses_the_guest_files_and_observes_a_native_launch_failure(self):
         powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         command = [str(powershell), "-NoProfile", "-NonInteractive"]

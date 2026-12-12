@@ -3,6 +3,18 @@ param([Parameter(Mandatory)][ValidatePattern('^ncd051[a-f0-9]{10}$')][string]$Ac
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\GuestEvidence.ps1"
 
+function Get-ProbeArguments
+{
+    param([string]$Payload, [string]$Workspace, [string]$Evidence, [bool]$Stock, [bool]$Paired, [bool]$Product)
+    if (($Stock -and $Paired) -or ($Product -and -not $Paired))
+    { throw 'Conflicting Windows guest observation modes' }
+    $base = '"{0}" "{1}" "{2}"' -f $Payload, $Workspace, $Evidence
+    if ($Product) { return "$base --guest-product" }
+    if ($Paired) { return "$base --guest-ordinary" }
+    if ($Stock) { return "$base --stock-first" }
+    return $base
+}
+
 $evidence = Get-EvidenceRoot
 $receipt = [ordered]@{ status = 'incomplete'; wrapperPid = $PID; phase = 'desktop' }
 try
@@ -121,14 +133,7 @@ try
     }
     $workspace = (New-Item -Path (Join-Path $scratch 'client') -ItemType Directory).FullName
     $clientEvidence = (New-Item -Path (Join-Path $evidence 'client') -ItemType Directory).FullName
-    $arguments = "`"$payload`" `"$workspace`" `"$clientEvidence`""
-    if ($StockFirst)
-    {
-        $arguments += ' --stock-first'
-    }
-    if ($GuestPaired)
-    { $arguments += ' --guest-ordinary' 
-    }
+    $arguments = Get-ProbeArguments $payload $workspace $clientEvidence $StockFirst.IsPresent $GuestPaired.IsPresent $GuestProduct.IsPresent
     $process = Invoke-GuestProcess $client $arguments $workspace (Join-Path $evidence 'client') 300000
     $receipt.clientPid = $process.pid
     $receipt.clientStatus = $process.status
