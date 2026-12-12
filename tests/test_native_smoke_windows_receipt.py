@@ -1,3 +1,4 @@
+import asyncio
 import json
 from zipfile import ZipFile, ZipInfo
 
@@ -8,6 +9,68 @@ from . import native_smoke_windows_receipt as receipt
 
 MARK = "runtime_smoke_mark_event_cursor"
 ID = f"tool:{MARK}/include_trace_source"
+
+
+@pytest.mark.parametrize(("mode", "scope"), [
+    ("diagnostic", "smoke-installed-windows"), ("qualification", "smoke-installed-media"),
+    ("auto", "smoke-installed-actions"), ("diagnostic", "smoke-installed-unknown"),
+])
+def test_unknown_dispatch_cannot_start_observers_or_qualify(mode, scope, tmp_path):
+    with pytest.raises(ValueError, match="unsupported Windows smoke"):
+        asyncio.run(receipt.run_observers(mode, scope, {}, tmp_path, lambda: pytest.fail("issued receipt")))
+    assert not (tmp_path / "reservation-outcomes.json").exists()
+
+
+@pytest.mark.parametrize(("suffix", "expected"), [
+    ("media", ["media"]), ("profiles", ["installed-profiles"]), ("generated", ["generated"]),
+    ("frameworks", ["frameworks"]), ("actions", ["actions", "actions-reference"]),
+    ("windows", ["actions", "actions-reference", "frameworks", "generated", "media", "installed-profiles"]),
+])
+def test_dispatch_only_starts_selected_observers_and_keeps_diagnostics_out_of_acceptance(
+        suffix, expected, tmp_path, monkeypatch):
+    from . import native_smoke_frozen_windows as frozen
+
+    calls = []
+    monkeypatch.setattr(frozen, "compare_ordinary", lambda *_: {"status": "COMPARED"})
+
+    async def record(name):
+        calls.append(name)
+        if name == "installed-profiles":
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "replayed.json").write_text(json.dumps({"gaps": {}}))
+        if name == "frameworks":
+            return {key: {side: {"status": "PASS"} for side in receipt.capture.SIDES} for key in receipt.FRAMEWORKS}
+        return {"status": "OBSERVED"}
+
+    mode = "qualification" if suffix == "windows" else "diagnostic"
+    lanes = {key: lambda name=key: record(name) for key in expected}
+    asyncio.run(receipt.run_observers(mode, f"smoke-installed-{suffix}", lanes, tmp_path, lambda: calls.append("qualify")))
+    assert calls == expected + (["qualify"] if mode == "qualification" else [])
+    assert (tmp_path / "ordinary-comparison.json").exists() == ("actions" in expected)
+
+
+def test_partial_profile_is_not_a_successful_diagnostic(tmp_path):
+    async def partial():
+        directory = tmp_path / "installed-profiles"
+        directory.mkdir()
+        (directory / "replayed.json").write_text(json.dumps({"gaps": {"cursor": "no receipt"}}))
+
+    with pytest.raises(ValueError, match="incomplete installed"):
+        asyncio.run(receipt.run_observers("diagnostic", "smoke-installed-profiles", {"installed-profiles": partial},
+                                          tmp_path, lambda: pytest.fail("partial receipt")))
+    assert receipt.load(tmp_path / "reservation-outcomes.json")["installed-profiles"] != "OBSERVED"
+
+
+@pytest.mark.parametrize("report", [{"status": "UNPROVEN"}, {"status": "OBSERVED", "issues": ["incomplete"]},
+                                    {"status": "OBSERVED", "errors": {"case": "missing"}},
+                                    {"status": "OBSERVED", "gaps": {"source": "missing"}}])
+def test_failed_media_observer_never_qualifies(tmp_path, report):
+    async def media():
+        return report
+
+    with pytest.raises(ValueError, match="incomplete installed"):
+        asyncio.run(receipt.run_observers("diagnostic", "smoke-installed-media", {"media": media},
+                                          tmp_path, lambda: pytest.fail("issued receipt")))
 
 
 def frames(request_id, tool, arguments, reply_id):

@@ -54,6 +54,55 @@ load = capture.load
 require = replay.require
 
 
+WINDOWS_QUALIFICATION = ("qualification", "smoke-installed-windows")
+WINDOWS_OBSERVERS = {
+    ("diagnostic", "smoke-installed-actions"): ("actions", "actions-reference"),
+    ("diagnostic", "smoke-installed-frameworks"): ("frameworks",),
+    ("diagnostic", "smoke-installed-generated"): ("generated",),
+    ("diagnostic", "smoke-installed-media"): ("media",),
+    ("diagnostic", "smoke-installed-profiles"): ("installed-profiles",),
+}
+WINDOWS_OBSERVERS[WINDOWS_QUALIFICATION] = tuple(name for group in WINDOWS_OBSERVERS.values() for name in group)
+
+
+def selected_observers(mode, scope):
+    try:
+        return WINDOWS_OBSERVERS[mode, scope]
+    except KeyError:
+        raise ValueError("unsupported Windows smoke mode and scope") from None
+
+
+async def run_observers(mode, scope, lanes, evidence, qualify):
+    from .native_smoke_frozen_windows import compare_ordinary
+
+    selected = selected_observers(mode, scope)
+    outcomes = {}
+    for name in selected:
+        try:
+            record = await lanes[name]()
+            if name == "installed-profiles":
+                require(not load(evidence / name / "replayed.json")["gaps"], "incomplete profile observations")
+            elif name == "frameworks":
+                require(set(record) == FRAMEWORKS and all(
+                    set(sides) == set(capture.SIDES) and all(arm["status"] == "PASS" for arm in sides.values())
+                    for sides in record.values()), "incomplete framework comparison")
+            else:
+                require(record["status"] == "OBSERVED" and not record.get("issues") and not record.get("errors")
+                        and not record.get("gaps"),
+                        "incomplete smoke observations")
+            outcomes[name] = "OBSERVED"
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError, IndexError) as error:
+            outcomes[name] = type(error).__name__
+    pair.save(evidence / "reservation-outcomes.json", outcomes)
+    if "actions" in selected:
+        comparison = compare_ordinary(evidence / "actions", evidence / "actions-reference")
+        pair.save(evidence / "ordinary-comparison.json", comparison)
+        require(comparison["status"] == "COMPARED", "paired action evidence is incomplete or divergent")
+    require(all(status == "OBSERVED" for status in outcomes.values()), "incomplete installed smoke observations")
+    if (mode, scope) == WINDOWS_QUALIFICATION:
+        qualify()
+
+
 def reservation_identity(reservation, package, candidate):
     stamp = replay.binding(reservation)
     require(stamp["card"] == CARD and stamp["platform"] == PLATFORM
