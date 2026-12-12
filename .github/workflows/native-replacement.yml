@@ -250,6 +250,7 @@ on:
             smoke-package-file-effects,
             smoke-installed-windows,
             smoke-installed-actions,
+            smoke-installed-custody,
             smoke-installed-generated,
             smoke-installed-frameworks,
             smoke-installed-profiles,
@@ -2662,7 +2663,7 @@ jobs:
       github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
       inputs.card == 'NCD-009' && inputs.install_platform == 'windows-x64' &&
       ((inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows') ||
-       (inputs.mode == 'diagnostic' && contains(fromJSON('["smoke-installed-actions","smoke-installed-generated","smoke-installed-frameworks","smoke-installed-profiles","smoke-installed-media"]'), inputs.scope)))
+       (inputs.mode == 'diagnostic' && contains(fromJSON('["smoke-installed-actions","smoke-installed-custody","smoke-installed-generated","smoke-installed-frameworks","smoke-installed-profiles","smoke-installed-media"]'), inputs.scope)))
     env:
       NCD009_MODE: ${{ inputs.mode }}
       NCD009_SCOPE: ${{ inputs.scope }}
@@ -2813,13 +2814,13 @@ jobs:
 
           receipt.update(jobId=int(os.environ["NCD009_JOB_ID"]), packageSha256=sha256(package),
                          hostSha256=sha256(candidate), stockSha256=sha256(stock))
-          if any(name in selected for name in ("actions", "generated", "media")):
+          if any(name in selected for name in ("actions", "custody", "generated", "media")):
               fixture = checkout / "tests/fixtures/WpfSmokeApp"
               fixture_output = root / "fixture"
               command(["dotnet", "publish", str(fixture / "WpfSmokeApp.csproj"), "-c", "Debug", "-o", str(fixture_output)], checkout, 240)
               program, fixture_source = fixture_output / "WpfSmokeApp.dll", fixture / "MainWindow.xaml.cs"
               receipt.update(fixtureSha256=sha256(program), fixtureSourceSha256=sha256(fixture_source))
-          if "actions" in selected or "generated" in selected:
+          if any(name in selected for name in ("actions", "custody", "generated")):
               action_program = fixture_program("ProviderAttachFixture")
               receipt.update(actionFixtureSha256=sha256(action_program))
           if "frameworks" in selected:
@@ -2844,6 +2845,8 @@ jobs:
           save(evidence / "reservation.json", receipt)
           async def observe():
               lanes = {
+                  "custody": lambda: observe_actions(candidate, stock, action_program, root / "custody",
+                                                    evidence / "custody", wpf_fixture=program, custody_only=True),
                   "actions": lambda: observe_actions(candidate, stock, action_program, root / "actions",
                                                     evidence / "actions", wpf_fixture=program),
                   "actions-reference": lambda: observe_frozen(reference, reference_bridge, stock, action_program,

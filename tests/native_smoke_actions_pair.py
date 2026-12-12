@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import json
 import os
 import sys
@@ -2091,6 +2092,62 @@ def check_cue_effect(name, action, probes, before, after, held):
     )
 
 
+class GuiThreadInfo(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("flags", wintypes.DWORD),
+                *((name, wintypes.HWND) for name in ("active", "focus", "capture", "menu", "move", "caret")),
+                ("caretBounds", wintypes.RECT)]
+
+
+def observe_capture(desktop, hwnd):
+    user = desktop.user
+    info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
+    user.GetGUIThreadInfo.argtypes = (wintypes.DWORD, ctypes.POINTER(GuiThreadInfo))
+    user.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user.IsWindowVisible.argtypes = (wintypes.HWND,)
+    if not user.GetGUIThreadInfo(0, ctypes.byref(info)):
+        return {"observed": False}
+    name = create_unicode_buffer(256)
+    capture = info.capture or 0
+    if capture:
+        user.GetClassNameW(capture, name, len(name))
+    point = wintypes.POINT()
+    user.GetPhysicalCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+    hit = user.WindowFromPoint(point) if user.GetPhysicalCursorPos(ctypes.byref(point)) else None
+    return {"observed": True, "window": hwnd, "active": info.active, "focus": info.focus,
+            "thread": user.GetWindowThreadProcessId(hwnd, None), "flags": info.flags,
+            "capture": capture, "captureClass": name.value,
+            "captureVisible": bool(capture and user.IsWindowVisible(capture)),
+            "capturePid": desktop.owner(capture) if capture else 0,
+            "captureThread": user.GetWindowThreadProcessId(capture, None) if capture else 0,
+            "hit": hit, "point": [point.x, point.y] if hit else None}
+
+
+async def held_action(operation, desktop, identity, hwnd, evidence, name):
+    held, changes = [], []
+    pending = asyncio.create_task(operation)
+    try:
+        while not pending.done():
+            require(Owned.live(identity) is not None and desktop.owner(hwnd) == identity[0],
+                    "WPF receiver changed during the gesture")
+            if desktop.left_down():
+                require(desktop.foreground() == hwnd, "held input left its original foreground window")
+                held.append(perf_counter_ns())
+                current = observe_capture(desktop, hwnd)
+                if not changes or changes[-1]["state"] != current:
+                    changes.append({"sample": len(held) - 1, "state": current})
+            await asyncio.wait({pending}, timeout=0.035)
+        return await pending, held
+    finally:
+        try:
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            install.save(evidence / f"{name}-custody.json", {"changes": changes, "heldSamplesNs": held})
+        finally:
+            if desktop.left_down():
+                raise smoke.InputReleaseUnconfirmed(f"{name}: left button remained down after drag")
+
+
 async def observe_held(peer, owned, wpf_fixture, decoy, desktop, project, evidence, report):
     owned.fixture = wpf_fixture
     mutable = project / "wpf-cue-order.txt"
@@ -2142,28 +2199,10 @@ async def observe_held(peer, owned, wpf_fixture, decoy, desktop, project, eviden
                 {"receiver": bound, "birth": identity[1], "file": before},
             )
             untouched = await foreign_sample(decoy, evidence, name + "-before", peer)
-            pending = asyncio.create_task(
-                execute(peer, project, evidence, cell.plan(), name, cell.route, row)
+            (result, run_id), held = await held_action(
+                execute(peer, project, evidence, cell.plan(), name, cell.route, row),
+                desktop, identity, hwnd, evidence, name,
             )
-            held = []
-            try:
-                while not pending.done():
-                    require(
-                        Owned.live(identity) is not None and desktop.owner(hwnd) == pid,
-                        "original WPF drag receiver retired before its observed effect",
-                    )
-                    if desktop.left_down():
-                        require(
-                            desktop.foreground() == hwnd,
-                            "the held pointer lost its WPF foreground owner",
-                        )
-                        held.append(perf_counter_ns())
-                    await asyncio.wait({pending}, timeout=0.035)
-                result, run_id = await pending
-            finally:
-                if not pending.done():
-                    pending.cancel()
-                    await asyncio.gather(pending, return_exceptions=True)
             after = mutable.read_text(encoding="utf-8")
             install.save(
                 evidence / f"{name}-after.json",
@@ -2177,14 +2216,14 @@ async def observe_held(peer, owned, wpf_fixture, decoy, desktop, project, eviden
             )
             foreign_after = await foreign_sample(decoy, evidence, name + "-after", peer)
             unchanged_decoy(untouched, foreign_after, bound)
+            check_released(desktop, evidence, name, peer)
             transition, action = check_result(cell, result, run_id)
             check_cue_effect(name, action, transition["probes"], before, after, held)
-            check_released(desktop, evidence, name, peer)
             row.update(observed=True, actionStatus=action["status"])
     await wait_retired(identity)
 
 
-async def exercise(peer, owned, program, wpf_fixture, project, scratch, evidence, env, report):
+async def exercise(peer, owned, program, wpf_fixture, project, scratch, evidence, env, report, *, custody_only):
     nonce = uuid4().hex
     decoy_dir = scratch / "decoy"
     decoy_dir.mkdir()
@@ -2199,7 +2238,8 @@ async def exercise(peer, owned, program, wpf_fixture, project, scratch, evidence
         "NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1",
     }
     rows = report["rows"]
-    await headless(peer, project, evidence, rows)
+    if not custody_only:
+        await headless(peer, project, evidence, rows)
     with (evidence / "decoy.stderr").open("xb") as stderr, DesktopWitness() as desktop:
         async with managed(
             [str(program.with_suffix(".exe"))],
@@ -2209,33 +2249,36 @@ async def exercise(peer, owned, program, wpf_fixture, project, scratch, evidence
             report["decoyCleanup"],
             decoy_dir=decoy_dir,
         ):
-            for name, profile, cases in receiver_groups():
-                directory = scratch / name
+            if not custody_only:
+                for name, profile, cases in receiver_groups():
+                    directory = scratch / name
+                    directory.mkdir()
+                    receiver = Receiver(peer, owned, directory, evidence, program, profile, nonce=nonce)
+                    if profile is GRID_PROFILE:
+                        receiver.launch["env"][NONCE] = nonce
+                    async with bound_receiver(receiver, desktop, report["fixtures"], name):
+                        if profile is DRAG:
+                            cases = drag_cells(await receiver.sample("drag-geometry"))
+                        for cell in cases:
+                            if not await observe_cell(receiver, decoy, desktop, project, evidence, cell, rows):
+                                report["issues"].append(f"{name}/{cell.name}: {rows[cell.name]['failure']}")
+                                break
+                        else:
+                            if profile is POINTER:
+                                await v1_invoke(receiver, decoy, desktop, project, evidence, rows)
+                directory = scratch / "baseline"
                 directory.mkdir()
-                receiver = Receiver(peer, owned, directory, evidence, program, profile, nonce=nonce)
-                if profile is GRID_PROFILE:
-                    receiver.launch["env"][NONCE] = nonce
-                async with bound_receiver(receiver, desktop, report["fixtures"], name):
-                    if profile is DRAG:
-                        cases = drag_cells(await receiver.sample("drag-geometry"))
-                    for cell in cases:
-                        if not await observe_cell(receiver, decoy, desktop, project, evidence, cell, rows):
-                            report["issues"].append(f"{name}/{cell.name}: {rows[cell.name]['failure']}")
-                            break
-                    else:
-                        if profile is POINTER:
-                            await v1_invoke(receiver, decoy, desktop, project, evidence, rows)
-            directory = scratch / "baseline"
-            directory.mkdir()
-            receiver = Receiver(peer, owned, directory, evidence, program, POINTER, nonce=nonce)
-            await baseline_owned(receiver, decoy, desktop, project, evidence, rows)
+                receiver = Receiver(peer, owned, directory, evidence, program, POINTER, nonce=nonce)
+                await baseline_owned(receiver, decoy, desktop, project, evidence, rows)
             await observe_held(peer, owned, wpf_fixture, decoy, desktop, project, evidence, report)
-            await observe_relaunch(peer, program, wpf_fixture, scratch, project, evidence, rows)
+            if not custody_only:
+                await observe_relaunch(peer, program, wpf_fixture, scratch, project, evidence, rows)
     require(
         exited_cleanly(report["decoyCleanup"]),
         "the unrelated fixture did not exit through its own command",
     )
-    await profile_refusal(peer, project, evidence, rows)
+    if not custody_only:
+        await profile_refusal(peer, project, evidence, rows)
 
 
 async def observe_actions(
@@ -2247,6 +2290,7 @@ async def observe_actions(
     *,
     wpf_fixture: Path,
     environment: dict[str, str] | None = None,
+    custody_only: bool = False,
 ) -> dict:
     """Use the coordinator's installed host and its isolated Windows reservation."""
     require(
@@ -2367,6 +2411,7 @@ async def observe_actions(
                         evidence,
                         env,
                         report,
+                        custody_only=custody_only,
                     )
                 require(not peer.late_replies, "uncorrelated late public reply")
             finally:

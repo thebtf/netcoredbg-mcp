@@ -78,6 +78,32 @@ def test_confirmed_launch_retires_on_readiness_or_geometry_failure(monkeypatch, 
     assert calls == ["start_debug", "stop_debug", "idle"]
 
 
+@pytest.mark.parametrize("pressed", [True, False])
+def test_held_action_checks_release_even_when_no_terminal_can_be_read(tmp_path, monkeypatch, pressed):
+    import asyncio
+    from types import SimpleNamespace
+    from . import native_smoke_actions_pair as actions
+
+    desktop = SimpleNamespace(user=SimpleNamespace(GetAsyncKeyState=lambda key: -1 if pressed and key == 1 else 0),
+                              owner=lambda _: 32, left_down=lambda: pressed, foreground=lambda: 42)
+    monkeypatch.setattr(actions.Owned, "live", lambda _: True)
+    monkeypatch.setattr(actions, "observe_capture", lambda *_: {"capture": 42})
+
+    async def failed():
+        raise ValueError("lost terminal")
+
+    async def observe():
+        await actions.held_action(failed(), desktop, (32, 1), 42, tmp_path, "cancel")
+
+    if pressed:
+        with pytest.raises(actions.smoke.InputReleaseUnconfirmed) as error:
+            asyncio.run(observe())
+        assert str(error.value.__context__) == "lost terminal"
+    else:
+        with pytest.raises(ValueError, match="lost terminal"):
+            asyncio.run(observe())
+
+
 def test_relaunch_does_not_accept_the_previous_window_or_an_unconfirmed_stop():
     from .native_smoke_actions_pair import check_relaunch
 

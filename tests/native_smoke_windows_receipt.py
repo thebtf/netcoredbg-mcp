@@ -63,6 +63,7 @@ WINDOWS_OBSERVERS = {
     ("diagnostic", "smoke-installed-profiles"): ("installed-profiles",),
 }
 WINDOWS_OBSERVERS[WINDOWS_QUALIFICATION] = tuple(name for group in WINDOWS_OBSERVERS.values() for name in group)
+WINDOWS_OBSERVERS["diagnostic", "smoke-installed-custody"] = ("custody",)
 
 
 def selected_observers(mode, scope):

@@ -209,20 +209,10 @@ async def capture_held(peer, owned, program, decoy, desktop, project, evidence, 
                       "nextRequest": peer.next_id, "monotonicNs": perf_counter_ns()}
             install.save(evidence / f"{name}-before.json", before)
             untouched = await actions.foreign_sample(decoy, evidence, name + "-before", peer)
-            task = asyncio.create_task(execute(peer, project, evidence, cell.plan(), cell.route, row))
-            held = []
-            try:
-                while not task.done():
-                    require(owned.live(identity) is not None and desktop.owner(hwnd) == pid, "reference WPF receiver changed")
-                    if desktop.left_down():
-                        require(desktop.foreground() == hwnd, "reference held input left its original fixture")
-                        held.append(perf_counter_ns())
-                    await asyncio.wait({task}, timeout=.035)
-                await task
-            finally:
-                if not task.done():
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+            _, held = await actions.held_action(
+                execute(peer, project, evidence, cell.plan(), cell.route, row),
+                desktop, identity, hwnd, evidence, name,
+            )
             install.save(evidence / f"{name}-after.json", {**before, "file": mutable.read_text(encoding="utf-8"),
                          "heldSamplesNs": held, "released": not desktop.left_down(), "nextRequest": peer.next_id,
                          "monotonicNs": perf_counter_ns()})
