@@ -9,6 +9,17 @@ from . import native_assembled_coordinator as join
 from .native_assembled_candidate import Origin
 
 
+def test_card_ownership_does_not_duplicate_the_full_behavior_catalog():
+    origin = Origin('linux-x64', 'a' * 40, 91, 1)
+    cases = [{'id': 'AC-047-1', 'observed': 'registered pair', 'status': 'PRODUCT_WORKS'},
+             {'id': 'AC-047-2', 'observed': 'guest', 'status': 'PRODUCT_WORKS'}]
+    header = join.platform_receipt(origin, origin.stamp(), 19, 'traces/assembled.json', cases)
+    assert header['coverage'] == {'tools': [], 'prompts': [], 'resources': []}
+    assert [row['id'] for row in header['cases']] == ['AC-047-1', 'AC-047-2']
+    _, profiles = join.profiles.frozen_catalog(join.profiles.CATALOG)
+    assert len(set.union(*profiles.values())) == 543
+
+
 def upload(origin, role, number):
     stream = BytesIO()
     with ZipFile(stream, 'w') as archive:

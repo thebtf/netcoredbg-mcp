@@ -139,12 +139,20 @@ def collect(origin, root, observer):
         payload = profiles.json_bytes(data)
         require(len(payload) <= profiles.MEMBER_LIMIT, f"oversized normalized document {name}")
         (evidence / name).write_bytes(payload)
-    catalog, _ = profiles.frozen_catalog(profiles.CATALOG)
-    receipt = {**registration, "jobId": observer["id"], "artifact": origin.artifact.removeprefix("package-"),
-               "coverage": {k: sorted(catalog[k]) for k in ("tools", "prompts", "resources")},
-               "cases": [{"source": trace, **{k: row[k] for k in ("id", "observed", "status")}} for row in rows],
-               "ownedCleanup": True}
+    receipt = platform_receipt(origin, registration, observer["id"], trace, rows)
     (root / "pending.json").write_bytes(profiles.json_bytes(receipt))
+
+
+def platform_receipt(origin, registration, job_id, trace, rows):
+    # NCD-047 owns the two assembly cases. The full contract is graded from profiles.json.
+    return {
+        **registration,
+        "jobId": job_id,
+        "artifact": origin.artifact.removeprefix("package-"),
+        "coverage": {"tools": [], "prompts": [], "resources": []},
+        "cases": [{"source": trace, **{k: row[k] for k in ("id", "observed", "status")}} for row in rows],
+        "ownedCleanup": True,
+    }
 
 
 def main():
