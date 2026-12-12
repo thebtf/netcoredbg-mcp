@@ -68,11 +68,12 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
         return new ClientSettings(command!, args!, env!);
     }
 
-    internal async Task RunAsync()
+    internal async Task RunAsync(bool productJourney)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         var token = deadline.Token;
         var receiver = new Receiver(staged.Oracle, evidence);
+        var journey = productJourney ? new GuestProductJourney(workspace, staged, evidence) : null;
         await using var outbound = evidence.Create("stdio.client-to-server.jsonl");
         await using var inbound = evidence.Create("stdio.server-to-client.jsonl");
         await using var errorLog = evidence.Create("stdio.stderr.log");
@@ -94,15 +95,20 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             evidence.Json("peer-process.json", peer);
             Probe.Require(peer.SessionId == consumer.SessionId && Probe.SamePath(peer.ImagePath, staged.Host),
                 "The SDK pipes did not bind the installed apphost in the client's session.");
-            client = await McpClient.CreateAsync(new StreamClientTransport(requests, responses), new McpClientOptions
+            var clientOptions = new McpClientOptions
             {
                 ProtocolVersion = Protocol,
                 ClientInfo = new Implementation { Name = "CleanWindowsMcpProbe", Version = "1.0.0" },
-            }, cancellationToken: token);
+            };
+            journey?.AdvertiseRoots(clientOptions);
+            client = await McpClient.CreateAsync(new StreamClientTransport(requests, responses), clientOptions, cancellationToken: token);
             Probe.Require(client.NegotiatedProtocolVersion == Protocol, "The peer did not initialize with the requested MCP protocol.");
             var catalog = await client.ListToolsAsync(new ListToolsRequestParams(), token);
-            Probe.Require(catalog.NextCursor is null && new[] { "start_debug", "ui_invoke", "stop_debug" }.All(
+            var requiredTools = journey is null ? ["start_debug", "ui_invoke", "stop_debug"] : GuestProductJourney.Tools;
+            Probe.Require(catalog.NextCursor is null && requiredTools.All(
                 name => catalog.Tools.Count(tool => tool.Name == name) == 1), "The installed MCP catalog lacks the required tools.");
+            if (journey is not null)
+                await journey.CheckRootsAsync(client, token);
 
             launchStartedUtc = DateTime.UtcNow;
             var start = await client.CallToolAsync("start_debug", new Dictionary<string, object?>
@@ -150,6 +156,9 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 invokeResult.GetProperty("name").GetString() == "Pattern action" &&
                 invokeResult.GetProperty("controlType").GetString() == "Button", "The MCP response did not identify the original PatternInvoke button.");
 
+            if (journey is not null)
+                await journey.CheckLiveAsync(client, peerProcess, fixtureProcess, token);
+
             receiver.Send("exit");
             var exited = await receiver.WaitAsync("receiver-exit.json", token);
             exited.RequireIdentity(fixture);
@@ -160,6 +169,8 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             var stop = RequireEnvelope(await client.CallToolAsync("stop_debug", cancellationToken: token), "stop_debug");
             Probe.Require(stop.GetProperty("state").GetString() == "idle" && stop.GetProperty("data").GetProperty("success").GetBoolean(),
                 "The public debugger did not confirm a clean stop.");
+            if (journey is not null)
+                await journey.CheckIdleAsync(client, token);
             peerProcess.StandardInput.Close();
             eofSent = true;
             await Task.WhenAll(responses.Eof, peerProcess.WaitForExitAsync(token), stderr).WaitAsync(CleanupLimit, token);

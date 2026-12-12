@@ -64,7 +64,22 @@ internal static class Program
         button.Click += (_, _) => ++invokeCount;
         button.PreviewMouseDown += (_, _) => ++buttonPointerCount;
 
-        var root = new GroupBox { Header = "main", Content = button, Margin = new Thickness(12) };
+        var effects = new StackPanel();
+        effects.Children.Add(button);
+        var smokeButton = new Button { Content = "Smoke action", Padding = new Thickness(4) };
+        AutomationProperties.SetAutomationId(smokeButton, "SmokeInvoke");
+        var smokeInvokes = 0;
+        var smokePointerDown = 0;
+        var smokeEffect = Path.Combine(oracle, "smoke-effect.json");
+        smokeButton.PreviewMouseDown += (_, _) => ++smokePointerDown;
+        smokeButton.Click += (_, _) =>
+        {
+            var body = JsonSerializer.Serialize(new { pid, processStartTicks, invokeCount = ++smokeInvokes, pointerCount = smokePointerDown });
+            File.WriteAllText(smokeEffect + ".tmp", body);
+            File.Move(smokeEffect + ".tmp", smokeEffect, overwrite: true);
+        };
+        effects.Children.Add(smokeButton);
+        var root = new GroupBox { Header = "main", Content = effects, Margin = new Thickness(12) };
         AutomationProperties.SetAutomationId(root, "ScopedRoot");
         var window = new Window { Title = "Discovery Main", Width = 320, Height = 180, Content = root };
 

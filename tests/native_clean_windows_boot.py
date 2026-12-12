@@ -463,6 +463,9 @@ def require_registered_package(record, identity, files, executables):
             and record['packageMembers']['bridge/FlaUIBridge.exe'] == executables['bridge']
             and record['packageMembers']['NetCoreDbg.Mcp.Stateless.dll'] == executables['server'],
             'The registered Windows package differs from the guest input or observing job')
+    if identity.get('BOOT_MODE') == 'qualification':
+        require(all(record.get(key) == observer.get(key) for key in ('sourceSha', 'runId', 'attempt')),
+                'Qualification may not substitute a prior registered package')
 
 
 def prepare_guest_media(payload, scratch, output, evidence, *, scope="preflight"):
@@ -476,6 +479,9 @@ def prepare_guest_media(payload, scratch, output, evidence, *, scope="preflight"
         require(all(files.get(f"fixture/{name}", {}).get("sha256") == digest for name, digest in LOOSE_PROFILE.items())
                 and files[PAYLOAD_FILES[2]]["sha256"] == "23fc802866a03c5aa02484937d61ecbccf0ca731718d1840b0871f153340a823",
                 "The staged loose profile or original Samsung stock adapter differs from the authenticated files")
+    if scope == ASSEMBLED_SCOPE:
+        require(all(files.get(name, {}).get("bytes") for name in ("client/CleanWindowsMcpProbe.dll", "client/coreclr.dll")),
+                "The assembled guest requires the self-contained SDK probe and private CLR on its input ISO")
     if guest_paired:
         require(files[PAYLOAD_FILES[2]]["sha256"] == "23fc802866a03c5aa02484937d61ecbccf0ca731718d1840b0871f153340a823",
                 "Paired guest input is not the authenticated Samsung stock adapter")
@@ -495,6 +501,8 @@ def prepare_guest_media(payload, scratch, output, evidence, *, scope="preflight"
         (scripts / STOCK_FIRST_SCOPE).touch()
     if guest_paired:
         (scripts / GUEST_PAIRED_SCOPE).touch()
+    if scope == ASSEMBLED_SCOPE:
+        (scripts / "guest-product").touch()
     for name in GUEST_SCRIPTS:
         shutil.copyfile(GUEST_FILES / name, scripts / name)
     answer = render_answer(
@@ -713,9 +721,12 @@ def receiver_environment_matches(environment, paths, oracle):
             and observed_path(environment["NATIVE_DISCOVERY_ORACLE_DIR"]) == oracle)
 
 
-def require_sdk_journey(receipts, paths):
-    outgoing = read_sdk_wire(receipts / "client/stdio.client-to-server.jsonl")
-    incoming = read_sdk_wire(receipts / "client/stdio.server-to-client.jsonl")
+def require_sdk_journey(receipts, paths, *, wire=None):
+    if wire is None:
+        outgoing = read_sdk_wire(receipts / "client/stdio.client-to-server.jsonl")
+        incoming = read_sdk_wire(receipts / "client/stdio.server-to-client.jsonl")
+    else:
+        outgoing, incoming = wire
     require([frame.get("method") for frame in outgoing] == [
         "initialize", "notifications/initialized", "tools/list", "tools/call", "tools/call", "tools/call"],
         "Expected one original SDK sequence with initialize, tools/list, and three scoped tool calls")
@@ -1249,7 +1260,12 @@ def require_guest_completion(media, output, evidence, *, stock_first=False, gues
                     and re.fullmatch(r"[1-9][0-9]{17}", process["startTicks"])
                     and observed_path(process["imagePath"]) == paths["host" if role == "peer" else role],
                     f"Original {role} lifetime is not bound to the terminal receipt and admitted image")
-        require_sdk_journey(receipts, paths)
+        if evidence.get("identity", {}).get("BOOT_SCOPE") == ASSEMBLED_SCOPE:
+            from tests.native_clean_windows_product import require_product_journey
+
+            require_product_journey(receipts, paths, processes, evidence)
+        else:
+            require_sdk_journey(receipts, paths)
         require_receiver(receipts / "client", processes["fixture"], terminal["receiverHwnd"])
         require_process_audit(receipts, guest, session, consumer, processes, rejected_pid, paths, evidence["media"])
         require(terminal["stdinClosed"] is True and terminal["stdoutEof"] is True and terminal["forcedCleanup"] is False
@@ -1472,7 +1488,7 @@ def host_admission(env, system, machine, interactive):
     mode = "diagnostic"
     if interactive and not (stock_first or paired or registered):
         mode = "preflight"
-    elif paired and env.get("BOOT_MODE") == "qualification":
+    elif (paired or registered) and env.get("BOOT_MODE") == "qualification":
         mode = "qualification"
     required = {
         "GITHUB_ACTIONS": "true",

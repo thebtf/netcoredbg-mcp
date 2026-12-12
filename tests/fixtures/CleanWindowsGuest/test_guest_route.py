@@ -1266,6 +1266,12 @@ class GuestRouteTests(unittest.TestCase):
         files = {'candidate.zip': {'sha256': 'a' * 64}}
         actual = dict(host='b' * 64, bridge='c' * 64, server='d' * 64)
         boot.require_registered_package(record, identity, files, actual)
+        qualification = {**identity, 'BOOT_MODE': 'qualification'}
+        current = {**record, 'sourceSha': 'e' * 40, 'runId': 400, 'attempt': 1}
+        boot.require_registered_package(current, qualification, files, actual)
+        for changed in ({'runId': 399}, {'attempt': 2}, {'sourceSha': 'a' * 40}):
+            with self.subTest(changed=changed), self.assertRaisesRegex(RuntimeError, 'prior registered package'):
+                boot.require_registered_package({**current, **changed}, qualification, files, actual)
         for member in actual:
             with self.subTest(member=member), self.assertRaisesRegex(RuntimeError, 'registered Windows package'):
                 boot.require_registered_package(record, identity, files, {**actual, member: '0' * 64})
@@ -1305,7 +1311,9 @@ class GuestRouteTests(unittest.TestCase):
         self.assertEqual(boot.host_admission(qualification, "Linux", "x86_64", True)["BOOT_MODE"], "qualification")
         registered = {**stock_first, "BOOT_CARD": "NCD-047", "BOOT_SCOPE": "candidate-windows"}
         self.assertEqual(boot.host_admission(registered, "Linux", "x86_64", True)["BOOT_CARD"], "NCD-047")
-        for wrong in ({**registered, "BOOT_CARD": "NCD-051"}, {**registered, "BOOT_MODE": "qualification"},
+        candidate = {**registered, "BOOT_MODE": "qualification"}
+        self.assertEqual(boot.host_admission(candidate, "Linux", "x86_64", True)["BOOT_MODE"], "qualification")
+        for wrong in ({**registered, "BOOT_CARD": "NCD-051"}, {**candidate, "BOOT_MODE": "preflight"},
                       {**registered, "GITHUB_JOB": "candidate-install"}, {**paired, "BOOT_CARD": "NCD-047"},
                       {**paired, "BOOT_MODE": "preflight"},
                       {**qualification, "GITHUB_RUN_ATTEMPT": "2"},
