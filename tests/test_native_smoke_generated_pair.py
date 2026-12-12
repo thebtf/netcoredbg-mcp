@@ -164,6 +164,51 @@ def test_state_only_uses_the_existing_replay():
         generated_plan("state-only-file-json", PROJECT / JOURNAL)
 
 
+@pytest.mark.parametrize("waits", [1, 2])
+def test_generated_run_waits_for_one_admission_and_one_terminal_result(tmp_path, monkeypatch, waits):
+    import asyncio
+
+    from . import native_smoke_generated_pair as generated
+
+    project, evidence = tmp_path / "project", tmp_path / "evidence"
+    project.mkdir()
+    evidence.mkdir()
+    replies = [(generated.smoke.VALIDATE, {"can_run": True}),
+               (generated.smoke.RUN, {"run_id": "active", "status": "RUNNING", "final": False})]
+    if waits == 2:
+        replies.append((generated.actions.WAIT, {"run_id": "active", "final": False, "status": "BLOCKED",
+                                                 "reason": "runtime smoke wait timed out"}))
+    replies.extend([(generated.actions.WAIT, {"run_id": "active", "final": True, "result": {"status": "PASS"}}),
+                    (generated.smoke.RESULT, {"run_id": "active", "final": True, "status": "PASS"})])
+    replies = iter(enumerate(replies, 1))
+
+    async def exchange(_peer, name, **args):
+        key, (tool, answer) = next(replies)
+        assert name == tool
+        if name == generated.actions.WAIT:
+            assert args == {"run_id": "active", "timeout_ms": 30_000}
+        return key, answer
+
+    monkeypatch.setattr(generated.actions, "tool", exchange)
+    row = {}
+    asyncio.run(generated.execute(None, project, evidence, TEMPLATES[0], row))
+    assert row["waitRequests"] == list(range(3, 3 + waits))
+    assert row["resultRequest"] == 3 + waits
+
+
+@pytest.mark.parametrize("invalid", [
+    {"run_id": "other", "final": True},
+    {"run_id": "active", "status": "BLOCKED", "reason": "cleanup failed", "final": False},
+    {"run_id": "active", "status": "BLOCKED", "reason": "runtime smoke wait timed out", "final": False,
+     "contaminated": True},
+])
+def test_generated_wait_refuses_unknown_or_foreign_outcomes(invalid):
+    from . import native_smoke_generated_pair as generated
+
+    with pytest.raises(ValueError, match="wait"):
+        generated.wait_finished(invalid, "active")
+
+
 def test_pinned_release_identity_without_original_peers_cannot_count_as_coverage(tmp_path):
     (tmp_path / "identity.json").write_text(
         dumps(
@@ -182,5 +227,5 @@ def test_pinned_release_identity_without_original_peers_cannot_count_as_coverage
     assert (result["status"], result["rows"], set(result["errors"])) == (
         "UNPROVEN",
         {},
-        {"candidate", "reference"},
+        {f"{side}/{template}" for side in ("candidate", "reference") for template in TEMPLATES},
     )

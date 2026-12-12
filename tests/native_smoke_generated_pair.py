@@ -27,6 +27,7 @@ TEMPLATES = (
 )
 JOURNAL = "generated-receiver.json"
 WAIT_MS = 30_000
+MAX_WAITS = 2
 SIDES = ("candidate", "reference")
 require = actions.require
 
@@ -123,6 +124,20 @@ def bound_window(original):
     return {"pid": original["pid"], "windows": {"main": {"hwnd": original["hwnd"]}}}
 
 
+def wait_finished(reply, run_id):
+    require(reply.get("run_id") == run_id, "generated wait belongs to another run")
+    if reply.get("final") is True:
+        return True
+    require(
+        reply.get("final") is False
+        and reply.get("status") == "BLOCKED"
+        and reply.get("reason") == "runtime smoke wait timed out"
+        and reply.get("contaminated") is not True,
+        "generated wait did not return a pending run or a terminal reply",
+    )
+    return False
+
+
 async def execute(peer, project, evidence, template, row):
     path = project / f"{template}.json"
     install.save(path, generated_plan(template, project / JOURNAL))
@@ -131,14 +146,19 @@ async def execute(peer, project, evidence, template, row):
     row["validationRequest"], _ = await actions.tool(peer, smoke.VALIDATE, **arguments)
     row["runRequest"], admitted = await actions.tool(peer, smoke.RUN, **arguments)
     row["runId"] = run_id = smoke.run_id_of(admitted)
-    if run_id is not None:
-        row["waitRequest"], _ = await actions.tool(
-            peer, actions.WAIT, run_id=run_id, timeout_ms=WAIT_MS
-        )
-        row["resultRequest"], _ = await actions.tool(peer, smoke.RESULT, run_id=run_id)
+    if run_id is None:
+        return
+    row["waitRequests"] = []
+    for _ in range(MAX_WAITS):
+        request, waited = await actions.tool(peer, actions.WAIT, run_id=run_id, timeout_ms=WAIT_MS)
+        row["waitRequests"].append(request)
+        if wait_finished(waited, run_id):
+            row["resultRequest"], _ = await actions.tool(peer, smoke.RESULT, run_id=run_id)
+            return
+    raise ValueError(f"{template}: durable run did not finish within the observation budget")
 
 
-async def capture(peer, owned, fixture, decoy_fixture, scratch, project, evidence, env, report):
+async def capture(peer, owned, fixture, decoy_fixture, scratch, project, evidence, env, report, template):
     journal = project / JOURNAL
     decoy_dir = scratch / "decoy"
     decoy_dir.mkdir()
@@ -200,17 +220,16 @@ async def capture(peer, owned, fixture, decoy_fixture, scratch, project, evidenc
                     },
                 )
 
-            for template in TEMPLATES:
-                before, after = f"{template}-before", f"{template}-after"
-                sample(before)
-                foreign = await actions.foreign_sample(decoy, evidence, before, peer)
-                await execute(
-                    peer, project, evidence, template, report["rows"].setdefault(template, {})
-                )
-                sample(after)
-                later = await actions.foreign_sample(decoy, evidence, after, peer)
-                actions.unchanged_decoy(foreign, later, bound_window(original))
-                actions.check_released(desktop, evidence, template, peer)
+            before, after = f"{template}-before", f"{template}-after"
+            sample(before)
+            foreign = await actions.foreign_sample(decoy, evidence, before, peer)
+            await execute(
+                peer, project, evidence, template, report["row"]
+            )
+            sample(after)
+            later = await actions.foreign_sample(decoy, evidence, after, peer)
+            actions.unchanged_decoy(foreign, later, bound_window(original))
+            actions.check_released(desktop, evidence, template, peer)
             report["stopRequest"], stopped = await actions.tool(peer, "stop_debug")
             require(
                 stopped.get("success") is True, "ordinary stop did not retire the generated fixture"
@@ -223,10 +242,10 @@ async def capture(peer, owned, fixture, decoy_fixture, scratch, project, evidenc
             report["final"] = await smoke.idle(peer)
 
 
-async def observe_side(side, entry, bridge, stock, fixture, decoy, scratch, evidence):
+async def observe_side(side, entry, bridge, stock, fixture, decoy, scratch, evidence, template):
     project = scratch / "project"
     project.mkdir(parents=True)
-    evidence.mkdir()
+    evidence.mkdir(parents=True)
     env = install.hosted_windows_fixture_environment(install.environment(scratch, entry, stock))
     env.update(
         FLAUI_BRIDGE_PATH=str(bridge), NETCOREDBG_MCP_ARTIFACT_ROOT=str(scratch / "artifacts")
@@ -237,7 +256,7 @@ async def observe_side(side, entry, bridge, stock, fixture, decoy, scratch, evid
         "--project",
         str(project),
     ]
-    report = {"command": command, "rows": {}, "cleanup": {}, "decoyCleanup": {}}
+    report = {"command": command, "template": template, "row": {}, "cleanup": {}, "decoyCleanup": {}}
     owned = Owned(entry, stock, fixture)
     frames = []
     try:
@@ -269,7 +288,7 @@ async def observe_side(side, entry, bridge, stock, fixture, decoy, scratch, evid
                 await peer.load_tools()
                 async with asyncio.timeout(240):
                     await capture(
-                        peer, owned, fixture, decoy, scratch, project, evidence, env, report
+                        peer, owned, fixture, decoy, scratch, project, evidence, env, report, template
                     )
                 require(
                     not peer.late_replies, "generated capture received an uncorrelated late reply"
@@ -370,9 +389,11 @@ async def observe_generated(
         ("candidate", candidate, bridge),
         ("reference", entry, reference_bridge),
     ):
-        await observe_side(
-            side, executable, provider, stock, fixture, decoy, workspace / side, evidence / side
-        )
+        for template in TEMPLATES:
+            await observe_side(
+                side, executable, provider, stock, fixture, decoy,
+                workspace / side / template, evidence / side / template, template,
+            )
     result = compare_generated(evidence)
     install.save(evidence / "comparison.json", result)
     return result
@@ -529,7 +550,7 @@ def check_terminal(plan, result, pairs, journal, *, reference):
 
 
 def replay_row(root, side, template, wire, report, project, identity):
-    row = report["rows"][template]
+    row = report["row"]
     path = f"{template}.json"
     journal = project / JOURNAL
     plan = frozen.load(root / path)
@@ -559,13 +580,21 @@ def replay_row(root, side, template, wire, report, project, identity):
         and admitted["final"] is False,
         f"{template}: durable run refused: {admitted.get('reason', admitted.get('status'))}",
     )
-    ids = [validation_id, run_id, row["waitRequest"], row["resultRequest"]]
-    waited, wait_at = wire.take(ids[2], actions.WAIT, {"run_id": run, "timeout_ms": WAIT_MS})
-    result, read_at = wire.take(ids[3], smoke.RESULT, {"run_id": run})
+    waits = row["waitRequests"]
+    require(1 <= len(waits) <= MAX_WAITS, "missing or excessive generated waits")
+    ids = [validation_id, run_id, *waits, row["resultRequest"]]
+    previous = admit_at[1]
+    for key in waits[:-1]:
+        pending, wait_at = wire.take(key, actions.WAIT, {"run_id": run, "timeout_ms": WAIT_MS})
+        require(previous < wait_at[0] and not wait_finished(pending, run),
+                f"{template}: repeated terminal wait")
+        previous = wait_at[1]
+    waited, wait_at = wire.take(waits[-1], actions.WAIT, {"run_id": run, "timeout_ms": WAIT_MS})
+    require(previous < wait_at[0] and wait_finished(waited, run), f"{template}: missing terminal wait")
+    result, read_at = wire.take(ids[-1], smoke.RESULT, {"run_id": run})
     require(
-        check_at[1] < admit_at[0] < admit_at[1] < wait_at[0] < wait_at[1] < read_at[0]
-        and result["run_id"] == waited["run_id"] == run
-        and result["final"] is waited["final"] is True
+        check_at[1] < admit_at[0] < admit_at[1] and wait_at[1] < read_at[0]
+        and result["run_id"] == run and result["final"] is True
         and waited["result"]["status"] == result["status"],
         f"{template}: uncorrelated durable terminal result",
     )
@@ -609,21 +638,21 @@ def replay_row(root, side, template, wire, report, project, identity):
     check_terminal(plan, result, pairs, journal, reference=side == "reference")
     return (
         {
-            "plan": f"{side}/{path}",
-            "wire": f"{side}/wire.json",
+            "plan": f"{side}/{template}/{path}",
+            "wire": f"{side}/{template}/wire.json",
             "runId": run,
             "validationRequest": ids[0],
             "runRequest": ids[1],
             "resultRequestIds": ids[2:],
             "witnesses": [
-                f"{side}/{name}" for name in (*witnesses, desktop_path, "observations.json")
+                f"{side}/{template}/{name}" for name in (*witnesses, desktop_path, "observations.json")
             ],
         },
         pairs,
     )
 
 
-def replay_peer(root, side, identity):
+def replay_peer(root, side, template, identity):
     report = frozen.load(root / "observations.json")
     require(not report.get("error"), report.get("error"))
     wire = frozen.Wire(root / "wire.json")
@@ -633,7 +662,8 @@ def replay_peer(root, side, identity):
     project = PureWindowsPath(command[-1])
     require(
         project.is_absolute()
-        and project.parent.name == side
+        and report["template"] == project.parent.name == template
+        and project.parent.parent.name == side
         and project.name == "project"
         and command
         == [
@@ -646,19 +676,12 @@ def replay_peer(root, side, identity):
     )
     launch, stop = report["launchRequest"], report["stopRequest"]
     first, last = report["initial"]["requestId"], report["final"]["requestId"]
-    ids = [first, launch]
-    require(report["rows"].keys() <= set(TEMPLATES), "generated connection includes foreign rows")
-    for template in TEMPLATES:
-        row = report["rows"].get(template, {})
-        ids.extend(
-            row[key]
-            for key in ("validationRequest", "runRequest", "waitRequest", "resultRequest")
-            if key in row
-        )
-    ids.extend([stop, last])
+    row = report["row"]
+    require(isinstance(row.get("waitRequests"), list) and row.get("runId"),
+            f"{template}: durable run not admitted or missing wait history")
+    ids = [first, launch, row["validationRequest"], row["runRequest"], *row["waitRequests"],
+           row["resultRequest"], stop, last]
     calls = [key for key, (_, request) in wire.sent.items() if request["method"] == "tools/call"]
-    runs = [row["runId"] for row in report["rows"].values() if row.get("runId")]
-    require(len(runs) == len(set(runs)), "generated profiles reused a durable run")
     require(
         ids == calls == sorted(set(ids)) and idle_from(wire, first) and idle_from(wire, last),
         "foreign, reordered or incomplete generated calls and debugger-idle lifecycle",
@@ -714,33 +737,30 @@ def compare_generated(evidence):
         and identity["referenceInstallation"]["version"] == "0.23.17",
         "foreign frozen installation",
     )
-    peers, rows, errors = {}, {}, {}
-    for side in SIDES:
-        try:
-            peers[side] = replay_peer(evidence / side, side, identity)
-        except (OSError, KeyError, TypeError, ValueError) as error:
-            errors[side] = str(error)
-    if len(peers) == 2:
-        native, released = (peers[side][1] for side in SIDES)
-        require(
-            peers["candidate"][2] != peers["reference"][2]
-            and native["receiver"] != released["receiver"]
-            and native["host"] != released["host"],
-            "generated peers reused one project, receiver or installed host lifetime",
-        )
-        for template in TEMPLATES:
+    rows, errors = {}, {}
+    projects, hosts, receivers = set(), set(), set()
+    for template in TEMPLATES:
+        pair = {}
+        for side in SIDES:
+            root = evidence / side / template
             try:
-                pair = {}
-                for side in SIDES:
-                    wire, report, project = peers[side]
-                    pair[side] = replay_row(
-                        evidence / side, side, template, wire, report, project, identity
-                    )
+                wire, report, project = replay_peer(root, side, template, identity)
+                host = report["host"]["pid"], report["host"]["create_time"]
+                target = report["receiver"]["pid"], report["receiver"]["birthTicks"]
                 require(
-                    frozen.same_json(pair["candidate"][1], pair["reference"][1]),
-                    f"{template}: installed peers observed different original effects",
+                    project not in projects and host not in hosts and target not in receivers,
+                    "generated templates reused one project, receiver or installed host lifetime",
                 )
-                rows[template] = {side: pair[side][0] for side in SIDES}
-            except (OSError, KeyError, TypeError, ValueError) as error:
-                errors[template] = str(error)
+                projects.add(project)
+                hosts.add(host)
+                receivers.add(target)
+                pair[side] = replay_row(root, side, template, wire, report, project, identity)
+            except (OSError, KeyError, TypeError, ValueError, IndexError) as error:
+                errors[f"{side}/{template}"] = str(error)
+        if len(pair) != 2:
+            continue
+        if not frozen.same_json(pair["candidate"][1], pair["reference"][1]):
+            errors[template] = "installed peers observed different original effects"
+            continue
+        rows[template] = {side: pair[side][0] for side in SIDES}
     return {"status": "UNPROVEN" if errors else "OBSERVED", "rows": rows, "errors": errors}

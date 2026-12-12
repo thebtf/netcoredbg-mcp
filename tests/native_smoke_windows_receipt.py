@@ -758,7 +758,7 @@ def framework_originals(evidence, candidate, reservation, profile_identity):
 
 
 def generated_originals(evidence, candidate, reservation, profile_identity, bridge_digest):
-    from .native_smoke_generated_pair import compare_generated
+    from .native_smoke_generated_pair import MAX_WAITS, compare_generated
 
     root = evidence / "generated"
     identity = load(root / "identity.json")
@@ -783,16 +783,17 @@ def generated_originals(evidence, candidate, reservation, profile_identity, brid
         require(sides.keys() == set(capture.SIDES), f"{template}: unpaired generated template")
         for side, original in sides.items():
             ids = [original["validationRequest"], original["runRequest"], *original["resultRequestIds"]]
-            require(len(ids) == 4 and all(type(ident) is int for ident in ids) and sorted(set(ids)) == ids
+            require(4 <= len(ids) <= MAX_WAITS + 3 and all(type(ident) is int for ident in ids) and sorted(set(ids)) == ids
                     and isinstance(original["runId"], str) and bool(original["runId"]) and bool(original["witnesses"])
                     and (original["wire"], ids[1]) not in calls, f"{template}/{side}: missing or aliased generated observations")
             calls.add((original["wire"], ids[1]))
             wire = root / original["wire"]
             plan = root / original["plan"]
-            require(wire.is_relative_to(root / side) and plan.is_relative_to(root / side)
+            directory = root / side / template
+            require(wire.parent == plan.parent == directory
                     and load(plan)["generate"]["template"] == template, f"{template}/{side}: foreign generated plan or wire")
             files = [plan, wire, *(root / witness for witness in original["witnesses"])]
-            require(all(item.is_relative_to(root / side) for item in files), f"{template}/{side}: foreign generated witness")
+            require(all(item.parent == directory for item in files), f"{template}/{side}: foreign generated witness")
             original["originals"] = [source_member(evidence, item) for item in files]
     return comparison
 
