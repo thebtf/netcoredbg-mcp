@@ -598,6 +598,14 @@ def media_originals(evidence, private, candidate, reservation):
                 f"{name}: mismatched retained plan, admission or terminal read")
         lifecycle = {}
         independent_proof = {}
+        if name not in {"plain", "recovery"}:
+            (retired,) = matched(name, "no-handler-breakpoint", "list_breakpoints")
+            (observed_hit,) = matched(name, "private-handler-trace", "get_trace_delta")
+            (handler,) = observed_hit[1]["entries"]
+            require(retired[0] == {"file": handler["file"]} and retired[3]["sent"] > finished["received"],
+                    f"{name}: retirement was not observed on the original handler after completion")
+            media.require_retired_trace(handler["file"], retired[1])
+            independent_proof["retirement"] = retired[3]
         if name == "held":
             (stopped,), (repeated,) = (matched(name, phase, media.STOP) for phase in ("stop-once", "stop-repeat"))
             (zero_wait,) = matched(name, "zero-time-live-wait", media.WAIT)

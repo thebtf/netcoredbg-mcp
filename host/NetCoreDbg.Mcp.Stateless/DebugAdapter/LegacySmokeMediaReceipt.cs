@@ -48,7 +48,7 @@ internal sealed record LegacySmokeMediaReceipt(JsonObject Selector, int TimeoutM
     {
         Selector["_smokeReceiptPin"] = true;
         var before = await dispatch(LegacySmokeUiCommand.TextRead, Selector, token).ConfigureAwait(false);
-        var receiver = before.Data?["receiptRuntimeId"];
+        var receiver = before.Recipient;
         string? initial = Text(before.Data);
         var baselineReceipt = Parse(initial);
         var binding = before.Delivery == LegacySmokeUiDelivery.Completed && NativeUiActionContract.ReadPreparedRuntimeId(receiver) is { Length: > 0 } observedRuntime

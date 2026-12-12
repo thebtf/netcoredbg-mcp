@@ -113,6 +113,16 @@ def test_continue_consumes_the_long_reply_before_the_next_request(tmp_path):
     asyncio.run(exchange())
 
 
+@pytest.mark.parametrize("reply", [None, {}, {"breakpoints": []}, {"other.cs": []},
+                                   {"fixture.cs": [{"line": 12}]}, {"fixture.cs": [], "other.cs": []}])
+def test_breakpoint_cleanup_requires_the_exact_empty_source(reply):
+    from .native_smoke_media_pair import require_retired_trace
+
+    require_retired_trace("fixture.cs", {"fixture.cs": []})
+    with pytest.raises(EvidenceError, match="breakpoint"):
+        require_retired_trace("fixture.cs", reply)
+
+
 def fixture_digests(identity):
     return dict(
         zip(

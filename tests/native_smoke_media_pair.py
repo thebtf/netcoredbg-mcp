@@ -773,13 +773,14 @@ def trace_cleanup(result, name):
     )
 
 
+def require_retired_trace(source, data):
+    require(data == {source: []}, "a measured fixture breakpoint remained or the source was not observed")
+
+
 async def check_trace_retired(fixture):
-    data = await fixture.capture.call(
-        "list_breakpoints", "no-handler-breakpoint", file=str(fixture.source)
-    )
-    require(
-        data.get("breakpoints") == [], "a measured fixture breakpoint remained after case cleanup"
-    )
+    source = str(fixture.source)
+    data = await fixture.capture.call("list_breakpoints", "no-handler-breakpoint", file=source)
+    require_retired_trace(source, data)
 
 
 async def measure(fixture, name, record):

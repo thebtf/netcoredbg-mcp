@@ -90,6 +90,34 @@ public sealed class NativeUiFallbackContractTests
     }
 
     [Theory]
+    [InlineData(true, "[42,7]", true)]
+    [InlineData(false, null, true)]
+    [InlineData(false, "[42,7]", false)]
+    [InlineData(true, null, false)]
+    [InlineData(true, "[]", false)]
+    [InlineData(true, "[42,\"7\"]", false)]
+    public void SmokeReceiptPreservesThePinnedReaderWithoutExposingItsIdentity(bool pin, string? runtime, bool accepted)
+    {
+        var registry = Contract.Assembly.GetType(AssemblyName + ".Program+DebugSessionRegistry", throwOnError: true)!;
+        var data = new JsonObject { ["text"] = "receipt", ["source"] = "ValuePattern" };
+        if (runtime is not null) data["receiptRuntimeId"] = JsonNode.Parse(runtime);
+        var reply = registry.GetMethod("SmokeFieldReply", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, ["text_extract", data, pin])!;
+        var delivery = reply.GetType().GetProperty("Delivery")!.GetValue(reply);
+        Assert.Equal(accepted ? "Completed" : "Refused", delivery!.ToString());
+        var observed = reply.GetType().GetProperty("Data")!.GetValue(reply);
+        var recipient = reply.GetType().GetProperty("Recipient")!.GetValue(reply);
+        if (!accepted)
+        {
+            Assert.Null(observed);
+            Assert.Null(recipient);
+            return;
+        }
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"text":"receipt","source":"ValuePattern"}"""), (JsonObject?)observed));
+        Assert.True(JsonNode.DeepEquals(pin ? JsonNode.Parse("[42,7]") : null, (JsonNode?)recipient));
+    }
+
+    [Theory]
     [InlineData("SmokeActionReply", "succeeded", "result")]
     [InlineData("SmokeControlReply", "complete", "data")]
     public void SmokeReceiptKeepsTheOriginalProviderResult(string route, string status, string payloadKey)

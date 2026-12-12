@@ -354,7 +354,8 @@ internal static partial class Program
                         return LegacySmokeUiReply.Refused(FieldFailureMessage(tool, arguments, data),
                             failure is "primary_missing" or "fallback_missing" ? new JsonObject { ["found"] = false } : null);
                     }
-                    if (!NativeTextObservation.IsFieldReply(tool, data)) return LegacySmokeUiReply.Refused("The owned field evidence is unavailable.");
+                    observed.Remove("data");
+                    return SmokeFieldReply(tool, data, (bool?)arguments["_smokeReceiptPin"] == true);
                 }
                 JsonNode? recipient = null;
                 if (data.Remove("gridRuntimeId", out var gridId) && NativeUiActionContract.ReadPreparedRuntimeId(gridId).Length > 0)
@@ -364,6 +365,17 @@ internal static partial class Program
                 observed.Remove("data");
                 return LegacySmokeUiReply.Completed(data, recipient);
             }
+        }
+
+        private static LegacySmokeUiReply SmokeFieldReply(string tool, JsonObject data, bool pinReceipt)
+        {
+            JsonNode? recipient = null;
+            if (pinReceipt && (tool != NativeTextObservation.Extract || !data.Remove("receiptRuntimeId", out recipient) ||
+                               NativeUiActionContract.ReadPreparedRuntimeId(recipient).Length == 0))
+                return LegacySmokeUiReply.Refused("The original receipt reader could not be identified.");
+            return NativeTextObservation.IsFieldReply(tool, data)
+                ? LegacySmokeUiReply.Completed(data, recipient)
+                : LegacySmokeUiReply.Refused("The owned field evidence is unavailable.");
         }
 
         private static LegacySmokeUiReply SmokeControlReply(JsonObject reply, Func<bool> current, Func<JsonObject, bool> confirm)
