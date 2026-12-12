@@ -2708,7 +2708,7 @@ jobs:
         shell: pwsh
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter
-          'FullyQualifiedName~LegacySmokeMediaDiagnosticsTests|FullyQualifiedName~LegacySmokeMediaCorrelationTests|(FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceKeepsOriginalHitCustody&DisplayName~owned-stop-after-quick-evaluation)'
+          'FullyQualifiedName~LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes|FullyQualifiedName~LegacyCompat_Continue_ExpiredTraceEvaluationNeverResumes|FullyQualifiedName~LegacyCompat_Continue_ExplicitTraceDeadlineRemainsAuthoritative|FullyQualifiedName~LegacyCompat_Continue_ColdTraceReplyCanArriveAfterWarmDeadline|FullyQualifiedName~LegacyCompat_Continue_LaterTraceReplyKeepsItsOwnDeadline|FullyQualifiedName~LegacySmokeMediaDiagnosticsTests|FullyQualifiedName~LegacySmokeMediaCorrelationTests|(FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceKeepsOriginalHitCustody&DisplayName~owned-stop-after-quick-evaluation)'
       - name: Install only the external MCP observer dependencies
         run: python -m pip install mcp==1.25.0 psutil==7.2.2 uv==0.13.5
       - name: Bind the exact hosted job identity
