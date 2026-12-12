@@ -20,10 +20,25 @@ def test_card_ownership_does_not_duplicate_the_full_behavior_catalog():
     assert len(set.union(*profiles.values())) == 543
 
 
+@pytest.mark.parametrize('role,member', [('install', 'candidate.json'), ('linux', 'candidate.json'),
+                                         ('guest', 'ncd-051-host-inputs/candidate.json')])
+def test_observer_must_own_the_installation_record(tmp_path, role, member):
+    origin = Origin('linux-arm64' if role == 'linux' else 'windows-x64', 'a' * 40, 91, 1)
+    observed = join.authenticate(origin, role, *upload(origin, role, 40))
+    path = tmp_path / member
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"jobId": 140}')
+    assert join.bound_receipt(root=tmp_path, upload=observed) == {'jobId': 140}
+    path.write_text('{"jobId": 141}')
+    with pytest.raises(ValueError, match='recorded observer'):
+        join.bound_receipt(root=tmp_path, upload=observed)
+
+
 def upload(origin, role, number):
     stream = BytesIO()
     with ZipFile(stream, 'w') as archive:
         archive.writestr('original/effect', b'guest observed')
+        archive.writestr('candidate.json', '{"jobId": %d}' % (number + 100))
     body = stream.getvalue()
     name = join.observation_name(origin, role)
     stamp = dict(id=origin.run, head_sha=origin.source)

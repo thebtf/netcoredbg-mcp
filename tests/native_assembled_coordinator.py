@@ -74,6 +74,14 @@ def fetch(origin, family, folder):
     return upload
 
 
+def bound_receipt(*, root, upload):
+    path = root / 'ncd-051-host-inputs' if upload.family == 'guest' else root
+    receipt = json.loads((path / 'candidate.json').read_bytes())
+    require(profiles.positive(receipt['jobId']) and receipt['jobId'] == upload.job['id'],
+            'recorded observer did not upload this original')
+    return receipt
+
+
 def unpack_original(upload, folder):
     root = folder / upload.family
     with profiles.verified_archive(upload) as archive:
@@ -85,6 +93,7 @@ def unpack_original(upload, folder):
             output.parent.mkdir(parents=True, exist_ok=True)
             with archive.zip.open(entry) as source, output.open("xb") as sink:
                 shutil.copyfileobj(source, sink)
+    bound_receipt(root=root, upload=upload)
     return root
 
 

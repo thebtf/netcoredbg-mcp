@@ -109,13 +109,15 @@ def test_diagnostic_rejects_foreign_producers_before_downloading(mismatch, monke
 @pytest.mark.parametrize('field,value', [
     ('mode', 'diagnostic'), ('scope', 'candidate-ui'), ('candidate_run', '42/1'), ('ui_batch', 'keyboard'),
     ('read_profile', 'primary'), ('install_platform', 'linux-x64'), ('card', 'NCD-006'),
+    ('pointer_case', 'wpf-row-hit-policy'), ('snapshot_case', 'large'), ('provider_slice', 'grid-range-review'),
     ('GITHUB_RUN_ATTEMPT', '2'), ('GITHUB_WORKFLOW_SHA', 'e' * 40), ('GITHUB_REF', 'refs/heads/main'),
     ('GITHUB_EVENT_NAME', 'push'), ('CANDIDATE_SCOPE', 'candidate-install'), ('CANDIDATE_RUN', '123/1'),
 ])
 def test_full_candidate_rejects_partial_or_reused_dispatch(tmp_path, field, value):
     event = tmp_path / 'event.json'
     inputs = dict(card='NCD-047', mode='qualification', scope='candidate-assembled',
-                  install_platform='all', read_profile='both', ui_batch='all', candidate_run='')
+                  install_platform='all', read_profile='both', ui_batch='all', candidate_run='',
+                  pointer_case='scroll', snapshot_case='normal', provider_slice='all')
     env = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REPOSITORY='thebtf/netcoredbg-mcp',
                GITHUB_REF='refs/heads/task/NCD-047', GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='42',
                CANDIDATE_SCOPE=inputs['scope'], CANDIDATE_MODE=inputs['mode'], CANDIDATE_RUN='',

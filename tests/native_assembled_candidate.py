@@ -218,7 +218,9 @@ def require_assembly_dispatch(env):
     required = {'card': 'NCD-047', 'mode': 'qualification', 'scope': ASSEMBLED,
                 'install_platform': 'all', 'read_profile': 'both', 'ui_batch': 'all'}
     require(isinstance(inputs, dict) and all(inputs.get(k) == v for k, v in required.items())
-            and inputs.get('candidate_run', '') == '', 'partial or replayed dispatch cannot qualify')
+            and inputs.get('candidate_run', '') == ''
+            and inputs.get('pointer_case', 'scroll') == 'scroll' and inputs.get('provider_slice', 'all') == 'all'
+            and inputs.get('snapshot_case', 'normal') == 'normal', 'partial or replayed dispatch cannot qualify')
 
 
 def producer_origin(current, replay, mode):

@@ -3215,10 +3215,10 @@ jobs:
           mode, scope = os.environ["NCD009_MODE"], os.environ["NCD009_SCOPE"]
           assembled = os.environ["SMOKE_CARD"] == "NCD-047"
           if assembled:
+              from tests.native_assembled_candidate import verify_install
               from tests.native_smoke_windows_receipt import WINDOWS_QUALIFICATION, load, reserve_smoke
               if (mode, scope) == ("diagnostic", "candidate-smoke"):
-                  from tests.native_assembled_candidate import verify_install
-              mode, scope = WINDOWS_QUALIFICATION
+                  mode, scope = WINDOWS_QUALIFICATION
           selected = selected_observers(mode, scope)
           platform = "windows-x64"
           checkout = Path.cwd()
