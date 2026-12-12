@@ -40,7 +40,8 @@ DIRECT = "direct-plan"
 WRAPPERS = state.PROBE_PROFILES
 UI = "ui-discovery"
 OUTPUT = "fixture-output"
-FIXTURE_SCENARIOS = (UI, OUTPUT)
+ACTIVE_SMOKE = "smoke-active-fixture"
+FIXTURE_SCENARIOS = (UI, OUTPUT, ACTIVE_SMOKE)
 STATE = plans.STATE
 UI_FILE = "ncd047-file-dialog.txt"
 UI_FILE_CONTENT = b"NCD-047 owned file-dialog input\n"
@@ -58,9 +59,13 @@ def load(path):
     return json.loads(path.read_bytes())
 
 
-def scenarios(platform):
-    base = (FILES, DIRECT, WRAPPERS, OUTPUT, UI) if platform.startswith("linux-") else (FILES, DIRECT, OUTPUT, UI)
-    return (*base, *controls.TOOLS)
+def scenarios(platform, scope=None):
+    if scope == "candidate-controls":
+        return controls.DURABLE, ACTIVE_SMOKE
+    if scope == "candidate-darwin":
+        return FILES, DIRECT, controls.DURABLE, ACTIVE_SMOKE
+    base = (FILES, DIRECT, WRAPPERS) if platform.startswith("linux-") else (FILES, DIRECT)
+    return (*base, *FIXTURE_SCENARIOS, *controls.TOOLS)
 
 
 def application(exchange):
@@ -320,6 +325,8 @@ async def smoke(peer, owned, work, project, evidence, record, scenario):
 
 
 async def capture_cell(root, evidence, inputs, scenario, side, family):
+    from . import native_posix_active_smoke as active_smoke
+
     native = side == "candidate"
     label = inputs["platform"]
     entry = Path(inputs["host" if native else "reference"])
@@ -387,6 +394,8 @@ async def capture_cell(root, evidence, inputs, scenario, side, family):
                     required = {STATE}
                     if scenario in controls.TOOLS:
                         required.update(controls.TOOLS[scenario])
+                    elif scenario == ACTIVE_SMOKE:
+                        required.update(active_smoke.TOOLS)
                     elif scenario in FIXTURE_SCENARIOS:
                         required.update(("start_debug", "stop_debug", "get_output_tail"))
                         if scenario == UI:
@@ -402,6 +411,9 @@ async def capture_cell(root, evidence, inputs, scenario, side, family):
                     install.require(required <= tools, f"missing public routes: {sorted(required - tools)}")
                     if scenario in controls.TOOLS:
                         await controls.capture(peer, project, folder, record, scenario)
+                    elif scenario == ACTIVE_SMOKE:
+                        await active_smoke.capture(peer, owned, project, folder, record, scenario,
+                                                   program=program, target_path=target_path)
                     elif scenario in FIXTURE_SCENARIOS:
                         await observe_fixture(peer, owned, project, folder, record, program, target_path, scenario)
                     else:
@@ -665,6 +677,8 @@ def smoke_replay(folder, record, platform, scenario, side):
 
 
 def workbook(evidence, captures):
+    from . import native_posix_active_smoke as active_smoke
+
     catalog = load(REFERENCE / "catalog.json")["catalog"]["tools"]
     smoke_tools = {name for name in catalog if name == state.DIRECT or name.startswith("runtime_smoke_")}
     expected = {f"tool:{name}{'/' + operand if operand else ''}" for name in smoke_tools
@@ -682,10 +696,10 @@ def workbook(evidence, captures):
             install.require(not operand or operand in args, f"{ident}: original request omitted its literal operand")
             locations[side] = {"wire": original["wire"], "requestId": loc["id"], "arguments": args}
         rows[ident] = locations
-    extra = controls.profile_rows(captures)
-    install.require(not rows.keys() & extra.keys() and extra.keys() <= expected, "conflicting smoke observations")
-    rows.update(extra)
-    ui = ui_workbook(catalog, captures[UI])
+    for extra in (controls.profile_rows(captures), active_smoke.profile_rows(captures)):
+        install.require(not rows.keys() & extra.keys() and extra.keys() <= expected, "conflicting smoke observations")
+        rows.update(extra)
+    ui = ui_workbook(catalog, captures.get(UI, {}))
     originals = {scenario: {side: {key: capture[key] for key in ("calls", "wire")}
                             for side, capture in sides.items()}
                  for scenario, sides in captures.items() if scenario != UI}
@@ -784,6 +798,7 @@ def worker(root, evidence, scenario, side):
 async def capture_installed(root: Path, inputs: dict, evidence: Path) -> dict:
     """Pair the prepared wheel and archive without rebuilding either. Return partial trace coverage."""
     from .native_assembled_candidate import Origin, require_consumer, verify_install
+    from . import native_posix_active_smoke as active_smoke
 
     platform = inputs["platform"]
     install.require(platform in PLATFORMS and install.admit(platform) == root
@@ -812,7 +827,8 @@ async def capture_installed(root: Path, inputs: dict, evidence: Path) -> dict:
               "wheelSha256": DIGEST, "referenceEntrySha256": entry_sha, "fixtureSha256": program_sha,
               "stockAdapterSha256": inputs["stockAdapterSha256"], "status": "PARTIAL",
               "mode": os.environ["CANDIDATE_MODE"], "qualificationCredit": False, "cells": {}, "issues": {}}
-    captures = {scenario: {} for scenario in scenarios(platform)}
+    scope = os.environ["CANDIDATE_SCOPE"] if result["mode"] == "diagnostic" else None
+    captures = {scenario: {} for scenario in scenarios(platform, scope)}
     outcomes = {}
     collection_failures = []
     try:
@@ -852,14 +868,17 @@ async def capture_installed(root: Path, inputs: dict, evidence: Path) -> dict:
                     continue
                 try:
                     install.require(not record["issues"], "; ".join(record["issues"]))
-                    if scenario == UI:
-                        cell_project = root / "posix-profile-work" / UI / side / "project"
+                    if scenario in FIXTURE_SCENARIOS:
+                        cell_project = root / "posix-profile-work" / scenario / side / "project"
                         companion = installed_intel_companion(platform, Path(inputs["host"])) if side == "candidate" else None
                         observed_adapter = companion.adapter if companion is not None else adapter
                         install.require(record["project"] == str(cell_project) and record["target"]["program"] == str(program)
                                         and record["adapterSha256"] == install.sha256(observed_adapter),
-                                        f"{selected}: UI target or adapter evidence differs")
+                                        f"{selected}: fixture or adapter evidence differs")
+                    if scenario == UI:
                         calls = ui_exchanges(folder, record)
+                    elif scenario == ACTIVE_SMOKE:
+                        calls = await active_smoke.replay_cell(folder, record, platform)
                     elif scenario in controls.TOOLS:
                         calls = await controls.replay_cell(folder, record, platform)
                     else:

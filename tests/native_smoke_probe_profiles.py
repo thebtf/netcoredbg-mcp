@@ -141,13 +141,13 @@ def admission_error(reply: dict, run_id: str, *, agent_mode: bool) -> str | None
     return None
 
 
-def lifecycle_events(packet: dict, run_id: str, after: int) -> list[dict]:
+def lifecycle_events(packet: dict, run_id: str, after: int, *, event_limit: int = 20) -> list[dict]:
     smoke.require(packet.get("run_id") == run_id, "evidence returned another run or refused it")
     cursor = packet.get("event_cursor")
     events = packet.get("events")
     if not isinstance(cursor, dict) or not isinstance(events, list):
         raise ValueError("evidence omitted its bounded lifecycle window")
-    smoke.require(len(events) <= 20 and type(cursor.get("limit")) is int and cursor["limit"] == 20
+    smoke.require(len(events) <= event_limit and type(cursor.get("limit")) is int and cursor["limit"] == event_limit
                   and type(cursor.get("after_cursor")) is int and cursor["after_cursor"] == after
                   and type(cursor.get("next_cursor")) is int and cursor["next_cursor"] == after + len(events)
                   and type(cursor.get("oldest_cursor")) is int and cursor["oldest_cursor"] == 1
@@ -163,7 +163,8 @@ def lifecycle_events(packet: dict, run_id: str, after: int) -> list[dict]:
 _EMPTY_APP_DIAGNOSTICS_CURSOR = {"app_diagnostics": {"after_index": 0, "entry_count": 0}}
 
 
-def bundle_followup(packet: dict, run_id: str) -> dict:
+def bundle_followup(packet: dict, run_id: str, *, expected_action_count: int = 1) -> dict:
+    """Follow bounded evidence for the issued plan; wrapper profiles run one generated no-op."""
     events = lifecycle_events(packet, run_id, 0)
     final = packet.get("final")
     result = packet.get("result")
@@ -173,9 +174,9 @@ def bundle_followup(packet: dict, run_id: str) -> dict:
                   "evidence did not describe the admitted lifecycle")
     if final:
         smoke.require(isinstance(result, dict) and result.get("status") == "PASS"
-                      and type(result.get("action_count")) is int and result["action_count"] == 1
+                      and type(result.get("action_count")) is int and result["action_count"] == expected_action_count
                       and "cases" not in result and result.get("cleanup", {}).get("status") == "PASS",
-                      "evidence did not report one completed action in a bounded result")
+                      f"evidence did not report {expected_action_count} expected actions in a bounded result")
     else:
         smoke.require("result" in packet and result is None, "active evidence fabricated a terminal result")
     smoke.require("cursor" not in packet and "source_deltas" not in packet,

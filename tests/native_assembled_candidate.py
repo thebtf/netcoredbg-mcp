@@ -313,7 +313,7 @@ def observe(root, origin):
         save(root / 'evidence/candidate.json', inputs)
         return
     verify_install(inputs)
-    if os.environ['CANDIDATE_SCOPE'] in ('candidate-darwin', 'candidate-posix'):
+    if os.environ['CANDIDATE_SCOPE'] in ('candidate-darwin', 'candidate-posix', 'candidate-controls'):
         require(origin.platform in posix.PLATFORMS, 'a POSIX candidate is required')
         observe_posix_families(root, installer.prepare_observers(root, inputs))
         return

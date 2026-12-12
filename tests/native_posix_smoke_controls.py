@@ -55,6 +55,7 @@ PROFILES = {
 }
 WAIT_MS = 80
 WAIT_BUDGET_NS = 900_000_000
+RECOVERY_WAIT_MS = 8000
 PENDING = "control-unwritten.json"
 MARKER = "control-recovery.json"
 GUARD_SOURCE = "ControlGuard.cs"
@@ -99,6 +100,7 @@ class Replay:
         self.calls, self.used, self.timings, self.absences = calls, {}, timings, absences
 
     async def call(self, label, name, /, **arguments):
+        require(label in self.calls, f"{label}: original exchange was not observed")
         ident = self.calls[label]
         sent, data, _, location = self.wire.take(ident, name, arguments)
         reply = self.wire.frames[location["received"]][1]
@@ -119,7 +121,9 @@ class Replay:
 
 
 def elapsed(wire, label):
-    start, end = wire.timings[label]
+    interval = wire.timings.get(label)
+    require(isinstance(interval, list) and len(interval) == 2, f"{label}: missing original clock interval")
+    start, end = interval
     require(type(start) is type(end) is int and 0 < start < end, f"{label}: missing original clock interval")
     return end - start
 
@@ -129,9 +133,10 @@ def lifecycle_token(run_id, position):
             "oldest_cursor": 1, "dropped_count": 0, "stale_cursor": False}
 
 
-def require_window(window, after, end, limit):
-    expected = {"after_cursor": after, "next_cursor": end, "limit": limit,
-                "oldest_cursor": 1, "dropped_count": 0, "stale_cursor": False}
+def require_window(window, end, *, after=None, limit=None):
+    expected = {"next_cursor": end, "oldest_cursor": 1, "dropped_count": 0, "stale_cursor": False}
+    if after is not None:
+        expected.update(after_cursor=after, limit=limit)
     require(same({key: window.get(key) for key in expected}, expected), "wrong lifecycle evidence window")
 
 
@@ -139,7 +144,7 @@ def require_delta(packet, run_id, events, after, *, compact):
     page = events[after:after + 1]
     require(packet["run_id"] == run_id and packet["status"] == "PASS" and packet["final"] is True
             and same(packet["events"], page) and not packet.get("source_deltas"), "wrong lifecycle delta page")
-    require_window(packet["event_cursor"], after, len(events), 1)
+    require_window(packet["event_cursor"], len(events), after=after, limit=1)
     cursor = lifecycle_token(run_id, after + len(page))
     require(same(packet["cursor"], cursor), "lifecycle continuation skipped or duplicated an event")
     if compact:
@@ -153,8 +158,9 @@ def require_stop_events(events, run_id):
 
 
 def require_clean_terminal(data):
-    cleanup = data["cleanup"]
-    require(cleanup["status"] == "PASS" and cleanup["failures"] == cleanup["failed_case_cleanups"] == []
+    cleanup = data.get("cleanup")
+    require(isinstance(cleanup, dict) and cleanup.get("status") == "PASS"
+            and cleanup.get("failures") == cleanup.get("failed_case_cleanups") == []
             and not cleanup.get("pending_file_worker") and data.get("contaminated", False) is False,
             "unconfirmed result cleanup")
 
@@ -192,21 +198,98 @@ def held_plan(path):
     }]}
 
 
-async def compact_result(wire, prefix, admission):
-    """Follow the same original evidence and delta route used by the installed probe replay."""
+def require_recovery_summary(result, action_count, references):
+    require(isinstance(result, dict), "missing terminal recovery result")
+    require_clean_terminal(result)
+    require(result.get("status") == "PASS" and same(result.get("action_count"), action_count)
+            and same(result.get("evidence_refs"), references) and result.get("failed_assertions") == []
+            and result["cleanup"].get("attempted") == [],
+            "terminal recovery result did not match the issued plan's actions and evidence")
+    compact = result.get("compact")
+    require(isinstance(compact, dict) and "cases" not in compact
+            and same(compact.get("case_count"), 1) and same(compact.get("generated_case_count"), 0)
+            and all(same(compact.get(key), result[key]) for key in ("status", "action_count", "cleanup", "evidence_refs")),
+            "terminal recovery result did not retain the bounded summary")
+    return compact
+
+
+def require_recovery_packet(packet, action_count, references):
+    require_clean_terminal(packet)
+    result = packet.get("result")
+    summary = require_recovery_summary(result, action_count, references)
+    require("cases" not in result and same(packet.get("evidence_refs"), references)
+            and same(packet["cleanup"], result["cleanup"]), "recovery packet lost its bounded result or cleanup")
+    return summary
+
+
+async def compact_result(wire, admission, plan, value):
+    declared_case, = plan["cases"]
+    declared_transition, = declared_case["transitions"]
+    spec, = declared_transition["probes"]
+    action_count = int("action" in declared_transition)
+    require(action_count == 0, "recovery plan was not probe-only")
+    name = spec.get("name", spec["kind"])
+    evidence_ref = f"file:{PurePosixPath(spec['path']).name}:{spec['jsonpath']}"
+    references = [{"case_id": declared_case["id"], "phase": spec["phase"], "probe": name,
+                   "evidence_ref": evidence_ref}]
+
     run_id = plans.run_id_of(admission)
     require(run_id and not probes.admission_error(admission, run_id, agent_mode=True), "wrong compact run admission")
-    packet = await wire.call(prefix + "-evidence", BUNDLE, run_id=run_id, agent_mode=True, event_limit=20)
-    followup = probes.bundle_followup(packet, run_id)
-    waited = await wire.call(prefix + "-wait", WAIT, run_id=run_id, timeout_ms=8000)
-    require(waited.get("run_id") == run_id and waited.get("status") == "PASS" and waited.get("final") is True,
-            "completed wait did not return the admitted run")
-    require_clean_terminal(waited)
-    delta = await wire.call(prefix + "-delta", DELTA, **followup["arguments"])
+    packet = await wire.call("recover-evidence", BUNDLE, run_id=run_id, agent_mode=True, event_limit=20)
+    followup = probes.bundle_followup(packet, run_id, expected_action_count=action_count)
+    sequence = [("started", "RUNNING"), ("completed", "PASS")]
+    require([(event.get("kind"), event.get("status")) for event in packet["events"]]
+            == (sequence if packet["final"] else sequence[:1]), "unexpected recovery bundle lifecycle")
+    terminal_summary = None
+    if packet["final"]:
+        terminal_summary = require_recovery_packet(packet, action_count, references)
+        completed = packet["events"][-1]
+        if "result_compact" in completed:
+            require(same(completed["result_compact"], terminal_summary), "recovery completion changed its compact result")
+    else:
+        require("cleanup" in packet and packet["cleanup"] is None and packet.get("evidence_refs") == [],
+                "active recovery bundle published terminal evidence or cleanup")
+
+    waited = await wire.call("recover-wait", WAIT, run_id=run_id, timeout_ms=RECOVERY_WAIT_MS)
+    require(waited.get("status") == waited.get("lifecycle_status") == "PASS" and waited.get("final") is True
+            and elapsed(wire, "recover-wait") < RECOVERY_WAIT_MS * 1_000_000 + WAIT_BUDGET_NS,
+            "completed wait did not return the settled recovery within its observed deadline")
+    wait_events = probes.lifecycle_events(waited, run_id, 0, event_limit=50)
+    wait_summary = require_recovery_packet(waited, action_count, references)
+    if terminal_summary is not None:
+        require(same(terminal_summary, wait_summary), "recovery wait changed the terminal bundle summary")
+    delta = await wire.call("recover-delta", DELTA, **followup["arguments"])
     probes.verify_evidence_delta(delta, packet, run_id)
-    result = await wire.call(prefix + "-result", RESULT, run_id=run_id)
-    require_clean_terminal(result)
-    return result
+    require([(event.get("kind"), event.get("status")) for event in wait_events]
+            == sequence
+            and same(wait_events, packet["events"] + delta["events"]),
+            "recovery wait and delta did not observe the same start and completion")
+    if "result_compact" in wait_events[-1]:
+        require(same(wait_events[-1]["result_compact"], wait_summary), "recovery completion changed its compact result")
+
+    result = await wire.call("recover-result", RESULT, run_id=run_id)
+    require(result.get("run_id") == run_id and result.get("lifecycle_status") == "PASS" and result.get("final") is True
+            and same(require_recovery_summary(result, action_count, references), wait_summary),
+            "retained recovery result did not match the completed wait")
+    case, = result["cases"]
+    transition, = case["transitions"]
+    case_cleanup = case["cleanup"]
+    require(case["id"] == declared_case["id"] and transition["id"] == declared_transition["id"]
+            and case["status"] == transition["status"] == case_cleanup["status"] == "PASS"
+            and case_cleanup.get("case_id") == declared_case["id"]
+            and case_cleanup.get("failures") == case_cleanup.get("attempted") == []
+            and not case_cleanup.get("pending_file_worker") and case.get("failed_assertions") == []
+            and case["actions"] == transition["actions"] == [],
+            "retained recovery case or transition did not complete as a clean probe-only operation")
+    expected_probe = {"kind": spec["kind"], "name": name, "status": "PASS", "resolved_path": spec["path"],
+                      "jsonpath": spec["jsonpath"], "value": value, "evidence_ref": evidence_ref}
+    phase = spec["phase"]
+    other_phase = "before" if phase == "after" else "after"
+    require(transition["probes"][other_phase] == [], "unexpected probe outside the recovery plan's phase")
+    observed, = transition["probes"][phase]
+    require(same({key: observed.get(key) for key in expected_probe}, expected_probe)
+            and same(transition["settle"], {"status": "PASS", **declared_transition["settle"]}),
+            "retained recovery did not observe the original marker with the issued plan's probe and settle")
 
 
 async def durable(wire, project, value):
@@ -254,7 +337,7 @@ async def durable(wire, project, value):
                            agent_mode=True, timeout_ms=0, poll_interval_ms=0)
     require_timeout(zero, run_id, elapsed(wire, "zero-wait"), zero=True)
     require(zero["events"] == [] and zero["agent_mode"]["profile"] == "compact", "zero wait replayed a consumed event")
-    require_window(zero["event_cursor"], 1, 1, 1)
+    require_window(zero["event_cursor"], 1, after=1, limit=1)
     wire.absent("before-stop", pending)
     active = await wire.call("active-result", RESULT, run_id=run_id)
     require(state.active_result(active, run_id), "timeout canceled the run or returned a foreign result")
@@ -266,6 +349,7 @@ async def durable(wire, project, value):
             "tail did not return the retained stopped lifecycle")
     events = tail["events"]
     require_stop_events(events, run_id)
+    require_window(tail, len(events))
     bounded = await wire.call("bounded-tail", TAIL, run_id=run_id, after_cursor=1, limit=1)
     compact = await wire.call("bounded-bundle", BUNDLE, run_id=run_id, after_cursor=1, event_limit=1, agent_mode=True)
     require(all(packet["run_id"] == run_id and packet["final"] is True and same(packet["events"], events[1:2])
@@ -273,7 +357,8 @@ async def durable(wire, project, value):
     require(bounded["status"] == "STOPPED" and compact["status"] == "IMPASSE" and compact["lifecycle_status"] == "STOPPED"
             and compact["agent_mode"]["profile"] == "compact" and compact["result"]["status"] == "IMPASSE"
             and same(compact["cleanup"], retained["cleanup"]), "stopped evidence bundle lost the result or cleanup")
-    require_window(compact["event_cursor"], 1, 3, 1)
+    require_window(bounded, len(events))
+    require_window(compact["event_cursor"], len(events), after=1, limit=1)
     for after in range(1, 4):
         packet = await wire.call(f"page-{after}", DELTA, cursor=bare, event_limit=1, agent_mode=True)
         require_delta(packet, run_id, events, after, compact=True)
@@ -282,13 +367,11 @@ async def durable(wire, project, value):
     require(clean["status"] == "PASS" and clean["contaminated"] is False, "stop left cleanup contamination")
     wire.absent("after-stop", pending)
 
-    marker = project / MARKER
-    admission = await wire.call("recover", plans.RUN, plan=state.make_recovery_plan(marker), agent_mode=True)
+    recovery_plan = state.make_recovery_plan(project / MARKER)
+    admission = await wire.call("recover", plans.RUN, plan=recovery_plan, agent_mode=True)
     recovered = plans.run_id_of(admission)
     require(recovered and recovered != run_id, "cleanup did not admit a different recovery run")
-    result = await compact_result(wire, "recover", admission)
-    error = plans.result_error(result, recovered, marker, value)
-    require(not error, f"recovery: {error}")
+    await compact_result(wire, admission, recovery_plan, value)
 
 
 async def missing(wire, run_id):
