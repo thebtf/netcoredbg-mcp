@@ -112,13 +112,25 @@ async def run_observers(mode, scope, lanes, evidence, qualify):
         qualify()
 
 
+def reserve_smoke(root, evidence, stamp, package, candidate, inputs):
+    from .native_assembled_candidate import require_consumer, verify_install
+
+    require(candidate == Path(inputs["host"])
+            and package == Path(inputs["package"]) and candidate.parent.parent == root,
+            "wrong installed smoke receiver")
+    require_consumer(inputs, stamp, os.environ["CANDIDATE_MODE"])
+    verify_install(inputs)
+    pair.save(evidence / "candidate.json", inputs)
+
+
 def reservation_identity(reservation, package, candidate):
     stamp = replay.binding(reservation)
-    require(stamp["card"] == CARD and stamp["platform"] == PLATFORM
+    require(stamp["card"] in (CARD, "NCD-047") and stamp["platform"] == PLATFORM
             and pair.SHA_PATTERN.fullmatch(stamp["sourceSha"])
             and all(type(stamp[key]) is int and stamp[key] > 0 for key in ("runId", "attempt", "jobId")),
             "invalid exact Windows reservation")
-    require(package.name == PACKAGE and candidate.name == HOST
+    expected_package = "candidate.zip" if stamp["card"] == "NCD-047" else PACKAGE
+    require(package.name == expected_package and candidate.name == HOST
             and not package.is_symlink() and not candidate.is_symlink()
             and pair.sha256(package) == stamp["packageSha256"]
             and pair.sha256(candidate) == pair.packaged_host_sha(package, HOST) == stamp["hostSha256"],
@@ -233,7 +245,7 @@ def profile_rows(profile_root, identity, scenarios):
 def profile_inputs(reservation, package, candidate, stock, root, evidence):
     stamp, members = reservation_identity(reservation, package, candidate)
     run, attempt, job = (int(os.environ[name]) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "NCD009_JOB_ID"))
-    admitted = pair.admission(CARD, PLATFORM, frozen.TESTS.parent, os.environ["GITHUB_SHA"], run_id=run, attempt=attempt, owned_children=0)
+    admitted = pair.admission(stamp["card"], PLATFORM, frozen.TESTS.parent, os.environ["GITHUB_SHA"], run_id=run, attempt=attempt, owned_children=0)
     require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and job == stamp["jobId"]
             and all(reservation[key] == admitted[key] for key in admitted)
             and root == pair.owned_scratch("009", PLATFORM, run, attempt)
@@ -1117,6 +1129,7 @@ def assemble(reservation, package, candidate, evidence, *, media_private, job_id
 
 def emit(reservation, package, candidate, evidence, *, archive_digest, package_digest, private_media_digest):
     stamp, members = reservation_identity(reservation, package, candidate)
+    require(stamp["card"] == CARD, "an assembly consumer cannot issue standalone smoke acceptance")
     seal = load(candidate.parent.parent / "qualification-seal.json")
     require(replay.binding(seal) == stamp and seal["sha256"] == pair.sha256(evidence / "qualification.json"),
             "staged qualification does not match the pre-upload reservation seal")

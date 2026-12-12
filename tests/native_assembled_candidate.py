@@ -213,7 +213,8 @@ def producer_origin(current, replay, mode):
 def receive(root, current):
     origin = producer_origin(current, os.environ.get('CANDIDATE_RUN'), os.environ['CANDIDATE_MODE'])
     inputs = download_registered(root, origin)
-    consumer = hosted_job(current, f'Installed client / {current.platform}')
+    job_name = {'candidate-install': 'Installed client', 'smoke-installed-windows': 'Installed smoke'}[os.environ['GITHUB_JOB']]
+    consumer = hosted_job(current, f'{job_name} / {current.platform}')
     require(consumer['status'] == 'in_progress', 'consumer is not running')
     inputs.update(observer=current.stamp(), jobId=consumer['id'], buildSdk=shutil.which('dotnet'),
                   runnerImage=f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}")
@@ -223,12 +224,20 @@ def receive(root, current):
     save(root / 'received.json', inputs)
 
 
+def require_consumer(inputs, observation, mode):
+    require(isinstance(inputs.get('observer'), dict)
+            and inputs['platform'] == observation['platform']
+            and all(inputs['observer'].get(key) == observation[key]
+                    for key in ('platform', 'card', 'sourceSha', 'runId', 'attempt'))
+            and all(inputs[key] == observation[key] for key in ('jobId', 'hostSha256', 'packageSha256')),
+            'foreign observation reservation')
+    if mode != 'diagnostic':
+        require(all(inputs[k] == v for k, v in inputs['observer'].items()), 'foreign received installation')
+
+
 def observe(root, origin):
     inputs = json.loads((root / 'received.json').read_bytes())
-    require(inputs['observer'] == origin.stamp() and inputs['platform'] == origin.platform,
-            'foreign observation reservation')
-    if os.environ['CANDIDATE_MODE'] != 'diagnostic':
-        require(all(inputs[k] == v for k, v in origin.stamp().items()), 'foreign received installation')
+    require_consumer(inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE'])
     verify_install(inputs)
     inputs = installer.prepare_observers(root, inputs)
     evidence = root / 'evidence'
@@ -257,6 +266,11 @@ def main():
     env = os.environ
     require(env['GITHUB_EVENT_NAME'] == 'workflow_dispatch', 'explicit hosted reservation required')
     origin = Origin(args.platform, env['GITHUB_SHA'], int(env['GITHUB_RUN_ID']), int(env['GITHUB_RUN_ATTEMPT']))
+    platform = args.platform
+    name = os.environ['GITHUB_JOB']
+    if name == 'smoke-installed-windows':
+        require(platform == 'windows-x64', 'Windows receiver required')
+        root = installer.pair.owned_scratch('009', platform, origin.run, origin.attempt)
     if args.operation == 'build':
         root.mkdir()
         inputs = installer.prepare_native_package(args.platform, root, qualification_zip=args.platform == 'windows-x64')

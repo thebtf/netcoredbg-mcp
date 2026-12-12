@@ -311,6 +311,7 @@ on:
             posix-native-path,
             posix-qualification,
             candidate-install,
+            candidate-smoke,
             intel-startup-phase,
           ]
         default: qualification
@@ -2753,13 +2754,19 @@ jobs:
           if-no-files-found: warn
 
   smoke-installed-windows:
-    name: ${{ inputs.mode == 'qualification' && 'NCD-009 / windows-x64' || format('Smoke diagnostic / {0} / windows-x64', inputs.scope) }}
+    needs: candidate-package
+    name: ${{ inputs.card == 'NCD-047' && 'Installed smoke / windows-x64' || inputs.mode == 'qualification' && 'NCD-009 / windows-x64' || format('Smoke diagnostic / {0} / windows-x64', inputs.scope) }}
     if: >-
-      github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
-      inputs.card == 'NCD-009' && inputs.install_platform == 'windows-x64' &&
+      !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
+      ((inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' && inputs.scope == 'candidate-smoke' &&
+        inputs.install_platform == 'windows-x64' && inputs.candidate_run != '') ||
+       (inputs.card == 'NCD-009' && inputs.install_platform == 'windows-x64' &&
       ((inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows') ||
-       (inputs.mode == 'diagnostic' && contains(fromJSON('["smoke-installed-actions","smoke-installed-custody","smoke-installed-grid-refresh","smoke-installed-attachment","smoke-installed-generated","smoke-installed-frameworks","smoke-installed-profiles","smoke-installed-media"]'), inputs.scope)))
+       (inputs.mode == 'diagnostic' && contains(fromJSON('["smoke-installed-actions","smoke-installed-custody","smoke-installed-grid-refresh","smoke-installed-attachment","smoke-installed-generated","smoke-installed-frameworks","smoke-installed-profiles","smoke-installed-media"]'), inputs.scope)))))
     env:
+      SMOKE_CARD: ${{ inputs.card }}
+      CANDIDATE_MODE: ${{ inputs.mode }}
+      CANDIDATE_RUN: ${{ inputs.candidate_run }}
       NCD009_MODE: ${{ inputs.mode }}
       NCD009_SCOPE: ${{ inputs.scope }}
     runs-on: windows-latest
@@ -2804,6 +2811,11 @@ jobs:
           'FullyQualifiedName~LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes|FullyQualifiedName~LegacyCompat_Continue_ExpiredTraceEvaluationNeverResumes|FullyQualifiedName~LegacyCompat_Continue_ExplicitTraceDeadlineRemainsAuthoritative|FullyQualifiedName~LegacyCompat_Continue_ColdTraceReplyCanArriveAfterWarmDeadline|FullyQualifiedName~LegacyCompat_Continue_LaterTraceReplyKeepsItsOwnDeadline|FullyQualifiedName~LegacySmokeMediaDiagnosticsTests|FullyQualifiedName~LegacySmokeMediaCorrelationTests|(FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceKeepsOriginalHitCustody&DisplayName~owned-stop-after-quick-evaluation)'
       - name: Install only the external MCP observer dependencies
         run: python -m pip install mcp==1.25.0 psutil==7.2.2 uv==0.13.5
+      - name: Receive the registered Windows install
+        if: inputs.card == 'NCD-047'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B -m tests.native_assembled_candidate receive windows-x64
       - name: Bind the exact hosted job identity
         shell: pwsh
         env:
@@ -2811,7 +2823,7 @@ jobs:
         run: |
           $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the exact running NCD-009 attempt' }
-          $jobName = if ($env:NCD009_MODE -ceq 'qualification') { 'NCD-009 / windows-x64' } else { "Smoke diagnostic / $env:NCD009_SCOPE / windows-x64" }
+          $jobName = if ($env:SMOKE_CARD -ceq 'NCD-047') { 'Installed smoke / windows-x64' } elseif ($env:NCD009_MODE -ceq 'qualification') { 'NCD-009 / windows-x64' } else { "Smoke diagnostic / $env:NCD009_SCOPE / windows-x64" }
           $jobs = @($pages | ForEach-Object { $_.jobs } | Where-Object {
             $_.name -ceq $jobName -and $_.head_sha -ceq $env:GITHUB_SHA -and
             $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress'
@@ -2819,7 +2831,7 @@ jobs:
           if ($jobs.Count -ne 1 -or $jobs[0].id -le 0) { throw 'Expected one bound NCD-009 Windows job' }
           "NCD009_JOB_ID=$($jobs[0].id)" >> $env:GITHUB_ENV
       - name: Authenticate the original frozen Windows reference inputs
-        if: inputs.mode == 'qualification' || inputs.scope == 'smoke-installed-profiles'
+        if: inputs.card == 'NCD-047' || inputs.mode == 'qualification' || inputs.scope == 'smoke-installed-profiles'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2850,7 +2862,7 @@ jobs:
           '@ | python -B - $root
           "NCD044_FROZEN_REFERENCE_DIR=$root" >> $env:GITHUB_ENV
       - name: Prepare the independent judge's private evidence transport
-        if: inputs.mode == 'qualification' || inputs.scope == 'smoke-installed-media'
+        if: inputs.card == 'NCD-047' || inputs.mode == 'qualification' || inputs.scope == 'smoke-installed-media'
         shell: pwsh
         env:
           NCD009_RECIPIENT: ${{ inputs.smoke_evidence_recipient }}
@@ -2897,18 +2909,27 @@ jobs:
           from tests.native_ui_qualification_pair import install_released_reference
 
           mode, scope = os.environ["NCD009_MODE"], os.environ["NCD009_SCOPE"]
+          assembled = os.environ["SMOKE_CARD"] == "NCD-047"
+          if assembled:
+              from tests.native_smoke_windows_receipt import WINDOWS_QUALIFICATION, load, reserve_smoke
+              from tests.native_assembled_candidate import verify_install
+              mode, scope = WINDOWS_QUALIFICATION
           selected = selected_observers(mode, scope)
           platform = "windows-x64"
           checkout = Path.cwd()
           run_id, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
           source = os.environ["GITHUB_SHA"]
-          receipt = admission("NCD-009", platform, checkout, source, run_id=run_id, attempt=attempt, owned_children=0)
+          receipt = admission(os.environ["SMOKE_CARD"], platform, checkout, source, run_id=run_id, attempt=attempt, owned_children=0)
           root = owned_scratch("009", platform, run_id, attempt)
           evidence = owned_evidence("009", platform, run_id, attempt)
-          root.mkdir()
           evidence.mkdir()
-          package = build(platform, checkout, root)
-          candidate = unpack(package, root / "install", HOSTS[platform])
+          if assembled:
+              inputs = load(root / "received.json")
+              package, candidate = Path(inputs["package"]), Path(inputs["host"])
+          else:
+              root.mkdir()
+              package = build(platform, checkout, root)
+              candidate = unpack(package, root / "install", HOSTS[platform])
           if sha256(candidate) != packaged_host_sha(package, HOSTS[platform]):
               raise ValueError("The installed executable does not match the exact package")
           stock = stock_adapter(platform, root)
@@ -2921,6 +2942,8 @@ jobs:
 
           receipt.update(jobId=int(os.environ["NCD009_JOB_ID"]), packageSha256=sha256(package),
                          hostSha256=sha256(candidate), stockSha256=sha256(stock))
+          if assembled:
+              reserve_smoke(root, evidence, receipt, package, candidate, inputs)
           if any(name in selected for name in ("actions", "custody", "generated", "grid-refresh", "media")):
               fixture = checkout / "tests/fixtures/WpfSmokeApp"
               fixture_output = root / "fixture"
@@ -2978,6 +3001,10 @@ jobs:
                   receipt, package, candidate, evidence, media_private=root / "media" / "private", job_id=receipt["jobId"]))
 
           asyncio.run(observe())
+          if assembled:
+              verify_install(inputs)
+              if load(evidence / "qualification.json")["gaps"]:
+                  raise ValueError("Incomplete installed smoke behavior")
           '@ | python -B -
       - name: Seal original media frames for the independent judge
         id: ncd009-seal
@@ -3001,13 +3028,13 @@ jobs:
         if: always() && steps.ncd009-seal.outputs.sealed != ''
         uses: actions/upload-artifact@v7
         with:
-          name: NCD-009-${{ inputs.mode == 'diagnostic' && format('diagnostic-{0}-', inputs.scope) || '' }}private-media-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.card }}-${{ inputs.mode == 'diagnostic' && format('diagnostic-{0}-', inputs.scope) || '' }}private-media-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.ncd009-seal.outputs.sealed }}
           if-no-files-found: error
           compression-level: 0
       - name: Retain the exact installed Windows package
         id: ncd009-package
-        if: always()
+        if: always() && inputs.card == 'NCD-009'
         uses: actions/upload-artifact@v7
         with:
           name: package-NCD-009-${{ inputs.mode == 'diagnostic' && format('diagnostic-{0}-', inputs.scope) || '' }}windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -3019,11 +3046,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: NCD-009-${{ inputs.mode == 'diagnostic' && format('diagnostic-{0}-', inputs.scope) || '' }}windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.card }}-${{ inputs.mode == 'diagnostic' && format('diagnostic-{0}-', inputs.scope) || '' }}windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-009-evidence-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
       - name: Emit the exact NCD-009 acceptance receipt
-        if: success() && inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows'
+        if: success() && inputs.card == 'NCD-009' && inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows'
         env:
           NCD009_EVIDENCE_DIGEST: ${{ steps.ncd009-evidence.outputs.artifact-digest }}
           NCD009_PRIVATE_MEDIA_DIGEST: ${{ steps.ncd009-private-media.outputs.artifact-digest }}

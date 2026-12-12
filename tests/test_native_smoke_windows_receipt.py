@@ -226,6 +226,22 @@ def test_media_requires_the_provider_from_ordinary_installed_setup(tmp_path, bri
             receipt.read_installed_entry(config, candidate, stock, expected)
 
 
+@pytest.mark.parametrize("field", ["jobId", "hostSha256", "packageSha256", "observer", "platform"])
+def test_smoke_rejects_a_peer_from_another_registered_candidate(field):
+    from . import native_assembled_candidate as assembly
+
+    producer = assembly.Origin("windows-x64", "b" * 40, 220, 1)
+    consumer = assembly.Origin("windows-x64", "c" * 40, 221, 1)
+    stamp = {**consumer.stamp(), "jobId": 987, "hostSha256": "d" * 64, "packageSha256": "e" * 64}
+    issued = {**producer.stamp(), "observer": consumer.stamp(), "jobId": 987,
+              "hostSha256": stamp["hostSha256"], "packageSha256": stamp["packageSha256"]}
+    assembly.require_consumer(issued, stamp, "diagnostic")
+    with pytest.raises(ValueError, match="reservation"):
+        assembly.require_consumer({**issued, field: "different"}, stamp, "diagnostic")
+    with pytest.raises(ValueError, match="foreign received installation"):
+        assembly.require_consumer(issued, stamp, "qualification")
+
+
 def test_reservation_rejects_a_foreign_installed_host(tmp_path):
     installed = tmp_path / "install"
     installed.mkdir()
