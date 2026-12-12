@@ -158,11 +158,13 @@ internal static class Program
     {
         WriteLifecycleFacts();
         var hygieneDirectory = Environment.GetEnvironmentVariable("NCD037_HYGIENE_ORACLE_DIR");
+        // A 20-iteration heartbeat must arrive well inside the default 1 s activity window.
+        int sleepMs = Environment.GetEnvironmentVariable("NCD037_LAUNCH_OPTIONS_HEARTBEAT") == "1" ? 10 : 50;
         int hygieneSequence = 1;
         long iteration = 0;
         while (true)
         {
-            Thread.Sleep(50);
+            Thread.Sleep(sleepMs);
             if (!string.IsNullOrEmpty(hygieneDirectory) && hygieneSequence <= 2 &&
                 File.Exists(Path.Combine(hygieneDirectory, $"sample-{hygieneSequence}.request")))
             {

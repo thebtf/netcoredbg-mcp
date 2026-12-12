@@ -20,7 +20,7 @@ def admit_assembled(label):
             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch",
             "Expected the registered debugger consumer")
     if label in ADDITIONAL:
-        require(extra_host(label) and env.get("CANDIDATE_SCOPE") == "candidate-debugger"
+        require(extra_host(label) and env.get("CANDIDATE_SCOPE") in ("candidate-debugger", "candidate-lifecycle")
                 and env.get("INSTALL_PLATFORM") == label
                 and os.getuid() == os.geteuid() != 0,
                 "Expected an unprivileged assembled debugger reservation")

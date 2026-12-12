@@ -186,7 +186,8 @@ def test_launch_options_rejects_environment_values_outside_normalized_reply(opti
 @pytest.mark.parametrize("case, message", [
     ("explicit-prebuild", "wrong MCP operands"), ("nullable", "Nullable freshness retained"),
     ("wrong-config", "successful Release build"), ("early-window", "does not cover|did not cover"),
-    ("stale-output", "No new heartbeat"), ("foreign-stop", "different fixture lifetime"),
+    ("stale-output", "No new heartbeat"), ("quiet-window", "reports no activity"),
+    ("foreign-output", "original fixture stream"), ("foreign-stop", "different fixture lifetime"),
     ("missing-client-time", "positive finite client round trip"),
 ])
 def test_launch_options_rejects_rehashed_raw_changes(option_archive, case, message):
@@ -206,6 +207,18 @@ def test_launch_options_rejects_rehashed_raw_changes(option_archive, case, messa
     elif case == "stale-output":
         index = _request(frames, observe.ACTIVITY, lambda args: args == {}) + 2
         _reply(frames, index, lambda body: body["data"].update(output=stage["factsLine"]))
+    elif case == "quiet-window":
+        def quiet(body):
+            body["data"].update(observedActivity=False, activitySignals=[])
+            body["data"]["deltas"]["outputEvents"] = 0
+            stage["activity"]["default"]["window"] = observe.activity(body)
+
+        _reply(frames, _request(frames, observe.ACTIVITY, lambda args: args == {}), quiet)
+    elif case == "foreign-output":
+        index = _request(frames, observe.ACTIVITY, lambda args: args == {})
+        for bracket in (index - 2, index + 2):
+            _reply(frames, bracket, lambda body: body["data"].update(
+                output=body["data"]["output"].replace(stage["factsLine"], "foreign stream")))
     elif case == "foreign-stop":
         stage["stop"]["birth"] += 1
     elif case == "missing-client-time":

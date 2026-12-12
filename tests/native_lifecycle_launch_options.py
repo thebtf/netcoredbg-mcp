@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import time
@@ -183,17 +182,14 @@ async def _output(peer: launch.Peer) -> str:
     return launch.output_text(await _read(peer, "get_output", {"clear": False}))
 
 
-async def _align_default_window(peer: launch.Peer) -> None:
-    # The fixture sleeps 50 ms per iteration. A Windows timer tick can push 20
-    # sleeps past 1 s, so start the default window partway into a heartbeat period.
-    before = (await _output(peer)).count(observations.HEARTBEAT_PREFIX)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-        if (await _output(peer)).count(observations.HEARTBEAT_PREFIX) > before:
-            await asyncio.sleep(0.4)
-            return
-    raise ValueError("The running fixture never produced a heartbeat for the default window")
+def require_activity_output(
+    record: dict[str, Any], pid: int, window_ms: int, before: str, after: str, facts_line: str,
+) -> dict[str, Any]:
+    observations.require_activity(record, pid, window_ms)
+    heartbeat = observations.require_heartbeat(before, after)
+    launch.require(facts_line in before.splitlines(),
+                   "The activity output did not extend the original fixture stream")
+    return heartbeat
 
 
 async def observe(
@@ -227,9 +223,9 @@ async def observe(
         report["artifactBeforeLaunch"] = {"path": str(program), "exists": False}
 
         profile_data = json.loads(profile.read_text(encoding="utf-8"))
-        profile_data["profiles"][profile_data["defaultProfile"]]["env"][
-            launch.GENERATION_VARIABLE
-        ] = generation
+        profile_env = profile_data["profiles"][profile_data["defaultProfile"]]["env"]
+        profile_env[launch.GENERATION_VARIABLE] = generation
+        profile_env["NCD037_LAUNCH_OPTIONS_HEARTBEAT"] = "1"
         profile.write_text(json.dumps(profile_data, indent=2), encoding="utf-8")
         launch_request = {
             "program": str(program),
@@ -306,8 +302,6 @@ async def observe(
             ("default", {}, 1000),
             ("30000", {"window_ms": 30000}, 30000),
         ):
-            if key == "default":
-                await _align_default_window(peer)
             before = await _output(peer) if expected_ms > 1 else ""
             client_start = time.perf_counter_ns()
             body = await _read(peer, observations.ACTIVITY, args)
@@ -322,8 +316,9 @@ async def observe(
             )
             if expected_ms > 1:
                 after = await _output(peer)
-                observations.require_activity(record, pid, expected_ms)
-                sample["heartbeat"] = observations.require_heartbeat(before, after)
+                sample["heartbeat"] = require_activity_output(
+                    record, pid, expected_ms, before, after, report["factsLine"],
+                )
             sample["osProcessAfter"] = retained_process(owned, generation, pid, birth)
 
         stop_id = peer.next_id

@@ -181,6 +181,14 @@ def run_installed(inputs, root, checkout):
     from .native_debugger_qualification_pair import prepare_installed
 
     prepared = prepare_installed(inputs, root, root / "evidence", checkout)
+    if os.environ.get("CANDIDATE_SCOPE") == "candidate-lifecycle":
+        from . import native_debugger_qualification_lifecycle as lifecycle
+
+        require(os.environ["CANDIDATE_MODE"] == "diagnostic", "Partial lifecycle evidence is diagnostic only")
+        lifecycle.capture(prepared, checkout)
+        verify_install(inputs)
+        pair.save(prepared.evidence / "lifecycle-inputs.json", inputs)
+        return
     groups = capture_groups(prepared, checkout)
     verify_install(inputs)
     header = {**inputs["observer"], "packageSha256": inputs["packageSha256"], "jobId": inputs["jobId"]}

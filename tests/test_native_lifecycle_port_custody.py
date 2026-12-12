@@ -185,12 +185,25 @@ def _archive(output, identity, defect=None):
                 (path / f"{name}.json").write_text(json.dumps(value), encoding="utf-8")
 
 
-def test_replay_requires_and_retains_both_peers_in_each_scope(tmp_path):
-    identity = {"platform": "linux-x64"}
+@pytest.mark.parametrize("platform", ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64"])
+def test_replay_requires_and_retains_both_peers_in_each_scope(tmp_path, platform):
+    identity = {"platform": platform}
+    if platform != "linux-x64":
+        observer = {"card": "NCD-047", "platform": platform, "sourceSha": "a" * 40,
+                    "runId": 30, "attempt": 1}
+        installed = {"jobId": 20, "hostSha256": "1" * 64, "packageSha256": "2" * 64,
+                     "packageMembers": {"NetCoreDbg.Mcp.Stateless": "1" * 64}}
+        image = "/owned/installed/NetCoreDbg.Mcp.Stateless"
+        assembly = {**observer, **installed, "host": image, "observer": observer}
+        identity = {**observer, **installed, "card": "NCD-007",
+                    "assembly": assembly, "candidateEntry": image}
     _archive(tmp_path, identity)
     result = verify_port_custody(tmp_path, identity)
     assert {side: set(rows) for side, rows in result.items()} == {
         side: {"full", "attach", "cleanup", "stop-overlap"} for side in ("candidate", "reference")}
+    if platform != "linux-x64":
+        with pytest.raises(ValueError, match="assembled debugger origin"):
+            verify_port_custody(tmp_path, {**identity, "attempt": identity["attempt"] + 1})
 
 
 def test_socket_census_binds_active_lifetimes_after_pid_reuse(tmp_path):

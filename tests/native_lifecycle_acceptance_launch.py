@@ -479,9 +479,11 @@ def _launch_options(c, identity, full):
             before, after = c.calls[index - 1], c.calls[index + 1]
             require(before[1]["params"]["name"] == after[1]["params"]["name"] == "get_output",
                     "Long activity window lacked bracketing output reads")
-            observe.require_activity(window, pid, ms)
             previous, current = (launch.output_text(c.success(item, {"clear": False})) for item in (before, after))
-            require(_heartbeat(previous, current, stage["factsLine"]) == sample["heartbeat"],
+            heartbeat = options.require_activity_output(
+                window, pid, ms, previous, current, stage["factsLine"],
+            )
+            require(heartbeat == sample["heartbeat"],
                     "Long activity window did not independently observe new output")
     terminal = stage["stop"]
     require(terminal["requestId"] == _id(stop) and _lifetime(terminal) == (pid, birth),
