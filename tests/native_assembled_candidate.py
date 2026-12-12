@@ -299,7 +299,7 @@ def observe(root, origin):
 
         from .native_debugger_platforms import ADDITIONAL
 
-        if origin.platform in ADDITIONAL and os.environ['CANDIDATE_SCOPE'] != 'candidate-lifecycle':
+        if origin.platform in ADDITIONAL and os.environ['CANDIDATE_SCOPE'] not in ('candidate-lifecycle', 'candidate-exception'):
             from .native_protocol_mux import stage
 
             stage(origin.platform, root / 'mux-input')

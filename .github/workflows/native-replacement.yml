@@ -321,6 +321,7 @@ on:
             candidate-linux,
             candidate-debugger,
             candidate-lifecycle,
+            candidate-exception,
             candidate-ui,
             intel-startup-phase,
           ]
@@ -2552,7 +2553,8 @@ jobs:
     if: >-
       github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
       inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' && inputs.candidate_run != '' &&
-      ((inputs.scope == 'candidate-lifecycle' && contains(fromJSON('["all","linux-arm64","macos-x64","macos-arm64"]'), inputs.install_platform)) ||
+      ((inputs.scope == 'candidate-exception' && inputs.install_platform == 'macos-arm64') ||
+       (inputs.scope == 'candidate-lifecycle' && contains(fromJSON('["all","linux-arm64","macos-x64","macos-arm64"]'), inputs.install_platform)) ||
        (inputs.scope == 'candidate-debugger' && contains(fromJSON('["all","windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]'), inputs.install_platform)))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 90

@@ -181,6 +181,30 @@ def run_installed(inputs, root, checkout):
     from .native_debugger_qualification_pair import prepare_installed
 
     prepared = prepare_installed(inputs, root, root / "evidence", checkout)
+    if os.environ.get("CANDIDATE_SCOPE") == "candidate-exception":
+        from . import native_protocol_qualification_prompts as prompts
+
+        require(os.environ["CANDIDATE_MODE"] == "diagnostic" and inputs["platform"] == "macos-arm64",
+                "The exception-only observation is diagnostic")
+        output = prepared.evidence
+        (output / "raw").mkdir()
+        originals = {}
+
+        def retain(name, original):
+            path = output / name
+            path.parent.mkdir(exist_ok=True)
+            pair.save(path, original)
+            originals[name] = original
+
+        prompts.capture_console_prompts(checkout, root, prepared.candidate, prepared.reference.executable,
+                                        prepared.adapter, output, retain, journeys=(prompts.EXCEPTION,))
+        left, right = (originals[prompts.member(side, prompts.EXCEPTION)] for side in ("reference", "candidate"))
+        _, reference, actual = prompts.replay_console_prompt(left, right, journey=prompts.EXCEPTION,
+                                                             profile="debug-exception")
+        prompts.exception.require_pair({"reference": reference, "candidate": actual})
+        verify_install(inputs)
+        pair.save(output / "exception-inputs.json", inputs)
+        return
     if os.environ.get("CANDIDATE_SCOPE") == "candidate-lifecycle":
         from . import native_debugger_qualification_lifecycle as lifecycle
 

@@ -318,8 +318,10 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
         "env": {"NCD038_ORACLE_DIR": workspace, "NCD038_ORACLE_NONCE": nonce},
     }, _meta={"progressToken": "owned-exception-start"})
     require(data(launched).get("success") is True, "inspection fixture launch was not acknowledged")
+    # Launch acknowledgement can precede the adapter's entry stop. Read the build at the owned stop.
+    pid, entry_thread, entry_at, identity = await entry_stop()
     build_id, build = await tool("get_build_diagnostics", {})
-    diagnostics = data(build)
+    diagnostics = data(build, state="stopped")
     require(diagnostics.get("success") is True and diagnostics.get("command") == "build"
             and prompt_examples.same_source(diagnostics.get("projectPath"), prepared["buildProject"])
             and diagnostics.get("configuration") == "Debug" and diagnostics.get("errorCount") == 0
@@ -330,7 +332,8 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
         require(isinstance(warnings, list) and any(row.get("severity") == "warning" for row in warnings),
                 "build diagnostics counted warnings without returning warning details")
     bind_mistake(8, build_id)
-    pid, _, entry_at, identity = await entry_stop()
+    require(stop(await setup("get_debug_state"), "entry", pid) == (pid, entry_thread, entry_at),
+            "build diagnostics did not stay on the owned entry stop")
     require(not await witness("entry"), "fixture ran before the observed entry stop")
 
     await setup("add_breakpoint", file=str(source), line=prepared["setupLine"])
