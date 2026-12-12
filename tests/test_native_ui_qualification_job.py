@@ -89,6 +89,8 @@ function dotnet {
 @pytest.mark.parametrize("batch, expected", [
     ("controls", {"clipboard", "grid-dialog", "monitor"}),
     ("display", {"pointer", "raster", "composed"}),
+    ("grid-dialog", {"grid-dialog"}), ("monitor", {"monitor"}), ("composed", {"composed"}),
+    ("click-reference", {"click-reference"}), ("click-candidate", {"click-candidate"}),
 ])
 def test_partial_ui_cannot_replace_full_or_unregistered_evidence(monkeypatch, batch, expected):
     boundary = {"registered": True, "purpose": "qualification"}

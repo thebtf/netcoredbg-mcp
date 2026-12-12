@@ -128,6 +128,8 @@ def selected_families(boundary: dict, selection: str) -> frozenset[str] | None:
     batches = {
         "controls": ("clipboard", "grid-dialog", "monitor"),
         "display": ("pointer", "raster", "composed"),
+        "grid-dialog": ("grid-dialog",), "monitor": ("monitor",), "composed": ("composed",),
+        "click-reference": ("click-reference",), "click-candidate": ("click-candidate",),
     }
     require(selection in batches, "unknown UI batch")
     return frozenset(batches[selection])
@@ -169,6 +171,11 @@ def capture_families(prepared, debugger: Path, output: Path, *, selected=None) -
             root = output / name
             keep(root, capture(prepared, debugger, root, **extra))
 
+    if selected and selected.intersection(("click-reference", "click-candidate")):
+        from .native_pointer_pair_adapter import capture_missing_restored
+
+        action, = selected
+        capture_missing_restored(prepared, debugger, output / "pointer", side=action.removeprefix("click-"))
     if selected is None or "pointer" in selected:
         pointer_rows, raster_rows = capture_pointer_raster(prepared, debugger, output)
         keep(output / "pointer", pointer_rows)

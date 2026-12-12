@@ -331,7 +331,17 @@ on:
         description: Windows UI family selection for a registered candidate diagnostic
         type: choice
         default: all
-        options: [all, controls, display]
+        options:
+          [
+            all,
+            controls,
+            display,
+            grid-dialog,
+            monitor,
+            composed,
+            click-reference,
+            click-candidate,
+          ]
       candidate_run:
         description: NCD-047 diagnostic only. Prior candidate run/attempt, or blank to build.
         type: string
@@ -2397,6 +2407,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install psutil==7.2.2 mcp==1.25.0
+      - name: Check attached and detached grid cell projection
+        if: matrix.platform == 'windows-x64'
+        run: >-
+          dotnet test tests/dotnet/NetCoreDbg.Mcp.Bridge.Tests/NetCoreDbg.Mcp.Bridge.Tests.csproj
+          --filter 'FullyQualifiedName~GridCellProjectionTests'
       - name: Publish and extract one self-contained candidate
         run: python -m tests.native_assembled_candidate build ${{ matrix.platform }}
       - name: Retain the distribution package
