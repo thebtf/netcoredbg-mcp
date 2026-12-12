@@ -127,6 +127,13 @@ def build_groups(tool_phases, protocol, race, originals):
 
 
 def capture(platform: str, checkout: Path) -> None:
+    prepared = prepare(platform, checkout)
+    groups = capture_groups(prepared, checkout)
+    result = evidence.receipt(prepared.evidence, prepared.origin, groups, owned_cleanup=True)
+    pair.save(prepared.scratch / RECEIPT, result)
+
+
+def capture_groups(prepared, checkout: Path) -> dict:
     from . import native_debugger_qualification_inspection as inspection
     from . import native_debugger_qualification_instrumentation as instrumentation
     from . import native_debugger_qualification_lifecycle as lifecycle
@@ -138,7 +145,7 @@ def capture(platform: str, checkout: Path) -> None:
     from . import native_protocol_mux_active as mux_active
     from . import native_value_qualification as values
 
-    prepared = prepare(platform, checkout)
+    platform = prepared.origin["platform"]
     lifecycle_result = lifecycle.capture(prepared, checkout)
     protocol_result = protocol.capture(prepared, checkout)
     mux_engine = prepared.scratch / mux_active.JOURNEY / "mux-bin" / mux.download(platform)[0]
@@ -158,8 +165,20 @@ def capture(platform: str, checkout: Path) -> None:
         (phase["profiles"] for phase in phases), protocol_result, race_result,
         controlled_originals(prepared.evidence),
     )
-    result = evidence.receipt(prepared.evidence, prepared.origin, groups, owned_cleanup=True)
-    pair.save(prepared.scratch / RECEIPT, result)
+    return groups
+
+
+def run_installed(inputs, root, checkout):
+    from .native_assembled_candidate import verify_install
+    from .native_debugger_qualification_pair import prepare_installed
+
+    prepared = prepare_installed(inputs, root, root / "evidence", checkout)
+    groups = capture_groups(prepared, checkout)
+    verify_install(inputs)
+    header = {**inputs["observer"], "packageSha256": inputs["packageSha256"], "jobId": inputs["jobId"]}
+    cases = evidence.write_index(prepared.evidence, header, groups,
+                                 profiles=evidence.required_profiles(), cases=evidence.CASES)
+    pair.save(prepared.evidence / "candidate.json", {**inputs, "cases": cases, "ownedCleanup": True})
 
 
 def emit(platform: str, checkout: Path) -> None:

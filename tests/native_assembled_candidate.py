@@ -230,7 +230,7 @@ def receive(root, current):
     origin = producer_origin(current, os.environ.get('CANDIDATE_RUN'), os.environ['CANDIDATE_MODE'])
     inputs = download_registered(root, origin)
     job_name = {'candidate-install': 'Installed client', 'smoke-installed-windows': 'Installed smoke',
-                'candidate-linux': 'Installed Linux guest',
+                'candidate-linux': 'Installed Linux guest', 'candidate-debugger': 'Installed debugger',
                 'clean-windows-interactive': 'Installed Windows guest'}[os.environ['GITHUB_JOB']]
     consumer = hosted_job(current, f'{job_name} / {current.platform}')
     require(consumer['status'] == 'in_progress', 'consumer is not running')
@@ -275,6 +275,11 @@ def observe_attach(root, inputs):
 def observe(root, origin):
     inputs = json.loads((root / 'received.json').read_bytes())
     require_consumer(inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE'])
+    if os.environ['GITHUB_JOB'] == 'candidate-debugger':
+        from .native_debugger_qualification_job import run_installed
+
+        run_installed(inputs, root, installer.REPO)
+        return
     if os.environ['GITHUB_JOB'] == 'candidate-linux':
         from .native_clean_linux_transport import run_installed
 

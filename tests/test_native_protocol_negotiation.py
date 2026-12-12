@@ -481,6 +481,7 @@ def qualification_route(request, monkeypatch, tmp_path):
         "GH_TOKEN": "must-not-cross-the-boundary",
     }
     routes = {
+        "NCD-047": {"GITHUB_JOB": "candidate-debugger"},
         "NCD-007": {
             "GITHUB_JOB": "debugger-qualification", "NCD007_CARD": "NCD-007",
             "NCD007_SCOPE": "qualification", "NCD007_MODE": "qualification",
@@ -502,6 +503,7 @@ def qualification_route(request, monkeypatch, tmp_path):
     monkeypatch.setattr(negotiation, "consumer_family", unexpected_launch)
     monkeypatch.setattr(negotiation.asyncio, "create_subprocess_exec", unexpected_launch)
     machine = "AMD64" if windows else "x86_64"
+    monkeypatch.setattr(negotiation.pair.platform, "system", lambda: "Windows" if windows else "Linux")
     monkeypatch.setattr(negotiation.pair.platform, "machine", lambda: machine)
     monkeypatch.setattr(sys, "platform", "win32" if windows else "linux")
 
@@ -510,12 +512,12 @@ def qualification_route(request, monkeypatch, tmp_path):
             monkeypatch.delenv(key, raising=False)
         for key, value in (common | routes[card]).items():
             monkeypatch.setenv(key, value)
-        root = f"ncd-007-qual-{platform}-77-2" if card == "NCD-007" else (
-            f"ncd-043-content-{platform}-77-2/work"
-        )
+        root = {"NCD-007": f"ncd-007-qual-{platform}-77-2",
+                "NCD-043": f"ncd-043-content-{platform}-77-2/work", "NCD-047": "install-77-2"}[card]
         work = tmp_path.resolve() / root
         if side == "candidate":
-            entry = "install/NetCoreDbg.Mcp.Stateless" + (".exe" if windows else "")
+            folder = "installed" if card == "NCD-047" else "install"
+            entry = folder + "/NetCoreDbg.Mcp.Stateless" + (".exe" if windows else "")
             arguments = ["--legacy-compat"]
         else:
             script = "Scripts/netcoredbg-mcp.exe" if windows else "bin/netcoredbg-mcp"
@@ -531,7 +533,7 @@ def qualification_route(request, monkeypatch, tmp_path):
     return prepare
 
 
-@pytest.mark.parametrize("card", ("NCD-007", "NCD-043"))
+@pytest.mark.parametrize("card", ("NCD-007", "NCD-043", "NCD-047"))
 @pytest.mark.parametrize("side", ("candidate", "reference"))
 def test_qualification_route_reaches_peer_boundary(qualification_route, card, side, monkeypatch):
     work, peer, arguments, adapter = qualification_route(card, side)

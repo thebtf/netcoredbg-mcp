@@ -533,6 +533,15 @@ def hosted_work():
     )
     platform = {"Windows": "windows-x64", "Linux": "linux-x64"}.get(env.get("RUNNER_OS"))
     require(platform is not None, "invalid hosted platform")
+    if env.get("GITHUB_JOB") == "candidate-debugger":
+        from .native_install_runner import admit
+
+        require(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
+                not any(key in env for key in (*NCD007_IDENTITY, *NCD043_IDENTITY)),
+                "conflicting assembly debugger identity")
+        work = admit(platform)
+        require(work.is_dir() and work.resolve(strict=True) == work, "invalid registered debugger root")
+        return platform, work
     debugger_job = env.get("GITHUB_JOB") == "debugger-qualification"
     if debugger_job or any(key in env for key in NCD007_IDENTITY):
         from .native_debugger_qualification_pair import LABEL, admit
@@ -550,7 +559,8 @@ def hosted_work():
 
 def installed_side(platform, work, peer, arguments):
     windows = platform == "windows-x64"
-    native = work / "install" / ("NetCoreDbg.Mcp.Stateless.exe" if windows else "NetCoreDbg.Mcp.Stateless")
+    directory = "installed" if os.environ.get("GITHUB_JOB") == "candidate-debugger" else "install"
+    native = work / directory / ("NetCoreDbg.Mcp.Stateless.exe" if windows else "NetCoreDbg.Mcp.Stateless")
     reference = work / "reference/env" / ("Scripts/netcoredbg-mcp.exe" if windows else "bin/netcoredbg-mcp")
     require(peer.resolve(strict=True) == peer and peer.is_file() and (
         (peer == native and list(arguments) == ["--legacy-compat"]) or (peer == reference and not arguments)),

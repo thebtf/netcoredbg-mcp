@@ -103,6 +103,33 @@ def prepare(platform: str, checkout: Path) -> PreparedDebuggerPair:
         require_linux_helpers=platform == "linux-x64",
     )
     stamp = {**stamp, **candidate_identity(package, candidate, platform)}
+    return install_reference_pair(scratch, evidence, package, candidate, stamp)
+
+
+def prepare_installed(inputs, scratch, evidence, checkout):
+    from .native_assembled_candidate import require_consumer, verify_install
+
+    observer = inputs["observer"]
+    platform = inputs["platform"]
+    require(platform in PLATFORMS and os.environ.get("GITHUB_JOB") == "candidate-debugger",
+            "Expected the registered debugger consumer")
+    current = pair.admission("NCD-047", platform, checkout, os.environ["GITHUB_SHA"],
+                             run_id=observer["runId"], attempt=observer["attempt"], owned_children=0)
+    require_consumer(inputs, {**inputs, **current}, os.environ["CANDIDATE_MODE"])
+    candidate = Path(inputs["host"])
+    require(candidate.parent == scratch / "installed" and evidence == scratch / "evidence"
+            and not evidence.exists(), "Expected a fresh debugger reservation")
+    verify_install(inputs)
+    evidence.mkdir()
+    # The family readers retain their own schema; the outer job owns the assembly verdict.
+    stamp = {**current, "card": CARD, "jobId": inputs["jobId"], "assembly": inputs,
+             "hostSha256": inputs["hostSha256"], "packageSha256": inputs["packageSha256"],
+             "packageMembers": inputs["packageMembers"]}
+    return install_reference_pair(scratch, evidence, Path(inputs["package"]), candidate, stamp)
+
+
+def install_reference_pair(scratch, evidence, package, candidate, stamp):
+    platform = stamp["platform"]
     wheel = fetch_wheel(scratch)
     _, executable = install_reference(scratch / "reference", wheel, release_dependencies(scratch))
     reference = ReleasedWheel(wheel, executable)
