@@ -476,6 +476,7 @@ def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tm
         await replay.finish()
         assert owner == (55, target['fixture']['processStartTicks'], '333')
         assert foreign['pid'] == 56 and final['desktop']['affinity'] == 0x11
+        assert foreign['sampledSeq'] == final['fixture']['seq'] == len(receiver)
         assert len(replay.origins[composed.keys.TOOL]) == (2 if framework == 'wpf' else 1)
 
     if input_at:
