@@ -133,6 +133,30 @@ def test_cache_writeback_requires_the_original_publication_and_both_completions(
         validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
 
 
+@pytest.mark.parametrize("defect", [None, "succeeded", "create", "denied", "before-rename", "missing-end"])
+def test_only_a_proven_missing_temporary_name_after_commit_is_not_an_access(defect):
+    witness, snapshots = packet()
+    events = witness["events"]
+    opened = row("open", 42, obj=701, irp=702, path=events[0]["path"], pid=104, info=1)
+    finished = row("end", 43, irp=702, pid=104, info=0xC0000034)
+    events.extend([opened, finished, row("end", 44, irp=702, pid=104)])
+    if defect == "succeeded":
+        finished["info"] = 0
+    if defect == "create":
+        opened["info"] = 5
+    if defect == "denied":
+        finished["info"] = 0xC0000022
+    if defect == "before-rename":
+        opened["qpc"] = 32
+    if defect == "missing-end":
+        del events[-2:]
+    if defect:
+        with pytest.raises(ValueError):
+            validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
+    else:
+        validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
+
+
 def test_original_writer_and_same_archived_file_are_admitted():
     witness, snapshots = packet()
     validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)

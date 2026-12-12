@@ -33,7 +33,7 @@ def validate_publication(witness, pid, birth, phase, paths, snapshots):
         require(len(rows) == 1, reason)
         return rows[0]
 
-    def completed(row, limit):
+    def completion(row, limit):
         # The kernel can reuse an IRP as soon as its OperationEnd is emitted.
         following = [event for event in events if event["irp"] == row["irp"]
                      and row["qpc"] < event["qpc"] <= limit and event["kind"] != "rename-path"]
@@ -41,6 +41,10 @@ def validate_publication(witness, pid, birth, phase, paths, snapshots):
         first = min(event["qpc"] for event in following)
         end = one([event for event in following if event["qpc"] == first], "ambiguous operation completion")
         require(end["kind"] == "end", "ambiguous operation lifetime")
+        return end
+
+    def completed(row, limit):
+        end = completion(row, limit)
         require(end["info"] == 0, "file operation did not succeed")
         return end["qpc"]
 
@@ -62,9 +66,9 @@ def validate_publication(witness, pid, birth, phase, paths, snapshots):
             return (row["path"] or "").casefold() == name
 
         path_opens = [row for row in events if row["kind"] == "open" and named(row, dest)]
-        temp_opens = [row for row in events if row["kind"] == "open" and named(row, temp)]
-        require(all(original(row) for row in temp_opens) and all(row["info"] == 1 for row in path_opens),
-                "unexpected temporary access or final-path overwrite")
+        named_temps = [row for row in events if row["kind"] == "open" and named(row, temp)]
+        temp_opens = [row for row in named_temps if original(row)]
+        require(all(row["info"] == 1 for row in path_opens), "unexpected final-path overwrite")
         observer = one([row for row in path_opens if row["pid"] == witness["observerPid"]
                         and sample["before"] < row["qpc"] < sample["after"]], "no exact final-path open")
         read = one([row for row in events if row["kind"] == "read" and row["pid"] == observer["pid"]
@@ -96,8 +100,14 @@ def validate_publication(witness, pid, birth, phase, paths, snapshots):
                            and row["info"] in opens and row["qpc"] < operation["qpc"]],
                           "operation did not originate on the exact temporary path")
             completed(opening, operation["qpc"])
-        require(completed(write, rename["qpc"]) < rename["qpc"]
-                and rename_path["qpc"] <= completed(rename, sample["before"]), "file operations were out of order")
+        committed = completed(rename, sample["before"])
+        require(completed(write, rename["qpc"]) < rename["qpc"] and rename_path["qpc"] <= committed,
+                "file operations were out of order")
+        for attempt in named_temps:
+            if not original(attempt):
+                require(committed < attempt["qpc"] and attempt["info"] == 1 and attempt["key"] == 0
+                        and completion(attempt, stop)["info"] == 0xC0000034,
+                        "unexpected temporary access or unproven file-name miss")
         # IRP_PAGING_IO marks cache write-back, not a second application write. The
         # following metadata update is a separate request, even when Windows reuses its IRP.
         other = [row for row in mutations if not original(row)]
@@ -108,7 +118,7 @@ def validate_publication(witness, pid, birth, phase, paths, snapshots):
             require(page["pid"] == 4 and page["tid"] > 0 and page.get("flags", 0) & 2
                     and page["fileObject"] > 0 and page["irp"] > 0
                     and page["offset"] == 0 and page["size"] == (sample["length"] + 4095) // 4096 * 4096
-                    and completed(rename, sample["before"]) < page["qpc"], "unproven cache write-back")
+                    and committed < page["qpc"], "unproven cache write-back")
             end = completed(page, sample["before"])
             if len(other) > 1:
                 change = one([row for row in other if row["kind"] != "write"], "ambiguous cache bookkeeping")

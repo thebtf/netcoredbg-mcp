@@ -532,8 +532,8 @@ public partial class MainWindow : Window
     private void PerformMediaAction()
     {
         _viewModel.ToggleMedia();
-        _viewModel.MediaReceiptText = _viewModel.FormatMediaReceipt();
         WriteMediaDiagnostics();
+        _viewModel.MediaReceiptText = _viewModel.FormatMediaReceipt();
         _viewModel.StatusText =
             $"WpfWorkflow Media route=Handler state={MainViewModel.MediaState}";
         Console.WriteLine(_viewModel.StatusText);

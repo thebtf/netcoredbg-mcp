@@ -152,6 +152,10 @@ def test_grid_replay_rejects_stale_visible_cells_despite_pass_and_new_dap_value(
         ],
     }
     check_terminal(plan, result, pairs, PROJECT / JOURNAL, reference=False)
+    detached = deepcopy(result)
+    detached["cases"][1]["transitions"][0]["probes"]["after"][1]["value"][0]["row_index"] = -1
+    with pytest.raises(ValueError, match="row index"):
+        check_terminal(plan, detached, pairs, PROJECT / JOURNAL, reference=False)
     duplicate = deepcopy(result)
     rows = duplicate["cases"][0]["transitions"][0]["probes"]["after"][1]["value"]
     rows.insert(0, {"index": 0, "cells": {"Identity": "target", "Effect": "stale"}})

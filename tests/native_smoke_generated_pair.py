@@ -198,7 +198,7 @@ def generated_plan(template, journal):
             {
                 "id": "apply",
                 "action": {"kind": "ui.invoke", "selector": {"automation_id": "GeneratedApply"}},
-                "settle": {"idle_ms": 0},
+                "settle": {"idle_ms": 250},
                 "oracles": [
                     {
                         "name": "applied-count",
@@ -672,7 +672,8 @@ def check_terminal(plan, result, pairs, journal, *, reference):
                 rows = {}
                 for row in ui["value"]:
                     index = row["index"]
-                    require(type(index) is int and index not in rows, "invalid or duplicate Grid row index")
+                    require(type(index) is int and row.get("row_index", index) == index and index not in rows,
+                            "invalid or duplicate Grid row index")
                     rows[index] = row["cells"]
                 require(
                     rows[0] == {"Identity": "target", "Effect": independent["effect"]}

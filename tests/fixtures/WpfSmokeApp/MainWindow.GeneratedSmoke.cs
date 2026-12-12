@@ -33,7 +33,18 @@ public partial class MainWindow
     public static volatile int GeneratedToggle;
     public static volatile int GeneratedRow;
 
-    private sealed record GeneratedGridRow(string Identity, string Effect);
+    private sealed class GeneratedGridRow(string identity, string effect) : System.ComponentModel.INotifyPropertyChanged
+    {
+        public string Identity { get; } = identity;
+        public string Effect { get; private set; } = effect;
+        public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
+
+        public void SetEffect(string value)
+        {
+            Effect = value;
+            PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(Effect)));
+        }
+    }
 
     private void ConfigureGeneratedSmoke()
     {
@@ -99,7 +110,8 @@ public partial class MainWindow
         Add(rowToggle, "GeneratedRowToggle");
         Add(grid, "GeneratedGrid");
         Add(apply, "GeneratedApply");
-        grid.ItemsSource = new[] { new GeneratedGridRow("target", "disabled"), new GeneratedGridRow("decoy", "unchanged") };
+        var target = new GeneratedGridRow("target", "disabled");
+        grid.ItemsSource = new[] { target, new GeneratedGridRow("decoy", "unchanged") };
         toggle.Checked += ToggleChanged;
         toggle.Unchecked += ToggleChanged;
         rowToggle.Checked += RowChanged;
@@ -117,7 +129,8 @@ public partial class MainWindow
         void RowChanged(object sender, RoutedEventArgs args)
         {
             GeneratedRow = rowToggle.IsChecked == true ? 1 : 0;
-            grid.ItemsSource = new[] { new GeneratedGridRow("target", GeneratedRow == 1 ? "enabled" : "disabled"), new GeneratedGridRow("decoy", "unchanged") };
+            target.SetEffect(GeneratedRow == 1 ? "enabled" : "disabled");
+            grid.UpdateLayout();
             Publish("row");
         }
 
