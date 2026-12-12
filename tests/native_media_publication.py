@@ -106,9 +106,9 @@ def validate_publication(witness, pid, birth, phase, paths, snapshots):
         if other:
             page = one(pages, "foreign or unproven intervening file mutation")
             require(page["pid"] == 4 and page["tid"] > 0 and page.get("flags", 0) & 2
-                    and page["fileObject"] not in {0, write["fileObject"], rename["fileObject"], observer["fileObject"]}
+                    and page["fileObject"] > 0 and page["irp"] > 0
                     and page["offset"] == 0 and page["size"] == (sample["length"] + 4095) // 4096 * 4096
-                    and rename_path["qpc"] < page["qpc"], "unproven cache write-back")
+                    and completed(rename, sample["before"]) < page["qpc"], "unproven cache write-back")
             end = completed(page, sample["before"])
             if len(other) > 1:
                 change = one([row for row in other if row["kind"] != "write"], "ambiguous cache bookkeeping")

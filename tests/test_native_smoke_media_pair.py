@@ -29,6 +29,30 @@ CONFLICT = ("candidate-engine", "previous-receiver")
 LABELS = ["play-action", "engine-state", "play-handler", "app-state"]
 
 
+@pytest.mark.parametrize("error", [ValueError("invalid observer receipt"), TimeoutError("observer not responding")])
+def test_publication_defect_is_local_but_transport_loss_aborts_capture(tmp_path, error):
+    from .native_smoke_media_pair import Fixture
+
+    capture = Capture(None, tmp_path, tmp_path)
+    capture.case = "positive"
+
+    async def finish():
+        raise error
+
+    async def observe():
+        fixture = Fixture(capture, None, tmp_path, (3, 1.0), 4, {}, tmp_path, 2)
+        await fixture.finish_publication(finish, {}, {})
+
+    if isinstance(error, TimeoutError):
+        with pytest.raises(TimeoutError, match="not responding"):
+            asyncio.run(observe())
+        assert not capture.gaps
+    else:
+        asyncio.run(observe())
+        assert capture.gaps == ["positive/publication: ValueError"]
+        assert json.loads((tmp_path / "positive-publication-error.json").read_text())["error"] == str(error)
+
+
 @pytest.mark.parametrize("drift", [None, "receiver", "worker", "terminated"])
 def test_worker_pair_is_read_inside_two_running_receiver_observations(tmp_path, drift):
     from unittest.mock import Mock
@@ -121,6 +145,27 @@ def test_breakpoint_cleanup_requires_the_exact_empty_source(reply):
     require_retired_trace("fixture.cs", {"fixture.cs": []})
     with pytest.raises(EvidenceError, match="breakpoint"):
         require_retired_trace("fixture.cs", reply)
+
+
+def test_retirement_requires_exact_original_history_before_explicit_clear():
+    from .native_smoke_media_pair import require_trace_history
+
+    hits = [{"tracepoint_id": "tp-1", "timestamp": 15}, {"tracepoint_id": "tp-2", "timestamp": 18}]
+    history = {"entries": hits, "total": 2, "truncated": False}
+    require_trace_history(history, hits)
+    for edit in ({"entries": hits[::-1]}, {"entries": hits[:1]}, {"total": 3}, {"truncated": True}):
+        with pytest.raises(EvidenceError):
+            require_trace_history({**history, **edit}, hits)
+    with pytest.raises(EvidenceError):
+        require_trace_history(history, [])
+
+
+def test_failed_handler_cannot_qualify_from_an_observed_correlation():
+    case, body = emitted_comparison("positive")
+    handler = body["cases"][0]["transitions"][0]["probes"]["after"][1]
+    handler["status"] = "BLOCKED"
+    with pytest.raises(EvidenceError, match="play-handler"):
+        assert_comparison(body, case)
 
 
 def test_debug_stop_retires_only_the_pinned_adapter_tree(tmp_path, monkeypatch):

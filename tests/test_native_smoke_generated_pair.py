@@ -197,6 +197,55 @@ def test_state_only_uses_the_existing_replay():
         generated_plan("state-only-file-json", PROJECT / JOURNAL)
 
 
+@pytest.mark.parametrize("failure", ["journal", "timeout", "wrong-birth"])
+def test_launch_owns_cleanup_before_a_receiver_is_trusted(tmp_path, monkeypatch, failure):
+    import asyncio
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from . import native_smoke_generated_pair as generated
+
+    events = []
+    report = {"row": {}, "decoyCleanup": {}}
+    desktop = SimpleNamespace(user=SimpleNamespace(GetAsyncKeyState=lambda key: 0))
+    owned = SimpleNamespace(capture=lambda: None, rows={(42, 20.0): {"pid": 42, "role": "debuggee"}})
+
+    async def exchange(peer, tool, **args):
+        events.append(tool)
+        if tool == "stop_debug" and failure == "timeout":
+            raise OSError("do not expose this message")
+        return len(events), {"success": True}
+
+    async def idle(peer):
+        events.append("idle")
+        return {"state": "idle"}
+
+    async def ready(_):
+        if failure == "journal":
+            (tmp_path / JOURNAL).write_text("{")
+        if failure == "wrong-birth":
+            (tmp_path / JOURNAL).write_text(dumps({"pid": 42, "birthTicks": "1", "hwnd": "99"}))
+
+    async def observe():
+        async with asyncio.timeout(0 if failure == "timeout" else None):
+            await generated.capture(None, owned, tmp_path / "app.dll", tmp_path / "decoy.dll", tmp_path,
+                                    tmp_path, tmp_path, {}, report, TEMPLATES[0])
+
+    monkeypatch.setattr(generated, "managed", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(generated, "decoy_observation", ready)
+    monkeypatch.setattr(generated, "tick_seconds", lambda _: 0.0)
+    monkeypatch.setattr(generated.Owned, "live", lambda key: object())
+    monkeypatch.setattr(generated.actions, "DesktopWitness", lambda: nullcontext(desktop))
+    monkeypatch.setattr(generated.actions, "check_released", lambda *_: events.append("release"))
+    monkeypatch.setattr(generated.actions, "tool", exchange)
+    monkeypatch.setattr(generated.smoke, "idle", idle)
+    with pytest.raises(TimeoutError if failure == "timeout" else ValueError) as problem:
+        asyncio.run(observe())
+    assert events == ["idle", "start_debug", "release", "stop_debug", "idle"]
+    assert "retirement" not in report and report["final"] == {"state": "idle"}
+    if failure == "timeout":
+        assert generated.smoke.cleanup_notes(problem.value) == ["stop generated debugger: OSError"]
+
+
 @pytest.mark.parametrize("failed", [None, "runtime_smoke_stop", "stop_debug", "release", "retire"])
 def test_exhausted_wait_cancels_only_the_admitted_run_and_observes_input_and_exit(tmp_path, monkeypatch, failed):
     import asyncio

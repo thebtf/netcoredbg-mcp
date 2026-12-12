@@ -34,9 +34,7 @@ public partial class MainWindow : Window
     private int _dataGridAnchorIndex;
     private int _nativeDiscoveryCount;
     private int _dataGridCurrentIndex;
-    private Point? _dragStartPoint;
-    private CueRow? _dragSourceRow;
-    private CueDragPayload? _dragPayload;
+    private (Point Start, CueDragPayload Payload)? _pendingCueDrag;
     private string _lastEdgeScrollDirection = "none";
     private int _lastEdgeScrollFirstVisible = -1;
     private int _lastEdgeScrollLastVisible = -1;
@@ -257,9 +255,7 @@ public partial class MainWindow : Window
 
     private void ResetDragState()
     {
-        _dragStartPoint = null;
-        _dragSourceRow = null;
-        _dragPayload = null;
+        _pendingCueDrag = null;
         ResetEdgeScrollEvidence();
     }
 
@@ -700,32 +696,31 @@ public partial class MainWindow : Window
 
     private void CueDataGrid_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        _dragStartPoint = e.GetPosition(CueDataGrid);
-        _dragSourceRow = FindCueRowFromEventSource(e.OriginalSource);
-        _dragPayload = _dragSourceRow is null ? null : BuildCueDragPayload(_dragSourceRow);
+        _pendingCueDrag = null;
         ResetEdgeScrollEvidence();
+        if (Keyboard.Modifiers != ModifierKeys.None) return;
+
+        var point = e.GetPosition(CueDataGrid);
+        var source = FindCueRowFromEventSource(e.OriginalSource) ?? FindVisibleCueRowAtPoint(point).Row;
+        if (source is null) return;
+        _pendingCueDrag = (point, BuildCueDragPayload(source));
+        // The grid's built-in range selector would otherwise capture the same press.
+        if (CueDataGrid.SelectedItems.Contains(source)) e.Handled = true;
     }
+
+    private void CueDataGrid_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e) =>
+        _pendingCueDrag = null;
 
     private void CueDataGrid_PreviewMouseMove(object sender, MouseEventArgs e)
     {
-        if (e.LeftButton != MouseButtonState.Pressed ||
-            _dragStartPoint is not { } startPoint ||
-            _dragPayload is not { } payload)
-        {
-            return;
-        }
+        if (_pendingCueDrag is not { } drag || e.LeftButton != MouseButtonState.Pressed) return;
+        var current = e.GetPosition(CueDataGrid);
+        if (Math.Abs(current.X - drag.Start.X) < SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(current.Y - drag.Start.Y) < SystemParameters.MinimumVerticalDragDistance) return;
 
-        var currentPoint = e.GetPosition(CueDataGrid);
-        if (Math.Abs(currentPoint.X - startPoint.X) < SystemParameters.MinimumHorizontalDragDistance &&
-            Math.Abs(currentPoint.Y - startPoint.Y) < SystemParameters.MinimumVerticalDragDistance)
-        {
-            return;
-        }
-
-        DragDrop.DoDragDrop(CueDataGrid, payload, DragDropEffects.Move);
-        _dragStartPoint = null;
-        _dragSourceRow = null;
-        _dragPayload = null;
+        _pendingCueDrag = null;
+        e.Handled = true;
+        DragDrop.DoDragDrop(CueDataGrid, drag.Payload, DragDropEffects.Move);
     }
 
     private void CueDataGrid_DragOver(object sender, DragEventArgs e)
@@ -1548,6 +1543,8 @@ public class CueRow : INotifyPropertyChanged
     }
 
     public string Phrase { get; }
+
+    public override string ToString() => Phrase;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 

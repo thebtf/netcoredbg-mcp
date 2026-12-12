@@ -29,9 +29,9 @@ internal static class FixtureEntry
 
 public partial class MainWindow
 {
-    public static int GeneratedMode;
-    public static int GeneratedToggle;
-    public static int GeneratedRow;
+    public static volatile int GeneratedMode;
+    public static volatile int GeneratedToggle;
+    public static volatile int GeneratedRow;
 
     private sealed record GeneratedGridRow(string Identity, string Effect);
 
@@ -128,13 +128,28 @@ public partial class MainWindow
         }
     }
 
+    private static volatile bool _samplingComplete;
+
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
     internal static void RunGeneratedFixture()
     {
-        // Default-frame DAP probes must not suspend a nested WPF dispatcher.
-        var dispatcher = new Thread(App.Main) { Name = "Generated smoke UI" };
+        var dispatcher = new Thread(() =>
+        {
+            try { App.Main(); }
+            finally { _samplingComplete = true; }
+        }) { Name = "Generated smoke UI" };
         dispatcher.SetApartmentState(ApartmentState.STA);
         dispatcher.Start();
-        while (dispatcher.IsAlive) Thread.Sleep(50);
+
+        // Generated probes inspect frame zero of the initial thread, not a named caller below a runtime wait.
+        Thread.CurrentThread.Priority = ThreadPriority.Lowest;
+        using var budget = new System.Threading.Timer(_ => _samplingComplete = true, null,
+            TimeSpan.FromMinutes(4), Timeout.InfiniteTimeSpan);
+        while (!_samplingComplete)
+        {
+            if (GeneratedMode is < 0 or > 2 || GeneratedToggle is not (0 or 1) || GeneratedRow is not (0 or 1))
+                throw new InvalidOperationException("Generated control state outside its domain.");
+        }
+        dispatcher.Join();
     }
 }

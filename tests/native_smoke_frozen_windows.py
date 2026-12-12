@@ -176,14 +176,7 @@ async def capture_baseline(receiver, decoy, desktop, project, evidence, report):
         untouched = await actions.foreign_sample(decoy, evidence, BASELINE + "-before", receiver.peer)
         require(not task.done(), "reference baseline crossed the unopened fixture gate")
         install.save(gates["before"], declaration)
-        async with asyncio.timeout(17):
-            while True:
-                observed = await receiver.sample(None)
-                if observed["pointer"]["buttonClicks"] > 0:
-                    break
-                require(not task.done(), "reference baseline retired before an independent original Invoke")
-                await asyncio.sleep(.04)
-        await receiver.sample(BASELINE + "-after")
+        await receiver.observe_invoke(BASELINE, task)
         foreign = await actions.foreign_sample(decoy, evidence, BASELINE + "-after", receiver.peer)
         actions.unchanged_decoy(untouched, foreign, receiver.bound)
         require(not task.done(), "reference baseline retired before its receiver read")
@@ -651,6 +644,7 @@ def verify_effect(root, cell, observed, action, before, after, *, reference, gro
             require(before["file"] == after["file"] and action["result"]["confirmed_selection"] is True,
                     "released held source was not selected exactly")
         elif name == "drag-escape-no-reorder":
+            actions.require_cancelled_selection(observed["probes"])
             require(after["heldSamplesNs"] and before["file"] == after["file"] and action["no_op"]["reason"] == "cancelled" and
                     action["cleanup"]["pointer_cleanup"]["left_button_released"] is True and
                     observed["probes"]["after"][0]["comparison"]["identity_order_preserved"] is True,

@@ -14,7 +14,7 @@ import os
 import re
 import sys
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import native_installed_pair as pair
@@ -213,7 +213,7 @@ def assert_comparison(result: dict, case: MediaCase) -> None:
             continue
         expected = case.conflict if label == "app-state" and case.conflict else case.identity
         require(
-            observed["status"] == "OBSERVED"
+            sample.get("status") == "PASS" and observed["status"] == "OBSERVED"
             and observed["media_identity"] == identity_digests(expected),
             f"wrong identity or eligibility for {label}",
         )
@@ -452,6 +452,7 @@ class Fixture:
     files: dict[str, Path]
     publisher: Path
     publisher_birth: int
+    hits: list[dict] = field(default_factory=list, init=False)
     thread: int = 0
     stop_requested: bool = False
     seed: tuple[str, str] = ("", "")
@@ -536,12 +537,14 @@ class Fixture:
             self.capture.private / f"{phase}-publication.stderr",
         )
 
-    def retain_publication(self, witness, snapshots, record):
-        phase = self.capture.case
-        pair.save(self.capture.private / f"{phase}-publication.json", witness)
-        validate_publication(witness, self.process[0], self.publisher_birth, phase,
-                             {label: self.files[label] for label in LABELS}, snapshots)
-        record["publisherBirthFileTime"] = self.publisher_birth
+    async def finish_publication(self, finish, snapshots, record):
+        with self.capture.proof("publication"):
+            witness = await finish()
+            phase = self.capture.case
+            pair.save(self.capture.private / f"{phase}-publication.json", witness)
+            validate_publication(witness, self.process[0], self.publisher_birth, phase,
+                                 {label: self.files[label] for label in LABELS}, snapshots)
+            record["publisherBirthFileTime"] = self.publisher_birth
 
     async def rendezvous(self):
         captured = self.capture
@@ -787,6 +790,7 @@ async def trace_effect(fixture, trace_cursor, identity):
         and media._decode_string_scalar(hit["value"]) == "|".join(identity),
         "wrong original handler trace hit",
     )
+    fixture.hits.append(hit)
     return hit
 
 
@@ -832,7 +836,7 @@ async def measure(fixture, name, record):
         run = await capture.start(args, source)
         result = await capture.final(run)
         after, files = await check_effect(fixture, before, original)
-        witness = await finish_publication()
+        await fixture.finish_publication(finish_publication, files, record)
     record.update(
         runId=run,
         process=fixture.process,
@@ -851,8 +855,6 @@ async def measure(fixture, name, record):
         confirmed == identity,
         "fresh independent runtime diagnostic belonged to a different fixture",
     )
-    with capture.proof("publication"):
-        fixture.retain_publication(witness, files, record)
     if name == "plain":
         require(result["cleanup"]["status"] == "PASS", "ordinary cleanup did not pass")
         with capture.proof("ordinary"):
@@ -872,6 +874,7 @@ async def measure(fixture, name, record):
         require(
             armed.get("status") == "PASS"
             and armed["value"]["hit_count"] == 0
+            and observed.get("status") == "PASS"
             and observed["value"]["hit_count"] == 1
             and armed.get("evidence_ref")
             == observed.get("evidence_ref")
@@ -986,9 +989,7 @@ async def stop_held(fixture, record):
                 )
                 break
         after, files = await check_effect(fixture, before, original)
-        witness = await finish_publication()
-    with capture.proof("publication"):
-        fixture.retain_publication(witness, files, record)
+        await fixture.finish_publication(finish_publication, files, record)
     await capture.call(DELTA, "foreign-live-cursor", refused=True, run=run, cursor=cursor)
     timed = await capture.read(WAIT, run, "zero-time-live-wait", timeout_ms=0)
     require(
@@ -1025,6 +1026,12 @@ async def stop_held(fixture, record):
         cursor=cursor,
     )
     return cursor
+
+
+def require_trace_history(history, expected):
+    require(history.get("entries") == expected and history.get("total") == len(expected)
+            and history.get("truncated") is False,
+            "retired trace history differs from the original handler hits")
 
 
 async def retire(fixture, record, *, cleanup_plan=False):
@@ -1073,16 +1080,19 @@ async def retire(fixture, record, *, cleanup_plan=False):
         record["teardownRunId"] = stopped["run_id"]
     else:
         fixture.stop_requested = True
-        await capture.call("stop_debug", "retire-owned-debugger")
+        stopped = await capture.call("stop_debug", "retire-owned-debugger")
+        require(stopped.get("success") is True, "the original debugger did not confirm stop")
     async with asyncio.timeout(10):
         while any(Owned.live(identity) is not None for identity in resources):
             await asyncio.sleep(0.04)
     state = await capture.call(plans.STATE, "retired-debugger-state")
-    trace = await capture.call("get_trace_log", "retired-trace-log")
-    require(
-        state.get("state") == "idle" and trace.get("entries") == [],
-        "old debugger or trace remained readable",
-    )
+    require(state.get("state") == "idle", "old debugger was not idle")
+    if not cleanup_plan:
+        history = await capture.call("get_trace_log", "retained-handler-history")
+        require_trace_history(history, fixture.hits)
+        cleared = await capture.call("clear_trace_log", "clear-retired-history")
+        require(cleared.get("cleared") == len(fixture.hits), "wrong number of retired trace entries cleared")
+    require_trace_history(await capture.call("get_trace_log", "retired-trace-log"), [])
     record["retiredProcesses"] = resources
 
 

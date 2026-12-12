@@ -13,6 +13,16 @@ from .native_smoke_actions_pair import (
 )
 
 
+def test_cancelled_drag_rejects_range_selection_even_with_unchanged_order():
+    from .native_smoke_actions_pair import require_cancelled_selection
+
+    probes = {phase: [{"value": {"selected_rows": [{"identity": CUE_SOURCE}]}}] for phase in ("before", "after")}
+    require_cancelled_selection(probes)
+    probes["after"][0]["value"]["selected_rows"].extend({"identity": name} for name in CUE_NAMES[2:5])
+    with pytest.raises(ValueError, match="selected payload"):
+        require_cancelled_selection(probes)
+
+
 @pytest.mark.parametrize("fault", ["caret_index", "selection", "focus_within", "text"])
 def test_editor_state_requires_the_receivers_actual_caret_selection_and_focus(fault):
     from . import native_smoke_actions_pair as actions
@@ -33,6 +43,50 @@ def test_editor_state_requires_the_receivers_actual_caret_selection_and_focus(fa
         row[fault] = {"caret_index": 0, "selection": {"start": 0, "end": end}, "focus_within": False}[fault]
     with pytest.raises(ValueError, match="editor|caret"):
         actions.check_probe_values(case, transition, sample, sample)
+
+
+def test_relaunch_does_not_accept_the_previous_window_or_an_unconfirmed_stop():
+    from .native_smoke_actions_pair import check_relaunch
+
+    names = ["launch", "ui.ensure_connected", "ui.text.assert", "debug.stop", "launch", "ui.text.assert"]
+    steps = [{"name": name, "status": "PASS"} for name in names]
+    steps[2]["result"] = {"matched": True, "text": "Pointer target"}
+    steps[5]["result"] = {"matched": True, "text": "Invoke Me"}
+    result = {"status": "PASS", "cleanup": {"status": "PASS"}, "failed_assertions": [], "completed_steps": steps}
+    check_relaunch(result)
+    steps[3]["status"] = "BLOCKED"
+    with pytest.raises(ValueError, match="stop and relaunch"):
+        check_relaunch(result)
+    steps[3]["status"] = "PASS"
+    steps[5]["result"] = steps[2]["result"]
+    with pytest.raises(ValueError, match="different launch"):
+        check_relaunch(result)
+
+
+def test_baseline_publishes_one_settled_observation(tmp_path):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    from .native_smoke_actions_pair import Receiver
+
+    class ReceiverHistory(Receiver):
+        async def sample(self, label, *, command=None):
+            assert label is None
+            return {"pointer": {"buttonClicks": next(self.counts)}}
+
+    receiver = ReceiverHistory.__new__(ReceiverHistory)
+    receiver.counts = iter((0, 0, 1))
+    receiver.peer = SimpleNamespace(next_id=12)
+    receiver.evidence = tmp_path
+    running = SimpleNamespace(done=lambda: False)
+    result = asyncio.run(receiver.observe_invoke("baseline", running))
+    saved = json.loads((tmp_path / "baseline-after.json").read_bytes())
+    assert saved["observation"] == result == {"pointer": {"buttonClicks": 1}}
+    assert saved["nextRequest"] == 12
+    receiver.counts = iter((2,))
+    with pytest.raises(ValueError, match="more than once"):
+        asyncio.run(receiver.observe_invoke("duplicate", running))
+    assert not (tmp_path / "duplicate-after.json").exists()
 
 
 def held_observations():

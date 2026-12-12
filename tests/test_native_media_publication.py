@@ -97,7 +97,7 @@ def test_ambiguous_request_lifetime_cannot_borrow_a_completion(overlap):
         validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
 
 
-@pytest.mark.parametrize("defect", [None, "foreign", "unmarked", "orphan", "moved", "failed", "intervening", "wrong-class"])
+@pytest.mark.parametrize("defect", [None, "same-file", "foreign", "unmarked", "orphan", "moved", "failed", "intervening", "wrong-class"])
 def test_cache_writeback_requires_the_original_publication_and_both_completions(defect):
     witness, snapshots = packet()
     events = witness["events"]
@@ -110,7 +110,9 @@ def test_cache_writeback_requires_the_original_publication_and_both_completions(
     page = dict(row("write", 351, 101, 7, 71, pid=4, tid=88, size=4096), flags=2)
     change = row("change", 354, 101, 7, 71, pid=4, tid=88, info=39)
     events.extend([page, row("end", 352, irp=71, pid=4), change, row("end", 355, irp=71, pid=4)])
-    if defect is None:
+    if defect == "same-file":
+        page["fileObject"] = change["fileObject"] = events[2]["fileObject"]
+    if defect is None or defect == "same-file":
         validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
         return
     if defect == "foreign":

@@ -361,7 +361,7 @@ def exact_peer(report, candidate, command):
 def action_originals(evidence, candidate, reservation):
     from .native_smoke_actions_pair import (
         CLEANUP_CONTROL, CLEANUP_PROFILE_CASE, CLEANUP_PROFILE_ROWS, MAX_WAITS, check_cue_effect,
-        check_profile_refusal, wait_finished,
+        RELAUNCH, check_profile_refusal, check_relaunch, wait_finished,
     )
 
     root = evidence / "actions"
@@ -438,6 +438,8 @@ def action_originals(evidence, candidate, reservation):
             if run_id is not None:
                 require(run_id not in terminal_runs.values(), f"{name}: aliased durable run ID")
                 terminal_runs[name] = run_id
+            if name == RELAUNCH:
+                check_relaunch(result)
             if name == CLEANUP_PROFILE_CASE:
                 check_profile_refusal(result, run_id)
         witnesses = [source_member(evidence, path) for suffix in ("before", "after", "before-decoy", "after-decoy")
@@ -458,6 +460,7 @@ def action_originals(evidence, candidate, reservation):
         records[name] = {"plan": source_member(evidence, plan), "requests": locators,
                          "status": row["status"], "witnesses": witnesses,
                          "effects": sorted(kinds) if row["status"] == "PASS" else [], "probes": sorted(probes)}
+    require(RELAUNCH in records, "missing v1 sequential launch evidence")
     if CLEANUP_PROFILE_CASE in records:
         parent = records[CLEANUP_PROFILE_CASE]
         for attempt, (name, profile) in enumerate(CLEANUP_PROFILE_ROWS):
@@ -690,6 +693,32 @@ def media_originals(evidence, private, candidate, reservation):
                          "requests": [checked, admitted, finished], "terminal": record["verdict"],
                          "independentIdentity": media.identity_digests(identities[name]["live"]) if name in identities else {}}
     require(len({row["runId"] for row in records.values()}) == len(records), "media cases share one substituted run")
+    (stopped_debugger,) = matched("held", "retire-owned-debugger", "stop_debug")
+    (idle,) = matched("held", "retired-debugger-state", capture.plans.STATE)
+    (history,) = matched("held", "retained-handler-history", "get_trace_log")
+    (clear,) = matched("held", "clear-retired-history", "clear_trace_log")
+    (empty,) = matched("held", "retired-trace-log", "get_trace_log")
+    (restart,) = matched("replacement", "launch", "start_debug")
+    shutdown = [stopped_debugger, idle, history, clear, empty, restart]
+    original_hits = []
+    for case in MEDIA_CASES[1:MEDIA_CASES.index("held") + 1]:
+        (sample,) = matched(case, "private-handler-trace", "get_trace_delta")
+        (entry,) = sample[1]["entries"]
+        original_hits.append(entry)
+    require(stopped_debugger[1].get("success") is True and idle[1].get("state") == "idle"
+            and not any(item[0] for item in shutdown[:-1])
+            and records["held"]["requests"][-1]["received"] < stopped_debugger[3]["sent"]
+            and all(a[3]["received"] < b[3]["sent"] for a, b in zip(shutdown, shutdown[1:]))
+            and clear[1].get("cleared") == len(original_hits), "original trace lifetime did not close before replacement")
+    media.require_trace_history(history[1], original_hits)
+    media.require_trace_history(empty[1], [])
+    (final_idle,) = matched("teardown", "retired-debugger-state", capture.plans.STATE)
+    (final_empty,) = matched("teardown", "retired-trace-log", "get_trace_log")
+    require(final_idle[1].get("state") == "idle" and final_idle[3]["received"] < final_empty[3]["sent"],
+            "replacement debugger did not retire")
+    media.require_trace_history(final_empty[1], [])
+    records["held"]["lifecycle"]["retire"] = [item[3] for item in shutdown]
+    records["fresh"]["lifecycle"]["retire"] = [final_idle[3], final_empty[3]]
     original = report["cases"]["held"]
     replacement = report["cases"]["fresh"]
     require(original["process"] != replacement["process"]

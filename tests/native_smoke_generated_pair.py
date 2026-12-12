@@ -155,13 +155,17 @@ async def finish_generated(peer, desktop, evidence, template, report, process, t
                     report["stopRequest"], stopped = await actions.tool(peer, "stop_debug")
                     require(stopped.get("success") is True, "ordinary stop did not retire the generated fixture")
             finally:
-                with smoke.cleanup_step("retire generated receiver"):
-                    pending, waits = await wait_windows_processes(
-                        [process], {process: {"pid": target[0], "birth": target[1]}}
-                    )
-                    require(not pending, "generated fixture did not retire after stop")
-                    (report["retirement"],) = waits
-                    report["final"] = await smoke.idle(peer)
+                try:
+                    if process is not None:
+                        with smoke.cleanup_step("retire generated receiver"):
+                            pending, waits = await wait_windows_processes(
+                                [process], {process: {"pid": target[0], "birth": target[1]}}
+                            )
+                            require(not pending, "generated fixture did not retire after stop")
+                            (report["retirement"],) = waits
+                finally:
+                    with smoke.cleanup_step("check generated debugger state"):
+                        report["final"] = await smoke.idle(peer)
 
 
 async def capture(peer, owned, fixture, decoy_fixture, scratch, project, evidence, env, report, template):
@@ -190,43 +194,45 @@ async def capture(peer, owned, fixture, decoy_fixture, scratch, project, evidenc
             require(
                 launched.get("success") is True, f"generated fixture launch refused: {launched}"
             )
-            async with asyncio.timeout(15):
-                while not journal.is_file():
-                    await asyncio.sleep(0.05)
-            original = read_journal(journal)
-            report["receiver"] = identity = receiver(original)
-            owned.capture()
-            (target,) = (
-                key
-                for key, row in owned.rows.items()
-                if row["pid"] == identity["pid"] and row["role"] == "debuggee"
-            )
-            process = Owned.live(target)
-            require(
-                process is not None and abs(target[1] - tick_seconds(identity["birthTicks"])) < 1,
-                "generated journal did not come from its original debuggee lifetime",
-            )
-
-            def sample(label):
-                raw = journal.read_bytes()
-                snapshot = json.loads(raw)
-                require(
-                    receiver(snapshot) == identity
-                    and Owned.live(target) is not None
-                    and desktop.owner(int(identity["hwnd"])) == identity["pid"],
-                    "generated receiver changed its original live window or process",
-                )
-                (evidence / f"{label}-receiver.json").write_bytes(raw)
-                install.save(
-                    evidence / f"{label}.json",
-                    {
-                        "nextRequest": peer.next_id,
-                        "monotonicNs": perf_counter_ns(),
-                        "spaceReleased": desktop.user.GetAsyncKeyState(0x20) >= 0,
-                    },
-                )
-
+            process = target = None
             try:
+                async with asyncio.timeout(15):
+                    while not journal.is_file():
+                        await asyncio.sleep(0.05)
+                original = read_journal(journal)
+                report["receiver"] = identity = receiver(original)
+                owned.capture()
+                (target,) = (
+                    key
+                    for key, row in owned.rows.items()
+                    if row["pid"] == identity["pid"] and row["role"] == "debuggee"
+                )
+                candidate = Owned.live(target)
+                require(
+                    candidate is not None and abs(target[1] - tick_seconds(identity["birthTicks"])) < 1,
+                    "generated journal did not come from its original debuggee lifetime",
+                )
+
+                process = candidate
+
+                def sample(label):
+                    raw = journal.read_bytes()
+                    snapshot = json.loads(raw)
+                    require(
+                        receiver(snapshot) == identity
+                        and Owned.live(target) is not None
+                        and desktop.owner(int(identity["hwnd"])) == identity["pid"],
+                        "generated receiver changed its original live window or process",
+                    )
+                    (evidence / f"{label}-receiver.json").write_bytes(raw)
+                    install.save(
+                        evidence / f"{label}.json",
+                        {
+                            "nextRequest": peer.next_id,
+                            "monotonicNs": perf_counter_ns(),
+                            "spaceReleased": desktop.user.GetAsyncKeyState(0x20) >= 0,
+                        },
+                    )
                 before, after = f"{template}-before", f"{template}-after"
                 sample(before)
                 foreign = await actions.foreign_sample(decoy, evidence, before, peer)
@@ -300,7 +306,7 @@ async def observe_side(side, entry, bridge, stock, fixture, decoy, scratch, evid
                         await asyncio.gather(sampler, return_exceptions=True)
     except (OSError, RuntimeError, TypeError, ValueError, KeyError, smoke.psutil.Error) as error:
         report["error"] = f"{type(error).__name__}: {error}"
-        report["cleanupNotes"] = getattr(error, "__notes__", [])
+        report["cleanupNotes"] = smoke.cleanup_notes(error)
     finally:
         install.save(evidence / "wire.json", frames)
         install.save(evidence / "observations.json", report)

@@ -523,6 +523,14 @@ async def sample(owned: Owned) -> None:
         await asyncio.sleep(interval)
 
 
+def cleanup_notes(error):
+    notes = []
+    if isinstance(error, TimeoutError) and isinstance(error.__cause__, asyncio.CancelledError):
+        notes.extend(getattr(error.__cause__, "__notes__", ()))
+    notes.extend(getattr(error, "__notes__", ()))
+    return notes
+
+
 @contextmanager
 def cleanup_step(stage):
     primary = sys.exc_info()[1]
@@ -631,7 +639,7 @@ async def observe(side: str, executable: Path, adapter: Path, workspace: Path, e
                             pass
     except (OSError, ValueError, RuntimeError, psutil.Error) as error:
         record["issues"].append(f"{type(error).__name__}: {error}")
-        record["cleanupNotes"] = getattr(error, "__notes__", [])
+        record["cleanupNotes"] = cleanup_notes(error)
     finally:
         pair.save(evidence / "frames.json", frames)
         cleanup = record["cleanup"]

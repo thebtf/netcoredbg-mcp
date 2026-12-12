@@ -1369,15 +1369,27 @@ class Receiver:
             "sample came from a retired fixture",
         )
         if label is not None:
-            install.save(
-                self.evidence / f"{label}.json",
-                {
-                    "nextRequest": self.peer.next_id,
-                    "monotonicNs": perf_counter_ns(),
-                    "observation": raw,
-                },
-            )
+            self.publish_sample(label, raw)
         return raw
+
+    def publish_sample(self, label, raw):
+        install.save(self.evidence / f"{label}.json", {
+            "nextRequest": self.peer.next_id,
+            "monotonicNs": perf_counter_ns(),
+            "observation": raw,
+        })
+
+    async def observe_invoke(self, name, running):
+        async with asyncio.timeout(17):
+            while True:
+                observed = await self.sample(None)
+                require(not running.done(), "baseline retired before the independent receiver read")
+                clicks = observed["pointer"]["buttonClicks"]
+                require(clicks in (0, 1), "baseline invoked the receiver more than once")
+                if clicks == 1:
+                    self.publish_sample(name + "-after", observed)
+                    return observed
+                await asyncio.sleep(0.04)
 
     async def stop(self):
         _, stopped = await tool(self.peer, "stop_debug")
@@ -1746,16 +1758,7 @@ async def baseline_owned(receiver, decoy, desktop, project, evidence, rows):
             "baseline action crossed the unopened before gate",
         )
         install.save(gates["before"], declaration)
-        async with asyncio.timeout(17):
-            while True:
-                after = await receiver.sample(cell.name + "-after")
-                if after["pointer"]["buttonClicks"] > before["pointer"]["buttonClicks"]:
-                    break
-                require(
-                    not task.done(),
-                    "baseline run retired before the independent original Invoke effect",
-                )
-                await asyncio.sleep(0.04)
+        after = await receiver.observe_invoke(cell.name, task)
         foreign_after = await foreign_sample(decoy, evidence, cell.name + "-after", receiver.peer)
         unchanged_decoy(untouched, foreign_after, receiver.bound)
         require(not task.done(), "baseline retired before the independent receiver read")
@@ -1785,6 +1788,49 @@ async def baseline_owned(receiver, decoy, desktop, project, evidence, rows):
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+RELAUNCH = "v1-relaunch-window"
+
+
+def check_relaunch(result):
+    expected = ["launch", "ui.ensure_connected", "ui.text.assert", "debug.stop", "launch", "ui.text.assert"]
+    steps = result["completed_steps"]
+    require(
+        result["status"] == result["cleanup"]["status"] == "PASS"
+        and not result["failed_assertions"]
+        and [step["name"] for step in steps] == expected
+        and all(step["status"] == "PASS" for step in steps),
+        "v1 did not stop and relaunch under the same plan",
+    )
+    for step, label in ((steps[2], "Pointer target"), (steps[5], "Invoke Me")):
+        require(step["result"]["matched"] is True and label in step["result"]["text"],
+                "v1 used a window from a different launch")
+
+
+async def observe_relaunch(peer, program, wpf_fixture, scratch, project, evidence, rows):
+    directory = scratch / RELAUNCH
+    directory.mkdir()
+    plan = {
+        "schema": "netcoredbg.runtime_smoke.v1",
+        "name": RELAUNCH,
+        "launch": {
+            "program": str(program), "cwd": str(program.parent), "pre_build": False,
+            "env": {**POINTER, "NATIVE_DISCOVERY_ORACLE_DIR": str(directory)},
+        },
+        "steps": [
+            {"op": "ui.text.assert", "args": {"selector": BUTTON, "contains": "Pointer target"}},
+            {"op": "debug.stop"},
+            {"op": "launch", "args": {"program": str(wpf_fixture), "cwd": str(wpf_fixture.parent), "pre_build": False}},
+            {"op": "ui.text.assert", "args": {"selector": {"automation_id": "btnInvoke"}, "contains": "Invoke Me"}},
+        ],
+        "teardown": {"stop_debug": "graceful"},
+    }
+    row = rows[RELAUNCH] = {}
+    result, _ = await execute(peer, project, evidence, plan, RELAUNCH, "file", row)
+    check_relaunch(result)
+    require((await smoke.idle(peer))["state"] == "idle", "second launch did not return to idle")
+    row["observed"] = True
 
 
 def v1_invoke_plan():
@@ -1905,6 +1951,13 @@ def held_cells():
     )
 
 
+def require_cancelled_selection(probes):
+    for phase in ("before", "after"):
+        selected = probes[phase][0]["value"]["selected_rows"]
+        require([row["identity"] for row in selected] == [CUE_SOURCE],
+                "cancelled drag changed the selected payload")
+
+
 def check_cue_effect(name, action, probes, before, after, held):
     if name == "held-grid-select-source":
         require(
@@ -1919,6 +1972,7 @@ def check_cue_effect(name, action, probes, before, after, held):
         "original WPF fixture did not hold and release one drag",
     )
     if name == "drag-escape-no-reorder":
+        require_cancelled_selection(probes)
         require(
             before == after
             and evidence["dispatch_outcome"] == "aborted"
@@ -2167,6 +2221,7 @@ async def exercise(peer, owned, program, wpf_fixture, project, scratch, evidence
             receiver = Receiver(peer, owned, directory, evidence, program, POINTER, nonce=nonce)
             await baseline_owned(receiver, decoy, desktop, project, evidence, rows)
             await observe_held(peer, owned, wpf_fixture, decoy, desktop, project, evidence, report)
+            await observe_relaunch(peer, program, wpf_fixture, scratch, project, evidence, rows)
     require(
         exited_cleanly(report["decoyCleanup"]),
         "the unrelated fixture did not exit through its own command",
@@ -2314,7 +2369,7 @@ async def observe_actions(
                         await asyncio.gather(sampler, return_exceptions=True)
     except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
         report["issues"].append(str(error) or type(error).__name__)
-        report["issues"].extend(getattr(error, "__notes__", ()))
+        report["issues"].extend(smoke.cleanup_notes(error))
     finally:
         if peer is not None:
             install.save(evidence / "actions-frames.json", peer.frames)
