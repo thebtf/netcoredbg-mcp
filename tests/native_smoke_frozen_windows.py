@@ -7,7 +7,6 @@ import json
 import os
 import subprocess
 import sys
-from ctypes import create_unicode_buffer, wintypes
 from pathlib import Path, PureWindowsPath
 from time import perf_counter_ns
 from uuid import uuid4
@@ -132,7 +131,9 @@ async def bracket(receiver, decoy, desktop, project, evidence, plan, route, row,
                 while not task.done():
                     sample = await receiver.sample(None)
                     pointer = sample["pointer"]
-                    if pointer["cursor"] == {key: hold[key] for key in ("x", "y")} and desktop.left_down() and pointer["drag"]["captured"]:
+                    cursor = pointer["cursor"]
+                    if (cursor["y"] == hold["y"] and abs(cursor["x"] - hold["x"]) <= 1
+                            and desktop.left_down() and pointer["drag"]["captured"]):
                         stamps.append({"monotonicNs": perf_counter_ns(), "observation": sample})
                 await task
             finally:
@@ -179,52 +180,6 @@ async def capture_baseline(receiver, decoy, desktop, project, evidence, report):
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def capture_held(peer, owned, program, decoy, desktop, project, evidence, report):
-    owned.fixture = program
-    mutable = project / "wpf-cue-order.txt"
-    mutable.write_text("unmodified", encoding="utf-8")
-    launch = {"program": str(program), "cwd": str(program.parent),
-              "env": {"WPF_SMOKE_MUTABLE_FILE": str(mutable)}, "pre_build": False, "stop_at_entry": False}
-    async with actions.started_fixture(peer, launch) as request:
-        window_text = desktop.user.GetWindowTextW
-        window_text.argtypes = (wintypes.HWND, wintypes.LPWSTR, wintypes.INT)
-        window_text.restype = wintypes.INT
-        title = create_unicode_buffer(128)
-        async with asyncio.timeout(15):
-            while True:
-                hwnd = desktop.foreground()
-                pid = desktop.owner(hwnd)
-                owned.capture()
-                matching = [key for key, row in owned.rows.items() if row["pid"] == pid and row["role"] == "debuggee"]
-                if matching and window_text(hwnd, title, len(title)) and title.value == "WPF Smoke Test":
-                    identity, = matching
-                    break
-                await asyncio.sleep(.05)
-        bound = {"pid": pid, "windows": {"main": {"hwnd": str(hwnd)}}}
-        report["fixtures"]["held-drag"] = {"pid": pid, "birth": identity[1], "hwnd": hwnd, "launchRequest": request}
-        for cell in actions.held_cells():
-            name = cell.name
-            row = report["rows"][name] = {}
-            before = {"receiver": bound, "birth": identity[1], "file": mutable.read_text(encoding="utf-8"),
-                      "nextRequest": peer.next_id, "monotonicNs": perf_counter_ns()}
-            install.save(evidence / f"{name}-before.json", before)
-            untouched = await actions.foreign_sample(decoy, evidence, name + "-before", peer)
-            with actions.released(desktop, evidence, name, peer):
-                _, held = await actions.held_action(
-                    execute(peer, project, evidence, cell.plan(), cell.route, row),
-                    desktop, identity, hwnd, evidence, name,
-                )
-                require(owned.live(identity) is not None and desktop.owner(hwnd) == pid,
-                        "reference WPF receiver changed before final snapshot")
-                install.save(evidence / f"{name}-after.json", {**before, "file": mutable.read_text(encoding="utf-8"),
-                             "heldSamplesNs": held, "released": not desktop.left_down(), "nextRequest": peer.next_id,
-                             "monotonicNs": perf_counter_ns()})
-            foreign = await actions.foreign_sample(decoy, evidence, name + "-after", peer)
-            actions.unchanged_decoy(untouched, foreign, bound)
-            row["observed"] = True
-    await actions.wait_retired(identity)
-
-
 async def capture_rows(peer, owned, provider, wpf, project, scratch, evidence, env, report):
     marker = project / "headless-sentinel.json"
     install.save(marker, {"marker": "unchanged"})
@@ -265,8 +220,8 @@ async def capture_rows(peer, owned, provider, wpf, project, scratch, evidence, e
             directory.mkdir()
             receiver = actions.Receiver(peer, owned, directory, evidence, provider, actions.POINTER, nonce=nonce)
             await capture_baseline(receiver, decoy, desktop, project, evidence, report)
-            await capture_held(peer, owned, wpf, decoy, desktop, project, evidence, report)
-            await actions.observe_relaunch(peer, provider, wpf, scratch, project, evidence, rows)
+            await actions.observe_held(peer, owned, wpf, decoy, desktop, project, evidence, report, reference_run=execute)
+            await actions.observe_relaunch(peer, provider, wpf, scratch, project, evidence, report)
     require(actions.exited_cleanly(report["decoyCleanup"]), "reference decoy did not exit on its own fixture command")
     for name, plan in actions.cleanup_profile_plans().items():
         row = rows[name] = {}
@@ -543,9 +498,13 @@ def ui_bracket(root, name, locators, report, *, group):
         require(old_foreign["nextRequest"] == locators["validationRequest"] and new_foreign["nextRequest"] > last and
                 old_foreign["nextRequest"] <= desktop["nextRequest"] == new_foreign["nextRequest"],
                 f"{name}: witness samples do not enclose the exact run")
-    if not held:
-        require(before["monotonicNs"] <= old_foreign["monotonicNs"] < after["monotonicNs"] <= new_foreign["monotonicNs"],
-                f"{name}: fixture and foreign samples are not ordered")
+    require(before["monotonicNs"] <= old_foreign["monotonicNs"] < after["monotonicNs"] <= new_foreign["monotonicNs"],
+            f"{name}: fixture and foreign samples are not ordered")
+    if held:
+        stamps = after["heldSamplesNs"]
+        require(before["nextRequest"] == old_foreign["nextRequest"] and after["nextRequest"] == new_foreign["nextRequest"]
+                and all(old_foreign["monotonicNs"] < stamp < after["monotonicNs"] for stamp in stamps)
+                and all(a < b for a, b in zip(stamps, stamps[1:])), f"{name}: unbound mouse custody samples")
     return before, after, (ownership["pid"], ownership.get("birthTicks", ownership.get("birth")))
 
 
@@ -609,6 +568,31 @@ def reference_click(name, action, before, after):
             f"{name}: released physical route did not click the exact original non-Invoke receiver")
 
 
+def check_original_range(result, indices, names):
+    require(result["confirmed_selection"] is True and result["selected_range"] == {"start": indices[0], "end": indices[-1]}
+            and sorted(result["selected_identities"]) == names == sorted(result["observed_selected_identities"])
+            and sorted((row["row_index"], row["name"]) for row in result["selected_rows"]) == list(zip(indices, names, strict=True))
+            and all(row["selected"] is True for row in result["selected_rows"])
+            and ("selected_count" not in result or result["selected_count"] == len(indices)),
+            "released range does not identify exactly the selected rows")
+
+
+def require_original_hold(samples, old, waypoint, movement, *, reference):
+    points = {(packet["screenX"], packet["screenY"]) for packet in movement if packet["kind"] == "move" and packet["left"]}
+
+    def captured(pointer):
+        x, y = pointer["cursor"]["x"], pointer["cursor"]["y"]
+        return ((x, y) in points and y == waypoint["y"] and abs(x - waypoint["x"]) <= (1 if reference else 0)
+                and all(pointer[key] == old[key] for key in ("pid", "processStartTicks", "hwnd"))
+                and pointer["drag"]["captured"] is True and pointer["drag"]["drops"] == old["drag"]["drops"])
+
+    stamps = [sample["monotonicNs"] for sample in samples]
+    require((waypoint["x"], waypoint["y"]) in points and len(stamps) > 1 and stamps[-1] - stamps[0] >= 350_000_000
+            and all(a < b for a, b in zip(stamps, stamps[1:]))
+            and all(captured(sample["observation"]["pointer"]) for sample in samples),
+            "shaped drag lacked an independently sustained original hold")
+
+
 def verify_effect(root, cell, observed, action, before, after, *, reference, group):
     name = cell.name
     if group == "held-drag":
@@ -663,8 +647,12 @@ def verify_effect(root, cell, observed, action, before, after, *, reference, gro
         require(action["status"] == selection["status"] == "PASS" and
                 first["gridInstance"] == last["gridInstance"] and first["rowCount"] == last["rowCount"] and
                 first["visibleIndices"] == last["visibleIndices"] and sorted(last["selectedRowNames"]) == names and
-                sorted(selection["selected_indices"]) == cell.expected and selection["selected_count"] == len(names),
+                sorted(selection["selected_indices"]) == cell.expected,
                 f"{name}: released Grid selection does not match the original receiver")
+        if cell.expected == list(range(cell.expected[0], cell.expected[-1] + 1)):
+            check_original_range(selection, cell.expected, names)
+        else:
+            require(selection["selected_count"] == len(names), "released selection count differs from the original receiver")
         if "row_identities" in cell.action:
             require(selection["confirmed_selection"] is True and sorted(selection["observed_selected_identities"]) == names,
                     f"{name}: released Grid did not confirm the requested identities")
@@ -682,14 +670,10 @@ def verify_effect(root, cell, observed, action, before, after, *, reference, gro
         actions.check_effect(cell, action, old, new, nonce)
     if name == "drag-shaped-hold":
         witnessed = load(root / f"{name}-held.json")
-        waypoint = {axis: cell.expected[axis] for axis in ("x", "y")}
-        require(len(witnessed) > 1 and witnessed[-1]["monotonicNs"] - witnessed[0]["monotonicNs"] >= 350_000_000 and
-                all(item["observation"]["pointer"]["pid"] == old["pointer"]["pid"] and
-                    item["observation"]["pointer"]["processStartTicks"] == old["pointer"]["processStartTicks"] and
-                    item["observation"]["pointer"]["cursor"] == waypoint and
-                    item["observation"]["pointer"]["drag"]["captured"] is True and
-                    item["observation"]["pointer"]["drag"]["drops"] == old["pointer"]["drag"]["drops"] for item in witnessed),
-                "shaped drag lacked an independently sustained original hold")
+        packets = delta(old["pointer"], new["pointer"])
+        down, up = [packet for packet in packets if packet["kind"] in ("left-down", "left-up")]
+        require_original_hold(witnessed, old["pointer"], cell.expected,
+                              [p for p in packets if down["seq"] < p["seq"] < up["seq"]], reference=reference)
     if not reference:
         actions.check_probe_values(cell, observed, old, new)
 

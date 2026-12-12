@@ -143,6 +143,9 @@
                   PreviewMouseLeftButtonDown="CueDataGrid_PreviewMouseLeftButtonDown"
                   PreviewMouseLeftButtonUp="CueDataGrid_PreviewMouseLeftButtonUp"
                   PreviewMouseMove="CueDataGrid_PreviewMouseMove"
+                  ScrollViewer.CanContentScroll="True"
+                  VirtualizingPanel.ScrollUnit="Item"
+                  PreviewDragEnter="CueDataGrid_DragOver"
                   PreviewDragOver="CueDataGrid_DragOver"
                   PreviewDrop="CueDataGrid_Drop"
                   ItemsSource="{Binding CueRows}">

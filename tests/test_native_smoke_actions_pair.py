@@ -243,6 +243,87 @@ def test_capture_owner_cannot_stand_in_for_z_order(monkeypatch, cover, hidden):
         assert record["hwnd"] == cover and record["thread"] == 10 and record["pid"] == 4
 
 
+@pytest.mark.parametrize("fault", [None, "unreleased", "changed", "failure"])
+def test_held_bracket_captures_release_last_even_on_failure(tmp_path, monkeypatch, fault):
+    import asyncio
+    from types import SimpleNamespace
+    from . import native_smoke_actions_pair as actions
+
+    order = []
+    peer = SimpleNamespace(next_id=52)
+    mutable = tmp_path / "original"
+    mutable.write_text("original", encoding="utf-8")
+    identity = (7, 123)
+    desktop = SimpleNamespace(left_down=lambda: fault == "unreleased", owner=lambda hwnd: 7)
+    monkeypatch.setattr(actions.Owned, "live", lambda key: key == identity or None)
+    monkeypatch.setattr(actions.install, "save", lambda path, value: order.append(path.name))
+    monkeypatch.setattr(actions, "unchanged_decoy", lambda *_: order.append("checked"))
+
+    async def foreign(_, evidence, label, client):
+        order.append(label + "-decoy")
+
+    async def execute():
+        if fault == "changed":
+            desktop.owner = lambda hwnd: 8
+        if fault == "failure":
+            raise ValueError("no terminal")
+        return "terminal"
+
+    async def action(operation, *args):
+        return await operation, [1, 2]
+
+    def release(*args):
+        order.append("release")
+        if desktop.left_down():
+            raise actions.smoke.InputReleaseUnconfirmed("unreleased")
+
+    monkeypatch.setattr(actions, "foreign_sample", foreign)
+    monkeypatch.setattr(actions, "held_action", action)
+    monkeypatch.setattr(actions, "check_released", release)
+    run = actions.held_bracket(peer, desktop, None, tmp_path, "drag", identity, 23, mutable, execute)
+    if fault is None:
+        assert asyncio.run(run) == ("terminal", "original", "original", [1, 2])
+        assert order == ["drag-before.json", "drag-before-decoy", "drag-after.json", "drag-after-decoy", "checked", "release"]
+    else:
+        with pytest.raises(actions.smoke.InputReleaseUnconfirmed if fault == "unreleased" else ValueError):
+            asyncio.run(run)
+        assert order[-1] == "release"
+
+
+@pytest.mark.parametrize("idle", [True, False])
+def test_bad_relaunch_never_skips_the_final_debugger_check(monkeypatch, tmp_path, idle):
+    import asyncio
+    from . import native_smoke_actions_pair as actions
+
+    async def execute(*args):
+        return {"completed_steps": [], "status": "FAIL"}, "first"
+
+    async def state(_):
+        return {"requestId": 17, "state": "idle" if idle else "running"}
+
+    monkeypatch.setattr(actions, "execute", execute)
+    monkeypatch.setattr(actions.smoke, "idle", state)
+    report = {"issues": [], "rows": {}}
+    run = actions.observe_relaunch(None, tmp_path / "provider", tmp_path / "wpf", tmp_path, tmp_path, tmp_path, report)
+    if idle:
+        asyncio.run(run)
+        assert report["issues"] and not report["rows"][actions.RELAUNCH]["observed"]
+    else:
+        with pytest.raises(ValueError, match="return to idle"):
+            asyncio.run(run)
+    assert report["rows"][actions.RELAUNCH]["idleRequest"] == 17
+
+
+def test_two_launch_plan_uses_the_released_stop_adapter(tmp_path):
+    from netcoredbg_mcp.session.runtime_smoke_schema import validate_plan
+    from .native_smoke_actions_pair import relaunch_plan
+
+    plan = relaunch_plan(tmp_path / "ProviderAttachFixture.dll", tmp_path / "WpfSmokeApp.dll", tmp_path)
+    assert validate_plan(plan) == []
+    plan["steps"][1] = {"op": "debug.stop"}
+    assert "steps[1].op is not accepted: debug.stop" in validate_plan(plan)
+
+
 def test_relaunch_does_not_accept_the_previous_window_or_an_unconfirmed_stop():
     from .native_smoke_actions_pair import check_relaunch
 

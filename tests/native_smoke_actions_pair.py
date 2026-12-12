@@ -1924,7 +1924,7 @@ def relaunch_plan(program, wpf_fixture, directory):
         },
         "steps": [
             {"op": "ui.text.assert", "args": {"selector": BUTTON, "contains": "Pointer target"}},
-            {"op": "debug.stop"},
+            {"name": "debug.stop", "args": {"mode": "graceful"}},
             {"op": "launch", "args": {"program": str(wpf_fixture), "cwd": str(wpf_fixture.parent), "pre_build": False}},
             {"op": "ui.text.assert", "args": {"selector": {"automation_id": "btnInvoke"}, "contains": "Invoke Me"}},
         ],
@@ -1932,17 +1932,22 @@ def relaunch_plan(program, wpf_fixture, directory):
     }
 
 
-async def observe_relaunch(peer, program, wpf_fixture, scratch, project, evidence, rows):
+async def observe_relaunch(peer, program, wpf_fixture, scratch, project, evidence, report):
     directory = scratch / RELAUNCH
     directory.mkdir()
     plan = relaunch_plan(program, wpf_fixture, directory)
-    row = rows[RELAUNCH] = {}
-    result, _ = await execute(peer, project, evidence, plan, RELAUNCH, "file", row)
-    check_relaunch(result)
+    row = report["rows"][RELAUNCH] = {"observed": False}
+    try:
+        result, _ = await execute(peer, project, evidence, plan, RELAUNCH, "file", row)
+        check_relaunch(result)
+    except (ValueError, KeyError, IndexError, TypeError) as error:
+        row["failure"] = str(error)
+        report["issues"].append(f"{RELAUNCH}: {error}")
+    else:
+        row["observed"] = True
     retired = await smoke.idle(peer)
     row["idleRequest"] = retired["requestId"]
     require(retired["state"] == "idle", "second launch did not return to idle")
-    row["observed"] = True
 
 
 def v1_invoke_plan():
@@ -2212,7 +2217,30 @@ async def held_action(operation, desktop, identity, hwnd, evidence, name):
                 raise smoke.InputReleaseUnconfirmed(f"{name}: left button remained down after drag")
 
 
-async def observe_held(peer, owned, wpf_fixture, decoy, desktop, project, evidence, report):
+async def held_bracket(peer, desktop, decoy, evidence, name, identity, hwnd, mutable, run):
+    bound = {"pid": identity[0], "windows": {"main": {"hwnd": str(hwnd)}}}
+
+    def snapshot(phase, **extra):
+        require(Owned.live(identity) is not None and desktop.owner(hwnd) == identity[0],
+                "WPF receiver changed during the gesture")
+        value = mutable.read_text(encoding="utf-8")
+        install.save(evidence / f"{name}-{phase}.json", {
+            "receiver": bound, "birth": identity[1], "file": value, "nextRequest": peer.next_id,
+            "monotonicNs": perf_counter_ns(), **extra,
+        })
+        return value
+
+    before = snapshot("before")
+    untouched = await foreign_sample(decoy, evidence, name + "-before", peer)
+    with released(desktop, evidence, name, peer):
+        terminal, held = await held_action(run(), desktop, identity, hwnd, evidence, name)
+        after = snapshot("after", heldSamplesNs=held, released=not desktop.left_down())
+        foreign = await foreign_sample(decoy, evidence, name + "-after", peer)
+        unchanged_decoy(untouched, foreign, bound)
+    return terminal, before, after, held
+
+
+async def observe_held(peer, owned, wpf_fixture, decoy, desktop, project, evidence, report, *, reference_run=None):
     owned.fixture = wpf_fixture
     mutable = project / "wpf-cue-order.txt"
     mutable.write_text("unmodified", encoding="utf-8")
@@ -2241,53 +2269,36 @@ async def observe_held(peer, owned, wpf_fixture, decoy, desktop, project, eviden
                     (identity,) = identities
                     break
                 await asyncio.sleep(0.05)
-        bound = {"pid": pid, "windows": {"main": {"hwnd": str(hwnd)}}}
-        debug_id, debug_state = await tool(peer, smoke.STATE)
-        require(
-            debug_state.get("debuggeePid") == pid and Owned.live(identity) is not None,
-            "drag source PID is not the active debugger target",
-        )
-        report["fixtures"]["held-drag"] = {
-            "pid": pid,
-            "birth": identity[1],
-            "hwnd": hwnd,
-            "launchRequest": start_id,
-            "stateRequest": debug_id,
+        fixture = report["fixtures"]["held-drag"] = {
+            "pid": pid, "birth": identity[1], "hwnd": hwnd, "launchRequest": start_id,
         }
+        if reference_run is None:
+            debug_id, debug_state = await tool(peer, smoke.STATE)
+            require(debug_state.get("debuggeePid") == pid and Owned.live(identity) is not None,
+                    "drag source PID is not the active debugger target")
+            fixture["stateRequest"] = debug_id
         for cell in held_cells():
             name = cell.name
             row = report["rows"][name] = {}
-            before = mutable.read_text(encoding="utf-8")
-            install.save(
-                evidence / f"{name}-before.json",
-                {"receiver": bound, "birth": identity[1], "file": before},
+
+            def run(cell=cell, row=row):
+                if reference_run is not None:
+                    return reference_run(peer, project, evidence, cell.plan(), cell.route, row)
+                return execute(peer, project, evidence, cell.plan(), cell.name, cell.route, row)
+
+            terminal, before, after, held = await held_bracket(
+                peer, desktop, decoy, evidence, name, identity, hwnd, mutable, run,
             )
-            untouched = await foreign_sample(decoy, evidence, name + "-before", peer)
-            with released(desktop, evidence, name, peer):
-                (result, run_id), held = await held_action(
-                    execute(peer, project, evidence, cell.plan(), name, cell.route, row),
-                    desktop, identity, hwnd, evidence, name,
-                )
-                require(
-                    Owned.live(identity) is not None and desktop.owner(hwnd) == pid,
-                    "WPF receiver changed before the final held snapshot",
-                )
-                after = mutable.read_text(encoding="utf-8")
-                install.save(
-                    evidence / f"{name}-after.json",
-                    {
-                        "receiver": bound,
-                        "birth": identity[1],
-                        "file": after,
-                        "heldSamplesNs": held,
-                        "released": not desktop.left_down(),
-                    },
-                )
-            foreign_after = await foreign_sample(decoy, evidence, name + "-after", peer)
-            unchanged_decoy(untouched, foreign_after, bound)
-            transition, action = check_result(cell, result, run_id)
-            check_cue_effect(name, action, transition["probes"], before, after, held)
-            row.update(observed=True, actionStatus=action["status"])
+            if reference_run is None:
+                try:
+                    transition, action = check_result(cell, *terminal)
+                    check_cue_effect(name, action, transition["probes"], before, after, held)
+                except (ValueError, KeyError, IndexError, TypeError) as error:
+                    row.update(observed=False, failure=str(error))
+                    report["issues"].append(f"{name}: {error}")
+                    break
+                row["actionStatus"] = action["status"]
+            row["observed"] = True
     await wait_retired(identity)
 
 
@@ -2340,7 +2351,7 @@ async def exercise(peer, owned, program, wpf_fixture, project, scratch, evidence
                 await baseline_owned(receiver, decoy, desktop, project, evidence, rows)
             await observe_held(peer, owned, wpf_fixture, decoy, desktop, project, evidence, report)
             if not custody_only:
-                await observe_relaunch(peer, program, wpf_fixture, scratch, project, evidence, rows)
+                await observe_relaunch(peer, program, wpf_fixture, scratch, project, evidence, report)
     require(
         exited_cleanly(report["decoyCleanup"]),
         "the unrelated fixture did not exit through its own command",

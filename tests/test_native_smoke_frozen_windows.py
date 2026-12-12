@@ -8,6 +8,52 @@ import pytest
 from tests import native_smoke_frozen_windows as frozen
 
 
+@pytest.mark.parametrize("fault", [None, "short", "foreign", "drift", "missing-motion"])
+def test_original_edge_pulses_must_prove_a_sustained_hold(fault):
+    old = {"pid": 7, "hwnd": 9, "processStartTicks": 11, "drag": {"drops": 0}}
+    waypoint = {"x": 20, "y": 30}
+    movement = [{"screenX": x, "screenY": 30, "kind": "move", "left": True} for x in [20, 21, 19]]
+    samples = [{"monotonicNs": i * 200_000_000, "observation": {"pointer": {
+        **old, "cursor": {"x": x, "y": 30}, "drag": {"captured": True, "drops": 0}}}}
+        for i, x in enumerate((20, 21, 19))]
+    if fault == "short":
+        samples.pop()
+    if fault == "foreign":
+        samples[-1]["observation"]["pointer"]["hwnd"] = 8
+    if fault == "drift":
+        samples[-1]["observation"]["pointer"]["cursor"]["y"] += 1
+    if fault == "missing-motion":
+        movement.pop()
+    if fault:
+        with pytest.raises(ValueError):
+            frozen.require_original_hold(samples, old, waypoint, movement, reference=True)
+    else:
+        frozen.require_original_hold(samples, old, waypoint, movement, reference=True)
+        with pytest.raises(ValueError):
+            frozen.require_original_hold(samples, old, waypoint, movement, reference=False)
+
+
+@pytest.mark.parametrize("fault", [None, "range", "row", "count", "identity"])
+def test_released_range_proves_its_size_with_selected_rows(fault):
+    names = ["Virtual row 1", "Virtual row 2"]
+    result = {"confirmed_selection": True, "selected_range": {"start": 1, "end": 2},
+              "observed_selected_identities": names.copy(), "selected_identities": names.copy(),
+              "selected_rows": [{"row_index": i, "name": name, "selected": True} for i, name in enumerate(names, 1)]}
+    if fault == "range":
+        result["selected_range"]["end"] = 3
+    if fault == "row":
+        result["selected_rows"].pop()
+    if fault == "count":
+        result["selected_count"] = 3
+    if fault == "identity":
+        result["observed_selected_identities"][0] = "substitute"
+    if fault:
+        with pytest.raises(ValueError):
+            frozen.check_original_range(result, [1, 2], names)
+    else:
+        frozen.check_original_range(result, [1, 2], names)
+
+
 @pytest.mark.parametrize("state", [None, False, "true", 1])
 @pytest.mark.parametrize("field", ["visible", "enabled"])
 def test_correction_needs_both_observed_conditions_on_the_original_target(field, state):

@@ -1034,31 +1034,21 @@ public partial class MainWindow : Window
 
     private string? ScrollCueGridNearEdge(Point point)
     {
-        var scrollViewer = FindVisualChild<ScrollViewer>(CueDataGrid);
-        if (scrollViewer is null || CueDataGrid.ActualHeight <= 0)
-        {
+        if (point.X < 0 || point.X >= CueDataGrid.ActualWidth || point.Y < 0 || point.Y >= CueDataGrid.ActualHeight ||
+            FindVisualChild<DataGridRowsPresenter>(CueDataGrid) is not IScrollInfo rows)
             return null;
-        }
 
-        var bottomEdgeThreshold = Math.Max(20.0, CueDataGrid.ActualHeight * 0.18);
-        var topEdgeThreshold = Math.Max(48.0, CueDataGrid.ActualHeight * 0.32);
-        if (point.Y >= CueDataGrid.ActualHeight - bottomEdgeThreshold &&
-            scrollViewer.VerticalOffset < scrollViewer.ScrollableHeight)
-        {
-            scrollViewer.ScrollToVerticalOffset(
-                Math.Min(scrollViewer.ScrollableHeight, scrollViewer.VerticalOffset + 1));
-            CueDataGrid.UpdateLayout();
-            return "down";
-        }
-
-        if (point.Y <= topEdgeThreshold && scrollViewer.VerticalOffset > 0)
-        {
-            scrollViewer.ScrollToVerticalOffset(Math.Max(0, scrollViewer.VerticalOffset - 1));
-            CueDataGrid.UpdateLayout();
-            return "up";
-        }
-
-        return null;
+        var height = CueDataGrid.ActualHeight;
+        var step = point.Y >= height - Math.Max(20.0, height * 0.18) ? 1 :
+            point.Y <= Math.Max(48.0, height * 0.32) ? -1 : 0;
+        if (step == 0) return null;
+        var before = rows.VerticalOffset;
+        var next = Math.Clamp(before + step, 0, Math.Max(0, rows.ExtentHeight - rows.ViewportHeight));
+        if (next == before) return null;
+        rows.SetVerticalOffset(next);
+        CueDataGrid.UpdateLayout();
+        if ((rows.VerticalOffset - before) * step <= 0) return null;
+        return step > 0 ? "down" : "up";
     }
 
     private (int First, int Last) GetVisibleCueRange()
