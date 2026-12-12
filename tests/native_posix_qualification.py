@@ -192,7 +192,11 @@ def fixture_program(inputs: dict) -> Path:
 def capture(label: str) -> None:
     """Install one candidate and record both acceptance observations for it."""
     root, inputs = prepare(label)
-    evidence = root / "evidence"
+    capture_installed(root, inputs, root / "evidence")
+
+
+def capture_installed(root: Path, inputs: dict, evidence: Path) -> None:
+    label = inputs["platform"]
     raw = evidence / "raw"
     raw.mkdir()
     (evidence / "traces").mkdir()

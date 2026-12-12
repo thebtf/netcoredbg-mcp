@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-009' && inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows' && inputs.install_platform == 'windows-x64' && 'Native replacement / NCD-009' ||
+  ${{ inputs.card == 'NCD-047' && format('Candidate diagnostic / {0} / {1}', inputs.scope, inputs.install_platform) ||
+      inputs.card == 'NCD-009' && inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows' && inputs.install_platform == 'windows-x64' && 'Native replacement / NCD-009' ||
       inputs.card == 'NCD-009' && format('Smoke diagnostic / {0}', inputs.scope) ||
       github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest boot diagnostic / NCD-051' ||
       github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'preflight' && inputs.install_platform == 'windows-x64' && 'Clean Windows MCP transport / NCD-051' ||
@@ -161,6 +162,7 @@ on:
             NCD-044,
             NCD-045,
             NCD-046,
+            NCD-047,
             NCD-050,
             NCD-051,
           ]
@@ -308,6 +310,7 @@ on:
             posix-provision-choice,
             posix-native-path,
             posix-qualification,
+            candidate-install,
             intel-startup-phase,
           ]
         default: qualification
@@ -2319,6 +2322,90 @@ jobs:
         with:
           name: diagnostic-NCD-010-intel-startup-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/observation.json
+          if-no-files-found: warn
+
+  candidate-package:
+    name: Build candidate / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-047' && inputs.scope == 'candidate-install' && inputs.mode == 'diagnostic'
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 30
+    strategy: &candidate-strategy
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON((!inputs.install_platform || inputs.install_platform == 'all') && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || format('[{0}]', toJSON(inputs.install_platform))) }}
+    env: &candidate-environment
+      INSTALL_PLATFORM: ${{ matrix.platform }}
+      NCD_INTEL_RUNTIME_OBSERVE: ${{ matrix.platform == 'macos-x64' && '1' || '0' }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install psutil==7.2.2 mcp==1.25.0
+      - name: Publish and extract one self-contained candidate
+        run: python -m tests.native_assembled_candidate build ${{ matrix.platform }}
+      - name: Retain the distribution package
+        id: bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-047-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/candidate.*
+          compression-level: 0
+          if-no-files-found: error
+      - name: Bind the upload to the producing job and installed files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_ID: ${{ steps.bundle.outputs.artifact-id }}
+          PACKAGE_DIGEST: ${{ steps.bundle.outputs.artifact-digest }}
+        run: python -m tests.native_assembled_candidate register ${{ matrix.platform }}
+
+  candidate-install:
+    needs: candidate-package
+    name: Installed client / ${{ matrix.platform }}
+    if: >-
+      !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
+      inputs.card == 'NCD-047' && inputs.scope == 'candidate-install' && inputs.mode == 'diagnostic'
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 60
+    strategy: *candidate-strategy
+    env: *candidate-environment
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install uv==0.13.5 psutil==7.2.2 mcp==1.25.0
+      - name: Verify the other job's package before executing any installation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m tests.native_assembled_candidate receive ${{ matrix.platform }}
+      - name: Configure the client and observe installation, recovery and stock debugging
+        run: python -m tests.native_assembled_candidate observe ${{ matrix.platform }}
+      - name: Retain installed effects separately from qualification
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-install-NCD-047-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
   verify-stock-metadata:

@@ -1,0 +1,249 @@
+"""Build once per RID and receive the actual Actions upload in independent consumers."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from . import native_install_runner as installer
+from . import native_posix_qualification as posix
+from .native_install_runner import PLATFORMS, require, save, sha256
+
+MARKER = 'NATIVE_CANDIDATE_V1 '
+REPOSITORY = 'thebtf/netcoredbg-mcp'
+BUNDLE_LIMIT = 256 * 1024 * 1024
+SERVER = 'NetCoreDbg.Mcp.Stateless.dll'
+
+
+@dataclass(frozen=True)
+class Origin:
+    platform: str
+    source: str
+    run: int
+    attempt: int
+
+    @property
+    def artifact(self):
+        return f'package-NCD-047-{self.platform}-{self.run}-{self.attempt}'
+
+    @property
+    def producer(self):
+        return f'Build candidate / {self.platform}'
+
+    @property
+    def package(self):
+        return 'candidate.zip' if self.platform == 'windows-x64' else 'candidate.tar.gz'
+
+    def stamp(self):
+        return dict(card='NCD-047', platform=self.platform, sourceSha=self.source, runId=self.run,
+                    attempt=self.attempt, packageArtifact=self.artifact, packageFile=self.package)
+
+
+def image_name(platform):
+    return 'NetCoreDbg.Mcp.Stateless.exe' if platform == 'windows-x64' else 'NetCoreDbg.Mcp.Stateless'
+
+
+def installed_identity(label, root):
+    windows = label == 'windows-x64'
+    image = image_name(label)
+    required = (SERVER, 'coreclr.dll', 'YamlDotNet.dll', 'bridge/FlaUIBridge.exe') if windows else posix.package_members(label)
+    paths = {}
+    require(root.is_dir() and not root.is_symlink(), 'missing installed directory')
+    for entry in root.rglob('*'):
+        require(not entry.is_symlink(), 'unexpected installed link')
+        if not entry.is_dir():
+            require(entry.is_file(), 'unexpected installed special file')
+            paths[entry.relative_to(root).as_posix()] = sha256(entry)
+    require(all(name in paths and (root / name).stat().st_size for name in (image, *required)),
+            'incomplete installed candidate')
+    payload = hashlib.sha256(json.dumps(paths, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return dict(hostSha256=paths[image], payloadSha256=payload, packageMembers={name: paths[name] for name in required})
+
+
+def registration(origin, job_id, artifact_id, digest, package, installed):
+    require(package.name == origin.package and re.fullmatch('[0-9a-f]{64}', digest), 'wrong upload identity')
+    return {**origin.stamp(), **installed_identity(origin.platform, installed), 'producerJobId': job_id,
+            'packageArtifactId': artifact_id, 'packageArchiveSha256': digest, 'packageSha256': sha256(package)}
+
+
+def match_registration(origin, job, artifact, log):
+    require(job['name'] == origin.producer and job['head_sha'] == origin.source and job['run_id'] == origin.run
+            and job['run_attempt'] == origin.attempt and job['status'] == 'completed' and job['conclusion'] == 'success',
+            'wrong or unsuccessful candidate producer')
+    matches = re.findall(r'^(?:\d{4}-\d\d-\d\dT\S+\s+)?' + MARKER + r'(\{.*\})\r?$', log, re.MULTILINE)
+    require(len(matches) == 1, 'missing or ambiguous candidate registration')
+    data = json.loads(matches[0])
+    require(artifact['expired'] is False and artifact['name'] == origin.artifact
+            and artifact['workflow_run']['id'] == origin.run and artifact['workflow_run']['head_sha'] == origin.source
+            and data['producerJobId'] == job['id'] and data['packageArtifactId'] == artifact['id']
+            and artifact['digest'] == 'sha256:' + data['packageArchiveSha256']
+            and all(data[k] == v for k, v in origin.stamp().items()), 'registration does not identify this upload')
+    return data
+
+
+def check_entries(entries, label):
+    seen = set()
+    executables = {image_name(label)}
+    if label.startswith('linux-'):
+        executables.update(posix.LINUX_HELPERS)
+    if label == 'macos-x64':
+        executables.add(posix.INTEL_COMPANION + '/netcoredbg')
+    for entry in entries:
+        if isinstance(entry, zipfile.ZipInfo):
+            name = entry.filename
+            mode = entry.external_attr >> 16
+            require(stat.S_IFMT(mode) in (0, stat.S_IFREG) and not entry.is_dir()
+                    and not entry.external_attr & 0x450, 'non-regular ZIP member')
+        else:
+            name = entry.name
+            require(entry.isdir() or entry.isreg(), 'non-regular TAR member')
+            if entry.isdir() and name == '.':
+                continue
+            name = name.removeprefix('./')
+            if name in executables:
+                require(entry.isreg() and entry.mode & 0o111, 'non-executable candidate member')
+        path = PurePosixPath(name)
+        require(path.parts and not path.is_absolute() and '..' not in path.parts and path.as_posix() == name
+                and '\\' not in name and ':' not in name and name.casefold() not in seen, 'ambiguous archive member')
+        seen.add(name.casefold())
+
+
+def verify_install(inputs):
+    root = Path(inputs['host']).parent
+    label = inputs['platform']
+    require(Path(inputs['host']) == root / image_name(label) and Path(inputs['server']) == root / SERVER,
+            'substituted installed entry point')
+    require(all(inputs[k] == v for k, v in installed_identity(label, root).items()), 'different installed bytes')
+    package = Path(inputs['package'])
+    require(not package.is_symlink() and sha256(package) == inputs['packageSha256'], 'candidate package changed')
+    if label != 'windows-x64':
+        require(os.access(inputs['host'], os.X_OK), 'apphost is not executable')
+
+
+def install_upload(root, upload, origin, record):
+    require(all(record[k] == v for k, v in origin.stamp().items()), 'wrong candidate reservation')
+    require(upload.stat().st_size <= BUNDLE_LIMIT and sha256(upload) == record['packageArchiveSha256'],
+            'different uploaded bytes')
+    package = root / origin.package
+    with zipfile.ZipFile(upload) as archive:
+        member, = archive.infolist()
+        require(member.filename == origin.package and 0 < member.file_size <= BUNDLE_LIMIT
+                and not member.external_attr & 0x450 and stat.S_IFMT(member.external_attr >> 16) in (0, stat.S_IFREG),
+                'expected the single registered candidate package')
+        with archive.open(member) as source, package.open('xb') as sink:
+            shutil.copyfileobj(source, sink)
+    require(sha256(package) == record['packageSha256'], 'different inner candidate package')
+    installed = root / 'installed'
+    installed.mkdir()
+    if origin.platform == 'windows-x64':
+        with zipfile.ZipFile(package) as archive:
+            check_entries(archive.infolist(), origin.platform)
+            archive.extractall(installed)
+    else:
+        with tarfile.open(package, 'r:gz') as archive:
+            check_entries(archive.getmembers(), origin.platform)
+            archive.extractall(installed, filter='data')
+    _, _, rid, clr = PLATFORMS[origin.platform]
+    inputs = {**record, 'package': str(package), 'host': str(installed / image_name(origin.platform)),
+              'server': str(installed / SERVER), 'rid': rid, 'runtimeLibrary': clr}
+    verify_install(inputs)
+    inputs.update(serverSha256=inputs['packageMembers'][SERVER], runtimeSha256=inputs['packageMembers'][clr])
+    return inputs
+
+
+def api(path):
+    return ['gh', 'api', f'repos/{REPOSITORY}/actions/{path}']
+
+
+def hosted_job(origin, name):
+    path = f'runs/{origin.run}/attempts/{origin.attempt}/jobs?per_page=100'
+    pages = json.loads(subprocess.check_output([*api(path), '--paginate', '--slurp']))
+    job, = [job for page in pages for job in page['jobs'] if job['name'] == name]
+    require(job['head_sha'] == origin.source and job['run_id'] == origin.run and job['run_attempt'] == origin.attempt,
+            'different workflow reservation')
+    return job
+
+
+def receive(root, origin):
+    producer = hosted_job(origin, origin.producer)
+    log = subprocess.check_output(api(f"jobs/{producer['id']}/logs")).decode('utf-8-sig')
+    listings = json.loads(subprocess.check_output(api(f'runs/{origin.run}/artifacts?name={origin.artifact}')))
+    artifact, = listings['artifacts']
+    record = match_registration(origin, producer, artifact, log)
+    require(0 < artifact['size_in_bytes'] <= BUNDLE_LIMIT, 'oversized candidate upload')
+    upload = root / 'upload.zip'
+    with upload.open('xb') as output:
+        subprocess.run(api(f"artifacts/{artifact['id']}/zip"), stdout=output, check=True, timeout=300)
+    inputs = install_upload(root, upload, origin, record)
+    consumer = hosted_job(origin, f'Installed client / {origin.platform}')
+    require(consumer['status'] == 'in_progress', 'consumer is not running')
+    inputs.update(jobId=consumer['id'], buildSdk=shutil.which('dotnet'),
+                  runnerImage=f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}")
+    if origin.platform in posix.PLATFORMS:
+        latest = subprocess.check_output(['gh', 'api', 'repos/samsung/netcoredbg/releases/latest'])
+        (root / 'latest.json').write_bytes(latest)
+    save(root / 'received.json', inputs)
+
+
+def observe(root, origin):
+    inputs = json.loads((root / 'received.json').read_bytes())
+    require(all(inputs[k] == v for k, v in origin.stamp().items()), 'foreign received installation')
+    verify_install(inputs)
+    inputs = installer.prepare_observers(root, inputs)
+    evidence = root / 'evidence'
+    asyncio.run(installer.capture_installed(root, inputs))
+    for case in installer.CASES:
+        trace = json.loads((evidence / 'traces' / f'{case}.json').read_bytes())
+        record, = trace['records']
+        installer.case_record(case, record)
+        if case == 'AC-046-2':
+            installer.require_stage_binding(record, inputs, inputs['packageArchiveSha256'])
+    if origin.platform in posix.PLATFORMS:
+        directory = evidence / 'posix'
+        directory.mkdir()
+        os.environ['POSIX_LATEST_METADATA'] = str(root / 'latest.json')
+        posix.capture_installed(root, inputs, directory)
+    verify_install(inputs)
+    save(evidence / 'candidate.json', inputs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('operation', choices=['build', 'register', 'receive', 'observe'])
+    parser.add_argument('platform', choices=PLATFORMS)
+    args = parser.parse_args()
+    root = installer.admit(args.platform)
+    env = os.environ
+    require(env['GITHUB_EVENT_NAME'] == 'workflow_dispatch', 'explicit hosted reservation required')
+    origin = Origin(args.platform, env['GITHUB_SHA'], int(env['GITHUB_RUN_ID']), int(env['GITHUB_RUN_ATTEMPT']))
+    if args.operation == 'build':
+        root.mkdir()
+        inputs = installer.prepare_native_package(args.platform, root, qualification_zip=args.platform == 'windows-x64')
+        package = Path(inputs['package'])
+        if package.name != origin.package:
+            package.rename(root / origin.package)
+    elif args.operation == 'register':
+        job = hosted_job(origin, origin.producer)
+        require(job['status'] == 'in_progress', 'candidate build job is not running')
+        row = registration(origin, job['id'], int(env['PACKAGE_ID']), env['PACKAGE_DIGEST'].removeprefix('sha256:'),
+                           root / origin.package, root / 'installed')
+        print(MARKER + json.dumps(row, separators=(',', ':')))
+    elif args.operation == 'receive':
+        root.mkdir()
+        receive(root, origin)
+    else:
+        observe(root, origin)
+
+
+if __name__ == '__main__':
+    main()

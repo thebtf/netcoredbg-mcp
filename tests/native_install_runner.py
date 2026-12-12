@@ -153,12 +153,16 @@ def prepare_native_package(label, root, *, qualification_zip: bool = False):
 def prepare(label, fixture: str | None = 'NativePauseApp', *, qualification_zip: bool = False):
     root = admit(label)
     root.mkdir()
+    receipt = prepare_native_package(label, root, qualification_zip=qualification_zip)
+    return root, prepare_observers(root, receipt, fixture)
+
+
+def prepare_observers(root, receipt, fixture='NativePauseApp'):
     evidence = root / 'evidence'
     evidence.mkdir()
     requirements = release_dependencies(root)
     readme = subprocess.check_output(['git', 'show', f'{RELEASE}:README.md'], cwd=REPO)
     (evidence / 'released-readme.md').write_bytes(readme)
-    receipt = prepare_native_package(label, root, qualification_zip=qualification_zip)
     wheel = fetch_wheel(root)
     _, reference = install_reference(root / 'oracle', wheel, requirements)
     require(reference.is_file(), 'released console script missing')
@@ -174,7 +178,7 @@ def prepare(label, fixture: str | None = 'NativePauseApp', *, qualification_zip:
         run(receipt['buildSdk'], 'build', project, '-c', 'Debug', '--disable-build-servers', cwd=project_dir)
         receipt['project'] = str(project)
     (evidence / 'inputs.json').write_text(json.dumps(receipt, indent=2), encoding='utf-8')
-    return root, receipt
+    return receipt
 
 
 CASES = ('AC-046-1', 'AC-046-2')
@@ -222,10 +226,15 @@ def require_stage_binding(record, inputs, archive_digest):
 
 
 async def capture(label):
+    root, inputs = prepare(label)
+    await capture_installed(root, inputs)
+
+
+async def capture_installed(root, inputs):
     from .native_install_journey import capture as client_journey
     from .native_install_preservation import capture as preservation
 
-    root, inputs = prepare(label)
+    label = inputs['platform']
     evidence = root / 'evidence'
     (evidence / 'traces').mkdir()
     (evidence / 'raw').mkdir()

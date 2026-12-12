@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import io
+import json
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from . import native_assembled_candidate as candidate
+from .native_install_runner import PLATFORMS, sha256
+
+
+def fixture(tmp_path, label, *, alias=False, link=False, executable=True):
+    root = tmp_path / 'build'
+    root.mkdir()
+    installed = root / 'installed'
+    installed.mkdir()
+    windows = label == 'windows-x64'
+    app = 'NetCoreDbg.Mcp.Stateless.exe' if windows else 'NetCoreDbg.Mcp.Stateless'
+    names = [app, 'NetCoreDbg.Mcp.Stateless.dll', 'YamlDotNet.dll', PLATFORMS[label][3], 'app.deps.json']
+    if windows:
+        names.append('bridge/FlaUIBridge.exe')
+    if label.startswith('linux-'):
+        names.extend(('netcoredbg-mcp-linux-launch', 'netcoredbg-adapter-stdout'))
+    if label == 'macos-x64':
+        names.extend(('intel-net8-debugger-3.1.3-1062/netcoredbg', 'intel-net8-debugger-3.1.3-1062/libdbgshim.dylib'))
+    for name in names:
+        dest = installed / name
+        dest.parent.mkdir(exist_ok=True)
+        dest.write_bytes(name.encode('ascii'))
+        dest.chmod(0o755)
+    package = root / ('candidate.zip' if windows else 'candidate.tar.gz')
+    if windows:
+        with zipfile.ZipFile(package, 'x') as data:
+            for name in names:
+                data.write(installed / name, name)
+            if alias:
+                data.writestr(app.upper(), 'substitute')
+    else:
+        with tarfile.open(package, 'x:gz') as data:
+            for name in names:
+                member = tarfile.TarInfo('./' + name)
+                member.size = len(name)
+                member.mode = 0o644 if name == app and not executable else 0o755
+                data.addfile(member, io.BytesIO(name.encode('ascii')))
+            if link:
+                member = tarfile.TarInfo('extra')
+                member.type = tarfile.SYMTYPE
+                member.linkname = app
+                data.addfile(member)
+    upload = tmp_path / 'upload.zip'
+    with zipfile.ZipFile(upload, 'x') as data:
+        data.write(package, package.name)
+    origin = candidate.Origin(label, 'a' * 40, 111, 2)
+    binding = candidate.registration(origin, 211, 311, sha256(upload), package, installed)
+    return origin, binding, upload
+
+
+@pytest.mark.parametrize('label', PLATFORMS)
+def test_consumer_installs_the_registered_bytes_and_detects_a_later_change(tmp_path, label):
+    origin, record, archive = fixture(tmp_path, label)
+    inputs = candidate.install_upload(tmp_path, archive, origin, record)
+    host = Path(inputs['host'])
+    assert sha256(host) == record['hostSha256']
+    assert Path(inputs['server']).read_bytes() == b'NetCoreDbg.Mcp.Stateless.dll'
+    assert Path(inputs['package']).name == record['packageFile']
+    assert inputs['packageMembers'][PLATFORMS[label][3]] == sha256(host.parent / PLATFORMS[label][3])
+    (host.parent / 'app.deps.json').write_bytes(b'other binding')
+    with pytest.raises(ValueError, match='installed'):
+        candidate.verify_install(inputs)
+
+
+@pytest.mark.parametrize(('field', 'wrong'), [
+    ('sourceSha', 'f' * 40), ('platform', 'linux-x64'), ('runId', 112), ('attempt', 1),
+    ('packageFile', 'other.zip'), ('packageArchiveSha256', 'e' * 64), ('packageSha256', '0' * 64),
+    ('hostSha256', '0' * 64), ('packageMembers', {}), ('payloadSha256', 'c' * 64),
+])
+def test_foreign_candidate_is_rejected_before_launch(tmp_path, field, wrong):
+    origin, record, archive = fixture(tmp_path, 'windows-x64')
+    with pytest.raises(ValueError):
+        candidate.install_upload(tmp_path, archive, origin, {**record, field: wrong})
+
+
+@pytest.mark.parametrize(('platform', 'options'), [
+    ('windows-x64', {'alias': True}), ('linux-arm64', {'link': True}), ('macos-arm64', {'executable': False}),
+])
+def test_ambiguous_or_unusable_package_never_reaches_an_observer(tmp_path, platform, options):
+    origin, record, archive = fixture(tmp_path, platform, **options)
+    with pytest.raises(ValueError):
+        candidate.install_upload(tmp_path, archive, origin, record)
+
+
+def test_job_log_and_action_upload_must_agree_on_the_exact_producer(tmp_path):
+    origin, record, archive = fixture(tmp_path, 'windows-x64')
+    job = {'id': 211, 'name': origin.producer, 'head_sha': origin.source, 'run_id': 111,
+           'run_attempt': 2, 'status': 'completed', 'conclusion': 'success'}
+    artifact = {'id': 311, 'name': origin.artifact, 'digest': 'sha256:' + sha256(archive),
+                'expired': False, 'workflow_run': {'id': 111, 'head_sha': origin.source}}
+    line = '2026-12-12T15:00:00Z ' + candidate.MARKER + json.dumps(record)
+    assert candidate.match_registration(origin, job, artifact, line) == record
+    for other, uploaded, log in (({**job, 'id': 212}, artifact, line),
+                                 ({**job, 'run_attempt': 1}, artifact, line),
+                                 (job, {**artifact, 'id': 312}, line),
+                                 (job, {**artifact, 'expired': True}, line),
+                                 (job, artifact, line + '\n' + line),
+                                 (job, artifact, 'echo ' + line)):
+        with pytest.raises(ValueError):
+            candidate.match_registration(origin, other, uploaded, log)
