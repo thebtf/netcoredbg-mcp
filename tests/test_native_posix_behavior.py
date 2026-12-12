@@ -214,3 +214,124 @@ def test_omissions_identify_the_exact_unverified_windows_resource(key, requireme
     assert result["uiCases"][key]["windowsPrerequisites"] == {
         name: {side: {"status": "UNVERIFIED"} for side in SIDES} for name in requirements
     }
+
+
+def console_packet(arguments, ident, status, *, route=None):
+    row = {"arguments": arguments, "requestId": ident, "status": status,
+           "wireOutcome": {"kind": "APPLICATION", "state": "running"}}
+    if route is not None:
+        row["platformRefusal"] = route
+    return row
+
+
+def test_failed_console_producers_do_not_turn_unsent_profiles_into_coverage():
+    catalog = behavior.load(behavior.REFERENCE / "catalog.json")["catalog"]["tools"]
+    planned = behavior.ui_profiles.build_profiles(Path(behavior.UI_FILE))
+    active = {side: {behavior.ui_profiles.identity(p): {"status": "NOT_ADVERTISED"} for p in planned}
+              for side in SIDES}
+    for side in SIDES:
+        route = "windows-backend" if side == "reference" else "windows-desktop-unavailable"
+        active[side].update({
+            "ui_diff/missing": console_packet({}, 11, "EMPTY_SNAPSHOT_STORE_OBSERVED"),
+            "ui_snapshot/id": console_packet({}, 19, "backend diagnostic", route=route),
+            "ui_snapshot/limited": console_packet({}, 20, "backend diagnostic", route=route),
+            "ui_diff/captured": {"status": "UNMET_PREREQUISITES", "missing": ["two-snapshots"],
+                                 "consoleControl": console_packet({}, 21, "EMPTY_SNAPSHOT_STORE_OBSERVED")},
+            "ui_clipboard_read/default": {"status": "UNMET_PREREQUISITES",
+                                          "missing": ["isolated-display-and-owned-input-receiver"]},
+        })
+    captures = {side: {"wire": {}, "calls": {"phases": {"active": active[side]}, "prerequisites": {},
+                                             "stoppedAfterRequestId": None}} for side in SIDES}
+    result = behavior.ui_workbook(catalog, captures)
+    rows = result["uiCases"]
+    diff = rows["ui_diff/captured"]
+    assert diff["status"] == "NO_PAIRED_ACTIVE_REQUEST"
+    assert diff["consoleDisposition"]["sides"]["candidate"] == {
+        "status": "WINDOWS_PRODUCER_REFUSAL_OBSERVED",
+        "producerRefusalRequestIds": {"ui_snapshot/id": 19, "ui_snapshot/limited": 20},
+        "emptyGuardRequestId": 11, "failedProducerLookupRequestId": 21,
+    }
+    assert rows["ui_clipboard_read/default"]["consoleDisposition"]["status"] == (
+        "UNTESTED_WITHOUT_ISOLATED_INPUT_OR_DESKTOP"
+    )
+    assert {"ui_diff/captured", "ui_clipboard_read/default"} <= set(result["unresolvedUiProfiles"])
+    active["candidate"]["ui_snapshot/limited"].pop("platformRefusal")
+    diff = behavior.ui_workbook(catalog, captures)["uiCases"]["ui_diff/captured"]
+    assert diff["consoleDisposition"]["sides"]["candidate"]["status"] == "PREREQUISITE_EVIDENCE_INCOMPLETE"
+
+
+@pytest.mark.parametrize(("mutation", "expected"), [
+    (None, True), ("unsent", False), ("generic", False), ("wrong-mode", False), ("foreign-source", False),
+])
+def test_text_delta_needs_both_original_candidate_guards(mutation, expected):
+    args = {"action": "set_text", "automation_id": "Ncd047Control", "text": "NCD-047 Ω"}
+    candidate = console_packet(args, 20, "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT")
+    explicit = console_packet(args | {"replacement_mode": "provider_value"}, 21,
+                              "CANDIDATE_WINDOWS_BACKEND_UNAVAILABLE", route="windows-desktop-unavailable")
+    candidate.update(backendAdmissionRequestId=12, consoleControl=explicit)
+    explicit["sources"] = [12, 20]
+    if mutation == "unsent":
+        candidate.pop("consoleControl")
+    elif mutation == "generic":
+        explicit["status"] = "APPLICATION_FAILURE_UNCLASSIFIED"
+    elif mutation == "wrong-mode":
+        explicit["arguments"]["replacement_mode"] = "keyboard"
+    elif mutation == "foreign-source":
+        explicit["sources"] = [12, 19]
+    reference = console_packet(args, 99, "REFERENCE_WINDOWS_BACKEND_MISSING", route="windows-backend")
+    assert behavior.console_text_delta({"reference": reference, "candidate": candidate}) is expected
+
+
+@pytest.mark.parametrize("mutation", [None, "missing", "wrong-request", "wrong-source", "extra-v2"])
+def test_console_replay_correlates_failed_snapshot_lookup(tmp_path, monkeypatch, mutation):
+    profiles = {behavior.ui_profiles.identity(p): p for p in behavior.ui_profiles.build_profiles(tmp_path)}
+    before, after, diff = (profiles[key] for key in ("ui_snapshot/id", "ui_snapshot/limited", "ui_diff/captured"))
+    monkeypatch.setattr(behavior.ui_profiles, "build_profiles", lambda _: (before, after, diff))
+    monkeypatch.setattr(behavior, "advertised_ui", lambda _: {before.tool, diff.tool})
+    folder = tmp_path / "ui-discovery" / "candidate"
+    folder.mkdir(parents=True)
+    (folder / behavior.UI_FILE).write_bytes(behavior.UI_FILE_CONTENT)
+    (folder / "frames.json").write_text("[]", encoding="utf-8")
+    (tmp_path / "inputs.json").write_text(json.dumps({"platform": "linux-x64", "packageMembers": {}}),
+                                         encoding="utf-8")
+    refused = {"code": "UI_DESKTOP_BACKEND_UNAVAILABLE", "error": behavior.ui_profiles.DESKTOP_UNAVAILABLE_ERROR,
+               "state": "running"}
+    names = {"before": before.arguments["snapshot"], "after": after.arguments["snapshot"]}
+    arguments = diff.arguments | names
+    active = {behavior.ui_profiles.identity(profile): {"arguments": profile.arguments, "sources": [], "requestId": rid}
+              for profile, rid in ((before, 12), (after, 13))}
+    missing = {"status": "UNMET_PREREQUISITES", "missing": ["two-snapshots"]}
+    control = {"arguments": arguments, "sources": [12, 13], "requestId": 14}
+    if mutation == "wrong-source":
+        control["sources"] = [13, 12]
+    active["ui_diff/captured"] = missing if mutation == "missing" else missing | {"consoleControl": control}
+    record = {"side": "candidate", "target": {"pid": 812, "outputRequestId": 11, "lastStateRequestId": 20},
+              "project": "/owned", "launchRequestId": 10, "beforeUi": {"requestId": 2}, "after": {"requestId": 30},
+              "uiCalls": {"idle": {}, "active": active, "afterStop": {}}, "uiPrerequisites": {},
+              "uiCaptureVersion": 2 if mutation == "extra-v2" else 3,
+              "advertisedUiTools": sorted({before.tool, diff.tool})}
+
+    def exchange(ident, tool, args, data):
+        return {"request": {"id": ident, "method": "tools/call", "params": {"name": tool, "arguments": args}},
+                "response": {"id": ident, "result": {"structuredContent": data}}}
+
+    wire_args = arguments | {"after": "foreign"} if mutation == "wrong-request" else arguments
+    calls = {2: exchange(2, behavior.STATE, {}, {"state": "idle"}),
+             12: exchange(12, before.tool, before.arguments, refused),
+             13: exchange(13, after.tool, after.arguments, refused),
+             14: exchange(14, diff.tool, wire_args, {"state": "running", "data": names | {
+                 "status": "FAIL", "reason": "snapshot not found", "available_snapshots": [],
+             }})}
+    facts = {"pid": 812, "generation": "original-token"}
+    output = {"output": behavior.FACTS_PREFIX + json.dumps(facts)}
+    monkeypatch.setattr(behavior, "replay_fixture", lambda *_: (calls, output, {"token": "original-token"}))
+    if mutation is None:
+        row = behavior.ui_exchanges(folder, record)["phases"]["active"]["ui_diff/captured"]
+        assert row["status"] == "UNMET_PREREQUISITES"
+        assert "requestId" not in row
+        assert row["consoleControl"]["status"] == "EMPTY_SNAPSHOT_STORE_OBSERVED"
+    else:
+        mismatch = "console control admission differs|its provenance differs|foreign or incomplete"
+        with pytest.raises(ValueError, match=mismatch):
+            behavior.ui_exchanges(folder, record)
+

@@ -167,12 +167,33 @@ async def application_call(peer, tool, args):
     return exchange["request"]["id"], data, envelope
 
 
+async def send_ui_request(peer, record, profile, decision, *, require_live):
+    if require_live:
+        live = record["target"]
+        install.require(Owned.live((live["pid"], live["create_time"])) is not None,
+                        "owned UI target disappeared before action")
+    if profile.tool == "ui_file_dialog":
+        path = Path(decision["arguments"]["path"])
+        install.require(path == Path(record["project"]) / UI_FILE and not path.is_symlink()
+                        and path.read_bytes() == UI_FILE_CONTENT, "dialog input is not the owned file")
+    record["uiTransportInterrupted"] = True
+    params = {"name": profile.tool, "arguments": decision["arguments"]}
+    ident = await peer.begin("tools/call", params)
+    decision["requestId"] = ident
+    response = await peer.response(ident)
+    record.pop("uiTransportInterrupted")
+    if profile.tool == "ui_file_dialog":
+        install.require(not path.is_symlink() and path.read_bytes() == UI_FILE_CONTENT,
+                        "dialog changed its owned input file")
+    return {"request": {"id": ident, "method": "tools/call", "params": params}, "response": response}
+
+
 async def ui_read_calls(peer, record, profiles, phase, history=None):
     if phase == "idle":
         # capture_cell admits a disposable POSIX worker and strips the desktop
         # and external bridge environment before starting the installed peer.
-        record["uiCaptureVersion"] = 2
-    headless = record["uiCaptureVersion"] == 2
+        record["uiCaptureVersion"] = 3
+    headless = record["uiCaptureVersion"] in (2, 3)
     if history is not None:
         history.headless = headless
     rows = record["uiCalls"][phase] = {}
@@ -183,33 +204,29 @@ async def ui_read_calls(peer, record, profiles, phase, history=None):
         for profile in ui_profiles.phase_profiles(profiles, phase, headless=headless):
             decision = ui_decision(profile, advertised, history)
             rows[ui_profiles.identity(profile)] = decision
-            if "arguments" not in decision:
+            exchange = outcome = None
+            if "arguments" in decision:
+                if first_backend and profile.route == "backend":
+                    peer.response_timeout = REFERENCE_FIRST_UI_REPLY
+                    first_backend = False
+                else:
+                    peer.response_timeout = 30
+                action = ui_profiles.mutation(profile) or ui_profiles.requires_input_receiver(profile)
+                exchange = await send_ui_request(peer, record, profile, decision,
+                                                 require_live=history is not None and action)
+                if history is not None:
+                    outcome = remember_ui(history, profile, decision, exchange)
+            if history is None or record["uiCaptureVersion"] != 3:
                 continue
-            if first_backend and profile.route == "backend":
-                peer.response_timeout = REFERENCE_FIRST_UI_REPLY
-                first_backend = False
-            else:
+            control = history.console_control(profile, decision, exchange, outcome)
+            if control is not None:
+                selected, sources = control
+                control_row = {"arguments": selected.request({}), "sources": sources}
+                decision["consoleControl"] = control_row
                 peer.response_timeout = 30
-            if history is not None and (ui_profiles.mutation(profile) or ui_profiles.requires_input_receiver(profile)):
-                live = record["target"]
-                install.require(Owned.live((live["pid"], live["create_time"])) is not None,
-                                "owned UI target disappeared before action")
-            if profile.tool == "ui_file_dialog":
-                path = Path(decision["arguments"]["path"])
-                install.require(path == Path(record["project"]) / UI_FILE and not path.is_symlink()
-                                and path.read_bytes() == UI_FILE_CONTENT, "dialog input is not the owned file")
-            record["uiTransportInterrupted"] = True
-            params = {"name": profile.tool, "arguments": decision["arguments"]}
-            ident = await peer.begin("tools/call", params)
-            decision["requestId"] = ident
-            response = await peer.response(ident)
-            record.pop("uiTransportInterrupted")
-            exchange = {"request": {"id": ident, "method": "tools/call", "params": params}, "response": response}
-            if profile.tool == "ui_file_dialog":
-                install.require(not path.is_symlink() and path.read_bytes() == UI_FILE_CONTENT,
-                                "dialog changed its owned input file")
-            if history is not None:
-                remember_ui(history, profile, decision, exchange)
+                reply = await send_ui_request(peer, record, selected, control_row, require_live=True)
+                if ui_profiles.identity(profile) == ui_profiles.TEXT_SET:
+                    remember_ui(history, selected, control_row, reply)
     finally:
         peer.response_timeout = original_timeout
 
@@ -560,8 +577,8 @@ def ui_exchanges(folder, record):
                     and not any("flaui" in member.lower() for member in inputs["packageMembers"]),
                     "UI profiles require a POSIX package without a Windows bridge")
     version = record.get("uiCaptureVersion", 1)
-    install.require(type(version) is int and version in (1, 2), "unrecognized POSIX UI capture version")
-    headless = version == 2
+    install.require(type(version) is int and version in (1, 2, 3), "unrecognized POSIX UI capture version")
+    headless = version in (2, 3)
     calls, output, receipt = replay_fixture(folder, record)
     target = record["target"]
     facts = [json.loads(line.removeprefix(FACTS_PREFIX)) for line in output["output"].splitlines()
@@ -595,6 +612,17 @@ def ui_exchanges(folder, record):
         install.require(captures.keys() == {ui_profiles.identity(profile) for profile in expected},
                         "missing or foreign UI profile")
         rows = exchanges[phase] = {}
+
+        def take(profile, submitted, decision):
+            nonlocal first
+            ident = submitted.get("requestId")
+            key = ui_profiles.identity(profile)
+            install.require(type(ident) is int and first < ident < last and ident not in request_ids
+                            and submitted == dict(decision, requestId=ident), f"{key}: UI request or its provenance differs")
+            first = ident
+            request_ids.add(ident)
+            return correlate(calls, ident, profile.tool, decision["arguments"])
+
         for profile in expected:
             key = ui_profiles.identity(profile)
             submitted = captures[key]
@@ -610,37 +638,52 @@ def ui_exchanges(folder, record):
                     rows[key] = {"status": "NOT_SENT_AFTER_PRE_DISPATCH_REFUSAL", "requestId": stop}
                     continue
             decision = ui_decision(profile, advertised, history if phase == "active" else None)
+            primary = {name: value for name, value in submitted.items() if name != "consoleControl"}
+            exchange = outcome = None
             if "arguments" not in decision:
-                install.require(submitted == decision, f"{key}: UI prerequisite decision differs")
-                rows[key] = decision
-                continue
-            ident = submitted["requestId"]
-            install.require(type(ident) is int and first < ident < last and ident not in request_ids
-                            and submitted == dict(decision, requestId=ident), f"{key}: UI request or its provenance differs")
-            first = ident
-            request_ids.add(ident)
-            exchange = correlate(calls, ident, profile.tool, decision["arguments"])
-            if phase == "active":
-                prerequisite_evidence = {need: history.facts[need]["requestIds"] for need in profile.prerequisites}
-                backend_witness = (history.headless_tree_refusal if headless and (
-                    ui_profiles.mutation(profile) or ui_profiles.requires_input_receiver(profile)) else None)
-                outcome = remember_ui(history, profile, decision, exchange)
-                if outcome == ui_profiles.FILE_DIALOG_PATH_REFUSAL:
-                    last_path_refusal = ident
+                install.require(primary == decision, f"{key}: UI prerequisite decision differs")
+                rows[key] = dict(decision)
             else:
-                outcome = ui_profiles.classify(profile, exchange, bindings={}, side=history.side,
-                                               phase=phase, target_pid=None)
-            rows[key] = {**submitted, "status": outcome, "wireOutcome": wire_outcome(exchange)}
-            if phase == "active":
-                if prerequisite_evidence:
-                    rows[key]["prerequisiteEvidence"] = prerequisite_evidence
-                if backend_witness is not None:
-                    rows[key]["backendAdmissionRequestId"] = backend_witness
-                platform_route = ui_profiles.platform_refusal(profile, exchange, history.side, outcome)
-                if platform_route is not None:
-                    rows[key]["platformRefusal"] = platform_route
-            if outcome == "CANDIDATE_INVOKE_CACHE_PRECONDITION":
-                rows[key]["failedFindRequestId"] = history.failed_find_request_id
+                exchange = take(profile, primary, decision)
+                if phase == "active":
+                    prerequisite_evidence = {need: history.facts[need]["requestIds"] for need in profile.prerequisites}
+                    backend_witness = (history.headless_tree_refusal if headless and (
+                        ui_profiles.mutation(profile) or ui_profiles.requires_input_receiver(profile)) else None)
+                    outcome = remember_ui(history, profile, decision, exchange)
+                    if outcome == ui_profiles.FILE_DIALOG_PATH_REFUSAL:
+                        last_path_refusal = primary["requestId"]
+                else:
+                    outcome = ui_profiles.classify(profile, exchange, bindings={}, side=history.side,
+                                                   phase=phase, target_pid=None)
+                row = rows[key] = {**primary, "status": outcome, "wireOutcome": wire_outcome(exchange)}
+                if phase == "active":
+                    if prerequisite_evidence:
+                        row["prerequisiteEvidence"] = prerequisite_evidence
+                    if backend_witness is not None:
+                        row["backendAdmissionRequestId"] = backend_witness
+                    platform_route = ui_profiles.platform_refusal(profile, exchange, history.side, outcome)
+                    if platform_route is not None:
+                        row["platformRefusal"] = platform_route
+                if outcome == "CANDIDATE_INVOKE_CACHE_PRECONDITION":
+                    row["failedFindRequestId"] = history.failed_find_request_id
+            control = (history.console_control(profile, decision, exchange, outcome)
+                       if version == 3 and phase == "active" else None)
+            install.require(("consoleControl" in submitted) == (control is not None),
+                            f"{key}: console control admission differs")
+            if control is not None:
+                selected, sources = control
+                control_row = submitted["consoleControl"]
+                original = take(selected, control_row, {"arguments": selected.request({}), "sources": sources})
+                control_outcome = ui_profiles.classify(selected, original, bindings={}, side=history.side,
+                                                       phase=phase, target_pid=history.pid)
+                row = rows[key]["consoleControl"] = {
+                    **control_row, "status": control_outcome, "wireOutcome": wire_outcome(original),
+                }
+                if key == ui_profiles.TEXT_SET:
+                    history.remember(selected, control_row, original, control_outcome)
+                    route = ui_profiles.platform_refusal(selected, original, history.side, control_outcome)
+                    if route is not None:
+                        row["platformRefusal"] = route
     install.require(request_ids == {ident for ident, call in calls.items()
                     if call["request"]["params"]["name"].startswith("ui_")}, "unattributed original UI request")
     install.require(record["uiPrerequisites"] == history.facts, "replayed live prerequisite values differ")
@@ -776,6 +819,77 @@ def workbook(evidence, captures):
                                     "are unverified.")}
 
 
+def console_observed(row, status=None):
+    wire = row.get("wireOutcome", {})
+    return (type(row.get("requestId")) is int and "arguments" in row
+            and wire.get("kind") == "APPLICATION" and ui_profiles.active_state(wire.get("state"))
+            and (status is None or row.get("status") == status))
+
+
+def console_text_delta(rows):
+    reference, candidate = (rows[side] for side in SIDES)
+    explicit = candidate.get("consoleControl", {})
+    return (console_observed(reference, "REFERENCE_WINDOWS_BACKEND_MISSING")
+            and reference.get("platformRefusal") == "windows-backend"
+            and console_observed(candidate, "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT")
+            and console_observed(explicit, "CANDIDATE_WINDOWS_BACKEND_UNAVAILABLE")
+            and explicit.get("platformRefusal") == "windows-desktop-unavailable"
+            and explicit["arguments"] == candidate["arguments"] | {"replacement_mode": "provider_value"}
+            and explicit.get("sources") == [candidate.get("backendAdmissionRequestId"), candidate["requestId"]]
+            and type(candidate.get("backendAdmissionRequestId")) is int
+            and candidate["backendAdmissionRequestId"] < candidate["requestId"] < explicit["requestId"])
+
+
+def console_disposition(profile, active):
+    need = ui_profiles.console_resource(profile)
+    if need is None and (not ui_profiles.requires_input_receiver(profile)
+                         or ui_profiles.headless_receiver_probe(profile)):
+        return None
+    key = ui_profiles.identity(profile)
+    requests = {side: active.get(side, {}).get(key, {}) for side in SIDES}
+    if not any(row.get("status") == "UNMET_PREREQUISITES" for row in requests.values()):
+        return None
+    if need is not None:
+        producers, guard = ui_profiles.console_resource_probes(profile, need)
+        status = ui_profiles.CONSOLE_GUARD_OUTCOMES.get(need)
+        sides = {}
+        for side, row in requests.items():
+            rows = active.get(side, {})
+            refusals = {}
+            for producer in producers:
+                observed = rows.get(producer, {})
+                if (console_observed(observed)
+                        and observed.get("platformRefusal") in ui_profiles.EXACT_WINDOWS_REFUSALS[side]):
+                    refusals[producer] = observed["requestId"]
+            witness = {"producerRefusalRequestIds": refusals}
+            guarded = rows.get(guard, {})
+            if status is not None and console_observed(guarded, status):
+                witness["emptyGuardRequestId"] = guarded["requestId"]
+            control = row.get("consoleControl")
+            if control is not None and console_observed(control, status):
+                witness["failedProducerLookupRequestId"] = control["requestId"]
+            blocked = (row.get("status") == "UNMET_PREREQUISITES" and need in row.get("missing", ())
+                       and len(refusals) == len(producers)
+                       and (guard is None or ("emptyGuardRequestId" in witness and
+                            guarded["requestId"] < min(refusals.values())))
+                       and (control is None or "failedProducerLookupRequestId" in witness))
+            sides[side] = {**witness, "status": ("WINDOWS_PRODUCER_REFUSAL_OBSERVED" if blocked
+                                                 else "PREREQUISITE_EVIDENCE_INCOMPLETE")}
+        return {"resource": need, "sides": sides}
+    note = {"status": "UNTESTED_WITHOUT_ISOLATED_INPUT_OR_DESKTOP",
+            "requires": list(ui_profiles.windows_requirements(profile))}
+    adjacent = ui_profiles.CONSOLE_RELATED_PROBES.get(profile.tool)
+    for side in SIDES:
+        sibling = active.get(side, {}).get(adjacent, {})
+        if console_observed(sibling) and (
+                sibling.get("platformRefusal") in ui_profiles.EXACT_WINDOWS_REFUSALS[side]
+                or sibling.get("status") == "DRAG_CACHE_PREREQUISITE_OBSERVED"):
+            note.setdefault("adjacentRouteObservations", {})[side] = {
+                "profile": adjacent, "requestId": sibling["requestId"],
+            }
+    return note
+
+
 def ui_workbook(catalog, captures):
     profiles = ui_profiles.build_profiles(Path(UI_FILE))
     inventory = ui_profiles.inventory(profiles, catalog)
@@ -792,6 +906,7 @@ def ui_workbook(catalog, captures):
     resolved = {"PAIRED_ACTIVE_GUARD_OBSERVED", "PAIRED_PLATFORM_REFUSALS_OBSERVED"}
     platforms = {cell["calls"]["platform"] for cell in captures.values() if "platform" in cell["calls"]}
     install.require(len(platforms) <= 1, "cannot pair POSIX UI cells from different platforms")
+    active = {side: cell["calls"]["phases"]["active"] for side, cell in captures.items()}
     for profile in profiles:
         key = ui_profiles.identity(profile)
         originals, active_status = {}, {}
@@ -818,6 +933,8 @@ def ui_workbook(catalog, captures):
         if key in active_pairs and len(sides) == 1 and sides <= ui_profiles.ACTIVE_GUARDS:
             status = "PAIRED_ACTIVE_GUARD_OBSERVED"
             guarded.add(key)
+        elif key in active_pairs and key == ui_profiles.TEXT_SET and console_text_delta(active_rows):
+            status = "PAIRED_PLATFORM_REFUSALS_OBSERVED"
         elif key in active_pairs and sides & deltas:
             status = "PAIRED_REQUESTS_UI_DELTA_OBSERVED"
         elif key in active_pairs and all(row.get("platformRefusal") for row in active_rows.values()):
@@ -850,6 +967,9 @@ def ui_workbook(catalog, captures):
                      "operands": sorted(profile.arguments.keys() | set(profile.bound_fields)),
                      "preconditions": list(profile.prerequisites), "status": status,
                      "activeStatus": active_status, "lifetimeGuards": phase_guards, "originals": originals}
+        disposition = console_disposition(profile, active)
+        if disposition is not None:
+            rows[key]["consoleDisposition"] = disposition
     return {
         "uiCases": rows,
         "uiProfileAccounting": {
@@ -876,7 +996,9 @@ def ui_workbook(catalog, captures):
                                 for side, row in captures.items()},
         "remainingUiScope": ("The console receipts prove only the observed guards, refusals and reply differences. "
                              "Windows effects need independent positive evidence from the owned Windows fixture. "
-                             "Unsent requests and unverified prerequisites do not contribute effect evidence."),
+                             "Console dispositions locate producer refusals and separate safe missing-resource "
+                             "controls from untested global routes. Neither an unsent request nor a missing-resource "
+                             "control satisfies the live-resource profile."),
     }
 
 

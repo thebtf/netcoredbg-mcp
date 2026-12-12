@@ -472,3 +472,86 @@ def test_provider_value_refusal_cannot_override_replacement_mode_validation():
     assert observe(explicit, exchange(explicit, payload), side="candidate") == "CANDIDATE_WINDOWS_BACKEND_UNAVAILABLE"
     payload["data"]["verified"] = True
     assert observe(explicit, exchange(explicit, payload), side="candidate") == "APPLICATION_FAILURE_UNCLASSIFIED"
+
+
+@pytest.mark.parametrize(("key", "expected"), [
+    ("ui_diff/captured", {"before": "ncd047-snapshot-id", "after": "ncd047-limited"}),
+    ("ui_events/read", {"buffer_id": "ncd047-buffer-bounded"}),
+    ("ui_events/stop", {"buffer_id": "ncd047-buffer-bounded"}),
+    ("ui_monitor_events/retained-defaults", {"monitor_id": "ncd047-monitor-bounded"}),
+    ("ui_monitor_events/retained-options", {"monitor_id": "ncd047-monitor-bounded", "after_cursor": 0}),
+    ("ui_monitor_poll/retained-defaults", {"monitor_id": "ncd047-monitor-bounded"}),
+    ("ui_monitor_poll/retained-options", {"monitor_id": "ncd047-monitor-bounded", "after_cursor": 0}),
+    ("ui_monitor_wait/retained-defaults", {"monitor_id": "ncd047-monitor-bounded"}),
+    ("ui_monitor_wait/retained-options", {"monitor_id": "ncd047-monitor-bounded", "after_cursor": 0}),
+])
+def test_failed_console_producer_allows_only_a_private_missing_lookup(key, expected):
+    profile = inputs(*key.split("/"))
+    history = ActiveHistory("reference", 812, headless=True)
+    decision = history.decision(profile, {profile.tool})
+    assert history.console_control(profile, decision, None, None) is None
+    wrong_pid = {"error": "Cannot connect to process 813: No module named 'pywinauto'", "state": "running"}
+    denied = {"error": "Cannot connect to process 812: No module named 'pywinauto'", "state": "running"}
+    for key in ("ui_snapshot/id", "ui_snapshot/limited", "ui_events/start-bounded", "ui_monitor_start/bounded"):
+        remember(history, inputs(*key.split("/")), 10, wrong_pid)
+    assert history.console_control(profile, decision, None, None) is None
+    for ident, key in enumerate(("ui_snapshot/id", "ui_snapshot/limited", "ui_events/start-bounded",
+                                 "ui_monitor_start/bounded"), 11):
+        remember(history, inputs(*key.split("/")), ident, denied)
+    control, sources = history.console_control(profile, decision, None, None)
+    assert control.request({}) == profile.arguments | expected
+    assert sources == ([11, 12] if profile.tool == "ui_diff" else [13] if profile.tool == "ui_events" else [14])
+    assert history.decision(profile, {profile.tool}) == decision
+    assert not history.facts
+
+
+@pytest.mark.parametrize("key", [
+    "ui_click_annotated/current", "ui_click_annotated/generation", "ui_click_at/owned-point",
+    "ui_drag/cached-ids", "ui_drag/owned-points", "ui_drag/paced-points", "ui_take_screenshot/strict-target",
+    "ui_clipboard_read/default", "ui_clipboard_write/unicode", "ui_hold_modifiers/shift",
+    "ui_release_modifiers/all", "ui_release_modifiers/explicit", "ui_send_keys/focused-default",
+    "ui_send_keys_batch/focused-defaults", "ui_send_keys_focused/keys", "ui_send_system_event/theme-default",
+    "ui_send_system_event/theme-light", "ui_send_system_event/theme-dark",
+])
+def test_missing_desktop_resources_never_materialize_coordinates_or_global_calls(key):
+    profile = inputs(*key.split("/"))
+    for side in ("candidate", "reference"):
+        history = ActiveHistory(side, 812, headless=True)
+        denied = {"state": "running", "error": "Cannot connect to process 812: No module named 'pywinauto'"}
+        if side == "candidate":
+            denied |= {"error": "The desktop UI backend is available only on Windows.",
+                       "code": "UI_DESKTOP_BACKEND_UNAVAILABLE"}
+        for ident, producer in enumerate(("ui_get_window_tree/bounded", "ui_take_screenshot/evidence",
+                                          "ui_take_annotated_screenshot/default"), 10):
+            remember(history, inputs(*producer.split("/")), ident, denied)
+        decision = history.decision(profile, {profile.tool})
+        assert decision["status"] == "UNMET_PREREQUISITES"
+        assert history.console_control(profile, decision, None, None) is None
+
+
+@pytest.mark.parametrize(("side", "tree_code", "mode_data", "allowed"), [
+    ("candidate", "UI_DESKTOP_BACKEND_UNAVAILABLE", {}, True),
+    ("candidate", None, {}, False),
+    ("candidate", "UI_DESKTOP_BACKEND_UNAVAILABLE", {"extra": "unknown effect"}, False),
+    ("candidate", "UI_DESKTOP_BACKEND_UNAVAILABLE", {"verified": 0}, False),
+    ("reference", None, {}, False),
+])
+def test_explicit_provider_value_requires_exact_prior_refusal(side, tree_code, mode_data, allowed):
+    profile = inputs("ui_text", "set")
+    history = ActiveHistory(side, 812, headless=True)
+    tree = {"state": "running", "error": "The local discovery helper is unavailable."}
+    if tree_code:
+        tree |= {"error": "The desktop UI backend is available only on Windows.", "code": tree_code}
+    remember(history, inputs("ui_get_window_tree", "bounded"), 50, tree)
+    data = {"status": "BLOCKED", "reason": "replacement_mode_required", "effect_state": "not_started",
+            "verified": False} | mode_data
+    wire = exchange(profile, {"state": "running", "data": data})
+    wire["request"]["id"] = wire["response"]["id"] = 51
+    decision = {"arguments": profile.arguments, "sources": []}
+    control = history.console_control(profile, decision, wire, observe(profile, wire, side=side))
+    assert (control is not None) is allowed
+    if control:
+        selected, sources = control
+        assert selected.request({}) == profile.arguments | {"replacement_mode": "provider_value"}
+        assert sources == [50, 51]
+

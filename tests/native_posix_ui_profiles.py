@@ -15,7 +15,7 @@ of admission, observed refusals, and verified effects.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePath
 
 from .native_expression_consumer import tool_envelope
@@ -29,6 +29,11 @@ DESKTOP_UNAVAILABLE_ERROR = "The desktop UI backend is available only on Windows
 FILE_DIALOG_PATH_ERROR = "path must be a full Windows file path, not a device or directory"
 FILE_DIALOG_PATH_REFUSAL = "CANDIDATE_FILE_DIALOG_PATH_VALIDATION_REFUSAL"
 FILE_DIALOG_NOT_DISPATCHED = {"input_status": "not_dispatched", "application_outcome": "not_attempted"}
+PROVIDER_MODE_REQUIRED = {
+    "status": "BLOCKED", "effect_state": "not_started", "verified": False,
+    "reason": "replacement_mode_required",
+}
+TEXT_SET = "ui_text/set"
 CONTROL = "Ncd047Control"
 ABSENT = "Ncd047AbsentControl"
 UI_FIELDS = ("focus", "selection", "value", "text", "enabled", "visible", "window")
@@ -654,6 +659,71 @@ def platform_refusal(profile: Profile, exchange: dict, side: str, outcome: str) 
     return None
 
 
+# These are the producers this profile plan can use, not evidence that they ran.
+CONSOLE_RESOURCE_PROBES = {
+    "two-snapshots": (("ui_snapshot/id", "ui_snapshot/limited"), "ui_diff/missing"),
+    "started-buffer": (tuple(f"ui_events/{variant}" for variant in (
+        "id", "root-name-type", "xpath", "start-defaults", "start-bounded",
+    )), None),
+    "started-monitor": (tuple(f"ui_monitor_start/{variant}" for variant in (
+        "id", "root-name-type", "xpath", "defaults", "bounded",
+    )), None),
+    "current-annotation": (("ui_take_annotated_screenshot/default", "ui_take_annotated_screenshot/expanded-png",
+                             "ui_take_annotated_screenshot/expanded-jpeg"), "ui_click_annotated/no-capture"),
+    "verified-tree-cache": (("ui_get_window_tree/default", "ui_get_window_tree/bounded"), "ui_drag/cache-miss"),
+    "owned-physical-window": (("ui_take_screenshot/evidence",), None),
+}
+
+CONSOLE_PRODUCERS = frozenset(producer for producers, _ in CONSOLE_RESOURCE_PROBES.values()
+                              for producer in producers)
+
+CONSOLE_GUARD_OUTCOMES = {
+    "two-snapshots": "EMPTY_SNAPSHOT_STORE_OBSERVED",
+    "started-buffer": "EMPTY_EVENT_STORE_OBSERVED",
+    "started-monitor": "EMPTY_EVENT_STORE_OBSERVED",
+    "current-annotation": "ANNOTATION_PREREQUISITE_OBSERVED",
+    "verified-tree-cache": "DRAG_CACHE_PREREQUISITE_OBSERVED",
+}
+
+CONSOLE_RELATED_PROBES = {
+    "ui_send_keys": "ui_send_keys/id",
+    "ui_send_keys_batch": "ui_send_keys_batch/selected-paced",
+    "ui_hold_modifiers": "ui_get_held_modifiers/default",
+    "ui_release_modifiers": "ui_get_held_modifiers/default",
+    "ui_click_at": "ui_click/id",
+    "ui_drag": "ui_drag/cache-miss",
+}
+
+EXACT_WINDOWS_REFUSALS = {
+    "reference": frozenset(("windows-backend", "win32-capture")),
+    "candidate": frozenset(("windows-desktop-unavailable",)),
+}
+
+
+def active_state(state):
+    return (state.get("event") if isinstance(state, dict) else state) in ACTIVE_STATES
+
+
+def exact_provider_mode_refusal(exchange):
+    data, envelope = tool_envelope(exchange["response"]["result"])
+    return (data == PROVIDER_MODE_REQUIRED and data.get("verified") is False
+            and active_state(envelope.get("state")) and "error" not in envelope
+            and envelope.keys() <= REFUSAL_ENVELOPE_FIELDS | {"data"})
+
+
+def console_resource(profile):
+    return next((need for need in profile.prerequisites if need in CONSOLE_RESOURCE_PROBES), None)
+
+
+def console_resource_probes(profile, need):
+    producers, guard = CONSOLE_RESOURCE_PROBES[need]
+    if need == "started-buffer":
+        guard = f"ui_events/{profile.arguments['action']}-missing"
+    elif need == "started-monitor":
+        guard = f"{profile.tool}/missing"
+    return producers, guard
+
+
 class ActiveHistory:
     def __init__(self, side: str, pid: int, *, headless: bool = False):
         self.side = side
@@ -662,6 +732,7 @@ class ActiveHistory:
         self.headless_tree_refusal = None
         self.facts = {}
         self.snapshots = {}
+        self.console_refusals = {}
         self.failed_find_request_id = None
         self.stop_after = None
 
@@ -694,11 +765,53 @@ class ActiveHistory:
             source_ids.add(cache_refusal)
         return {"arguments": profile.request(bindings), "sources": sorted(source_ids)}
 
+    def console_control(self, profile, decision, exchange, outcome):
+        if not self.headless or self.stop_after is not None:
+            return None
+        if (self.side == "candidate" and identity(profile) == TEXT_SET
+                and outcome == "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT"
+                and exact_provider_mode_refusal(exchange)):
+            tree = self.console_refusals.get("ui_get_window_tree/bounded")
+            if tree is not None and tree[0] == self.headless_tree_refusal:
+                args = decision["arguments"] | {"replacement_mode": "provider_value"}
+                return replace(profile, arguments=args), [tree[0], exchange["request"]["id"]]
+        if decision.get("status") != "UNMET_PREREQUISITES":
+            return None
+        need = console_resource(profile)
+        if set(decision["missing"]) != {need}:
+            return None
+        if need == "two-snapshots":
+            pairs = (self.console_refusals.get("ui_snapshot/id"), self.console_refusals.get("ui_snapshot/limited"))
+            if all(pairs):
+                before, after = pairs
+                args = profile.arguments | {"before": before[1]["snapshot"], "after": after[1]["snapshot"]}
+                return replace(profile, arguments=args, route="snapshot-missing", prerequisites=(),
+                               bound_fields=()), [before[0], after[0]]
+        if need in ("started-buffer", "started-monitor"):
+            producer = "ui_events/start-bounded" if need == "started-buffer" else "ui_monitor_start/bounded"
+            refused = self.console_refusals.get(producer)
+            if refused is not None:
+                ident, sent = refused
+                name = "buffer_id" if need == "started-buffer" else "monitor_id"
+                args = profile.arguments | {name: sent[name]}
+                if "after_cursor" in profile.bound_fields:
+                    args["after_cursor"] = 0
+                return replace(profile, arguments=args, route="event-missing", prerequisites=(),
+                               bound_fields=()), [ident]
+        return None
+
     def remember(self, profile: Profile, decision: dict, exchange: dict, outcome: str):
         ident = exchange["request"]["id"]
         args = decision["arguments"]
         tool = profile.tool
         data = positive_application(exchange) if outcome == "APPLICATION_REPLY_EFFECT_UNVERIFIED" else {}
+        key = identity(profile)
+        if self.headless and key in CONSOLE_PRODUCERS:
+            refusal = platform_refusal(profile, exchange, self.side, outcome)
+            if refusal in EXACT_WINDOWS_REFUSALS[self.side]:
+                self.console_refusals[key] = (ident, args)
+            else:
+                self.console_refusals.pop(key, None)
         if tool in ("ui_find_element", "ui_switch_window"):
             self.failed_find_request_id = ident if (
                 tool == "ui_find_element" and outcome == "CANDIDATE_HELPER_UNAVAILABLE_CAUSE_UNPROVEN"
