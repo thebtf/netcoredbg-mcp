@@ -51,7 +51,8 @@ BRIDGE_SOURCE = "netcoredbg_mcp/bridge/"
 REFERENCE_UI_TIMEOUT = 300
 REFERENCE_FIRST_UI_REPLY = 145
 ACTIVE = {"running", "launch", "continued"}
-HEADLESS_VERSION = 4
+HEADLESS_VERSION = 5
+RECEIVER_VERSIONS = (4, HEADLESS_VERSION)
 HEADLESS_JOBS = {("candidate-install", "candidate-ui-refusals"), ("candidate-behavior", "candidate-assembled")}
 DISPLAY_ENV = {"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "MIR_SOCKET",
                "DBUS_SESSION_BUS_ADDRESS", "FLAUI_BRIDGE_PATH", "PYTHONPATH", "PYTHONHOME"}
@@ -260,16 +261,17 @@ async def ui_read_calls(peer, record, profiles, phase, history=None):
         # and external bridge environment before starting the installed peer.
         record.setdefault("uiCaptureVersion", 3)
     version = record["uiCaptureVersion"]
-    headless = version in (2, 3, HEADLESS_VERSION)
+    headless = version in (2, 3, *RECEIVER_VERSIONS)
     if history is not None:
         history.headless = headless
-        history.receiver_refusals = version == HEADLESS_VERSION
+        history.receiver_refusals = version in RECEIVER_VERSIONS
     rows = record["uiCalls"][phase] = {}
     advertised = set(record["advertisedUiTools"])
     original_timeout = peer.response_timeout
     first_backend = phase == "active" and record["side"] == "reference"
     try:
-        for profile in ui_profiles.phase_profiles(profiles, phase, headless=headless):
+        for profile in ui_profiles.phase_profiles(profiles, phase, headless=headless,
+                                                  offscreen=version == HEADLESS_VERSION):
             decision = ui_decision(profile, advertised, history)
             rows[ui_profiles.identity(profile)] = decision
             exchange = outcome = None
@@ -609,7 +611,7 @@ def replay_fixture(folder, record):
     frames = load(folder / "frames.json")
     original = transactions(frames, single_session=True)
     calls = {call["request"]["id"]: call for call in original}
-    if record.get("uiCaptureVersion") == HEADLESS_VERSION:
+    if record.get("uiCaptureVersion") in RECEIVER_VERSIONS:
         validate_receiver_wire(frames)
     target = record["target"]
     start = record["launchRequestId"]
@@ -617,7 +619,7 @@ def replay_fixture(folder, record):
     if halt is not None:
         requests = [message for frame in frames if frame["direction"] == "sent"
                     and "method" in (message := json.loads(frame["text"]))]
-        install.require(record.get("uiCaptureVersion") == HEADLESS_VERSION and type(halt) is int
+        install.require(record.get("uiCaptureVersion") in RECEIVER_VERSIONS and type(halt) is int
                         and requests[-1].get("method") == "tools/call" and requests[-1].get("id") == halt
                         and halt in calls and calls[halt]["response"] is not None
                         and "stopRequestId" not in record and "after" not in record
@@ -681,10 +683,10 @@ def ui_exchanges(folder, record):
                     and not any("flaui" in member.lower() for member in inputs["packageMembers"]),
                     "UI profiles require a POSIX package without a Windows bridge")
     version = record.get("uiCaptureVersion", 1)
-    install.require(type(version) is int and version in (1, 2, 3, HEADLESS_VERSION),
+    install.require(type(version) is int and version in (1, 2, 3, *RECEIVER_VERSIONS),
                     "unrecognized POSIX UI capture version")
-    receiver = version == HEADLESS_VERSION
-    headless = version in (2, 3, HEADLESS_VERSION)
+    receiver = version in RECEIVER_VERSIONS
+    headless = version in (2, 3, *RECEIVER_VERSIONS)
     if receiver:
         validate_receiver_binding(inputs, record)
     else:
@@ -723,7 +725,8 @@ def ui_exchanges(folder, record):
             install.require(phase not in record["uiCalls"], "observation continued after its recorded halt")
             break
         captures = record["uiCalls"][phase]
-        expected = ui_profiles.phase_profiles(profiles, phase, headless=headless)
+        expected = ui_profiles.phase_profiles(profiles, phase, headless=headless,
+                                              offscreen=version == HEADLESS_VERSION)
         install.require(captures.keys() == {ui_profiles.identity(profile) for profile in expected},
                         "missing or foreign UI profile")
         rows = exchanges[phase] = {}
@@ -782,7 +785,7 @@ def ui_exchanges(folder, record):
                 if outcome == "CANDIDATE_INVOKE_CACHE_PRECONDITION":
                     row["failedFindRequestId"] = history.failed_find_request_id
             control = (history.console_control(profile, decision, exchange, outcome)
-                       if version in (3, HEADLESS_VERSION) and phase == "active" else None)
+                       if version in (3, *RECEIVER_VERSIONS) and phase == "active" else None)
             install.require(("consoleControl" in submitted) == (control is not None),
                             f"{key}: console control admission differs")
             if control is not None:
@@ -1080,7 +1083,10 @@ def ui_workbook(catalog, captures):
                 witness = active_rows.get(side, {}).get("prerequisiteEvidence", {}).get(need)
                 requirements[need][side] = ({"status": "OBSERVED", "requestIds": witness} if witness
                                             else {"status": "UNVERIFIED"})
-        rows[key] = {"tool": profile.tool, "route": profile.route, "windowsPrerequisites": requirements,
+        route = profile.route
+        if key in ui_profiles.OFFSCREEN_ARGUMENTS and key in active_pairs:
+            route = "offscreen-refusal"
+        rows[key] = {"tool": profile.tool, "route": route, "windowsPrerequisites": requirements,
                      "operands": sorted(profile.arguments.keys() | set(profile.bound_fields)),
                      "preconditions": list(profile.prerequisites), "status": status,
                      "activeStatus": active_status, "lifetimeGuards": phase_guards, "originals": originals}

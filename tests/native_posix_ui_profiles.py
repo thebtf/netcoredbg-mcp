@@ -319,8 +319,12 @@ def active_order(profile: Profile) -> int:
     return 5 if mutation(profile) else 2
 
 
-def phase_profiles(profiles: tuple[Profile, ...], phase: str, *, headless: bool = False):
+def phase_profiles(profiles: tuple[Profile, ...], phase: str, *, headless: bool = False,
+                   offscreen: bool = False):
     if phase == "active":
+        if headless and offscreen:
+            return tuple(Profile(p.tool, p.key, dict(OFFSCREEN_ARGUMENTS[identity(p)]), "offscreen-refusal")
+                         if identity(p) in OFFSCREEN_ARGUMENTS else p for p in profiles)
         return profiles
     return tuple(profile for profile in profiles if identity(profile) in LIFETIME_CONTROLS or (
         (phase == "idle" or headless) and profile.route in FRESH_CONTROLS - {"annotation-missing", "drag-cache-missing"}
@@ -418,7 +422,8 @@ def classify(profile: Profile, exchange: dict, *, bindings: dict, side: str,
                          "No debug process. Start debugging first."):
         return "UNEXPECTED_NO_ACTIVE_TARGET"
     if phase == "active" and type(target_pid) is int and target_pid > 0:
-        if (side == "reference" and profile.route in ("backend", "annotation-capture", "grid-viewport", "win32-capture")
+        if (side == "reference" and profile.route in ("backend", "offscreen-refusal", "annotation-capture",
+                                                       "grid-viewport", "win32-capture")
                 and backend_error == f"Cannot connect to process {target_pid}: No module named 'pywinauto'"
                 and (profile.route != "grid-viewport" or not error)):
             return "REFERENCE_WINDOWS_BACKEND_MISSING"
@@ -701,7 +706,15 @@ EXACT_WINDOWS_REFUSALS = {
 
 # The wheel connects before these operations, and the native POSIX dispatch refuses
 # before provider acquisition. Keys are literal text, never an input command sequence.
-# Coordinates are deliberately absent: no console lookup owns a pointer destination.
+# Only the reserved POSIX receiver may probe numeric dispatch. These signed
+# boundaries lie outside the desktop and never establish an owned target.
+OFFSCREEN = -(2 ** 31)
+OFFSCREEN_DRAG = {"from_x": OFFSCREEN, "from_y": OFFSCREEN, "to_x": OFFSCREEN + 1, "to_y": OFFSCREEN + 1}
+OFFSCREEN_ARGUMENTS = {
+    "ui_click_at/owned-point": {"x": OFFSCREEN, "y": OFFSCREEN},
+    "ui_drag/owned-points": OFFSCREEN_DRAG,
+    "ui_drag/paced-points": {**OFFSCREEN_DRAG, "speed_ms": 240, "hold_modifiers": ["shift"]},
+}
 HEADLESS_RECEIVER_ARGUMENTS = {
     "ui_clipboard_read/default": {},
     "ui_clipboard_write/unicode": {"text": "NCD-047 Ω"},
@@ -782,9 +795,13 @@ class ActiveHistory:
             return {"status": "NOT_SENT_AFTER_UNCERTAIN_ACTION", "requestId": self.stop_after}
         if profile.tool not in advertised:
             return {"status": "NOT_ADVERTISED"}
-        if self.receiver_refusals and identity(profile) in HEADLESS_RECEIVER_ARGUMENTS:
-            if (self.headless_tree_refusal is None or profile.prerequisites or profile.bound_fields
-                    or not _same_json(profile.arguments, HEADLESS_RECEIVER_ARGUMENTS[identity(profile)])):
+        key = identity(profile)
+        offscreen = profile.route == "offscreen-refusal"
+        if offscreen or (self.receiver_refusals and key in HEADLESS_RECEIVER_ARGUMENTS):
+            allowed = OFFSCREEN_ARGUMENTS if offscreen else HEADLESS_RECEIVER_ARGUMENTS
+            if (not self.headless or not self.receiver_refusals or self.headless_tree_refusal is None
+                    or profile.prerequisites or profile.bound_fields or key not in allowed
+                    or not _same_json(profile.arguments, allowed[key])):
                 return {"status": "UNMET_PREREQUISITES", "missing": ["exact-headless-receiver-admission"]}
             return {"arguments": profile.request({}), "sources": [self.headless_tree_refusal]}
         missing = [need for need in profile.prerequisites if need not in self.facts]
@@ -852,7 +869,8 @@ class ActiveHistory:
         tool = profile.tool
         data = positive_application(exchange) if outcome == "APPLICATION_REPLY_EFFECT_UNVERIFIED" else {}
         key = identity(profile)
-        if self.receiver_refusals and (key in HEADLESS_RECEIVER_ARGUMENTS or tool == "ui_get_window_tree"):
+        if self.receiver_refusals and (key in HEADLESS_RECEIVER_ARGUMENTS or key in OFFSCREEN_ARGUMENTS
+                                       or tool == "ui_get_window_tree"):
             if not exact_headless_refusal(profile, exchange, self.side, outcome):
                 self.stop_after = ident
                 return "UNEXPECTED_HEADLESS_RECEIVER_REPLY"

@@ -390,6 +390,8 @@ class ReceiverPeer:
             body = {"error": behavior.ui_profiles.IDLE_ERROR, "state": "idle"}
         elif self.failure == "wrong-pid" and tool == "ui_get_window_tree":
             body = {"error": "Cannot connect to process 813: No module named 'pywinauto'", "state": "running"}
+        elif self.failure == "point-effect" and tool == "ui_click_at":
+            body = {"data": {"clicked": True}, "state": "running"}
         elif self.failure == "effect" and tool == "ui_clipboard_write":
             body = {"data": {"success": True, "length": 9}, "state": "running"}
         else:
@@ -417,7 +419,7 @@ class ReceiverPeer:
     ("reference", None), ("candidate", None), ("reference", "wrong-pid"),
     ("candidate", "effect"), ("candidate", "ambiguous"),
     ("candidate", "cross-job"), ("candidate", "stale-source"), ("candidate", "post-halt-call"),
-    ("candidate", "late-reply"),
+    ("candidate", "late-reply"), ("reference", "point-effect"), ("candidate", "changed-point"),
 ])
 def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path, monkeypatch, side, failure):
     project = tmp_path / "project"
@@ -457,6 +459,8 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
     asyncio.run(behavior.observe_fixture(peer, None, project, folder, record, tmp_path / "fixture.dll", "/usr/bin", behavior.UI))
     if failure == "cross-job":
         record["headlessReceiver"]["observer"] = inputs["observer"] | {"runId": 599}
+    elif failure == "changed-point":
+        record["uiCalls"]["active"]["ui_drag/paced-points"]["arguments"]["to_x"] = 12
     elif failure == "stale-source":
         row = record["uiCalls"]["active"]["ui_clipboard_read/default"]
         row["sources"] = [record["uiCalls"]["idle"]["ui_get_window_tree/bounded"]["requestId"]]
@@ -468,7 +472,7 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
                       and json.loads(frame["text"]).get("id") == source)
         peer.frames.insert(peer.frames.index(duplicate) + 1, duplicate)
     behavior.install.save(folder / "frames.json", peer.frames)
-    if failure in {"cross-job", "stale-source", "post-halt-call", "late-reply"}:
+    if failure in {"cross-job", "stale-source", "post-halt-call", "late-reply", "changed-point"}:
         with pytest.raises(ValueError, match="proof does not identify|provenance differs|followed the recorded receiver halt|late receiver reply"):
             behavior.ui_exchanges(folder, record)
         return
@@ -478,7 +482,8 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
         last, = (r for r in rows.values() if r["status"] == "UNEXPECTED_HEADLESS_RECEIVER_REPLY")
         assert replayed["stoppedAfterRequestId"] == last["requestId"]
         assert "stopRequestId" not in record and "afterStop" not in replayed["phases"]
-        assert peer.requests[-1]["name"] == ("ui_get_window_tree" if failure == "wrong-pid" else "ui_clipboard_write")
+        expected = {"wrong-pid": "ui_get_window_tree", "point-effect": "ui_click_at"}
+        assert peer.requests[-1]["name"] == expected.get(failure, "ui_clipboard_write")
         assert "platformRefusal" not in last
         assert rows["ui_send_system_event/theme-default"]["status"] == "NOT_SENT_AFTER_UNCERTAIN_ACTION"
     else:
@@ -488,9 +493,19 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
         for row in probes.values():
             assert row["sources"] == [tree_id] and row["requestId"] > tree_id
             assert row["platformRefusal"] == ("windows-backend" if side == "reference" else "windows-desktop-unavailable")
-        assert not any("requestId" in rows[key] for key in (
-            "ui_click_at/owned-point", "ui_drag/owned-points", "ui_drag/paced-points",
-        ))
+        edge = -(2 ** 31)
+        endpoints = {"from_x": edge, "from_y": edge, "to_x": edge + 1, "to_y": edge + 1}
+        for key, args in {
+            "ui_click_at/owned-point": {"x": edge, "y": edge},
+            "ui_drag/owned-points": endpoints,
+            "ui_drag/paced-points": {**endpoints, "speed_ms": 240, "hold_modifiers": ["shift"]},
+        }.items():
+            point = rows[key]
+            assert point["arguments"] == args and point["sources"] == [tree_id]
+            assert point["requestId"] > tree_id and "prerequisiteEvidence" not in point
+            assert point["platformRefusal"] == (
+                "windows-backend" if side == "reference" else "windows-desktop-unavailable"
+            )
 
 
 def test_headless_receiver_never_substitutes_a_hotkey_for_the_literal_payload():
