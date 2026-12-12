@@ -467,6 +467,14 @@ internal static partial class NativePhysicalClick
         return observed();
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetClassNameW(nint hwnd, [Out] char[] buffer, int capacity);
+
+    private static bool IsOwnedDragLoop(nint bound, nint observed, uint windowThread, uint process,
+        uint captureThread, uint captureProcess, bool visible, char[] windowClass, int length) =>
+        observed != 0 && (bound == 0 || bound == observed) && windowThread != 0 && windowThread == captureThread &&
+        process == captureProcess && !visible && windowClass.AsSpan(0, length).SequenceEqual("CLIPBRDWNDCLASS");
+
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint hwnd);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] private static extern bool GetClipCursor(out WindowRect rect);
@@ -634,8 +642,25 @@ internal static partial class NativePhysicalClick
         var clock = Stopwatch.StartNew();
         var timing = shape is null ? null : new ShapedTiming(route.Length);
         bool CursorAt(PhysicalClick point) => GetPhysicalCursorPos(out var current) && current == point;
-        bool MouseOwned(GuiThreadInfo gui) => (gui.Capture == 0 || edges.ButtonOwed && gui.Capture == receiver) &&
-            CursorAt(expected) && Receives(expected);
+        nint dragLoop = 0;
+        char[]? className = null;
+        bool OwnsCapture(GuiThreadInfo gui)
+        {
+            if (gui.Capture == 0) return true;
+            if (!edges.ButtonOwed) return false;
+            if (gui.Capture == receiver) return true;
+            if (gui.Active != hwnd || !KeysOwned(gui)) return false;
+            var windowThread = GetWindowThreadProcessId(hwnd, out var windowProcess);
+            var helperThread = GetWindowThreadProcessId(gui.Capture, out var helperProcess);
+            if (windowProcess != (uint)pid) return false;
+            className ??= new char[64];
+            int length = GetClassNameW(gui.Capture, className, className.Length);
+            if (!IsOwnedDragLoop(dragLoop, gui.Capture, windowThread, windowProcess, helperThread, helperProcess,
+                IsWindowVisible(gui.Capture), className, length)) return false;
+            dragLoop = gui.Capture;
+            return true;
+        }
+        bool MouseOwned(GuiThreadInfo gui) => CursorAt(expected) && Receives(expected) && OwnsCapture(gui);
         bool Move(PhysicalClick point)
         {
             if (!connected() || !InBudget() || !Emit(desktop.Move(point)!.Value)) return false;
@@ -798,7 +823,9 @@ internal static partial class NativePhysicalClick
             try
             {
                 return holds() && Gui(out var info) && (mouse
-                    ? info.Capture == receiver || info.Capture == 0 && GetPhysicalCursorPos(out var point) && Receives(point)
+                    ? info.Capture == receiver || (info.Capture == 0
+                        ? GetPhysicalCursorPos(out var point) && Receives(point)
+                        : MouseOwned(info))
                     : KeysOwned(info));
             }
             catch (Exception error) when (error is COMException or InvalidOperationException or Win32Exception) { return false; }

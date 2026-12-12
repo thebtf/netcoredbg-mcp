@@ -244,6 +244,22 @@ public sealed class NativePhysicalDragContractTests
     }
 
     [Theory]
+    [InlineData(0, 66086, 8712, 7540, false, "CLIPBRDWNDCLASS", true)]
+    [InlineData(66086, 66086, 8712, 7540, false, "CLIPBRDWNDCLASS", true)]
+    [InlineData(66086, 66087, 8712, 7540, false, "CLIPBRDWNDCLASS", false)]
+    [InlineData(0, 66086, 8713, 7540, false, "CLIPBRDWNDCLASS", false)]
+    [InlineData(0, 66086, 8712, 7541, false, "CLIPBRDWNDCLASS", false)]
+    [InlineData(0, 66086, 8712, 7540, true, "CLIPBRDWNDCLASS", false)]
+    [InlineData(0, 66086, 8712, 7540, false, "OtherWindow", false)]
+    public void DragCaptureCannotTransferToAnotherWindow(int bound, int observed, int thread, int process,
+        bool visible, string windowClass, bool admitted)
+    {
+        var accepted = (bool)Invoke("IsOwnedDragLoop", (nint)bound, (nint)observed, 8712u, 7540u, (uint)thread,
+            (uint)process, visible, windowClass.ToCharArray(), windowClass.Length)!;
+        Assert.Equal(admitted, accepted);
+    }
+
+    [Theory]
     [InlineData("owned-abort", "complete", true)]
     [InlineData("cancelled", "unknown", true)]
     [InlineData("takeover-on-escape", "unknown", false)]
