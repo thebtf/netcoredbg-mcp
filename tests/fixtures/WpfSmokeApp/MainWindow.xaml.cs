@@ -35,6 +35,7 @@ public partial class MainWindow : Window
     private int _nativeDiscoveryCount;
     private int _dataGridCurrentIndex;
     private (Point Start, CueDragPayload Payload)? _pendingCueDrag;
+    private CueDragPayload? _capturedCueDrag;
     private string _lastEdgeScrollDirection = "none";
     private int _lastEdgeScrollFirstVisible = -1;
     private int _lastEdgeScrollLastVisible = -1;
@@ -255,6 +256,7 @@ public partial class MainWindow : Window
 
     private void ResetDragState()
     {
+        EndCueCapture();
         _pendingCueDrag = null;
         ResetEdgeScrollEvidence();
     }
@@ -696,8 +698,7 @@ public partial class MainWindow : Window
 
     private void CueDataGrid_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        _pendingCueDrag = null;
-        ResetEdgeScrollEvidence();
+        ResetDragState();
         if (Keyboard.Modifiers != ModifierKeys.None) return;
 
         var point = e.GetPosition(CueDataGrid);
@@ -707,18 +708,65 @@ public partial class MainWindow : Window
         if (CueDataGrid.SelectedItems.Contains(source)) e.Handled = true;
     }
 
-    private void CueDataGrid_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e) =>
+    private void CueDataGrid_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
         _pendingCueDrag = null;
+        if (_capturedCueDrag is not { } payload || !CueDataGrid.IsMouseCaptured) return;
+        var point = e.GetPosition(CueDataGrid);
+        var target = CueDataGrid.InputHitTest(point);
+        EndCueCapture();
+        e.Handled = true;
+        if (target is not null) DropCueAt(payload, point, target);
+    }
+
+    private void CancelCueDrag(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape) return;
+        EndCueCapture();
+        e.Handled = true;
+    }
+
+    private void LostCueCapture(object sender, MouseEventArgs e)
+    {
+        if (!CueDataGrid.IsMouseCaptured) EndCueCapture();
+    }
+
+    private void EndCueCapture()
+    {
+        if (_capturedCueDrag is null) return;
+        _capturedCueDrag = null;
+        PreviewKeyDown -= CancelCueDrag;
+        CueDataGrid.LostMouseCapture -= LostCueCapture;
+        if (CueDataGrid.IsMouseCaptured) CueDataGrid.ReleaseMouseCapture();
+    }
 
     private void CueDataGrid_PreviewMouseMove(object sender, MouseEventArgs e)
     {
-        if (_pendingCueDrag is not { } drag || e.LeftButton != MouseButtonState.Pressed) return;
+        if (e.LeftButton != MouseButtonState.Pressed) return;
         var current = e.GetPosition(CueDataGrid);
-        if (Math.Abs(current.X - drag.Start.X) < SystemParameters.MinimumHorizontalDragDistance &&
-            Math.Abs(current.Y - drag.Start.Y) < SystemParameters.MinimumVerticalDragDistance) return;
-
-        _pendingCueDrag = null;
+        if (_pendingCueDrag is { } drag)
+        {
+            if (Math.Abs(current.X - drag.Start.X) < SystemParameters.MinimumHorizontalDragDistance &&
+                Math.Abs(current.Y - drag.Start.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+            _pendingCueDrag = null;
+            if (!CueDataGrid.CaptureMouse()) return;
+            _capturedCueDrag = drag.Payload;
+            CueDataGrid.LostMouseCapture += LostCueCapture;
+            PreviewKeyDown += CancelCueDrag;
+        }
+        if (_capturedCueDrag is not { } payload) return;
         e.Handled = true;
+        if (new Rect(CueDataGrid.RenderSize).Contains(current))
+        {
+            TrackCueEdge(current, payload);
+            return;
+        }
+        EndCueCapture();
+        TransferCueDrag(payload);
+    }
+
+    private void TransferCueDrag(CueDragPayload payload)
+    {
         Point? last = null;
         void OnFeedback(object sender, GiveFeedbackEventArgs args)
         {
@@ -726,11 +774,11 @@ public partial class MainWindow : Window
             var point = CueDataGrid.PointFromScreen(new Point(screen.X, screen.Y));
             if (point == last) return;
             last = point;
-            TrackCueEdge(point, drag.Payload);
+            TrackCueEdge(point, payload);
         }
 
         CueDataGrid.GiveFeedback += OnFeedback;
-        try { DragDrop.DoDragDrop(CueDataGrid, drag.Payload, DragDropEffects.Move); }
+        try { DragDrop.DoDragDrop(CueDataGrid, payload, DragDropEffects.Move); }
         finally { CueDataGrid.GiveFeedback -= OnFeedback; }
     }
 
@@ -768,9 +816,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        var dropPoint = e.GetPosition(CueDataGrid);
+        DropCueAt(payload, e.GetPosition(CueDataGrid), e.OriginalSource);
+    }
+
+    private void DropCueAt(CueDragPayload payload, Point dropPoint, object source)
+    {
         var (boundsTargetRow, boundsTargetIndex, boundsTarget) = FindVisibleCueRowAtPoint(dropPoint);
-        var targetRow = FindCueRowFromEventSource(e.OriginalSource);
+        var targetRow = FindCueRowFromEventSource(source);
         var diagnostics = new CueDropDiagnostics(
             dropPoint,
             targetRow,
