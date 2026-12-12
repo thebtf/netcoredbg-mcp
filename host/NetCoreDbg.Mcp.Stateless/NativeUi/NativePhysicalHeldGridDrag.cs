@@ -90,7 +90,73 @@ internal static partial class NativePhysicalClick
             ? new(new(from.Point), new(held.Threshold), held.MinimumMs, modifiers, input, HeldGrid: held) : null;
     }
 
-    private sealed record HeldGridTarget(ShapedDragEndpoint Endpoint, JsonObject Witness);
+    private sealed record HeldGridTarget(ShapedDragEndpoint Endpoint, JsonObject Witness, bool Down);
+
+    private static HeldGridTarget? TraverseHeldGrid(HeldGridGesture grid, JsonObject? initialTarget,
+        Func<int, int, bool> move, Func<int, bool> dwell, Func<JsonObject?> observe, Func<HeldGridTarget, bool> pin,
+        JsonArray scans)
+    {
+        bool Move(PhysicalClick point) => move(point.X, point.Y);
+        if (!dwell(GridDragGeometry.PointerDownSettleMs) || !Move(grid.Threshold) ||
+            !dwell(GridDragGeometry.ThresholdMoveSettleMs)) return null;
+
+        var down = grid.Down;
+        var target = initialTarget;
+        if (target is null)
+        {
+            if (!ScanEdge(down, out target)) return null;
+            if (target is null && grid.ScanBothWays)
+            {
+                down = !down;
+                if (!ScanEdge(down, out target)) return null;
+            }
+            if (target is null || !Move(grid.Neutral) || !dwell(grid.HoldMs) ||
+                observe()?["target"] is not JsonObject stable || !SameRow(target, stable)) return null;
+            target = stable;
+        }
+        if (ReadHeldGridTarget(grid, target, initialTarget is not null, down) is not { } resolved ||
+            !pin(resolved) || !Move(resolved.Endpoint.Point) || !dwell(grid.FinalHoldMs) ||
+            observe()?["target"] is not JsonObject confirmed || !JsonNode.DeepEquals(resolved.Witness, confirmed)) return null;
+        return resolved;
+
+        bool ScanEdge(bool descending, out JsonObject? discovered)
+        {
+            discovered = null;
+            var edge = grid.Edge(descending);
+            if (!Move(edge) || !dwell(GridDragGeometry.ThresholdMoveSettleMs)) return false;
+            for (var step = 0; ; step++)
+            {
+                if (observe() is not { } scan) return false;
+                var observed = scan["target"] as JsonObject;
+                scans.Add(new JsonObject
+                {
+                    ["phase"] = descending ? "held_drag_edge_down" : "held_drag_edge_up", ["step"] = step,
+                    ["scroll_percent"] = scan["scroll_percent"]?.DeepClone(),
+                    ["resolved_row"] = observed?["resolved_row"]?.DeepClone(),
+                });
+                if (ReadHeldGridTarget(grid, observed, fallback: false, descending) is not null)
+                {
+                    discovered = observed;
+                    return true;
+                }
+                if (step == grid.MaxScrolls) return true;
+                var remaining = grid.HoldMs;
+                var offset = 1;
+                while (remaining > GridDragGeometry.EdgeHoldPulseMs)
+                {
+                    if (!dwell(GridDragGeometry.EdgeHoldPulseMs) || !move(edge.X + offset, edge.Y)) return false;
+                    remaining -= GridDragGeometry.EdgeHoldPulseMs;
+                    offset = -offset;
+                }
+                if (!dwell(remaining) || !Move(edge)) return false;
+            }
+        }
+
+        static bool SameRow(JsonObject observed, JsonObject current) =>
+            JsonNode.DeepEquals(observed["element"]?["runtimeId"], current["element"]?["runtimeId"]) &&
+            JsonNode.DeepEquals(observed["resolved_row"]?["row_index"], current["resolved_row"]?["row_index"]) &&
+            JsonNode.DeepEquals(observed["resolved_row"]?["identity"], current["resolved_row"]?["identity"]);
+    }
 
     private static HeldGridTarget? ReadHeldGridTarget(HeldGridGesture grid, JsonObject? witness, bool fallback, bool down)
     {
@@ -102,7 +168,7 @@ internal static partial class NativePhysicalClick
             witness[$"{(fallback ? "visible" : "neutral")}_{(down ? "down" : "up")}"] is not JsonObject point ||
             ReadPosition(point) is not { } position || !grid.Grid.Bounds.Contains(position) || !element.Bounds.Contains(position))
             return null;
-        return new(new(position, element), witness);
+        return new(new(position, element), witness, down);
     }
 
     private static JsonObject CompleteHeldGridDrag(Drag drag, JsonArray route, JsonObject target, bool alreadyVisible,

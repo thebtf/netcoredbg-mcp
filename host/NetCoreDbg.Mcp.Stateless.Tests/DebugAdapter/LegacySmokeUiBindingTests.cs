@@ -310,6 +310,40 @@ public sealed class LegacySmokeUiBindingTests
         Assert.Null(await Disconnect(7L, session, owner, v1: true, withScene: false));
     }
 
+    [Theory]
+    [InlineData("not_started")]
+    [InlineData("moved")]
+    public void BlockedGesturePayloadLeavesTheProviderEnvelopeExactlyOnce(string pointerState)
+    {
+        var registry = Host.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", true)!;
+        var method = registry.GetMethod("SmokeControlReply", Any)!;
+        var envelope = new JsonObject
+        {
+            ["status"] = "complete", ["elementRuntimeId"] = new JsonArray(7),
+            ["data"] = new JsonObject
+            {
+                ["status"] = pointerState == "not_started" ? "BLOCKED" : "PASS",
+                ["pointerMutationState"] = pointerState, ["reason"] = "hover deadline exceeded",
+            },
+        };
+        var refused = method.Invoke(null, [envelope,
+            (Func<bool>)(() => true),
+            (Func<JsonObject, bool>)(data => (string?)data["pointerMutationState"] == "not_started"
+                ? throw new InvalidOperationException("A blocked hover must not be confirmed.") : true)])!;
+        var delivery = refused.GetType().GetProperty("Delivery")!.GetValue(refused)!.ToString();
+        var data = (JsonObject?)refused.GetType().GetProperty("Data")!.GetValue(refused);
+
+        Assert.Equal(pointerState == "not_started" ? "Refused" : "Completed", delivery);
+        Assert.Null(envelope["data"]);
+        Assert.NotNull(data);
+        Assert.Equal(pointerState, (string?)data!["pointerMutationState"]);
+        if (pointerState == "not_started")
+            Assert.Equal("hover deadline exceeded", (string?)refused.GetType().GetProperty("Reason")!.GetValue(refused));
+        var claimed = new JsonObject();
+        claimed["result"] = data;
+        Assert.Equal(pointerState, (string?)claimed["result"]!["pointerMutationState"]);
+    }
+
     private static Type Resolve(string name) => Host.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter." + name, true)!;
     private static JsonNode ActionOf(JsonObject result) => result["cases"]![0]!["transitions"]![0]!["actions"]![0]!;
     private static (string, JsonObject?, string?, JsonNode?) Complete(string json) => ("Completed", JsonNode.Parse(json)!.AsObject(), null, null);

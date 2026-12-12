@@ -215,8 +215,6 @@ internal static partial class Program
                     }
                     var pointerArgs = command == LegacySmokeUiCommand.Hover ? args : new JsonObject { ["selector"] = args.DeepClone(), ["cache"] = null };
                     var gesture = await binding.ChangeControlAsync(tool, pointerArgs, window, original, current, handoff: null, token).ConfigureAwait(false);
-                    if (command == LegacySmokeUiCommand.Hover && gesture["data"] is JsonObject hoverResult && (string?)hoverResult["pointerMutationState"] == "not_started")
-                        return LegacySmokeUiReply.Refused((string?)hoverResult["reason"] ?? "No pointer movement was dispatched.", hoverResult);
                     return SmokeControlReply(gesture, current, data => command switch
                     {
                         LegacySmokeUiCommand.Hover => (string?)data["status"] == "PASS",
@@ -401,11 +399,11 @@ internal static partial class Program
         {
             var status = (string?)reply["status"];
             var reason = (string?)reply["message"];
-            if (status == "complete" && current() && reply["data"] is JsonObject data && confirm(data))
-            {
-                reply.Remove("data");
+            var data = NativeUiInvokeSession.TakeData(reply);
+            if ((string?)data?["pointerMutationState"] == "not_started" && (string?)data["status"] == "BLOCKED")
+                return LegacySmokeUiReply.Refused((string?)data["reason"] ?? "No pointer movement was dispatched.", data);
+            if (status == "complete" && current() && data is not null && confirm(data))
                 return LegacySmokeUiReply.Completed(data, reply["elementRuntimeId"]);
-            }
             return status is "unknown" or "complete"
                 ? LegacySmokeUiReply.Unknown(reason ?? "UI delivery could not be verified. Do not automatically retry.")
                 : LegacySmokeUiReply.Refused(reason ?? "UI delivery was refused before dispatch.");

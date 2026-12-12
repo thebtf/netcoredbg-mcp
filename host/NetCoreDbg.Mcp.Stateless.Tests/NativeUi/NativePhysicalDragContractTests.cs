@@ -160,6 +160,27 @@ public sealed class NativePhysicalDragContractTests
     }
 
     [Theory]
+    [InlineData(null, true)]
+    [InlineData("from", false)]
+    [InlineData("to", false)]
+    public void DragBetweenTwoGridsBindsEachEndpointToItsOwnGrid(string? substituted, bool allowed)
+    {
+        var request = ShapedRequest();
+        var shape = request["dragRequest"]!["shape"]!;
+        shape["from"]!["grid"] = JsonNode.Parse("""{"left":-30,"top":15,"right":-13,"bottom":55,"runtimeId":[7,10]}""");
+        shape["to"]!["grid"] = JsonNode.Parse("""{"left":-13,"top":15,"right":5,"bottom":55,"runtimeId":[7,20]}""");
+        shape["to"]!["element"] = JsonNode.Parse("""{"left":-12,"top":29,"right":-1,"bottom":35,"runtimeId":[7,21]}""");
+        var permit = new JsonObject
+        {
+            ["receiver"] = 100L,
+            ["request"] = request["dragRequest"]!.DeepClone(),
+            ["route"] = shape["points"]!.DeepClone(),
+        };
+        if (substituted is not null) permit["request"]!["shape"]![substituted]!["grid"]!["runtimeId"]![1] = 30;
+        Assert.Equal(allowed, Invoke("MatchesPrepared", request, new JsonObject { ["physicalDrag"] = permit }));
+    }
+
+    [Theory]
     [InlineData("outside-pin")]
     [InlineData("different-start")]
     [InlineData("different-end")]
@@ -395,35 +416,88 @@ public sealed class NativePhysicalDragContractTests
     [Theory]
     [InlineData("drop", "complete", "left:down,left:up")]
     [InlineData("cancelled-while-owned", "unknown", "left:down,escape:down,escape:up,left:up")]
-    [InlineData("lost-grid", "unknown", "left:down")]
+    [InlineData("provider-error", "unknown", "left:down,escape:down,escape:up,left:up")]
+    [InlineData("lost-receiver", "unknown", "left:down")]
+    [InlineData("no-ack", "unknown", "left:down,escape:down,escape:up")]
     [InlineData("takeover-on-escape", "unknown", "left:down,escape:down")]
     public void HeldGridReleasesOnlyAnAdmittedDropOrAnOwnedEscape(string scenario, string status, string expectedInput)
     {
         var edgeType = Drag.GetNestedType("DragEdges", BindingFlags.NonPublic)!;
         var packets = new List<string>();
-        bool ownsGrid = scenario != "lost-grid", escape = false;
+        bool ownsReceiver = scenario != "lost-receiver", escape = false;
         Func<ushort, bool, bool> emitKey = (_, up) =>
         {
             escape = !up;
             packets.Add(up ? "escape:up" : "escape:down");
-            ownsGrid &= scenario != "takeover-on-escape";
+            ownsReceiver &= scenario != "takeover-on-escape";
             return true;
         };
         Func<bool, bool> emitButton = up => { packets.Add(up ? "left:up" : "left:down"); return true; };
         var edges = Activator.CreateInstance(edgeType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
             null, [emitKey, emitButton], null)!;
-        Func<bool> canDrop = () => scenario == "drop";
-        Func<bool> owns = () => ownsGrid;
+        Func<bool> canDrop = () => scenario == "provider-error" ? throw new InvalidOperationException() : scenario == "drop";
+        Func<bool> owns = () => ownsReceiver;
         Func<bool> escapeDown = () => escape;
-        Func<bool> release = () => (bool)Invoke("PermitHeldButtonRelease", edges, canDrop, owns, escapeDown, null)!;
+        Func<bool> cancel = () => (bool)Invoke("CancelBeforeRelease", edges, owns, escapeDown,
+            (Func<bool>)(() => scenario != "no-ack" && ownsReceiver && escape))!;
+        Func<bool> release = () => (bool)Invoke("PermitHeldButtonRelease", canDrop, cancel, null)!;
         Func<bool> dispatch = () =>
         {
             edgeType.GetMethod("PressButton", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(edges, null);
-            return canDrop();
+            return scenario == "drop";
         };
         Assert.Equal(status, Invoke("FinishDrag", edges, dispatch, release, owns, owns, null));
         Assert.Equal(expectedInput.Split(','), packets);
     }
+
+    [Theory]
+    [InlineData("visible", true, "30:36,50:55")]
+    [InlineData("revealed", true, "30:36,50:95,51:95,49:95,50:95,50:52,50:55")]
+    [InlineData("observer-lost", false, "30:36,50:95")]
+    [InlineData("route-covered", false, "30:36")]
+    [InlineData("substituted", false, "30:36,50:95,50:52")]
+    [InlineData("stale-drop", false, "30:36,50:95,50:52,50:55")]
+    public void HeldDragRequiresTheSameRowAtNeutralAndDrop(string scenario, bool complete, string path)
+    {
+        var intent = Invoke("ReadHeldGridDrag", HeldRequest())!;
+        var grid = intent.GetType().GetProperty("HeldGrid")!.GetValue(intent);
+        var row = JsonNode.Parse("""
+            {"element":{"left":10,"top":45,"right":90,"bottom":65,"runtimeId":[7,3]},
+             "row":{"bounds":{"x":10,"y":45,"width":80,"height":20}},
+             "resolved_row":{"identity":"ROW-060","row_index":60},
+             "neutral_down":{"x":50,"y":55},"visible_down":{"x":50,"y":55}}
+            """)!.AsObject();
+        var moves = new List<string>();
+        bool Move(int x, int y)
+        {
+            if (scenario == "route-covered" && y == 95) return false;
+            moves.Add($"{x}:{y}");
+            return true;
+        }
+        int reads = 0;
+        JsonObject? Observe()
+        {
+            reads++;
+            if (scenario == "observer-lost") return null;
+            if (scenario == "revealed" && reads == 1) return new JsonObject { ["target"] = null };
+            var sample = row.DeepClone();
+            if (scenario == "substituted" && reads == 2) sample["resolved_row"]!["identity"] = "ROW-061";
+            if (scenario == "stale-drop" && reads == 3) sample["element"]!["runtimeId"]![1] = 4;
+            return new JsonObject { ["target"] = sample };
+        }
+        var resolved = Invoke("TraverseHeldGrid", grid, scenario == "visible" ? row : null,
+            (Func<int, int, bool>)Move, (Func<int, bool>)(_ => true), (Func<JsonObject?>)Observe,
+            (Func<object, bool>)(_ => true), new JsonArray());
+        Assert.Equal(complete, resolved is not null);
+        Assert.Equal(path, string.Join(",", moves));
+    }
+
+    private static JsonObject HeldRequest() => JsonNode.Parse("""
+        {"shape":{"from":{"x":30,"y":30,"element":{"left":10,"top":20,"right":90,"bottom":40,"runtimeId":[7,1]}},
+        "grid":{"left":5,"top":5,"right":95,"bottom":100,"runtimeId":[7,2]},"selector":{"automation_id":"Grid"},
+        "target":{"action":"ensure_visible","row_key":"ROW-060","max_scrolls":40,"columns":["Phrase"]},
+        "source_logical_index":0,"modifiers":[],"duration_ms":200,"remaining_ms":5000}}
+        """)!.AsObject();
 
     [Theory]
     [InlineData("original", true)]
@@ -433,12 +507,7 @@ public sealed class NativePhysicalDragContractTests
     [InlineData("ambiguous-target-kind", false)]
     public void HeldGridRequestAdmitsOnlyOneBoundSourceGridAndTarget(string scenario, bool admitted)
     {
-        var input = JsonNode.Parse("""
-            {"shape":{"from":{"x":30,"y":30,"element":{"left":10,"top":20,"right":90,"bottom":40,"runtimeId":[7,1]}},
-            "grid":{"left":5,"top":5,"right":95,"bottom":100,"runtimeId":[7,2]},"selector":{"automation_id":"Grid"},
-            "target":{"action":"ensure_visible","row_key":"ROW-060","max_scrolls":40,"columns":["Phrase"]},
-            "source_logical_index":0,"modifiers":[],"duration_ms":200,"remaining_ms":5000}}
-            """)!.AsObject();
+        var input = HeldRequest();
         var shape = input["shape"]!;
         switch (scenario)
         {

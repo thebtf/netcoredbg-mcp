@@ -435,12 +435,12 @@ internal static class NativeControlFocus
                 }
                 JsonObject? ObserveHeldGrid()
                 {
-                    if (!primary || !HoldsClick() || !Connected()) return null;
+                    if (!primary || !Connected()) return null;
                     try
                     {
                         Send(new JsonObject { ["status"] = NativePhysicalClick.HeldGridObserve });
                         return Read(id, out _) is { Count: 2 } response &&
-                            (string?)response["operation"] == NativePhysicalClick.HeldGridObserve && HoldsClick() && Connected()
+                            (string?)response["operation"] == NativePhysicalClick.HeldGridObserve && Connected()
                             ? response["data"] as JsonObject : null;
                     }
                     catch (IOException) { return null; }

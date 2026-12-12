@@ -2690,11 +2690,11 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter
           'FullyQualifiedName~LegacySmokeMediaCorrelationTests|FullyQualifiedName~LegacySmokeMediaDiagnosticsTests|FullyQualifiedName~LegacySmokeUiBindingTests|FullyQualifiedName~LegacySmokeDragPlanTests|FullyQualifiedName~NativePhysicalDragContractTests|FullyQualifiedName~LegacySmokeV1UiTests|(FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceKeepsOriginalHitCustody&DisplayName~owned-stop-after-quick-evaluation)'
       - name: Check drag ownership before using the isolated desktop
-        if: inputs.scope == 'smoke-installed-custody'
+        if: inputs.scope == 'smoke-installed-custody' || inputs.scope == 'smoke-installed-actions'
         shell: pwsh
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter
-          'FullyQualifiedName~NativePhysicalDragContractTests|FullyQualifiedName~LegacySmokeDragPlanTests|FullyQualifiedName~LegacySmokeV1UiTests'
+          'FullyQualifiedName~NativePhysicalDragContractTests|FullyQualifiedName~LegacySmokeDragPlanTests|FullyQualifiedName~LegacySmokeV1UiTests|FullyQualifiedName~LegacySmokeUiBindingTests|FullyQualifiedName~SmokeReceiptKeepsTheOriginalProviderResult'
       - name: Check the declared media publication boundary
         if: inputs.scope == 'smoke-installed-media'
         shell: pwsh
