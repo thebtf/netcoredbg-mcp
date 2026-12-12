@@ -20,7 +20,7 @@ from . import native_scoped_keys_consumer as keys
 from .installed_python_reference import DIGEST
 from .native_grid_qualification import require_process
 from .native_installed_pair import STOCK
-from .native_keyboard_qualification import exchanges
+from .native_keyboard_qualification import exchanges, retired_keyboard_matches
 from .native_keyboard_qualification_editor import backend_refusal
 from .native_physical_click_consumer import DesktopWitness, foreground_observer
 from .native_raster_qualification import inventory
@@ -136,7 +136,7 @@ def check_retirement(owner, decoy, target_tail, decoy_tail, desktop):
                 and all(type(count) is int and type(after[field]) is int and 0 <= count
                         and (count <= after[field] if field in focus_fields else count == after[field])
                         for field, count in before.items()), error)
-    require(decoy_tail.get('keyboard', {}).get('packets') == decoy.get('keyboard', {}).get('packets'), error)
+    require(retired_keyboard_matches(decoy, decoy_tail), error)
 
 
 def raster_arguments(sample) -> dict[str, Any]:

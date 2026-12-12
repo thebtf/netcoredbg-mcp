@@ -121,14 +121,21 @@ def compare_catalog(actual, expected, *, candidate):
         require(actual[name] == {**released, 'description': known_description}, f'keyboard descriptor drift: {name}')
 
 
+def retired_keyboard_matches(last, terminal):
+    if 'keyboard' in terminal or 'keyboard' not in last:
+        return last.get('keyboard', {}).get('packets') == terminal.get('keyboard', {}).get('packets')
+    # A window-independent exit record has no editor. Bind it to the last live input sample.
+    return (terminal.get('role') == last.get('role') == 'decoy' and terminal.get('exitRequested') is True
+            and terminal.get('visible') is False and last['keyboard'].get('packets') == []
+            and type(last.get('seq')) is int and type(terminal.get('seq')) is int
+            and terminal.get('sampledSeq') == last.get('sampledSeq') == last['seq'] < terminal['seq'])
+
+
 def check_decoy_exit(last, terminal):
     if 'keyboard' in terminal:
         text.unchanged_decoy(last, terminal)
         return
-    # The discovery process writes a window-independent exit record after its editor is gone.
-    require(terminal['role'] == last['role'] == 'decoy' and terminal['exitRequested'] is True
-            and terminal['visible'] is False and terminal['sampledSeq'] == last['sampledSeq'] == last['seq']
-            and terminal['seq'] > last['seq'] and last['keyboard']['packets'] == []
+    require('keyboard' in last and retired_keyboard_matches(last, terminal)
             and all(terminal[k] == last[k] for k in ('pid', 'processStartTicks', 'handle', 'childEvents'))
             and all(terminal['events'][k] == last['events'][k] for k in ('key', 'mouse', 'invoke')),
             'incomplete or changed decoy at exit')
