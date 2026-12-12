@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -174,17 +175,29 @@ def hosted_job(origin, name):
     return job
 
 
-def receive(root, origin):
+def binary_response(path):
+    request = urllib.request.Request(f'https://api.github.com/repos/{REPOSITORY}/actions/{path}')
+    request.add_unredirected_header('Authorization', f"Bearer {os.environ['GH_TOKEN']}")
+    return urllib.request.urlopen(request, timeout=300)
+
+
+def download_registered(root, origin):
     producer = hosted_job(origin, origin.producer)
-    log = subprocess.check_output(api(f"jobs/{producer['id']}/logs")).decode('utf-8-sig')
+    with binary_response(f"jobs/{producer['id']}/logs") as source:
+        log = source.read().decode('utf-8-sig', errors='replace')
     listings = json.loads(subprocess.check_output(api(f'runs/{origin.run}/artifacts?name={origin.artifact}')))
     artifact, = listings['artifacts']
     record = match_registration(origin, producer, artifact, log)
     require(0 < artifact['size_in_bytes'] <= BUNDLE_LIMIT, 'oversized candidate upload')
     upload = root / 'upload.zip'
-    with upload.open('xb') as output:
-        subprocess.run(api(f"artifacts/{artifact['id']}/zip"), stdout=output, check=True, timeout=300)
-    inputs = install_upload(root, upload, origin, record)
+    with binary_response(f"artifacts/{artifact['id']}/zip") as source, upload.open('xb') as output:
+        shutil.copyfileobj(source, output)
+    require(upload.stat().st_size == artifact['size_in_bytes'], 'incomplete candidate transfer')
+    return install_upload(root, upload, origin, record)
+
+
+def receive(root, origin):
+    inputs = download_registered(root, origin)
     consumer = hosted_job(origin, f'Installed client / {origin.platform}')
     require(consumer['status'] == 'in_progress', 'consumer is not running')
     inputs.update(jobId=consumer['id'], buildSdk=shutil.which('dotnet'),

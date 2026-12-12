@@ -108,3 +108,34 @@ def test_job_log_and_action_upload_must_agree_on_the_exact_producer(tmp_path):
                                  (job, artifact, 'echo ' + line)):
         with pytest.raises(ValueError):
             candidate.match_registration(origin, other, uploaded, log)
+
+
+def test_receiver_reads_binary_log_and_blob_without_exposing_credentials(tmp_path, monkeypatch):
+    import urllib.request
+
+    origin, record, archive = fixture(tmp_path, 'windows-x64')
+    producer = dict(id=211, name=origin.producer, head_sha=origin.source, run_id=111,
+                    run_attempt=2, status='completed', conclusion='success')
+    artifact = dict(id=311, name=origin.artifact, digest='sha256:' + sha256(archive), expired=False,
+                    workflow_run=dict(id=111, head_sha=origin.source), size_in_bytes=archive.stat().st_size)
+    monkeypatch.setenv('GH_TOKEN', 'synthetic-per-job-value')
+    monkeypatch.setattr(candidate, 'hosted_job', lambda *_: producer)
+    monkeypatch.setattr(candidate.subprocess, 'check_output', lambda _: json.dumps({'artifacts': [artifact]}))
+    log = b'\x1b[32mBuild succeeded\x1b[0m\r\n' + (candidate.MARKER + json.dumps(record)).encode() + b'\r\n'
+
+    def redirect(request, timeout):
+        redirected = urllib.request.HTTPRedirectHandler().redirect_request(
+            request, None, 302, '', {}, 'https://downloads.example.org/expiry')
+        assert 'Authorization' in request.unredirected_hdrs
+        assert not redirected.has_header('Authorization')
+        if request.full_url.endswith('/jobs/211/logs'):
+            return io.BytesIO(log)
+        assert request.full_url.endswith('/artifacts/311/zip')
+        return archive.open('rb')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', redirect)
+    receiver = tmp_path / 'receiver'
+    receiver.mkdir()
+    actual = candidate.download_registered(receiver, origin)
+    assert Path(actual['host']).read_bytes() == b'NetCoreDbg.Mcp.Stateless.exe'
+    assert actual['producerJobId'] == 211 and actual['packageArtifactId'] == 311
