@@ -37,7 +37,8 @@ internal sealed class KeyboardScene
     internal void AddControls(Panel panel)
     {
         AutomationProperties.SetAutomationId(_editor, EditorId);
-        AutomationProperties.SetName(_editor, "Owned keyboard editor");
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_UNNAMED_EDITOR") != "1")
+            AutomationProperties.SetName(_editor, "Owned keyboard editor");
         AutomationProperties.SetAutomationId(_next, "ScopedKeysNext");
         var menu = new Menu();
         var child = new MenuItem { Header = "Run submenu action" };
@@ -179,6 +180,9 @@ internal sealed class KeyboardScene
         ["hwnd"] = DiscoveryContract.HandleText(_main),
         ["foreground"] = DiscoveryContract.HandleText(GetForegroundWindow()),
         ["focus"] = FocusId(),
+        ["caretIndex"] = _editor.CaretIndex,
+        ["selectionStart"] = _editor.SelectionStart,
+        ["selectionLength"] = _editor.SelectionLength,
         ["text"] = _editor.Text,
         ["nextText"] = _next.Text,
         ["submenuOpen"] = _parent.IsSubmenuOpen,

@@ -663,6 +663,31 @@ def verify_effect(root, cell, observed, action, before, after, *, reference, gro
     nonce = old["virtualGrid"]["gestures"]["nonce"] if "virtualGrid" in old else None
     if reference and name in ("click-noninvoke-ordinary", "click-noninvoke-inherited") and action["status"] == "PASS":
         reference_click(name, action, old, new)
+    elif reference and cell.effect == "hover":
+        first, last = old["pointer"], new["pointer"]
+        packets = delta(first, last)
+        point, report = first["buttonPoint"], action["result"]
+        require(action["status"] == "PASS" and report["targetProcessId"] == first["pid"] and
+                str(report["targetRootHwnd"]) == first["hwnd"] == first["foregroundHwnd"] == last["foregroundHwnd"] and
+                report["requestedPoint"] == report["actualPointer"] == last["cursor"] == point != first["cursor"] and
+                report["underPointer"] is report["hovered"] is report["foregroundVerified"] is report["focusUnchanged"] is True and
+                report["click"] is False and report["pointerMutationState"] == "moved" and last["mouseOverTarget"] is True and
+                all(first[key] == last[key] for key in ("focus", "buttonClicks", "nonInvokeClicks", "independentChildClicks")) and
+                len(packets) == 1 and packets[0]["kind"] == "move" and packets[0]["mapped"] is True and
+                packets[0]["left"] is packets[0]["right"] is False and actions.position(packets[0]) == point,
+                f"{name}: released hover did not move to the original target without another effect")
+    elif reference and cell.effect == "grid-set":
+        first, last = actions.grid(old), actions.grid(new)
+        selection = action["result"]
+        names = sorted(f"Virtual row {index}" for index in cell.expected)
+        require(action["status"] == selection["status"] == "PASS" and
+                first["gridInstance"] == last["gridInstance"] and first["rowCount"] == last["rowCount"] and
+                first["visibleIndices"] == last["visibleIndices"] and sorted(last["selectedRowNames"]) == names and
+                sorted(selection["selected_indices"]) == cell.expected and selection["selected_count"] == len(names),
+                f"{name}: released Grid selection does not match the original receiver")
+        if "row_identities" in cell.action:
+            require(selection["confirmed_selection"] is True and sorted(selection["observed_selected_identities"]) == names,
+                    f"{name}: released Grid did not confirm the requested identities")
     elif reference and cell.effect in {"straight-drag", "shaped-drag"}:
         pointer_before, pointer_after = old["pointer"], new["pointer"]
         packets = delta(pointer_before, pointer_after)
@@ -801,6 +826,9 @@ def compare_row(name, candidate, released, root_candidates, root_reference):
     old_case, old_observed, old_action = transition(right, cell, reference=True)
     status = {"candidateStatus": left["status"], "referenceStatus": right["status"],
               "candidateActionStatus": action.get("status"), "referenceActionStatus": old_action.get("status")}
+    if name == "grid-set-duplicate-identity":
+        require(action["reason"] == old_action["reason"] == "grid identity selection contains duplicate identities",
+                "duplicate selection did not give the typed row identity refusal")
     if name == "click-noninvoke-inherited":
         require(left["status"] == case["status"] == observed["status"] == action["status"] == "BLOCKED" and
                 right["status"] == old_case["status"] == old_observed["status"] == old_action["status"] == "PASS" and

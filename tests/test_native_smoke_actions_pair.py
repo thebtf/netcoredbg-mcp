@@ -13,6 +13,28 @@ from .native_smoke_actions_pair import (
 )
 
 
+@pytest.mark.parametrize("fault", ["caret_index", "selection", "focus_within", "text"])
+def test_editor_state_requires_the_receivers_actual_caret_selection_and_focus(fault):
+    from . import native_smoke_actions_pair as actions
+
+    case = next(cell for cell in actions.keyboard_cells() if cell.name == "text-read-state")
+    assert isinstance(case.expected, dict)
+    value = case.expected["state"]
+    end = len(value.encode("utf-16-le")) // 2
+    sample = {"keyboard": {"text": value, "focus": actions.EDITOR, "caretIndex": end,
+                           "selectionStart": end, "selectionLength": 0}}
+    row = {"name": "state", "kind": "ui.text", "value": value, "caret_index": end,
+           "selection": {"start": end, "end": end}, "focus_within": True}
+    transition = {"probes": {"after": [row]}}
+    actions.check_probe_values(case, transition, sample, sample)
+    if fault == "text":
+        sample["keyboard"]["text"] = "other"
+    else:
+        row[fault] = {"caret_index": 0, "selection": {"start": 0, "end": end}, "focus_within": False}[fault]
+    with pytest.raises(ValueError, match="editor|caret"):
+        actions.check_probe_values(case, transition, sample, sample)
+
+
 def held_observations():
     order = list(CUE_NAMES)
     order.remove(CUE_SOURCE)

@@ -71,6 +71,9 @@ internal static class LegacySmokeUiProbe
             result["outcome_unknown"] = true;
             return Finish("IMPASSE", reply.Reason);
         }
+        if (command == LegacySmokeUiCommand.Property && reply.Delivery == LegacySmokeUiDelivery.Refused &&
+            reply.Reason == "selector not found" && (bool?)reply.Data?["found"] == false)
+            reply = LegacySmokeUiReply.Completed(new JsonObject { ["value"] = null });
         var status = Status(reply);
         if (status != "PASS" || reply.Data is not { } data)
         {
@@ -129,7 +132,6 @@ internal static class LegacySmokeUiProbe
             return Finish(Text(assertion["status"])!, Text(assertion["reason"]));
         }
         var value = command == LegacySmokeUiCommand.Property ? data["value"] : data["text"] ?? data["value"];
-        result["value"] = value?.DeepClone();
         foreach (var field in new[] { "selection", "caret_index", "focus_within", "enabled", "visible", "source" })
             if (data.ContainsKey(field)) result[field] = data[field]?.DeepClone();
         if (textAction == "assert")
@@ -140,6 +142,7 @@ internal static class LegacySmokeUiProbe
             if (probe["contains"] is { } required && !text.Contains(LegacyRuntimeSmokeV2.PyString(required), StringComparison.Ordinal) ||
                 probe["equals"] is { } equal && text != LegacyRuntimeSmokeV2.PyString(equal)) return Finish("FAIL", "text assertion failed");
         }
+        result["value"] = value?.DeepClone();
         if (probe.TryGetPropertyValue("expected", out var expectation))
         {
             result["expected"] = expectation?.DeepClone();

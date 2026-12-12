@@ -58,7 +58,11 @@ POINTER = {
     "NATIVE_DISCOVERY_SELECTOR_CLICK": "1",
     "NATIVE_DISCOVERY_OWNED_HOVER": "1",
 }
-KEYBOARD = {"NATIVE_DISCOVERY_SCOPED_KEYS": "1", "NATIVE_DISCOVERY_SNAPSHOTS": "1"}
+KEYBOARD = {
+    "NATIVE_DISCOVERY_SCOPED_KEYS": "1",
+    "NATIVE_DISCOVERY_SNAPSHOTS": "1",
+    "NATIVE_DISCOVERY_UNNAMED_EDITOR": "1",
+}
 DRAG = {"NATIVE_DISCOVERY_POINTER": "1", "NATIVE_DISCOVERY_OWNED_DRAG": "1"}
 GRID_PROFILE = {**SCENE, "NATIVE_DISCOVERY_GRID_VIEWPORT_WITNESS": "1"}
 
@@ -297,13 +301,12 @@ def pointer_cells():
         Cell(
             "property-foreign-selector",
             None,
-            status="BLOCKED",
+            expected={"wrong": None},
             probes=(
                 ProbeCheck(
                     property_probe(
                         "wrong", {"automation_id": "DecoyAction"}, "automationId", phase="before"
                     ),
-                    before_status="BLOCKED",
                 ),
             ),
         ),
@@ -412,7 +415,7 @@ def keyboard_cells():
                     before_status="FAIL",
                 ),
             ),
-            expected={"precondition": prefix},
+            expected={"precondition": None},
         ),
         Cell(
             "replace-selection-literal",
@@ -469,6 +472,33 @@ def keyboard_cells():
             },
         ),
         Cell(
+            "ui-pack-foreign-miss",
+            NOOP,
+            status="BLOCKED",
+            probes=(
+                ProbeCheck(
+                    {
+                        **pack(
+                            "foreign-miss",
+                            property_probe(
+                                "foreign", {"automation_id": "DecoyAction"}, "automationId"
+                            ),
+                            text("text-leaf", action="read"),
+                        ),
+                        "phase": "after",
+                    },
+                    status="BLOCKED",
+                ),
+            ),
+            expected={
+                "foreign-miss": {
+                    "source_statuses": ["PASS", "PASS"],
+                    "classification": "DISAGREEING_SOURCES",
+                    "source_values": [None, replacement],
+                }
+            },
+        ),
+        Cell(
             "ui-pack-blocked-leaf",
             NOOP,
             status="BLOCKED",
@@ -477,9 +507,7 @@ def keyboard_cells():
                     {
                         **pack(
                             "blocked-leaf",
-                            property_probe(
-                                "foreign", {"automation_id": "DecoyAction"}, "automationId"
-                            ),
+                            {"kind": "ui.property", "name": "unscoped", "property": "automationId"},
                             text("text-leaf", action="read"),
                         ),
                         "phase": "after",
@@ -508,7 +536,7 @@ def keyboard_cells():
             probes=(
                 ProbeCheck(text("required", must_exist=True, phase="before"), before_status="FAIL"),
             ),
-            expected={"required": ""},
+            expected={"required": None},
         ),
     )
 
@@ -566,6 +594,12 @@ def grid_cells():
         Cell(
             "grid-set-duplicate-identity",
             grid_action("select", row_identities=[" " + row(1), row(1), row(2)]),
+            status="BLOCKED",
+            action_status="BLOCKED",
+        ),
+        Cell(
+            "grid-set-exact-range",
+            grid_action("select", row_identities=[row(1), row(2)]),
             "grid-set",
             expected=[1, 2],
         ),
@@ -846,10 +880,14 @@ def check_probe_values(cell, transition, before, after):
                         f"{name}: UI text did not match the original editor",
                     )
                 if name == "state":
+                    editor = witness["keyboard"]
                     require(
                         type(row.get("caret_index")) is int
-                        and row.get("focus_within") is True
-                        and row["selection"]["start"] == row["selection"]["end"] == len(want),
+                        and row["caret_index"] == editor["caretIndex"]
+                        and row.get("focus_within") is True and editor["focus"] == EDITOR
+                        and row["selection"]["start"] == row["selection"]["end"] == editor["selectionStart"]
+                        and editor["selectionLength"] == 0
+                        and editor["selectionStart"] == editor["caretIndex"] == len(want.encode("utf-16-le")) // 2,
                         "text state omitted the actual collapsed selection/caret/focus",
                     )
 
@@ -1014,6 +1052,10 @@ def check_effect(cell, action, before, after, nonce):
                     )
         else:
             require(old == new, f"{cell.name}: editor or keyboard packet journal changed")
+            if cell.name == "text-explicit-assert-fails-before":
+                require(old["text"] == "seed", "missing seeded text before the failed assertion")
+            if cell.name == "text-empty-required":
+                require(old["text"] == "", "required text did not fail on an empty editor")
     if "virtualGrid" in before:
         old, new = grid(before), grid(after)
         require(
@@ -1251,7 +1293,7 @@ class Receiver:
 
     async def sample(self, label, *, command=None):
         action = command or self.command
-        if self.command == "virtual-grid-sample":
+        if isinstance(self.oracle, GestureOracle):
             raw = await self.oracle.sample(self.bound, {}, label, action)
             grid(raw)
             require(

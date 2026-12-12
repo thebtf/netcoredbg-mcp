@@ -58,6 +58,7 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
         if (selector is null || kind == "ui.text.type_replace_selection" && input["selector"] is not JsonObject)
             return new LegacySmokeUnavailableAction(kind, noGlobalInput) { Reason = "invalid selector payload" };
         var route = kind[3..].Replace('.', '_');
+        string? refusal = null;
         Operation? operation = kind switch
         {
             "ui.invoke" => new Single(LegacySmokeUiCommand.Invoke, selector),
@@ -69,12 +70,12 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
             "ui.double_click_verified" => Postcondition(input, selector, LegacySmokeUiCommand.DoubleClick),
             "ui.key_sequence" => new Keyboard(Keys(input["keys"]), null),
             "ui.text.type_replace_selection" when Text(input["text"]) is { } text => new Keyboard(ReplacementKeys(text), text),
-            "ui.grid.select" => GridSelection(input, selector),
+            "ui.grid.select" => GridSelection(input, selector, out refusal),
             "ui.grid.get_state" or "ui.grid.assert_range" or "ui.grid.ensure_visible" or "ui.grid.select_row" or
                 "ui.grid.click_row" or "ui.grid.right_click_row" or "ui.grid.double_click_row" => GridOperation(kind[8..], input, selector),
             _ => null,
         };
-        if (operation is null) return new LegacySmokeUnavailableAction(kind, noGlobalInput) { Reason = "invalid action arguments" };
+        if (operation is null) return new LegacySmokeUnavailableAction(kind, noGlobalInput) { Reason = refusal ?? "invalid action arguments" };
         return new LegacySmokeUiAction(kind switch
         {
             "ui.input.ensure_target" => "ensure_target", "ui.text.type_replace_selection" => "text_type_replace_selection", _ => route,
@@ -273,8 +274,9 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
         return new(command, Property(target, property), expected);
     }
 
-    private static Single? GridSelection(JsonObject input, JsonObject selector)
+    private static Single? GridSelection(JsonObject input, JsonObject selector, out string? refusal)
     {
+        refusal = null;
         JsonObject request;
         if (input.TryGetPropertyValue("row_identities", out var raw))
         {
@@ -286,7 +288,12 @@ internal sealed record LegacySmokeUiAction(string Route, JsonObject Selector, Le
             {
                 string id = LegacyRuntimeSmokeV2.Truth(entry) ? LegacyRuntimeSmokeV2.PyString(entry).Trim() : "";
                 if (id.Length == 0) return null;
-                if (seen.Add(id)) rows.Add(id);
+                if (!seen.Add(id))
+                {
+                    refusal = "grid identity selection contains duplicate identities";
+                    return null;
+                }
+                rows.Add(id);
             }
             request["row_identities"] = rows;
             if (input["rows"] is JsonObject window) request["rows"] = window.DeepClone();

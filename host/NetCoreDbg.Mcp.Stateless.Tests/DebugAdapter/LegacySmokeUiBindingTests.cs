@@ -37,6 +37,62 @@ public sealed class LegacySmokeUiBindingTests
         Assert.Equal(delivery == "Unknown" ? true : null, (bool?)action["outcome_unknown"]);
     }
 
+    [Fact]
+    public async Task DuplicateGridIdentityCannotDispatchOrFallBackToIndices()
+    {
+        var plan = Plan("""
+            {"kind":"ui.grid.select","selector":{"automation_id":"Grid"},"identity":{"column":"Name"},
+             "row_identities":[" First", "First", "Second"],"indices":[2]}
+            """);
+        var result = await Run(plan, (_, _) => throw new InvalidOperationException("Duplicate identities were dispatched."));
+        Assert.Equal("BLOCKED", (string?)result["status"]);
+        Assert.Equal("Refused", (string?)ActionOf(result)["delivery"]);
+        Assert.Equal("grid identity selection contains duplicate identities", (string?)ActionOf(result)["reason"]);
+    }
+
+    [Theory]
+    [InlineData("seed", "absent", "FAIL")]
+    [InlineData("", "", "FAIL")]
+    [InlineData("seed", "ee", "PASS")]
+    public async Task TextAssertionPublishesOnlyConfirmedValues(string actual, string required, string status)
+    {
+        var plan = Plan("""{"kind":"ui.noop"}""");
+        plan["cases"]![0]!["transitions"]![0]!["probes"] = JsonNode.Parse($$$"""
+            [{"name":"precondition","kind":"ui.text","action":"assert","phase":"before",
+              "selector":{"automation_id":"Editor"},"contains":"{{{required}}}","must_exist":true}]
+            """);
+        var result = await Run(plan, (command, _) => command == "TextRead"
+            ? ("Completed", new JsonObject { ["text"] = actual }, null, null)
+            : throw new InvalidOperationException(command));
+        var step = result["cases"]![0]!["transitions"]![0]!;
+        Assert.Equal(status, (string?)result["status"]);
+        var row = Assert.Single(step["probes"]!["before"]!.AsArray())!.AsObject();
+        Assert.Equal(status, (string?)row["status"]);
+        Assert.True(row.TryGetPropertyValue("value", out var value));
+        Assert.Equal(status == "PASS" ? actual : null, (string?)value);
+        if (status == "FAIL") Assert.Empty(step["actions"]!.AsArray());
+    }
+
+    [Theory]
+    [InlineData("automationId", "selector not found", "PASS")]
+    [InlineData("text", "field missing", "BLOCKED")]
+    [InlineData("automationId", "owner changed", "BLOCKED")]
+    public async Task OnlyAnObservedPropertyMissProjectsNull(string property, string reason, string status)
+    {
+        var plan = Plan("""{"kind":"ui.noop"}""");
+        plan["cases"]![0]!["transitions"]![0]!["probes"] = JsonNode.Parse($$$"""
+            [{"name":"missing","kind":"ui.property","property":"{{{property}}}","phase":"before",
+              "selector":{"automation_id":"Missing"}}]
+            """);
+        var result = await Run(plan, (command, _) => command == "Property"
+            ? ("Refused", reason == "owner changed" ? null : new JsonObject { ["found"] = false }, reason, null)
+            : throw new InvalidOperationException(command));
+        var row = result["cases"]![0]!["transitions"]![0]!["probes"]!["before"]![0]!.AsObject();
+        Assert.Equal(status, (string?)row["status"]);
+        Assert.True(row.TryGetPropertyValue("value", out var value));
+        Assert.Null(value);
+    }
+
     [Theory]
     [InlineData("ui.hover")]
     [InlineData("ui.click_verified")]

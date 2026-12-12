@@ -103,6 +103,35 @@ def test_unsigned_wheel_click_needs_both_packets_and_the_original_receiver_count
         frozen.reference_click(name, action, {"pointer": earlier}, {"pointer": {**later, "processStartTicks": "101"}})
 
 
+def test_wheel_hover_needs_the_original_move_and_must_not_replace_a_signed_native_move():
+    point = {"x": 3, "y": 5}
+    old = {"pid": 2, "processStartTicks": "100", "hwnd": "40", "seq": 1, "lastSequence": 0,
+           "dropped": 0, "packets": [], "buttonPoint": point, "foregroundHwnd": "40", "focus": "Edit",
+           "buttonClicks": 1, "nonInvokeClicks": 2, "independentChildClicks": 0, "cursor": {"x": 4, "y": 8}}
+    packet = {"seq": 1, "kind": "move", "mapped": True, "screenX": 3, "screenY": 5,
+              "signature": 0, "left": False, "right": False}
+    new = {**old, "seq": 2, "lastSequence": 1, "packets": [packet], "cursor": point, "mouseOverTarget": True}
+    result = {"targetRootHwnd": 40, "targetProcessId": 2, "requestedPoint": point, "actualPointer": point,
+              "underPointer": True, "hovered": True, "foregroundVerified": True, "focusUnchanged": True,
+              "click": False, "pointerMutationState": "moved"}
+    cell = next(cell for cell in frozen.actions.pointer_cells() if cell.name == "hover-original")
+
+    def replay(witness, report=result, reference=True):
+        frozen.verify_effect(None, cell, {"probes": {}}, {"status": "PASS", "result": report},
+                             {"observation": {"pointer": old}}, {"observation": {"pointer": witness}},
+                             reference=reference, group="pointer")
+
+    replay(new)
+    for change in ({"focus": "Other"}, {"buttonClicks": 2}, {"packets": [{**packet, "left": True}]},
+                   {"packets": [{**packet, "mapped": False}]}, {"packets": [{**packet, "screenX": 4}]}):
+        with pytest.raises(ValueError):
+            replay({**new, **change})
+    with pytest.raises(ValueError):
+        replay(new, {**result, "targetProcessId": 9})
+    with pytest.raises(ValueError):
+        replay(new, reference=False)
+
+
 def test_following_noop_must_be_refused_for_the_same_kind_of_cleanup_barrier(tmp_path):
     name = frozen.actions.CLEANUP_CONTROL
     actual = {"group": "cleanup", "cell": frozen.actions.Cell(name, frozen.actions.NOOP),
