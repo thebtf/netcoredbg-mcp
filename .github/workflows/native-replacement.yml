@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-047' && format('Candidate diagnostic / {0} / {1}', inputs.scope, inputs.install_platform) ||
+  ${{ inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' && inputs.card == 'NCD-047' && 'Native replacement / NCD-047' ||
+      inputs.card == 'NCD-047' && format('Candidate diagnostic / {0} / {1}', inputs.scope, inputs.install_platform) ||
       inputs.card == 'NCD-009' && inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows' && inputs.install_platform == 'windows-x64' && 'Native replacement / NCD-009' ||
       inputs.card == 'NCD-009' && format('Smoke diagnostic / {0}', inputs.scope) ||
       github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-051' && inputs.scope == 'preflight' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64' && 'Windows guest boot diagnostic / NCD-051' ||
@@ -311,6 +312,7 @@ on:
             posix-native-path,
             posix-qualification,
             candidate-install,
+            candidate-assembled,
             candidate-darwin,
             candidate-posix,
             candidate-controls,
@@ -521,13 +523,14 @@ jobs:
 
   clean-windows-probe-inputs:
     name: Build independent Windows guest inputs
+    needs: candidate-package
     if: >-
-      github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' &&
-      inputs.install_platform == 'windows-x64' &&
+      !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' &&
+      ((inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' && inputs.card == 'NCD-047' && needs.candidate-package.result == 'success') || (inputs.install_platform == 'windows-x64' &&
       ((inputs.card == 'NCD-047' && inputs.scope == 'candidate-windows' && inputs.mode == 'diagnostic' && inputs.candidate_run != '') ||
        (inputs.card == 'NCD-051' && ((inputs.scope == 'preflight' && inputs.mode == 'preflight') ||
         (inputs.scope == 'guest-paired' && (inputs.mode == 'diagnostic' || inputs.mode == 'qualification')) ||
-        ((inputs.scope == 'stock-first' || inputs.scope == 'stock-first-loose') && inputs.mode == 'diagnostic'))))
+        ((inputs.scope == 'stock-first' || inputs.scope == 'stock-first-loose') && inputs.mode == 'diagnostic'))))))
     runs-on: windows-2025
     timeout-minutes: 15
     env:
@@ -562,7 +565,7 @@ jobs:
             dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o (Join-Path $root 'fixture')
           }
       - name: Publish the paired Windows client and clean guest receiver
-        if: inputs.scope == 'guest-paired' || inputs.scope == 'candidate-windows'
+        if: inputs.scope == 'guest-paired' || inputs.scope == 'candidate-windows' || inputs.scope == 'candidate-assembled'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -640,7 +643,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_ARTIFACT_ID: ${{ needs.clean-windows-probe-inputs.outputs.archive-id }}
           BUILD_ARTIFACT_DIGEST: ${{ needs.clean-windows-probe-inputs.outputs.archive-digest }}
-          OBSERVATION_SCOPE: ${{ inputs.scope }}
+          OBSERVATION_SCOPE: ${{ inputs.scope == 'candidate-assembled' && 'candidate-windows' || inputs.scope }}
         shell: bash
         run: |
           set -euo pipefail
@@ -713,16 +716,16 @@ jobs:
       - name: Run the selected Windows guest observation
         env:
           BOOT_CARD: ${{ inputs.card }}
-          BOOT_SCOPE: ${{ inputs.scope }}
+          BOOT_SCOPE: ${{ inputs.scope == 'candidate-assembled' && 'candidate-windows' || inputs.scope }}
           BOOT_MODE: ${{ inputs.mode }}
-          BOOT_PLATFORM: ${{ inputs.install_platform }}
+          BOOT_PLATFORM: ${{ inputs.scope == 'candidate-assembled' && 'windows-x64' || inputs.install_platform }}
         shell: bash
         run: /usr/bin/python3 -m tests.native_clean_windows_boot --interactive "$RUNNER_TEMP/ncd-051-payload"
       - name: Retain original input and guest observations
         if: always() && !cancelled()
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ inputs.card }}-${{ inputs.mode == 'diagnostic' && format('{0}-', inputs.scope) || '' }}windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.scope == 'candidate-assembled' && 'profiles-guest-NCD-047' || inputs.card }}-${{ inputs.mode == 'diagnostic' && format('{0}-', inputs.scope) || '' }}windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/ncd-051-host-inputs/
             ${{ runner.temp }}/ncd-051-interactive-evidence/
@@ -2383,7 +2386,11 @@ jobs:
 
   candidate-package:
     name: Build candidate / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-047' && (inputs.scope == 'candidate-install' || (inputs.scope == 'candidate-darwin' && contains(fromJSON('["all","macos-x64","macos-arm64"]'), inputs.install_platform))) && inputs.mode == 'diagnostic' && !inputs.candidate_run
+    if: >-
+      github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
+      ((inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' && inputs.card == 'NCD-047' && github.ref == 'refs/heads/task/NCD-047' && github.run_attempt == '1' && !inputs.candidate_run &&
+        inputs.install_platform == 'all' && inputs.ui_batch == 'all' && inputs.read_profile == 'both') ||
+       (inputs.card == 'NCD-047' && (inputs.scope == 'candidate-install' || (inputs.scope == 'candidate-darwin' && contains(fromJSON('["all","macos-x64","macos-arm64"]'), inputs.install_platform))) && inputs.mode == 'diagnostic' && !inputs.candidate_run))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 30
     strategy: &candidate-strategy
@@ -2439,13 +2446,14 @@ jobs:
     name: Installed client / ${{ matrix.platform }}
     if: >-
       !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
-      inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' &&
+      ((inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' && inputs.card == 'NCD-047' && needs.candidate-package.result == 'success') ||
+       (inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' &&
       ((inputs.scope == 'candidate-darwin' && !inputs.candidate_run && needs.candidate-package.result == 'success') ||
        ((inputs.scope == 'candidate-posix' || inputs.scope == 'candidate-controls' || inputs.scope == 'candidate-ui-refusals') && inputs.candidate_run != '' && inputs.install_platform != 'windows-x64') ||
        (inputs.scope == 'candidate-wrappers' && inputs.candidate_run != '' && contains(fromJSON('["all","macos-x64","macos-arm64"]'), inputs.install_platform)) ||
        inputs.scope == 'candidate-install' || ((inputs.scope == 'candidate-recovery' || inputs.scope == 'candidate-portability') && inputs.candidate_run != '') ||
        (inputs.scope == 'candidate-attach' && inputs.candidate_run != '' &&
-       contains(fromJSON('["linux-x64","linux-arm64","macos-x64","macos-arm64"]'), inputs.install_platform)))
+       contains(fromJSON('["linux-x64","linux-arm64","macos-x64","macos-arm64"]'), inputs.install_platform)))))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 60
     strategy: *candidate-strategy
@@ -2483,16 +2491,59 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-install-NCD-047-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.scope == 'candidate-assembled' && 'profiles-install-NCD-047' || 'diagnostic-install-NCD-047' }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
+  candidate-behavior:
+    name: Installed behavior / ${{ matrix.platform }}
+    needs: candidate-package
+    if: >-
+      (inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' && inputs.card == 'NCD-047' && needs.candidate-package.result == 'success')
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x64, linux-arm64, macos-x64, macos-arm64]
+    env: *candidate-environment
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install uv==0.13.5 psutil==7.2.2 mcp==1.25.0
+      - name: Verify the other job's package before executing any installation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m tests.native_assembled_candidate receive ${{ matrix.platform }}
+      - name: Run the complete registered console pair
+        run: python -m tests.native_assembled_candidate observe ${{ matrix.platform }}
+      - name: Retain the original calls and fixture evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: profiles-behavior-NCD-047-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+
   candidate-linux:
+    needs: candidate-package
     name: Installed Linux guest / ${{ matrix.platform }}
     if: >-
-      github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
-      inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' && (inputs.scope == 'candidate-linux' || inputs.scope == 'candidate-linux-debug') &&
-      inputs.candidate_run != '' && contains(fromJSON('["all","linux-x64","linux-arm64"]'), inputs.install_platform)
+      !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
+      ((inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' && inputs.card == 'NCD-047' && needs.candidate-package.result == 'success') ||
+       (inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' && (inputs.scope == 'candidate-linux' || inputs.scope == 'candidate-linux-debug') &&
+      inputs.candidate_run != '' && contains(fromJSON('["all","linux-x64","linux-arm64"]'), inputs.install_platform)))
     runs-on: ${{ matrix.platform == 'linux-arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     strategy:
@@ -2565,18 +2616,20 @@ jobs:
         uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: diagnostic-linux-NCD-047-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.scope == 'candidate-assembled' && 'profiles-linux-NCD-047' || 'diagnostic-linux-NCD-047' }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
   candidate-debugger:
+    needs: candidate-package
     name: Installed debugger / ${{ matrix.platform }}
     if: >-
-      github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
-      inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' && inputs.candidate_run != '' &&
+      !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
+      ((inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' && inputs.card == 'NCD-047' && needs.candidate-package.result == 'success') ||
+       (inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' && inputs.candidate_run != '' &&
       ((inputs.scope == 'candidate-exception' && inputs.install_platform == 'macos-arm64') ||
        (inputs.scope == 'candidate-lifecycle' && contains(fromJSON('["all","linux-arm64","macos-x64","macos-arm64"]'), inputs.install_platform)) ||
-       (inputs.scope == 'candidate-debugger' && contains(fromJSON('["all","windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]'), inputs.install_platform)))
+       (inputs.scope == 'candidate-debugger' && contains(fromJSON('["all","windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]'), inputs.install_platform)))))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 90
     strategy:
@@ -2611,7 +2664,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-debugger-NCD-047-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.scope == 'candidate-assembled' && 'profiles-debugger-NCD-047' || 'diagnostic-debugger-NCD-047' }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
@@ -2959,13 +3012,15 @@ jobs:
     name: ${{ inputs.card == 'NCD-047' && 'Installed smoke / windows-x64' || inputs.mode == 'qualification' && 'NCD-009 / windows-x64' || format('Smoke diagnostic / {0} / windows-x64', inputs.scope) }}
     if: >-
       !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
-      ((inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' && inputs.scope == 'candidate-smoke' &&
+      ((inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' && inputs.card == 'NCD-047' && needs.candidate-package.result == 'success') ||
+       (inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' && inputs.scope == 'candidate-smoke' &&
         inputs.install_platform == 'windows-x64' && inputs.candidate_run != '') ||
        (inputs.card == 'NCD-009' && inputs.install_platform == 'windows-x64' &&
       ((inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows') ||
        (inputs.mode == 'diagnostic' && contains(fromJSON('["smoke-installed-actions","smoke-installed-custody","smoke-installed-grid-refresh","smoke-installed-attachment","smoke-installed-generated","smoke-installed-frameworks","smoke-installed-profiles","smoke-installed-media"]'), inputs.scope)))))
     env:
       SMOKE_CARD: ${{ inputs.card }}
+      CANDIDATE_SCOPE: ${{ inputs.scope }}
       CANDIDATE_MODE: ${{ inputs.mode }}
       CANDIDATE_RUN: ${{ inputs.candidate_run }}
       NCD009_MODE: ${{ inputs.mode }}
@@ -3113,7 +3168,8 @@ jobs:
           assembled = os.environ["SMOKE_CARD"] == "NCD-047"
           if assembled:
               from tests.native_smoke_windows_receipt import WINDOWS_QUALIFICATION, load, reserve_smoke
-              from tests.native_assembled_candidate import verify_install
+              if (mode, scope) == ("diagnostic", "candidate-smoke"):
+                  from tests.native_assembled_candidate import verify_install
               mode, scope = WINDOWS_QUALIFICATION
           selected = selected_observers(mode, scope)
           platform = "windows-x64"
@@ -3247,7 +3303,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ inputs.card }}-${{ inputs.mode == 'diagnostic' && format('diagnostic-{0}-', inputs.scope) || '' }}windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.scope == 'candidate-assembled' && 'profiles-smoke-NCD-047' || inputs.card }}-${{ inputs.mode == 'diagnostic' && format('diagnostic-{0}-', inputs.scope) || '' }}windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-009-evidence-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
       - name: Emit the exact NCD-009 acceptance receipt
@@ -4154,6 +4210,7 @@ jobs:
           if-no-files-found: error
 
   parity:
+    needs: candidate-package
     name: ${{ inputs.card == 'NCD-047' && 'Installed UI' || inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }} / windows-x64
     env:
       DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER: "1"
@@ -4165,11 +4222,11 @@ jobs:
       CANDIDATE_MODE: ${{ inputs.mode }}
       PARITY_CARD: ${{ inputs.card == 'NCD-047' && 'NCD-006' || inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
       PARITY_SNAPSHOT_CASE: ${{ inputs.snapshot_case || 'normal' }}
-      PARITY_INSTALL_PLATFORM: ${{ inputs.install_platform }}
+      PARITY_INSTALL_PLATFORM: ${{ inputs.scope == 'candidate-assembled' && 'windows-x64' || inputs.install_platform }}
       PARITY_DISPATCH_MODE: ${{ inputs.mode }}
-      PARITY_MODE: ${{ inputs.card == 'NCD-047' && inputs.scope == 'candidate-ui' && 'qualification' || inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
+      PARITY_MODE: ${{ inputs.card == 'NCD-047' && (inputs.scope == 'candidate-ui' || inputs.scope == 'candidate-assembled') && 'qualification' || inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
     if: >-
-      github.repository == 'thebtf/netcoredbg-mcp' &&
+      !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' &&
       (!contains(fromJSON('["ui-downstream","ui-composed","ui-contract-gaps","ui-keyboard-selectors"]'), inputs.scope) || inputs.card == 'NCD-006' || (inputs.card == 'NCD-047' && inputs.scope == 'ui-keyboard-selectors')) &&
       inputs.pointer_case != 'wpf-row-hit-policy' &&
       (inputs.pointer_case != 'click-foreground-control' || (inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'primary')) &&
@@ -4186,6 +4243,7 @@ jobs:
          (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
          (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && contains(fromJSON('["owned-held-modifiers","owned-held-modifiers-retire"]'), inputs.scope) && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary' && !(inputs.scope == 'owned-held-modifiers-retire' && inputs.mode == 'preflight')) ||
          (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-006' && ((inputs.scope == 'qualification' && inputs.mode == 'qualification') || (contains(fromJSON('["ui-downstream","ui-composed","ui-contract-gaps","ui-keyboard-selectors"]'), inputs.scope) && inputs.mode == 'diagnostic')) && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both' && github.run_attempt == '1') ||
+         (inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' && inputs.card == 'NCD-047' && needs.candidate-package.result == 'success') ||
          (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-047' && (inputs.scope == 'candidate-ui' || inputs.scope == 'ui-keyboard-selectors') && inputs.mode == 'diagnostic' && inputs.candidate_run != '' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both' && github.run_attempt == '1') ||
          (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both') ||
          (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), inputs.scope)) ||
@@ -5109,7 +5167,7 @@ jobs:
         if: success() && inputs.scope != 'ui-downstream' && env.PARITY_MODE == 'qualification'
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ inputs.card == 'NCD-047' && 'diagnostic-ui-NCD-047' || env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.scope == 'candidate-assembled' && 'profiles-ui-NCD-047' || inputs.card == 'NCD-047' && 'diagnostic-ui-NCD-047' || env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: error
           overwrite: false

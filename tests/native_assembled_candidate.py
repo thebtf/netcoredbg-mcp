@@ -196,6 +196,31 @@ def download_registered(root, origin):
     return install_upload(root, upload, origin, record)
 
 
+ASSEMBLED = 'candidate-assembled'
+
+
+def require_assembly_dispatch(env):
+    """Authenticate the original five-platform dispatch before a consumer admits any bytes."""
+    expected = {
+        'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REPOSITORY': REPOSITORY,
+        'GITHUB_REF': 'refs/heads/task/NCD-047', 'GITHUB_RUN_ATTEMPT': '1',
+        'CANDIDATE_SCOPE': ASSEMBLED, 'CANDIDATE_MODE': 'qualification', 'CANDIDATE_RUN': '',
+    }
+    sha = env.get('GITHUB_SHA', '')
+    require(all(env.get(key) == value for key, value in expected.items())
+            and re.fullmatch(r'[0-9a-f]{40}', sha) and env.get('GITHUB_WORKFLOW_SHA') == sha
+            and re.fullmatch(r'[1-9][0-9]*', env.get('GITHUB_RUN_ID', '')),
+            'wrong assembled candidate reservation')
+    event_file = env.get('GITHUB_EVENT_PATH')
+    require(bool(event_file), 'missing original dispatch event')
+    event = json.loads(Path(event_file).read_bytes())
+    inputs = event.get('inputs')
+    required = {'card': 'NCD-047', 'mode': 'qualification', 'scope': ASSEMBLED,
+                'install_platform': 'all', 'read_profile': 'both', 'ui_batch': 'all'}
+    require(isinstance(inputs, dict) and all(inputs.get(k) == v for k, v in required.items())
+            and inputs.get('candidate_run', '') == '', 'partial or replayed dispatch cannot qualify')
+
+
 def producer_origin(current, replay, mode):
     if not replay:
         return current
@@ -231,13 +256,14 @@ def receive(root, current):
     inputs = download_registered(root, origin)
     job_name = {'candidate-install': 'Installed client', 'smoke-installed-windows': 'Installed smoke',
                 'candidate-linux': 'Installed Linux guest', 'candidate-debugger': 'Installed debugger',
-                'parity': 'Installed UI',
+                'parity': 'Installed UI', 'candidate-behavior': 'Installed behavior',
                 'clean-windows-interactive': 'Installed Windows guest'}[os.environ['GITHUB_JOB']]
     consumer = hosted_job(current, f'{job_name} / {current.platform}')
     require(consumer['status'] == 'in_progress', 'consumer is not running')
     inputs.update(observer=current.stamp(), jobId=consumer['id'], buildSdk=shutil.which('dotnet'),
                   runnerImage=f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}")
-    if origin.platform in posix.PLATFORMS and os.environ['CANDIDATE_SCOPE'] == 'candidate-install':
+    if origin.platform in posix.PLATFORMS and os.environ['GITHUB_JOB'] == 'candidate-install' and (
+            os.environ['CANDIDATE_SCOPE'] in ('candidate-install', ASSEMBLED)):
         latest = subprocess.check_output(['gh', 'api', 'repos/samsung/netcoredbg/releases/latest'])
         (root / 'latest.json').write_bytes(latest)
     if os.environ['GITHUB_JOB'] == 'clean-windows-interactive':
@@ -303,6 +329,11 @@ def observe_posix_families(root, inputs):
 def observe(root, origin):
     inputs = json.loads((root / 'received.json').read_bytes())
     require_consumer(inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE'])
+    if os.environ['GITHUB_JOB'] == 'candidate-behavior':
+        require(origin.platform in posix.PLATFORMS and os.environ['CANDIDATE_SCOPE'] == ASSEMBLED,
+                'wrong platform or scope for assembled behavior')
+        observe_posix_families(root, installer.prepare_observers(root, inputs))
+        return
     if os.environ['GITHUB_JOB'] == 'candidate-debugger':
         from .native_debugger_qualification_job import run_installed
 
@@ -370,10 +401,12 @@ def main():
     parser.add_argument('platform', choices=PLATFORMS)
     args = parser.parse_args()
     env = os.environ
+    if env['CANDIDATE_MODE'] == 'qualification' or env['CANDIDATE_SCOPE'] == ASSEMBLED:
+        require_assembly_dispatch(env)
     guest = env['GITHUB_JOB'] == 'clean-windows-interactive'
     if guest:
         require(args.platform == 'windows-x64' and args.operation == 'receive'
-                and env['CANDIDATE_SCOPE'] == 'candidate-windows', 'invalid Windows guest route')
+                and env['CANDIDATE_SCOPE'] in ('candidate-windows', ASSEMBLED), 'invalid Windows guest route')
     root = installer.admit('linux-x64' if guest else args.platform)
     require(env['GITHUB_EVENT_NAME'] == 'workflow_dispatch', 'explicit hosted reservation required')
     origin = Origin(args.platform, env['GITHUB_SHA'], int(env['GITHUB_RUN_ID']), int(env['GITHUB_RUN_ATTEMPT']))
@@ -398,7 +431,7 @@ def main():
         if name == 'parity':
             from .native_ui_qualification_pair import run_scratch
 
-            require(platform == 'windows-x64' and env['CANDIDATE_SCOPE'] in ('candidate-ui', 'ui-keyboard-selectors'),
+            require(platform == 'windows-x64' and env['CANDIDATE_SCOPE'] in ('candidate-ui', 'ui-keyboard-selectors', ASSEMBLED),
                     'wrong UI receiver')
             root = run_scratch(origin.run, origin.attempt)
             require(root.is_dir() and root == Path(env['PARITY_SCRATCH']).resolve(), 'unowned UI scratch')

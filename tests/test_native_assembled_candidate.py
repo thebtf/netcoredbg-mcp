@@ -106,6 +106,31 @@ def test_diagnostic_rejects_foreign_producers_before_downloading(mismatch, monke
         candidate.producer_origin(job, '110/3', 'diagnostic')
 
 
+@pytest.mark.parametrize('field,value', [
+    ('mode', 'diagnostic'), ('scope', 'candidate-ui'), ('candidate_run', '42/1'), ('ui_batch', 'keyboard'),
+    ('read_profile', 'primary'), ('install_platform', 'linux-x64'), ('card', 'NCD-006'),
+    ('GITHUB_RUN_ATTEMPT', '2'), ('GITHUB_WORKFLOW_SHA', 'e' * 40), ('GITHUB_REF', 'refs/heads/main'),
+    ('GITHUB_EVENT_NAME', 'push'), ('CANDIDATE_SCOPE', 'candidate-install'), ('CANDIDATE_RUN', '123/1'),
+])
+def test_full_candidate_rejects_partial_or_reused_dispatch(tmp_path, field, value):
+    event = tmp_path / 'event.json'
+    inputs = dict(card='NCD-047', mode='qualification', scope='candidate-assembled',
+                  install_platform='all', read_profile='both', ui_batch='all', candidate_run='')
+    env = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REPOSITORY='thebtf/netcoredbg-mcp',
+               GITHUB_REF='refs/heads/task/NCD-047', GITHUB_RUN_ATTEMPT='1', GITHUB_RUN_ID='42',
+               CANDIDATE_SCOPE=inputs['scope'], CANDIDATE_MODE=inputs['mode'], CANDIDATE_RUN='',
+               GITHUB_SHA='a' * 40, GITHUB_WORKFLOW_SHA='a' * 40, GITHUB_EVENT_PATH=str(event))
+    event.write_text(json.dumps({'inputs': inputs}))
+    candidate.require_assembly_dispatch(env)
+    if field in inputs:
+        inputs[field] = value
+        event.write_text(json.dumps({'inputs': inputs}))
+    else:
+        env[field] = value
+    with pytest.raises(ValueError):
+        candidate.require_assembly_dispatch(env)
+
+
 def test_replay_cannot_become_qualification():
     job = candidate.Origin('linux-arm64', 'a' * 40, 111, 2)
     assert candidate.producer_origin(job, '', 'qualification') == job
