@@ -326,6 +326,11 @@ on:
           ]
         default: qualification
         required: true
+      ui_batch:
+        description: Windows UI family selection for a registered candidate diagnostic
+        type: choice
+        default: all
+        options: [all, controls, display]
       candidate_run:
         description: NCD-047 diagnostic only. Prior candidate run/attempt, or blank to build.
         type: string
@@ -4131,6 +4136,7 @@ jobs:
       DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER: "1"
       MSBUILDDISABLENODEREUSE: "1"
       UseSharedCompilation: "false"
+      CANDIDATE_UI_BATCH: ${{ inputs.ui_batch }}
       CANDIDATE_SCOPE: ${{ inputs.card == 'NCD-047' && inputs.scope || '' }}
       CANDIDATE_RUN: ${{ inputs.candidate_run }}
       CANDIDATE_MODE: ${{ inputs.mode }}

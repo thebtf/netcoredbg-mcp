@@ -86,6 +86,22 @@ function dotnet {
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Uses the Windows journey imports")
+@pytest.mark.parametrize("batch, expected", [
+    ("controls", {"clipboard", "grid-dialog", "monitor"}),
+    ("display", {"pointer", "raster", "composed"}),
+])
+def test_partial_ui_cannot_replace_full_or_unregistered_evidence(monkeypatch, batch, expected):
+    boundary = {"registered": True, "purpose": "qualification"}
+    monkeypatch.setenv("CANDIDATE_MODE", "diagnostic")
+    assert job.selected_families(boundary, batch) == expected
+    for mixed in ({**boundary, "registered": False}, {**boundary, "purpose": "ui-keyboard-selectors"}):
+        with pytest.raises(ValueError, match="registered diagnostic"):
+            job.selected_families(mixed, batch)
+    monkeypatch.setenv("CANDIDATE_MODE", "qualification")
+    with pytest.raises(ValueError, match="registered diagnostic"):
+        job.selected_families(boundary, batch)
+
+
 def test_every_released_ui_tool_has_exactly_one_real_qualification_family():
     result = subprocess.run(
         [sys.executable, "-B", "-c",

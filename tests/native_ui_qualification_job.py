@@ -120,7 +120,20 @@ def add_family(groups: dict, root: Path, output: Path, rows: dict) -> None:
         groups[tool] = [{**row, "evidenceRoot": locator} for row in records]
 
 
-def capture_families(prepared, debugger: Path, output: Path) -> dict:
+def selected_families(boundary: dict, selection: str) -> frozenset[str] | None:
+    if not selection or selection == "all":
+        return None
+    require(boundary.get("registered") and boundary["purpose"] == "qualification"
+            and os.environ.get("CANDIDATE_MODE") == "diagnostic", "partial UI must be a registered diagnostic")
+    batches = {
+        "controls": ("clipboard", "grid-dialog", "monitor"),
+        "display": ("pointer", "raster", "composed"),
+    }
+    require(selection in batches, "unknown UI batch")
+    return frozenset(batches[selection])
+
+
+def capture_families(prepared, debugger: Path, output: Path, *, selected=None) -> dict:
     from . import native_grid_qualification as grid
     from . import native_provider_qualification_matrix as provider
     from . import native_keyboard_qualification as keyboard
@@ -152,17 +165,21 @@ def capture_families(prepared, debugger: Path, output: Path) -> dict:
         ("grid-dialog", grid.capture_prepared_grid_dialog, {}),
         ("monitor", monitor.capture_prepared_monitor, {}),
     ):
-        root = output / name
-        keep(root, capture(prepared, debugger, root, **extra))
+        if selected is None or name in selected:
+            root = output / name
+            keep(root, capture(prepared, debugger, root, **extra))
 
-    pointer_rows, raster_rows = capture_pointer_raster(prepared, debugger, output)
-    keep(output / "pointer", pointer_rows)
-    keep(output / "raster", raster_rows)
-
-    case_root = output / "composed"
-    case = composed.capture_composed(prepared, debugger, case_root)
-    require(case["id"] == evidence.CASES[1] and case_root.is_dir(), "Wrong composed journey origin")
-    groups[evidence.CASES[1]] = [{**case, "evidenceRoot": case_root.relative_to(output).as_posix()}]
+    if selected is None or "pointer" in selected:
+        pointer_rows, raster_rows = capture_pointer_raster(prepared, debugger, output)
+        keep(output / "pointer", pointer_rows)
+        keep(output / "raster", raster_rows)
+    if selected is None or "composed" in selected:
+        case_root = output / "composed"
+        case = composed.capture_composed(prepared, debugger, case_root)
+        require(case["id"] == evidence.CASES[1] and case_root.is_dir(), "Wrong composed journey origin")
+        groups[evidence.CASES[1]] = [{**case, "evidenceRoot": case_root.relative_to(output).as_posix()}]
+    if selected is not None:
+        return groups
     groups[evidence.CASES[0]] = [{
         "id": evidence.CASES[0],
         "status": "PRODUCT_WORKS",
@@ -259,6 +276,7 @@ def attest(package: Path, prepared) -> None:
 def capture(boundary: dict) -> None:
     scratch = boundary["scratch"]
     purpose = boundary["purpose"]
+    selected = selected_families(boundary, os.environ.get("CANDIDATE_UI_BATCH", ""))
     formal = purpose == "qualification"
     package = staged_file(Path(os.environ["PARITY_PACKAGE"]), scratch, "candidate package")
     if boundary.get("registered"):
@@ -294,6 +312,9 @@ def capture(boundary: dict) -> None:
             capture_downstream(prepared, debugger, output)
         elif purpose in (CONTRACT_GAPS, KEYBOARD_SELECTORS):
             capture_contract_gaps(prepared, debugger, output, keyboard_only=purpose == KEYBOARD_SELECTORS)
+        elif selected is not None:
+            diagnostic_input(output)
+            groups = capture_families(prepared, debugger, output, selected=selected)
         else:
             groups = capture_families(prepared, debugger, output)
     attest(package, prepared)
@@ -302,7 +323,9 @@ def capture(boundary: dict) -> None:
         require(prepared.identity["members"]["NetCoreDbg.Mcp.Stateless.exe"] == inputs["hostSha256"],
                 "unregistered UI profile apphost")
         save(output / "candidate.json", inputs)
-    if groups is not None:
+    if selected is not None:
+        save(output / "partial-ui.json", {"families": sorted(selected), "observations": groups})
+    elif groups is not None:
         write_qualification(prepared, output, boundary, groups)
 
 
