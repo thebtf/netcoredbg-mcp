@@ -450,7 +450,7 @@ def replay_side(root, framework, side, identity):
     )
     plan = load(root / f"{name}.json")
     require(
-        plan == framework_plan(name),
+        frozen.same_json(plan, framework_plan(name)),
         f"{name}: retained plan differs from the original client input",
     )
     index = report["run"]

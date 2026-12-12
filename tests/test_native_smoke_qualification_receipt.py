@@ -198,6 +198,9 @@ def test_replay_frozen_guard_forwards_live_source_without_replacing_lifecycle(ch
         bundle["events"].append(event(2, "completed", "PASS"))
         bundle["event_cursor"]["next_cursor"] = 2
         bundle["agent_mode"] = {**guidance(probe.EVENT_DELTA, delta_args(2)), "cursor": continuation(2)}
+        outgoing = delta_args(2)
+        delta["events"] = []
+        delta["event_cursor"]["after_cursor"] = 2
     elif change == "invalid-source":
         sources["app_diagnostics"]["entry_count"] = False
     elif change == "extra-source":

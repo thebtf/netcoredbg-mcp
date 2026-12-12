@@ -337,7 +337,8 @@ async def capture_profiles(stamp, members, reservation, package, candidate, stoc
                                          record["connection"]["observerPid"], "durable-smoke", replay.live_image)
         rows.extend(cursors.profile_records(actual, legacy))
         durable = cursors.cases(private, actual, legacy, owner)
-    pair.save(private / "replayed.json", {**stamp, "rows": rows, "grammar": grammar, "durable": durable, "gaps": gaps})
+    pair.save(private / "replayed.json", {**stamp, "rows": rows, "grammar": grammar, "durable": durable,
+                                         "gaps": gaps, "originalMembers": replay.members(private)})
 
 
 def exact_peer(report, candidate, command):
@@ -555,7 +556,7 @@ def media_originals(evidence, private, candidate, reservation):
         _, prepared, _, checked = wire.take(validation, capture.plans.VALIDATE, args)
         _, started, _, admitted = wire.take(admission, capture.plans.RUN, args)
         _, result, _, finished = wire.take(terminal, capture.plans.RESULT, {"run_id": run})
-        require(checked["received"] < admitted["sent"] < finished["sent"]
+        require(checked["received"] < admitted["sent"] < admitted["received"] < finished["sent"]
                 and capture.plans.validation_error(prepared, src) is None
                 and capture.plans.validation_error(started["validation"], src) is None
                 and capture.plans.run_id_of(started) == result["run_id"] == run
@@ -566,7 +567,10 @@ def media_originals(evidence, private, candidate, reservation):
         if name == "held":
             (stopped,), (repeated,) = (matched(name, phase, media.STOP) for phase in ("stop-once", "stop-repeat"))
             (zero_wait,) = matched(name, "zero-time-live-wait", media.WAIT)
-            require(stopped[1] == repeated[1] == result and result["status"] == "IMPASSE"
+            require(admitted["received"] < zero_wait[3]["sent"] and zero_wait[3]["received"] < stopped[3]["sent"]
+                    and stopped[3]["received"] < repeated[3]["sent"] and repeated[3]["received"] < finished["sent"]
+                    and stopped[0] == repeated[0] == {"run_id": run} and zero_wait[1]["run_id"] == run
+                    and stopped[1] == repeated[1] == result and result["status"] == "IMPASSE"
                     and result["stopped"] is True and result["lifecycle_status"] == "STOPPED"
                     and zero_wait[1]["final"] is False and zero_wait[0] == {"run_id": run, "timeout_ms": 0},
                     "held media run did not stop exactly once after a read-only wait")
@@ -577,7 +581,10 @@ def media_originals(evidence, private, candidate, reservation):
             (stale,) = matched(name, "original-cursor-after-replacement", media.DELTA)
             (cleared,) = matched(name, "original-owner-recovery", media.RECOVER)
             (preserved,) = matched(name, "failure-retained-after-recovery", capture.plans.RESULT)
-            require(stale[1]["run_id"] == record["previousRunId"] == report["cases"]["held"]["runId"]
+            require(finished["received"] < cleared[3]["sent"] and cleared[3]["received"] < preserved[3]["sent"]
+                    and preserved[0] == {"run_id": run} and preserved[1]["run_id"] == run
+                    and preserved[1]["final"] is True and not preserved[1].get("contaminated")
+                    and stale[1]["run_id"] == record["previousRunId"] == report["cases"]["held"]["runId"]
                     and all(stale[1]["source_deltas"][key]["stale_cursor"] is True
                             and stale[1]["source_deltas"][key]["entries"] == [] for key in ("debug_output", "trace_source"))
                     and result["status"] == preserved[1]["status"] == "FAIL" and result["contaminated"] is True
@@ -648,6 +655,14 @@ def media_originals(evidence, private, candidate, reservation):
                    "setup": source_member(evidence, setup), "requests": source_member(evidence, root / "public-requests.json"),
                    "replies": source_member(evidence, root / "public-replies.json"), "cases": records,
                    "privateMemberSha256": replay.members(private)}
+
+
+def verify_profile_inputs(root):
+    profiles = load(root / "replayed.json")
+    originals = replay.members(root)
+    originals.pop("replayed.json")
+    require(originals == profiles["originalMembers"], "profile originals changed after their replay")
+    return profiles
 
 
 def verify_profile_records(root, records, expected):
@@ -870,7 +885,7 @@ def assemble(reservation, package, candidate, evidence, *, media_private, job_id
     media_birth, composed = media_originals(evidence, media_private, candidate, reservation)
     require(actions_birth != media_birth, "media and actions reused the same installed process lifetime")
     profile_root = evidence / "installed-profiles"
-    profiles = load(profile_root / "replayed.json")
+    profiles = verify_profile_inputs(profile_root)
     require(replay.binding(profiles) == stamp, "original profiles belong to another job")
     identity = load(profile_root / "identity.json")
     require(replay.binding(identity) == stamp and identity["host"] == str(candidate)

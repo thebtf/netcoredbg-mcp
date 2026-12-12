@@ -73,6 +73,20 @@ def test_failed_media_observer_never_qualifies(tmp_path, report):
                                           tmp_path, lambda: pytest.fail("issued receipt")))
 
 
+@pytest.mark.parametrize("substitution", ["deleted", "rewritten"])
+def test_assembly_needs_the_plan_that_was_replayed(tmp_path, substitution):
+    plan = tmp_path / "plan.yaml"
+    plan.write_text("name: original")
+    receipt.pair.save(tmp_path / "replayed.json", {"originalMembers": receipt.replay.members(tmp_path)})
+    assert receipt.verify_profile_inputs(tmp_path)["originalMembers"]["plan.yaml"] == receipt.pair.sha256(plan)
+    if substitution == "deleted":
+        plan.unlink()
+    else:
+        plan.write_text("name: foreign")
+    with pytest.raises(ValueError, match="profile originals changed"):
+        receipt.verify_profile_inputs(tmp_path)
+
+
 def frames(request_id, tool, arguments, reply_id):
     messages = (
         ("sent", {"id": request_id, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}),

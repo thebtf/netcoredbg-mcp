@@ -393,7 +393,8 @@ class Wire:
     def __init__(self, path):
         self.sent, self.received = {}, {}
         initializes = []
-        for index, frame in enumerate(load(path)):
+        frames = load(path)
+        for index, frame in enumerate(frames):
             require(isinstance(frame.get("text"), str), "expected original stdio bytes")
             direction, message = wire_message(frame)
             if type(key := message.get("id")) is not int:
@@ -409,6 +410,9 @@ class Wire:
             require(message.get("jsonrpc") == "2.0" and key not in index_by_id, "duplicate or invalid original MCP frame")
             index_by_id[key] = index, message
         require(len(initializes) == 1 and self.sent.keys() == self.received.keys(), "missing or foreign MCP connection")
+        from .native_expression_receipt import transactions
+
+        transactions(frames, single_session=True)
         key, = initializes
         require(self.sent[key][0] < self.received[key][0] and
                 self.received[key][1]["result"]["protocolVersion"] == smoke.PROTOCOL, "invalid original initialization")

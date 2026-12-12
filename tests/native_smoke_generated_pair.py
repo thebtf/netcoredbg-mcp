@@ -532,7 +532,11 @@ def check_terminal(plan, result, pairs, journal, *, reference):
                 f"{template}: wrong original generated UI probe",
             )
             if template == TEMPLATES[2]:
-                rows = {row["index"]: row["cells"] for row in ui["value"]}
+                rows = {}
+                for row in ui["value"]:
+                    index = row["index"]
+                    require(type(index) is int and index not in rows, "invalid or duplicate Grid row index")
+                    rows[index] = row["cells"]
                 require(
                     rows[0] == {"Identity": "target", "Effect": independent["effect"]}
                     and rows[1] == {"Identity": "decoy", "Effect": "unchanged"},

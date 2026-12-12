@@ -21,9 +21,23 @@ def original(tmp_path, frames):
     path = tmp_path / "reference-frames.json"
     path.write_text(json.dumps([
         frame("sent", id=1, method="initialize", params={}),
-        frame("received", id=1, result={"protocolVersion": "2025-11-25"}), *frames,
+        frame("received", id=1, result={"protocolVersion": "2025-11-25"}),
+        frame("sent", method="notifications/initialized", params={}), *frames,
     ]), encoding="utf-8")
     return frozen.Wire(path)
+
+
+def test_original_requires_initialization_and_terminal_response_before_stop(tmp_path):
+    path = tmp_path / "reference-frames.json"
+    run = call(2, "runtime_smoke_get_result", {"run_id": "active"}, {"status": "PASS"})
+    stop = call(3, "stop_debug", {}, {"success": True})
+    original(tmp_path, run + stop)
+    frames = json.loads(path.read_bytes())
+    path.write_text(json.dumps(frames[:2] + frames[3:]))
+    with pytest.raises(ValueError, match="initialize handshake"):
+        frozen.Wire(path)
+    with pytest.raises(ValueError, match="overlapping"):
+        original(tmp_path, [run[0], stop[0], run[1], stop[1]])
 
 
 def test_original_durable_wait_and_result_match_the_same_wire_run(tmp_path):
