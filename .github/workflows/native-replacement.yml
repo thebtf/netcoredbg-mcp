@@ -2696,12 +2696,12 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter
           'FullyQualifiedName~NativePhysicalDragContractTests|FullyQualifiedName~LegacySmokeDragPlanTests|FullyQualifiedName~LegacySmokeV1UiTests|FullyQualifiedName~LegacySmokeUiBindingTests|FullyQualifiedName~SmokeReceiptKeepsTheOriginalProviderResult'
-      - name: Check attached row lifetime before the installed diagnostic
-        if: inputs.scope == 'smoke-installed-grid-refresh'
+      - name: Check attached snapshots before installed Grid consumption
+        if: inputs.mode == 'qualification' || inputs.scope == 'smoke-installed-actions' || inputs.scope == 'smoke-installed-grid-refresh'
         shell: pwsh
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter
-          'FullyQualifiedName~DetachedGridSnapshotNeverSplicesRowsAcrossSources'
+          'FullyQualifiedName~DetachedGridSnapshotNeverSplicesRowsAcrossSources|FullyQualifiedName~GridSnapshotRequestsNamedCellsWithoutSplicingGenerations'
       - name: Check the declared media publication boundary
         if: inputs.scope == 'smoke-installed-media'
         shell: pwsh
@@ -2841,6 +2841,7 @@ jobs:
               receipt.update(winformsFixtureSha256=sha256(winforms), avaloniaFixtureSha256=sha256(avalonia))
           if "media" in selected:
               publisher = fixture_program("HostedFileOpenClock").with_suffix(".exe")
+              command([str(publisher), "--check-publication-retention"], root, 30)
               receipt.update(publisherSha256=sha256(publisher))
           if any(name in selected for name in ("actions-reference", "generated", "frameworks", "installed-profiles")):
               frozen = root / "frozen"

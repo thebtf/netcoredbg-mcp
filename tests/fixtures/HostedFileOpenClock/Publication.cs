@@ -10,6 +10,8 @@ using Microsoft.Win32.SafeHandles;
 internal static partial class OpenClock
 {
     private const string FileProviderName = "Microsoft-Windows-Kernel-File";
+    private const int PublicationJournalLimit = 128 * 1024 * 1024;
+    private const int PublicationEvidenceLimit = 131072;
     private static readonly Guid FileProvider = new("edd08927-9cc4-4e65-b970-c2560fb5c289");
     private static readonly JsonSerializerOptions PublicationJson = new(JsonSerializerDefaults.Web);
 
@@ -49,6 +51,11 @@ internal static partial class OpenClock
 
         var instance = Guid.NewGuid();
         var name = $"ncd009-publication-{instance:N}";
+        using var scratch = new FileStream(Path.Combine(runner, name + ".bin"), FileMode.CreateNew,
+            FileAccess.ReadWrite, FileShare.None, 256 * 1024, FileOptions.DeleteOnClose);
+        var names = paths.Select(path => nativeRoot + "\\" + Path.GetFileName(path))
+            .SelectMany(path => new[] { path, path + ".tmp" }).ToArray();
+        using var journal = new PublicationJournal(scratch, names);
         var handle = Start(name, instance, publication: true);
         var stopped = false;
         try
@@ -57,26 +64,25 @@ internal static partial class OpenClock
             var status = EnableTraceEx2(handle, FileProvider, 1, 5, 0xfe0, 0, 0, 0);
             if (status != 0) throw new Win32Exception((int)status, "Enable owned kernel file publication trace failed.");
             using var listener = new ETWTraceEventSource(name, TraceEventSourceType.Session);
-            var raw = new List<FileEvent>();
-            const int MaxEvents = 131072;
-            var overflow = false;
+            var start = Stopwatch.GetTimestamp();
+            var stop = long.MaxValue;
             listener.Dynamic.AddCallbackForProviderEvents((provider, _) => provider == FileProviderName
                 ? EventFilterResponse.AcceptEvent : EventFilterResponse.RejectProvider, data =>
             {
-                if (raw.Count == MaxEvents)
-                {
-                    overflow = true;
-                    return;
-                }
-                if (ReadEvent(data) is { } row) raw.Add(row);
+                if (!journal.Overflow && ReadEvent(data) is { } row && start < row.Qpc && row.Qpc < Volatile.Read(ref stop))
+                    journal.Add(row);
             });
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             var worker = Task.Run(listener.Process);
-            var start = Stopwatch.GetTimestamp();
             EmitPublication(new { kind = "publication-ready", pid, birth, hwnd = window, phase });
             var command = Console.In.ReadLineAsync(deadline.Token).AsTask();
-            if (await Task.WhenAny(worker, command) != command || await command != "stop")
-                throw new InvalidOperationException("The publication observer ended before the owned phase completed.");
+            if (await Task.WhenAny(worker, command) == worker || worker.IsCompleted)
+            {
+                await DrainPublicationSource(worker);
+                throw new InvalidDataException("Publication trace source ended before stop.");
+            }
+            if (await command != "stop")
+                throw new InvalidOperationException("Publication input closed without the stop command.");
 
             var before = Stopwatch.GetTimestamp();
             using var live = OpenSnapshot(paths[0]);
@@ -84,28 +90,126 @@ internal static partial class OpenClock
             before = Stopwatch.GetTimestamp();
             using var conflict = OpenSnapshot(paths[1]);
             var conflictFile = ReadSnapshot(conflict, paths[1], nativeRoot, rootInfo.Volume, before);
-            var stop = Stopwatch.GetTimestamp();
-            var counters = Control(handle, null, StopTrace);
+            Volatile.Write(ref stop, Stopwatch.GetTimestamp());
+            var stopStatus = ControlStatus(handle, null, StopTrace, out var counters);
+            if (stopStatus != 0)
+                throw new InvalidDataException($"Publication trace stop failed (status={stopStatus}).");
             stopped = true;
-            await worker.WaitAsync(TimeSpan.FromSeconds(8));
+            await DrainPublicationSource(worker);
+            var sessionStatus = ControlStatus(0, name, QueryTrace, out _);
+            var sourceEventsLost = listener.EventsLost;
+            RequireCompletePublication(journal.Overflow, counters, sourceEventsLost, sessionStatus);
             if (WaitForSingleObject(process, 0) != WaitTimeout || WaitForSingleObject(thread, 0) != WaitTimeout ||
                 GetWindowThreadProcessId(hwnd, out owner) != tid || owner != pid ||
                 !PathEquals(NativePath(root), nativeRoot))
                 throw new InvalidOperationException("The original file directory or window lifetime did not survive the complete trace.");
-            if (overflow || counters.EventsLost != 0 || counters.LogBuffersLost != 0 || counters.RealTimeBuffersLost != 0 ||
-                listener.EventsLost != 0 || ControlStatus(0, name, QueryTrace, out _) != 4201)
-                throw new InvalidDataException("The private publication trace lost evidence or did not stop.");
-
-            var events = Relevant(raw, nativeRoot, paths, start, stop);
+            var events = journal.Relevant(start, stop);
             EmitPublication(new { kind = "publication", pid, birth, hwnd = window, tid, phase, observerPid = Environment.ProcessId,
                 start, stop, nativeRoot, rootId = FileId(rootInfo), rootInfo.Volume, counters.EventsLost, counters.LogBuffersLost,
-                counters.RealTimeBuffersLost, sourceEventsLost = listener.EventsLost, stopped,
+                counters.RealTimeBuffersLost, sourceEventsLost, stopped,
                 files = new { live = liveFile, conflict = conflictFile }, events });
             return 0;
         }
         finally
         {
-            if (!stopped) Control(handle, null, StopTrace);
+            if (!stopped)
+            {
+                var cleanupStatus = ControlStatus(handle, null, StopTrace, out _);
+                if (cleanupStatus != 0 && cleanupStatus != 4201)
+                    Console.Error.WriteLine($"Publication trace cleanup failed (status={cleanupStatus}).");
+            }
+        }
+    }
+
+    private static async Task DrainPublicationSource(Task<bool> worker)
+    {
+        bool reachedEnd;
+        try
+        {
+            reachedEnd = await worker.WaitAsync(TimeSpan.FromSeconds(8));
+        }
+        catch (TimeoutException) when (!worker.IsFaulted)
+        {
+            throw new InvalidDataException("Publication trace source did not drain after stop.");
+        }
+        catch (PublicationJournalException)
+        {
+            throw;
+        }
+        catch (Exception error)
+        {
+            throw new InvalidDataException($"Publication trace source failed (HRESULT=0x{error.HResult:X8}).");
+        }
+        if (!reachedEnd)
+            throw new InvalidDataException("Publication trace source did not reach the end of the stream.");
+    }
+
+    private static void RequireCompletePublication(bool overflow, Properties counters, int sourceEventsLost, uint sessionStatus)
+    {
+        if (overflow || counters.EventsLost != 0 || counters.LogBuffersLost != 0 || counters.RealTimeBuffersLost != 0 ||
+            sourceEventsLost != 0 || sessionStatus != 4201)
+            throw new InvalidDataException($"Publication trace incomplete (journalOverflow={overflow}, " +
+                $"eventsLost={counters.EventsLost}, logBuffersLost={counters.LogBuffersLost}, " +
+                $"realTimeBuffersLost={counters.RealTimeBuffersLost}, sourceEventsLost={sourceEventsLost}, sessionStatus={sessionStatus}).");
+    }
+
+    private static int CheckPublicationRetention()
+    {
+        const string dest = @"\Device\owned\live.json";
+        const string temp = dest + ".tmp";
+        const long start = 10, stop = 30;
+        using var scratch = new MemoryStream();
+        using var journal = new PublicationJournal(scratch, new[] { dest, temp });
+        FileEvent[] expected =
+        [
+            new("write", 15, 4, 17, 100, 25, 30, null, 4096, 0, 0, 2),
+            new("end", 16, 0, 0, 0, 0, 30, null, 0, 0, 0, 0),
+            new("open", 12, 42, 19, 101, 0, 31, temp, 0, 0, 2, 0),
+            new("end", 13, 0, 0, 0, 0, 31, null, 0, 0, 0, 0),
+            new("write", 14, 42, 19, 101, 25, 32, null, 42, 0, 0, 0),
+            new("end", 17, 0, 0, 0, 0, 32, null, 0, 0, 0, 0),
+            new("end", 18, 0, 0, 0, 0, 32, null, 0, 0, 0xC0000034, 0),
+            new("open", 20, 43, 21, 102, 0, 33, dest, 0, 0, 1, 0),
+            new("end", 21, 0, 0, 0, 0, 33, null, 0, 0, 0, 0),
+            new("read", 22, 43, 21, 102, 25, 34, null, 42, 0, 0, 0),
+            new("end", 23, 0, 0, 0, 0, 34, null, 0, 0, 0, 0),
+        ];
+        journal.Add(expected[0]);
+        for (var i = 0; i <= 131072; i++)
+        {
+            journal.Add(new("write", 19, 55, 22, 200, 201, 202, null, 10, 0, 0, 0));
+            journal.Add(new("end", 20, 0, 0, 0, 0, 202, null, 0, 0, 0, 0));
+        }
+        journal.Add(expected[0] with { Qpc = start });
+        foreach (var row in expected[1..]) journal.Add(row);
+        journal.Add(expected[0] with { Qpc = stop });
+        if (!journal.Relevant(start, stop).SequenceEqual(expected))
+            throw new InvalidDataException("Publication retention changed the scoped event stream.");
+        using var tooSmall = new MemoryStream();
+        using var saturated = new PublicationJournal(tooSmall, new[] { dest, temp }, byteLimit: 1);
+        saturated.Add(expected[0]);
+        MustRefuse(() => saturated.Relevant(start, stop), "journal overflowed");
+        RequireCompletePublication(false, default, 0, 4201);
+        MustRefuse(() => RequireCompletePublication(true, default, 0, 4201), "journalOverflow=True");
+        MustRefuse(() => RequireCompletePublication(false, new Properties { EventsLost = 1 }, 0, 4201), "eventsLost=1");
+        MustRefuse(() => RequireCompletePublication(false, new Properties { LogBuffersLost = 1 }, 0, 4201), "logBuffersLost=1");
+        MustRefuse(() => RequireCompletePublication(false, new Properties { RealTimeBuffersLost = 1 }, 0, 4201), "realTimeBuffersLost=1");
+        MustRefuse(() => RequireCompletePublication(false, default, 1, 4201), "sourceEventsLost=1");
+        MustRefuse(() => RequireCompletePublication(false, default, 0, 0), "sessionStatus=0");
+        Console.WriteLine("Publication retention passed.");
+        return 0;
+
+        static void MustRefuse(Action inspect, string reason)
+        {
+            try
+            {
+                inspect();
+            }
+            catch (InvalidDataException error) when (error.Message.Contains(reason, StringComparison.Ordinal))
+            {
+                return;
+            }
+            throw new InvalidDataException($"Expected publication trace refusal for {reason}.");
         }
     }
 
@@ -150,17 +254,87 @@ internal static partial class OpenClock
         _ => throw new InvalidDataException($"Missing kernel file event field {name} for event {(int)data.ID}.")
     };
 
-    private static FileEvent[] Relevant(List<FileEvent> raw, string root, string[] paths, long start, long stop)
+    private sealed class PublicationJournal(Stream scratch, string[] names, long byteLimit = PublicationJournalLimit) : IDisposable
     {
-        var names = paths.Select(path => root + "\\" + Path.GetFileName(path))
-            .SelectMany(path => new[] { path, path + ".tmp" }).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var rows = raw.Where(row => start < row.Qpc && row.Qpc < stop).ToArray();
-        bool IsNamed(FileEvent row) => row.Path is not null && names.Contains(row.Path);
-        var objects = rows.Where(IsNamed).Select(row => row.FileObject).Where(value => value != 0).ToHashSet();
-        var keys = rows.Where(row => objects.Contains(row.FileObject)).Select(row => row.Key).Where(value => value != 0).ToHashSet();
-        bool IsRelevant(FileEvent row) => IsNamed(row) || objects.Contains(row.FileObject) || keys.Contains(row.Key);
-        var requests = rows.Where(IsRelevant).Select(row => row.Irp).Where(value => value != 0).ToHashSet();
-        return rows.Where(row => IsRelevant(row) || (row.Kind == "end" && requests.Contains(row.Irp))).ToArray();
+        private readonly BinaryWriter writer = new(scratch, Encoding.Unicode, leaveOpen: true);
+
+        public bool Overflow { get; private set; }
+
+        public void Add(FileEvent row)
+        {
+            if (Overflow) return;
+            try
+            {
+                writer.Write(row.Kind);
+                writer.Write(row.Qpc);
+                writer.Write(row.Pid);
+                writer.Write(row.Tid);
+                writer.Write(row.FileObject);
+                writer.Write(row.Key);
+                writer.Write(row.Irp);
+                writer.Write(row.Path is not null);
+                if (row.Path is not null) writer.Write(row.Path);
+                writer.Write(row.Size);
+                writer.Write(row.Offset);
+                writer.Write(row.Info);
+                writer.Write(row.Flags);
+                Overflow = scratch.Position > byteLimit;
+            }
+            catch (IOException error)
+            {
+                throw new PublicationJournalException(error.HResult);
+            }
+        }
+
+        public FileEvent[] Relevant(long start, long stop)
+        {
+            if (Overflow) throw new InvalidDataException("Publication trace journal overflowed.");
+            writer.Flush();
+            var length = scratch.Length;
+            var ownedPaths = names.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            bool IsNamed(FileEvent row) => row.Path is not null && ownedPaths.Contains(row.Path);
+
+            // File keys and IRPs can be found after their associated rows arrived on another CPU.
+            // Replay the full phase for each dependency without keeping unrelated rows in memory.
+            var objects = Ids(Rows().Where(IsNamed).Select(row => row.FileObject));
+            var keys = Ids(Rows().Where(row => objects.Contains(row.FileObject)).Select(row => row.Key));
+            bool IsRelevant(FileEvent row) => IsNamed(row) || objects.Contains(row.FileObject) || keys.Contains(row.Key);
+            var requests = Ids(Rows().Where(IsRelevant).Select(row => row.Irp));
+            var events = Rows().Where(row => IsRelevant(row) || (row.Kind == "end" && requests.Contains(row.Irp)))
+                .Take(PublicationEvidenceLimit + 1).ToArray();
+            if (events.Length > PublicationEvidenceLimit)
+                throw new InvalidDataException("Publication trace scoped evidence overflowed.");
+            return events;
+
+            IEnumerable<FileEvent> Rows()
+            {
+                scratch.Position = 0;
+                using var reader = new BinaryReader(scratch, Encoding.Unicode, leaveOpen: true);
+                while (scratch.Position < length)
+                {
+                    var row = new FileEvent(reader.ReadString(), reader.ReadInt64(), reader.ReadInt32(),
+                        reader.ReadUInt64(), reader.ReadUInt64(), reader.ReadUInt64(), reader.ReadUInt64(),
+                        reader.ReadBoolean() ? reader.ReadString() : null, reader.ReadUInt64(), reader.ReadUInt64(),
+                        reader.ReadUInt64(), reader.ReadUInt64());
+                    if (start < row.Qpc && row.Qpc < stop) yield return row;
+                }
+            }
+        }
+
+        private static HashSet<ulong> Ids(IEnumerable<ulong> candidates)
+        {
+            var ids = new HashSet<ulong>();
+            foreach (var id in candidates)
+                if (id != 0 && ids.Add(id) && ids.Count > PublicationEvidenceLimit)
+                    throw new InvalidDataException("Publication trace scoped evidence overflowed.");
+            return ids;
+        }
+
+        public void Dispose() => writer.Dispose();
+    }
+
+    private sealed class PublicationJournalException(int code) : IOException($"Publication trace journal I/O failed (HRESULT=0x{code:X8}).")
+    {
     }
 
     private static SafeFileHandle OpenDirectory(string path)
@@ -199,7 +373,7 @@ internal static partial class OpenClock
     }
 
     private static void EmitPublication<T>(T row) => Console.WriteLine(JsonSerializer.Serialize(row, PublicationJson));
-    private sealed record FileEvent(string Kind, long Qpc, int Pid, ulong Tid, ulong FileObject, ulong Key,
+    private readonly record struct FileEvent(string Kind, long Qpc, int Pid, ulong Tid, ulong FileObject, ulong Key,
         ulong Irp, string? Path, ulong Size, ulong Offset, ulong Info, ulong Flags);
 
     [StructLayout(LayoutKind.Sequential)]

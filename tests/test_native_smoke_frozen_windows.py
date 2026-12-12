@@ -113,6 +113,40 @@ def test_verified_mismatch_requires_actual_readback_after_one_delivery():
             frozen.actions.check_target_evidence(cell, {"target": target, "postcondition": {**post, **drift}})
 
 
+@pytest.mark.parametrize("defect", [None, "column", "attached", "row", "caption", "note", "metadata", "missing"])
+def test_original_grid_caption_requires_real_blank_evidence(defect):
+    def observation(text):
+        row = {"index": 0, "row_index": 0, "automation_id": "VirtualRow0",
+               "cells": {"Name": "Virtual row 0", "Note": text},
+               "cell_values": [{"column": "Note", "text": text}]}
+        return {"probes": {"before": [], "after": [{"kind": "ui.grid", "name": "rows",
+                "path": "ui.grid.rows", "status": "PASS", "value": [row]}]}}
+
+    current = observation("")
+    old = observation("Item: Virtual row 0, Column Display Index: 1")
+    item = current["probes"]["after"][0]["value"][0]
+    if defect == "column":
+        item["cell_values"][0]["column"] = "column_2"
+    if defect == "attached":
+        item["row_index"] = -1
+    if defect == "row":
+        item["automation_id"] = "VirtualRow1"
+    if defect == "caption":
+        old = observation("Item: Virtual row 1, Column Display Index: 1")
+    if defect == "note":
+        current = observation("Note 1")
+    if defect == "metadata":
+        old["probes"]["after"][0]["status"] = "FAIL"
+    if defect == "missing":
+        item["cell_values"].clear()
+    if defect:
+        with pytest.raises(ValueError):
+            frozen.compare_probes(None, current, old)
+    else:
+        result = frozen.compare_probes(None, current, old)
+        assert result["probeObservations"] != result["referenceProbeObservations"]
+
+
 def test_empty_note_requires_a_column_and_the_same_original_text():
     row = {"index": 0, "cells": {"Name": "Virtual row 0", "Note": "Item: Virtual row 0, Column Display Index: 1"}}
     def observe(item):

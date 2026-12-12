@@ -79,13 +79,14 @@ def validate_publication(witness, pid, birth, phase, paths, snapshots):
                 "final handle lacked a complete file-key read")
         completed(read, sample["after"])
 
+        creation = one([row for row in temp_opens if row["info"] in {2, 5}],
+                       "missing or ambiguous temporary file creation")
         key = read["key"]
-        mutations = [row for row in events if row["key"] == key
+        mutations = [row for row in events if row["key"] == key and row["qpc"] >= creation["qpc"]
                      and row["kind"] in {"write", "rename", "rename-path", "change", "delete", "link-path"}]
-
         require(all(row["qpc"] < sample["before"] and row["kind"] not in {"delete", "link-path"}
                     for row in mutations), "intervening file mutation")
-        require(all(row["key"] == key for row in events
+        require(all(row["key"] == key and row["qpc"] >= creation["qpc"] for row in events
                     if row["kind"] in {"rename-path", "delete", "link-path"}
                     and (named(row, dest) or named(row, temp))), "unexpected named publication")
         write = one([row for row in mutations if row["kind"] == "write" and original(row)],
@@ -95,11 +96,12 @@ def validate_publication(witness, pid, birth, phase, paths, snapshots):
         require(named(rename_path, dest) and rename_path["irp"] == rename["irp"]
                 and rename_path["fileObject"] == rename["fileObject"] and rename["qpc"] <= rename_path["qpc"]
                 and write["offset"] == 0 and write["size"] == sample["length"], "wrong rename destination or write extent")
-        for operation, opens in ((write, {2, 5}), (rename, {1})):
-            opening = one([row for row in temp_opens if row["fileObject"] == operation["fileObject"]
-                           and row["info"] in opens and row["qpc"] < operation["qpc"]],
-                          "operation did not originate on the exact temporary path")
-            completed(opening, operation["qpc"])
+        require(creation["fileObject"] == write["fileObject"] and creation["fileObject"] > 0,
+                "write did not originate on the exact temporary path")
+        completed(creation, write["qpc"])
+        opened = one([row for row in temp_opens if row["info"] == 1 and row["fileObject"] == rename["fileObject"]
+                      and creation["qpc"] < row["qpc"] < rename["qpc"]], "missing or ambiguous rename handle")
+        completed(opened, rename["qpc"])
         committed = completed(rename, sample["before"])
         require(completed(write, rename["qpc"]) < rename["qpc"] and rename_path["qpc"] <= committed,
                 "file operations were out of order")

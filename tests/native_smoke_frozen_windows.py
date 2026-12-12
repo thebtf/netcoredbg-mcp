@@ -832,10 +832,33 @@ def compare_drop_views(native, wheel, receipt):
             "viewport comparisons disagree beyond the realized leading row")
 
 
+def compare_grid_cells(observed, original):
+    for phase in BEFORE_AFTER:
+        for current, previous in zip(observed["probes"][phase], original["probes"][phase], strict=True):
+            require(all(current[key] == previous[key] for key in ("kind", "name", "path", "status")),
+                    "Grid probe metadata differs")
+            for row, old in zip(current["value"], previous["value"], strict=True):
+                index = row["index"]
+                actions.grid_window([row], [index])
+                actions.grid_window([old], [index])
+                if row["cells"]["Note"] == old["cells"]["Note"]:
+                    continue
+                require(row["cells"]["Note"] == "" and index % 3 == 0 and all(
+                    item["row_index"] == index and item["automation_id"] == f"VirtualRow{index}"
+                    and [cell["text"] for cell in item["cell_values"] if cell["column"] == "Note"]
+                    == [item["cells"]["Note"]] for item in (row, old)),
+                    "empty Note has no independent column and logical row evidence")
+
+
 def compare_probes(cell, observed, original):
     current, previous = observed_probes(observed), observed_probes(original)
     if current == previous:
         return {"probeObservations": current}
+    if all(probe["kind"] == "ui.grid" for side in (observed, original)
+           for phase in BEFORE_AFTER for probe in side["probes"][phase]):
+        compare_grid_cells(observed, original)
+        return {"probeObservations": current, "referenceProbeObservations": previous,
+                "cellProjection": "empty provider value versus original automation caption"}
     require(cell is not None and cell.action is not None and cell.action.get("kind") == "ui.drag"
             and cell.action.get("drop", {}).get("ensure_visible") is True
             and current["before"] == previous["before"] and current["after"][1:] == previous["after"][1:]

@@ -18,6 +18,7 @@ internal static partial class OpenClock
 
     internal static async Task<int> Run(string[] args)
     {
+        if (args is ["--check-publication-retention"]) return CheckPublicationRetention();
         var publication = args is ["--publication", ..];
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess || Env("GITHUB_ACTIONS") != "true" ||
             Env("GITHUB_EVENT_NAME") != "workflow_dispatch" || Env("GITHUB_REPOSITORY") != "thebtf/netcoredbg-mcp" ||

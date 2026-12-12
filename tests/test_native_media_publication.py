@@ -157,6 +157,26 @@ def test_only_a_proven_missing_temporary_name_after_commit_is_not_an_access(defe
         validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
 
 
+@pytest.mark.parametrize("defect", [None, "named", "overlap", "live-delete", "ambiguous-open", "failed-open"])
+def test_file_key_belongs_to_one_named_creation_lifetime(defect):
+    witness, snapshots = packet()
+    events = witness["events"]
+    created = events[0]
+    path = created["path"] if defect == "named" else NT_ROOT + r"\unrelated.bin"
+    at = {"overlap": created["qpc"], "live-delete": created["qpc"] + 6}.get(defect, 15)
+    events.extend([row("delete", at, 70, 7, 92, pid=907),
+                   row("delete", at + 1, 70, 7, 92, pid=907, path=path)])
+    if defect == "ambiguous-open":
+        events.append(dict(created, fileObject=707, irp=717))
+    if defect == "failed-open":
+        events[1]["info"] = 0xC0000022
+    if defect:
+        with pytest.raises(ValueError):
+            validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
+    else:
+        validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
+
+
 def test_original_writer_and_same_archived_file_are_admitted():
     witness, snapshots = packet()
     validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)

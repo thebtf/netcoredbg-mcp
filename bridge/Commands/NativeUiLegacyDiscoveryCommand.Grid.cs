@@ -21,8 +21,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         {
             "viewport" => GridCommands.ReadOwnedViewport(grid, readScope!, arguments),
             "visible_rows" or "snapshot" or "get_state" or "selected_rows" =>
-                GridCommands.ReadAttachedSnapshot(
-                    () => GridCommands.ReadOwnedGrid(grid, readScope!.Fresh(), action, arguments), current!),
+                GridCommands.ReadOwnedAttachedGrid(grid, readScope!, action, arguments, current!),
             _ => GridCommands.ReadOwnedGrid(grid, readScope!, action, arguments),
         };
         if (data is null) return ToolOutcome.Refused(current() ? RefusedUnreadable : RefusedTargetChanged);

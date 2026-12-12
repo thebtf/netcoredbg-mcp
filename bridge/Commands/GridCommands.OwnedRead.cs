@@ -5,18 +5,37 @@ namespace FlaUIBridge.Commands;
 
 public static partial class GridCommands
 {
-    internal static JsonObject? ReadAttachedSnapshot(Func<JsonObject> sample, Func<bool> current)
+    internal static JsonObject? ReadAttachedSnapshot(Func<JsonObject> sample, Func<bool> current) =>
+        ReadCoveredSnapshot(sample, current, []);
+
+    internal static JsonObject? ReadCoveredSnapshot(Func<JsonObject> sample, Func<bool> current, List<string> columns)
     {
         for (var observation = 0; observation < 2 && current(); observation++)
         {
             var result = sample();
             if (!current()) return null;
-            if (!Detached(result["visible_rows"]) && !Detached(result["selected_rows"])) return result;
+            var visible = result["visible_rows"];
+            var selected = result["selected_rows"];
+            if (Detached(visible) || Detached(selected)) continue;
+            // Some requested cells are optional. Reobserve once, but return the final attached sample as-is.
+            if (observation == 1 || columns.Count == 0 || (!MissingCells(visible) && !MissingCells(selected)))
+                return result;
         }
         return null;
 
         static bool Detached(JsonNode? rows) => rows is JsonArray items &&
             items.Any(row => row?["row_index"] is JsonValue index && index.TryGetValue<int>(out var value) && value < 0);
+
+        bool MissingCells(JsonNode? rows) => rows is JsonArray items &&
+            items.Any(row => row?["cells"] is not JsonObject cells || !HasRequestedCells(cells, columns));
+    }
+
+    internal static JsonObject? ReadOwnedAttachedGrid(AutomationElement grid, GridReadScope scope,
+        string action, JsonObject request, Func<bool> current)
+    {
+        JsonObject Sample() => ReadOwnedGrid(grid, scope.Fresh(), action, request);
+        var columns = ReadColumns(action == "visible_rows" ? null : request);
+        return columns.Count == 0 ? ReadAttachedSnapshot(Sample, current) : ReadCoveredSnapshot(Sample, current, columns);
     }
 
     internal static JsonObject ReadOwnedGrid(

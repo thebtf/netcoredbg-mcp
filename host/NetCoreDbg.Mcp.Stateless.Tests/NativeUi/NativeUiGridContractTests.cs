@@ -53,6 +53,46 @@ public sealed class NativeUiGridContractTests
         Assert.Equal("decoy", (string?)snapshot["visible_rows"]![1]!["cells"]!["Identity"]);
     }
 
+    [Theory]
+    [InlineData("complete", "", 1, true)]
+    [InlineData("recoverable", "", 2, true)]
+    [InlineData("optional", null, 2, true)]
+    [InlineData("lost-owner", null, 2, false)]
+    public void GridSnapshotRequestsNamedCellsWithoutSplicingGenerations(
+        string mode, string? expectedNote, int expectedReads, bool available)
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", true)!;
+        var read = grid.GetMethod("ReadCoveredSnapshot", Static)!
+            .CreateDelegate<Func<Func<JsonObject>, Func<bool>, List<string>, JsonObject?>>();
+        var reads = 0;
+        JsonObject Sample()
+        {
+            reads++;
+            var cells = new JsonObject { ["Name"] = "Virtual row 0", ["column_2"] = "Original row details" };
+            if (mode == "complete" || (mode == "recoverable" && reads == 2)) cells["Note"] = "";
+            return new JsonObject
+            {
+                ["visible_rows"] = new JsonArray(
+                    new JsonObject { ["row_index"] = 0, ["cells"] = cells },
+                    new JsonObject { ["row_index"] = 1, ["cells"] = new JsonObject
+                        { ["Name"] = "Virtual row 1", ["Note"] = reads == 1 ? "First sample" : "Note 1" } }),
+            };
+        }
+
+        var snapshot = read(Sample, () => mode != "lost-owner" || reads < 2, ["Name", "Note"]);
+
+        Assert.Equal(expectedReads, reads);
+        Assert.Equal(available, snapshot is not null);
+        if (!available) return;
+        var row = snapshot!["visible_rows"]![0]!["cells"]!.AsObject();
+        Assert.Equal("Virtual row 0", (string?)row["Name"]);
+        Assert.Equal("Original row details", (string?)row["column_2"]);
+        Assert.Equal(expectedNote, (string?)row["Note"]);
+        Assert.Equal(expectedNote is not null, row.ContainsKey("Note"));
+        Assert.Equal(expectedReads == 1 ? "First sample" : "Note 1",
+            (string?)snapshot["visible_rows"]![1]!["cells"]!["Note"]);
+    }
+
     [Fact]
     public void BoundedGridScanSkipsSyntheticKeyButFindsTheSameRealAutomationId()
     {
