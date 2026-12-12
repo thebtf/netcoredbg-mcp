@@ -359,7 +359,10 @@ def exact_peer(report, candidate, command):
 
 
 def action_originals(evidence, candidate, reservation):
-    from .native_smoke_actions_pair import CLEANUP_CONTROL, CLEANUP_PROFILE_CASE, CLEANUP_PROFILE_ROWS, check_cue_effect, check_profile_refusal
+    from .native_smoke_actions_pair import (
+        CLEANUP_CONTROL, CLEANUP_PROFILE_CASE, CLEANUP_PROFILE_ROWS, MAX_WAITS, check_cue_effect,
+        check_profile_refusal, wait_finished,
+    )
 
     root = evidence / "actions"
     report = load(root / "actions-observations.json")
@@ -416,14 +419,21 @@ def action_originals(evidence, candidate, reservation):
             if route != "run_runtime_smoke":
                 require(bool(run_id) and result.get("status") == "RUNNING" and result.get("final") is False,
                         f"{name}: no original running admission")
-                _, waited, _, waiting = wire.take(row["waitRequest"], media.WAIT, {"run_id": run_id, "timeout_ms": 30_000})
+                waits = row["waitRequests"]
+                require(isinstance(waits, list) and 1 <= len(waits) <= MAX_WAITS, f"{name}: invalid wait count")
+                previous = acted["received"]
+                for index, request_id in enumerate(waits):
+                    _, waited, _, waiting = wire.take(request_id, media.WAIT, {"run_id": run_id, "timeout_ms": 30_000})
+                    require(previous < waiting["sent"] < waiting["received"]
+                            and wait_finished(waited, run_id) == (index == len(waits) - 1),
+                            f"{name}: invalid durable wait sequence")
+                    previous = waiting["received"]
+                    locators.append(waiting)
                 _, result, _, where = wire.take(row["resultRequest"], capture.plans.RESULT, {"run_id": run_id})
-                require(acted["received"] < waiting["sent"] < waiting["received"] < where["sent"]
-                        and waited.get("run_id") == result.get("run_id") == run_id
-                        and waited.get("final") is result.get("final") is True
+                require(previous < where["sent"] and result.get("run_id") == run_id and result.get("final") is True
                         and waited["result"]["status"] == result.get("status"),
                         f"{name}: original durable wait and readback do not bind to the run")
-                locators.extend((waiting, where))
+                locators.append(where)
             require(result.get("status") == row["status"], f"{name}: no matching original terminal")
             if run_id is not None:
                 require(run_id not in terminal_runs.values(), f"{name}: aliased durable run ID")
@@ -812,7 +822,8 @@ def framework_originals(evidence, candidate, reservation, profile_identity):
 
 
 def generated_originals(evidence, candidate, reservation, profile_identity, bridge_digest):
-    from .native_smoke_generated_pair import MAX_WAITS, compare_generated
+    from .native_smoke_actions_pair import MAX_WAITS
+    from .native_smoke_generated_pair import compare_generated
 
     root = evidence / "generated"
     identity = load(root / "identity.json")

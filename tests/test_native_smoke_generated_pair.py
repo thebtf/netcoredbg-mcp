@@ -290,7 +290,7 @@ def test_generated_wait_refuses_unknown_or_foreign_outcomes(invalid):
     from . import native_smoke_generated_pair as generated
 
     with pytest.raises(ValueError, match="wait"):
-        generated.wait_finished(invalid, "active")
+        generated.actions.wait_finished(invalid, "active")
 
 
 def test_pinned_release_identity_without_original_peers_cannot_count_as_coverage(tmp_path):

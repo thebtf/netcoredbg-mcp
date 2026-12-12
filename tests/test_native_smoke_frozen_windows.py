@@ -136,10 +136,38 @@ def test_original_durable_wait_and_result_match_the_same_wire_run(tmp_path):
                                *call(6, frozen.actions.WAIT, {"run_id": "own-run", "timeout_ms": 30_000}, {**terminal, "result": {"status": "PASS"}}),
                                *call(7, frozen.smoke.RESULT, {"run_id": "own-run"}, terminal),
                                *call(8, frozen.smoke.RESULT, {"run_id": "foreign-run"}, {**terminal, "run_id": "foreign-run"})])
-    index = {"validationRequest": 4, "runRequest": 5, "waitRequest": 6, "resultRequest": 7, "runId": "own-run", "status": "PASS"}
+    index = {"validationRequest": 4, "runRequest": 5, "waitRequests": [6], "resultRequest": 7, "runId": "own-run", "status": "PASS"}
     assert frozen.replay(wire, index, plan, project, "file")[1] == terminal
     with pytest.raises(ValueError, match="foreign request"):
         frozen.replay(wire, {**index, "resultRequest": 8}, plan, project, "file")
+
+
+@pytest.mark.parametrize("first", ["pending", "foreign", "terminal", "uncertain"])
+def test_only_a_timeout_on_the_admitted_run_can_precede_another_wait(tmp_path, first):
+    project = PureWindowsPath(r"C:\reservation\reference\project")
+    plan = frozen.actions.Cell("held", {"kind": "noop"}).plan()
+    path = str(project / "held.json")
+    source = {"kind": "file", "path": path, "format": "json"}
+    valid = {"case_count": 1, "can_run": True, "status": "PASS", "validation_errors": [], "plan_source": source}
+    admitted = {"status": "RUNNING", "run_id": "owned", "final": False, "validation": valid}
+    terminal = {"status": "PASS", "run_id": "owned", "final": True}
+    done = {**terminal, "result": {"status": "PASS"}}
+    timeout = {"run_id": "owned", "final": False, "status": "BLOCKED", "reason": "runtime smoke wait timed out"}
+    pending = {"pending": timeout, "foreign": {**timeout, "run_id": "foreign"},
+               "terminal": done, "uncertain": {**timeout, "contaminated": True}}[first]
+    wait = {"run_id": "owned", "timeout_ms": 30_000}
+    wire = original(tmp_path, [*call(4, frozen.smoke.VALIDATE, {"plan_path": path}, valid),
+                               *call(5, frozen.smoke.RUN, {"plan_path": path}, admitted),
+                               *call(6, frozen.actions.WAIT, wait, pending), *call(7, frozen.actions.WAIT, wait, done),
+                               *call(8, frozen.smoke.RESULT, {"run_id": "owned"}, terminal)])
+    index = {"validationRequest": 4, "runRequest": 5, "waitRequests": [6, 7], "resultRequest": 8,
+             "runId": "owned", "status": "PASS"}
+    if first == "pending":
+        _, result, observed = frozen.replay(wire, index, plan, project, "file")
+        assert result == terminal and observed["resultRequestIds"] == [6, 7, 8]
+    else:
+        with pytest.raises(ValueError):
+            frozen.replay(wire, index, plan, project, "file")
 
 
 def test_result_only_pass_does_not_establish_a_peer_exchange(tmp_path):

@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path, PureWindowsPath
-from time import monotonic_ns
+from time import perf_counter_ns
 
 from . import native_installed_pair as install
 from . import native_smoke_actions_pair as actions
@@ -27,8 +27,6 @@ TEMPLATES = (
     "novascript-action-oracle",
 )
 JOURNAL = "generated-receiver.json"
-WAIT_MS = 30_000
-MAX_WAITS = 2
 SIDES = ("candidate", "reference")
 require = actions.require
 
@@ -125,20 +123,6 @@ def bound_window(original):
     return {"pid": original["pid"], "windows": {"main": {"hwnd": original["hwnd"]}}}
 
 
-def wait_finished(reply, run_id):
-    require(reply.get("run_id") == run_id, "generated wait belongs to another run")
-    if reply.get("final") is True:
-        return True
-    require(
-        reply.get("final") is False
-        and reply.get("status") == "BLOCKED"
-        and reply.get("reason") == "runtime smoke wait timed out"
-        and reply.get("contaminated") is not True,
-        "generated wait did not return a pending run or a terminal reply",
-    )
-    return False
-
-
 async def execute(peer, project, evidence, template, row):
     path = project / f"{template}.json"
     install.save(path, generated_plan(template, project / JOURNAL))
@@ -149,14 +133,7 @@ async def execute(peer, project, evidence, template, row):
     row["runId"] = run_id = smoke.run_id_of(admitted)
     if run_id is None:
         return
-    row["waitRequests"] = []
-    for _ in range(MAX_WAITS):
-        request, waited = await actions.tool(peer, actions.WAIT, run_id=run_id, timeout_ms=WAIT_MS)
-        row["waitRequests"].append(request)
-        if wait_finished(waited, run_id):
-            row["resultRequest"], _ = await actions.tool(peer, smoke.RESULT, run_id=run_id)
-            return
-    raise ValueError(f"{template}: durable run did not finish within the observation budget")
+    await actions.terminal_result(peer, run_id, row)
 
 
 async def finish_generated(peer, desktop, evidence, template, report, process, target):
@@ -244,7 +221,7 @@ async def capture(peer, owned, fixture, decoy_fixture, scratch, project, evidenc
                     evidence / f"{label}.json",
                     {
                         "nextRequest": peer.next_id,
-                        "monotonicNs": monotonic_ns(),
+                        "monotonicNs": perf_counter_ns(),
                         "spaceReleased": desktop.user.GetAsyncKeyState(0x20) >= 0,
                     },
                 )
@@ -614,24 +591,9 @@ def replay_row(root, side, template, wire, report, project, identity):
         and admitted["final"] is False,
         f"{template}: durable run refused: {admitted.get('reason', admitted.get('status'))}",
     )
-    waits = row["waitRequests"]
-    require(1 <= len(waits) <= MAX_WAITS, "missing or excessive generated waits")
-    ids = [validation_id, run_id, *waits, row["resultRequest"]]
-    previous = admit_at[1]
-    for key in waits[:-1]:
-        pending, wait_at = wire.take(key, actions.WAIT, {"run_id": run, "timeout_ms": WAIT_MS})
-        require(previous < wait_at[0] and not wait_finished(pending, run),
-                f"{template}: repeated terminal wait")
-        previous = wait_at[1]
-    waited, wait_at = wire.take(waits[-1], actions.WAIT, {"run_id": run, "timeout_ms": WAIT_MS})
-    require(previous < wait_at[0] and wait_finished(waited, run), f"{template}: missing terminal wait")
-    result, read_at = wire.take(ids[-1], smoke.RESULT, {"run_id": run})
-    require(
-        check_at[1] < admit_at[0] < admit_at[1] and wait_at[1] < read_at[0]
-        and result["run_id"] == run and result["final"] is True
-        and waited["result"]["status"] == result["status"],
-        f"{template}: uncorrelated durable terminal result",
-    )
+    require(check_at[1] < admit_at[0] < admit_at[1], f"{template}: admission preceded validation")
+    result, reads = frozen.terminal_result(wire, row, run, admit_at[1], 30_000)
+    ids = [validation_id, run_id, *reads]
     witnesses = [
         f"{template}-{phase}{suffix}.json"
         for phase in ("before", "after")

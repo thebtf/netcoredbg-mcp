@@ -168,7 +168,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         var request = TargetRequest(NativeSelectorClickWire.Prepare, target, hwnd);
         request["tool"] = NativeSelectorClickWire.Tool;
         request["selectedWindow"] = window.DeepClone();
-        request["selector"] = selector;
+        request["selector"] = selector.DeepClone();
         request["stealth"] = stealth;
         return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)
             ? RunAsync(bridge, target, hwnd, request, false, current, token, handoff: handoff)
@@ -185,7 +185,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         request["windowTitle"] = null;
         request["selectedWindow"] = window?.DeepClone();
         var scroll = tool == NativeProviderScroll.Tool;
-        request[NativePhysicalClick.IsTool(tool) ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : NativeTextKeys.IsTool(tool) ? "keySend" : "focusSelector"] = selector;
+        request[NativePhysicalClick.IsTool(tool) ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : NativeTextKeys.IsTool(tool) ? "keySend" : "focusSelector"] = selector.DeepClone();
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)) return Task.FromResult(new JsonObject
         {
             ["message"] = scroll ? "The control request exceeds the private frame limit." : "The control focus request exceeds the private frame limit."

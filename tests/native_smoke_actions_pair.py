@@ -10,7 +10,7 @@ import sys
 from ctypes import create_unicode_buffer, wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from time import monotonic_ns
+from time import perf_counter_ns
 from uuid import uuid4
 
 from . import native_installed_pair as install
@@ -1133,7 +1133,7 @@ def check_released(desktop, evidence, name, peer):
         {
             "heldKeys": held,
             "foregroundHwnd": desktop.foreground(),
-            "monotonicNs": monotonic_ns(),
+            "monotonicNs": perf_counter_ns(),
             "nextRequest": peer.next_id,
         },
     )
@@ -1217,6 +1217,32 @@ def check_admission(data, source, plan, name):
         )
 
 
+MAX_WAITS = 2
+
+
+def wait_finished(reply, run_id):
+    require(reply.get("run_id") == run_id, "wait belongs to another run")
+    if reply.get("final") is True:
+        return True
+    require(reply.get("final") is False and reply.get("status") == "BLOCKED"
+            and reply.get("reason") == "runtime smoke wait timed out" and reply.get("contaminated") is not True,
+            "wait did not return a pending run or a terminal reply")
+    return False
+
+
+async def terminal_result(peer, run_id, row, *, wait_ms=30_000):
+    requests = row["waitRequests"] = []
+    for _ in range(MAX_WAITS):
+        request, waited = await tool(peer, WAIT, run_id=run_id, timeout_ms=wait_ms)
+        requests.append(request)
+        if wait_finished(waited, run_id):
+            row["resultRequest"], result = await tool(peer, smoke.RESULT, run_id=run_id)
+            require(result.get("run_id") == run_id and result.get("final") is True
+                    and waited["result"]["status"] == result["status"], "durable read did not reach the matching terminal result")
+            return result
+    raise ValueError("durable run did not finish within the observation budget")
+
+
 async def execute(peer, project, evidence, plan, name, mode, index, *, cleanup_blocked=False):
     path = project / f"{name}.json"
     install.save(path, plan)
@@ -1241,16 +1267,7 @@ async def execute(peer, project, evidence, plan, name, mode, index, *, cleanup_b
         )
         if mode == "file":
             check_admission(result.get("validation", {}), source, plan, name)
-        index["waitRequest"], waited = await tool(peer, WAIT, run_id=run_id, timeout_ms=30_000)
-        index["resultRequest"], result = await tool(peer, smoke.RESULT, run_id=run_id)
-        index["resultRequestIds"] = [index["resultRequest"]]
-        require(
-            waited.get("run_id") == run_id
-            and waited.get("final") is True
-            and result.get("final") is True
-            and waited.get("result", {}).get("status") == result.get("status"),
-            f"{name}: durable read did not reach the matching terminal result",
-        )
+        result = await terminal_result(peer, run_id, index)
     index.update(runId=run_id, route=entry, plan=path.name, status=result.get("status"))
     return result, run_id
 
@@ -1356,7 +1373,7 @@ class Receiver:
                 self.evidence / f"{label}.json",
                 {
                     "nextRequest": self.peer.next_id,
-                    "monotonicNs": monotonic_ns(),
+                    "monotonicNs": perf_counter_ns(),
                     "observation": raw,
                 },
             )
@@ -1387,7 +1404,7 @@ async def foreign_sample(decoy, evidence, label, peer):
     sampled = await decoy.bracket()
     install.save(
         evidence / f"{label}-decoy.json",
-        {"nextRequest": peer.next_id, "monotonicNs": monotonic_ns(), "observation": sampled[1]},
+        {"nextRequest": peer.next_id, "monotonicNs": perf_counter_ns(), "observation": sampled[1]},
     )
     return sampled
 
@@ -1411,7 +1428,7 @@ async def observe_cell(receiver, decoy, desktop, project, evidence, cell, rows):
                     and desktop.left_down()
                     and pointer["drag"]["captured"]
                 ):
-                    held.append({"monotonicNs": monotonic_ns(), "observation": live})
+                    held.append({"monotonicNs": perf_counter_ns(), "observation": live})
             result, run_id = await pending
         finally:
             if not pending.done():
@@ -1434,8 +1451,9 @@ async def observe_cell(receiver, decoy, desktop, project, evidence, cell, rows):
     foreign_after = await foreign_sample(decoy, evidence, name + "-after", receiver.peer)
     unchanged_decoy(untouched, foreign_after, receiver.bound)
     check_released(desktop, evidence, name, receiver.peer)
-    require(result.get("run_id") == run_id and result["cleanup"]["status"] == "PASS"
-            and not result["cleanup"]["failures"], f"{name}: run or cleanup not confirmed")
+    cleanup = result.get("cleanup")
+    require(result.get("run_id") == run_id and isinstance(cleanup, dict) and cleanup.get("status") == "PASS"
+            and cleanup.get("failures") == [], f"{name}: run or cleanup not confirmed ({result.get('reason')})")
     (case,) = result["cases"]
     (terminal,) = case["transitions"]
     require(terminal["id"] == name and not any(
@@ -1494,7 +1512,7 @@ async def headless(peer, project, evidence, rows):
         )
         cell = Cell(name, operands, route=mode, probes=(witness,))
         row = rows[name] = {}
-        first = monotonic_ns()
+        first = perf_counter_ns()
         result, run_id = await execute(peer, project, evidence, cell.plan(), name, mode, row)
         transition, action = check_result(cell, result, run_id)
         require(
@@ -1506,7 +1524,7 @@ async def headless(peer, project, evidence, rows):
         )
         if name.startswith("wait-positive"):
             require(
-                50 <= action["duration_ms"] <= (monotonic_ns() - first) / 1_000_000,
+                50 <= action["duration_ms"] <= (perf_counter_ns() - first) / 1_000_000,
                 "wait did not occupy its observed action interval",
             )
         row["observed"] = True
@@ -2019,7 +2037,7 @@ async def observe_held(peer, owned, wpf_fixture, decoy, desktop, project, eviden
                         desktop.foreground() == hwnd,
                         "the held pointer lost its WPF foreground owner",
                     )
-                    held.append(monotonic_ns())
+                    held.append(perf_counter_ns())
                 await asyncio.wait({pending}, timeout=0.035)
             result, run_id = await pending
         finally:

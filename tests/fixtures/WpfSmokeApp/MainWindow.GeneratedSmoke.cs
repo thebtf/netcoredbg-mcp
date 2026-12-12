@@ -8,9 +8,24 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Interop;
-using System.Windows.Threading;
+using System.Runtime.CompilerServices;
 
 namespace WpfSmokeApp;
+
+internal static class FixtureEntry
+{
+    [STAThread]
+    public static void Main()
+    {
+        if (Environment.GetEnvironmentVariable("WPF_SMOKE_GENERATED_JOURNAL") is not { Length: > 0 })
+        {
+            App.Main();
+            return;
+        }
+
+        MainWindow.RunGeneratedFixture();
+    }
+}
 
 public partial class MainWindow
 {
@@ -110,20 +125,16 @@ public partial class MainWindow
         {
             ContentRendered -= Ready;
             Publish("ready");
-            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(PumpGeneratedSmoke));
         }
     }
 
-    private void PumpGeneratedSmoke()
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    internal static void RunGeneratedFixture()
     {
-        // Both frozen generated evaluation and native evaluation pause the default
-        // thread and use its top frame. Keep an application frame at UI idle.
-        while (IsVisible && !Dispatcher.HasShutdownStarted)
-        {
-            Thread.Sleep(15);
-            var frame = new DispatcherFrame();
-            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => frame.Continue = false));
-            Dispatcher.PushFrame(frame);
-        }
+        // Default-frame DAP probes must not suspend a nested WPF dispatcher.
+        var dispatcher = new Thread(App.Main) { Name = "Generated smoke UI" };
+        dispatcher.SetApartmentState(ApartmentState.STA);
+        dispatcher.Start();
+        while (dispatcher.IsAlive) Thread.Sleep(50);
     }
 }

@@ -3798,7 +3798,11 @@ public sealed class RegistryShutdownContractTests
             {
                 if (inspectRunning)
                 {
-                    var evaluated = await Call("quick_evaluate", new JsonObject { ["expression"] = "tupleVar" });
+                    var evaluation = Call("quick_evaluate", new JsonObject { ["expression"] = "tupleVar" });
+                    await harness.Fixture.WaitForTranscriptKindAsync("pause-response-gated", deadline.Token);
+                    Assert.False(evaluation.IsCompleted);
+                    harness.Fixture.ReleasePauseResponse();
+                    var evaluated = await evaluation;
                     Assert.Null(evaluated["error"]);
                 }
                 else
@@ -3901,6 +3905,7 @@ public sealed class RegistryShutdownContractTests
         finally
         {
             if (heldStop) harness.Fixture.ReleaseContinueResponse();
+            if (inspectRunning) harness.Fixture.ReleasePauseResponse();
             if (lateStop) harness.Fixture.ReleaseNextResponse();
             harness.Fixture.ReleaseStackTraceResponse();
             if (continuing is not null) await Record.ExceptionAsync(async () => await continuing.WaitAsync(deadline.Token));

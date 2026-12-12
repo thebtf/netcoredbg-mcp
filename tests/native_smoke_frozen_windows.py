@@ -9,7 +9,7 @@ import subprocess
 import sys
 from ctypes import create_unicode_buffer, wintypes
 from pathlib import Path, PureWindowsPath
-from time import monotonic_ns
+from time import perf_counter_ns
 from uuid import uuid4
 
 from . import native_installed_pair as install
@@ -128,8 +128,7 @@ async def execute(peer, project, evidence, plan, route, row):
     if route != "direct" and result.get("status") == "RUNNING":
         run_id = result["run_id"]
         row["runId"] = run_id
-        row["waitRequest"], _ = await actions.tool(peer, actions.WAIT, run_id=run_id, timeout_ms=30_000)
-        row["resultRequest"], result = await actions.tool(peer, smoke.RESULT, run_id=run_id)
+        result = await actions.terminal_result(peer, run_id, row)
     row["status"] = result["status"]
     return result
 
@@ -147,7 +146,7 @@ async def bracket(receiver, decoy, desktop, project, evidence, plan, route, row,
                 sample = await receiver.sample(None)
                 pointer = sample["pointer"]
                 if pointer["cursor"] == {key: hold[key] for key in ("x", "y")} and desktop.left_down() and pointer["drag"]["captured"]:
-                    stamps.append({"monotonicNs": monotonic_ns(), "observation": sample})
+                    stamps.append({"monotonicNs": perf_counter_ns(), "observation": sample})
             await task
         finally:
             if not task.done():
@@ -229,7 +228,7 @@ async def capture_held(peer, owned, program, decoy, desktop, project, evidence, 
         name = cell.name
         row = report["rows"][name] = {}
         before = {"receiver": bound, "birth": identity[1], "file": mutable.read_text(encoding="utf-8"),
-                  "nextRequest": peer.next_id, "monotonicNs": monotonic_ns()}
+                  "nextRequest": peer.next_id, "monotonicNs": perf_counter_ns()}
         install.save(evidence / f"{name}-before.json", before)
         untouched = await actions.foreign_sample(decoy, evidence, name + "-before", peer)
         task = asyncio.create_task(execute(peer, project, evidence, cell.plan(), cell.route, row))
@@ -239,7 +238,7 @@ async def capture_held(peer, owned, program, decoy, desktop, project, evidence, 
                 require(owned.live(identity) is not None and desktop.owner(hwnd) == pid, "reference WPF receiver changed")
                 if desktop.left_down():
                     require(desktop.foreground() == hwnd, "reference held input left its original fixture")
-                    held.append(monotonic_ns())
+                    held.append(perf_counter_ns())
                 await asyncio.wait({task}, timeout=.035)
             await task
         finally:
@@ -248,7 +247,7 @@ async def capture_held(peer, owned, program, decoy, desktop, project, evidence, 
                 await asyncio.gather(task, return_exceptions=True)
         install.save(evidence / f"{name}-after.json", {**before, "file": mutable.read_text(encoding="utf-8"),
                      "heldSamplesNs": held, "released": not desktop.left_down(), "nextRequest": peer.next_id,
-                     "monotonicNs": monotonic_ns()})
+                     "monotonicNs": perf_counter_ns()})
         foreign = await actions.foreign_sample(decoy, evidence, name + "-after", peer)
         actions.unchanged_decoy(untouched, foreign, bound)
         actions.check_released(desktop, evidence, name, peer)
@@ -431,6 +430,21 @@ class Wire:
         return data, (start, stop)
 
 
+def terminal_result(wire, row, run_id, admitted_at, wait_ms):
+    waits = row["waitRequests"]
+    require(isinstance(waits, list) and 1 <= len(waits) <= actions.MAX_WAITS, "missing or excessive waits")
+    previous = admitted_at
+    for index, key in enumerate(waits):
+        waited, waiting = wire.take(key, actions.WAIT, {"run_id": run_id, "timeout_ms": wait_ms})
+        require(previous < waiting[0] < waiting[1] and actions.wait_finished(waited, run_id) == (index == len(waits) - 1),
+                "out-of-order or incomplete wait history")
+        previous = waiting[1]
+    result, read_at = wire.take(row["resultRequest"], smoke.RESULT, {"run_id": run_id})
+    require(previous < read_at[0] and result.get("run_id") == run_id and result.get("final") is True
+            and waited["result"]["status"] == result["status"], "uncorrelated terminal result")
+    return result, [*waits, row["resultRequest"]]
+
+
 def replay(wire, row, plan, project, route, *, wait_ms=30_000):
     validation, execution = row["validationRequest"], row["runRequest"]
     name = plan["name"]
@@ -461,14 +475,7 @@ def replay(wire, row, plan, project, route, *, wait_ms=30_000):
                 f"{name}: execution did not admit its own durable run")
         if route == "file":
             actions.check_admission(result["validation"], source, plan, name)
-        wait_id, result_id = row["waitRequest"], row["resultRequest"]
-        waited, waited_at = wire.take(wait_id, actions.WAIT, {"run_id": run_id, "timeout_ms": wait_ms})
-        result, read_at = wire.take(result_id, smoke.RESULT, {"run_id": run_id})
-        require(started[1] < waited_at[0] < waited_at[1] < read_at[0] and
-                waited.get("run_id") == result.get("run_id") == run_id and
-                waited.get("final") is result.get("final") is True and waited["result"]["status"] == result.get("status"),
-                f"{name}: replay did not correlate the terminal wait and result")
-        locators["resultRequestIds"] = [wait_id, result_id]
+        result, locators["resultRequestIds"] = terminal_result(wire, row, run_id, started[1], wait_ms)
     require(row.get("runId") == result.get("run_id") and row["status"] == result.get("status"), f"{name}: foreign terminal run")
     return admitted, result, locators
 

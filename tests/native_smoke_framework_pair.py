@@ -6,7 +6,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path, PureWindowsPath
-from time import monotonic_ns
+from time import perf_counter_ns
 
 from . import native_installed_pair as install
 from . import native_smoke_actions_pair as actions
@@ -74,10 +74,7 @@ async def execute(peer, project, evidence, name, index, *, reference):
     index["runRequest"], run = await actions.tool(peer, smoke.RUN, **arguments)
     index["runId"] = run_id = smoke.run_id_of(run)
     if run_id:
-        index["waitRequest"], _ = await actions.tool(
-            peer, actions.WAIT, run_id=run_id, timeout_ms=wait_limit(reference)
-        )
-        index["resultRequest"], run = await actions.tool(peer, smoke.RESULT, run_id=run_id)
+        run = await actions.terminal_result(peer, run_id, index, wait_ms=wait_limit(reference))
     index["status"] = run["status"]
 
 
@@ -85,7 +82,7 @@ async def sample_windows(peer, oracle, bound, decoy, evidence, phase):
     observation = await oracle.snapshot(bound, peer.next_id)
     install.save(
         evidence / f"{phase}.json",
-        {"nextRequest": peer.next_id, "monotonicNs": monotonic_ns(), "observation": observation},
+        {"nextRequest": peer.next_id, "monotonicNs": perf_counter_ns(), "observation": observation},
     )
     await actions.foreign_sample(decoy, evidence, phase, peer)
 
