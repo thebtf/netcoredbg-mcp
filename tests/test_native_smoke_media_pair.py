@@ -29,7 +29,7 @@ CONFLICT = ("candidate-engine", "previous-receiver")
 LABELS = ["play-action", "engine-state", "play-handler", "app-state"]
 
 
-@pytest.mark.parametrize("drift", [None, "receiver", "worker"])
+@pytest.mark.parametrize("drift", [None, "receiver", "worker", "terminated"])
 def test_worker_pair_is_read_inside_two_running_receiver_observations(tmp_path, drift):
     from unittest.mock import Mock
 
@@ -63,7 +63,7 @@ def test_worker_pair_is_read_inside_two_running_receiver_observations(tmp_path, 
             if tool == "continue_execution":
                 assert self.stopped and args["thread_id"] == 23
                 self.stopped = False
-                return {"success": True}
+                return {"state": "terminated" if drift == "terminated" else "running", "timed_out": True}
             raise AssertionError(tool)
 
     channel = CaptureWindow(Mock(), tmp_path, tmp_path)
@@ -82,9 +82,35 @@ def test_worker_pair_is_read_inside_two_running_receiver_observations(tmp_path, 
             asyncio.run(window.rendezvous())
     else:
         asyncio.run(window.rendezvous())
+    if drift == "terminated":
+        assert observed == ["receiver", "worker"]
+        return
     assert observed == ["receiver", "worker", "receiver"]
     assert phases.index("worker-before") < phases.index("worker-arm")
     assert phases.index("worker-resumed") < phases.index("worker-after")
+
+
+def test_continue_consumes_the_long_reply_before_the_next_request(tmp_path):
+    from unittest.mock import AsyncMock, Mock
+
+    async def exchange():
+        process = Mock()
+        process.stdout = asyncio.StreamReader()
+        process.stdin.drain = AsyncMock()
+        peer = MediaPeer(process, tmp_path)
+        peer.response_timeout = 0.01
+        response = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"state": "running"}}).encode() + b"\n"
+        asyncio.get_running_loop().call_later(0.04, process.stdout.feed_data, response)
+        resumed = await peer.call_raw("continue_execution", {"thread_id": 23})
+        assert resumed["response"]["result"]["state"] == "running"
+        async with asyncio.timeout(1):
+            with pytest.raises(TimeoutError):
+                await peer.call_raw("get_debug_state", {})
+        assert [json.loads(call.args[0])["params"]["name"] for call in process.stdin.write.call_args_list] == [
+            "continue_execution", "get_debug_state"
+        ]
+
+    asyncio.run(exchange())
 
 
 def fixture_digests(identity):

@@ -278,11 +278,22 @@ def assert_comparison(result: dict, case: MediaCase) -> None:
         require(summary.get(field) == [row], "wrong correlation refusal discriminator")
 
 
+# continue_execution observes the next stop for up to 30 seconds. Its own
+# observation window is separate from the transport's ordinary reply deadline.
+CONTINUE_OBSERVATION_SECONDS = 30
+
+
 class MediaPeer(Peer):
     async def call_raw(self, name: str, arguments: dict) -> dict:
-        return await self.call(
-            "tools/call", {"name": name, "arguments": arguments, "_meta": {"muxSessionId": OWNER}}
-        )
+        transport = self.response_timeout
+        if name == "continue_execution":
+            self.response_timeout += CONTINUE_OBSERVATION_SECONDS
+        try:
+            return await self.call(
+                "tools/call", {"name": name, "arguments": arguments, "_meta": {"muxSessionId": OWNER}}
+            )
+        finally:
+            self.response_timeout = transport
 
 
 class Capture:
@@ -537,7 +548,8 @@ class Fixture:
                 await captured.call(
                     "remove_breakpoint", "worker-disarm", file=str(self.source), line=line
                 )
-        await captured.call("continue_execution", "worker-resume", thread_id=self.thread)
+        resumed = await captured.call("continue_execution", "worker-resume", thread_id=self.thread)
+        require(resumed.get("state") == "running", "worker did not resume the original application")
         async with asyncio.timeout(media.RENDEZVOUS_TIMEOUT_SECONDS):
             while (await captured.call(plans.STATE, "worker-resumed")).get("state") != "running":
                 await asyncio.sleep(media.RENDEZVOUS_POLL_SECONDS)
@@ -1242,7 +1254,7 @@ async def observe_media(
                 )
                 tools = await capture.peer.load_tools()
                 require(PUBLIC <= set(tools), "missing advertised smoke routes")
-                async with asyncio.timeout(160):
+                async with asyncio.timeout(160 + 2 * CONTINUE_OBSERVATION_SECONDS):
                     capture.case = "original"
                     fixture = await launch(capture, owned, program, source, publisher)
                     await measure(fixture, "plain", record["cases"].setdefault("plain", {}))

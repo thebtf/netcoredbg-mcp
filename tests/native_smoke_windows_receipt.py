@@ -475,7 +475,7 @@ def worker_observation(matched, label, expected):
     require(all(a[3]["received"] < b[3]["sent"] for a, b in zip(window, window[1:])),
             "worker samples did not enclose one stopped interval")
     thread = paused[1]["currentThreadId"]
-    require(paused[1]["state"] == "stopped" and running[1]["state"] == "running"
+    require(paused[1]["state"] == "stopped" and resume[1]["state"] == running[1]["state"] == "running"
             and type(thread) is int and thread > 0 and resume[0] == {"thread_id": thread}
             and arm[0] == disarm[0] and arm[1]["line"] == arm[0]["line"],
             "worker thread or breakpoint changed before resumption")

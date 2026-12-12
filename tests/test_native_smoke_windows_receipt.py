@@ -116,7 +116,7 @@ def test_worker_observation_binds_the_original_running_window_across_the_stop():
         ("worker-private-pair", "evaluate_expression", {"expression": owner.media.COMPOSITE_EXPRESSION, "frame_id": 71},
          {"result": "|".join(identity)}),
         ("worker-disarm", "remove_breakpoint", source, {"removed": True}),
-        ("worker-resume", "continue_execution", {"thread_id": 12}, {"success": True}),
+        ("worker-resume", "continue_execution", {"thread_id": 12}, {"state": "running", "timed_out": True}),
         ("worker-resumed", receipt.capture.plans.STATE, {}, {"state": "running"}),
         ("worker-after", "ui_text", target, {"text": observed}),
     ]
@@ -126,6 +126,10 @@ def test_worker_observation_binds_the_original_running_window_across_the_stop():
                 for i, (name, method, args, result) in enumerate(events) if (name, method) == (phase, tool)]
 
     assert receipt.worker_observation(matched, "worker", identity)["threadId"] == 12
+    events[6][3]["state"] = "terminated"
+    with pytest.raises(ValueError, match="worker thread"):
+        receipt.worker_observation(matched, "worker", identity)
+    events[6][3]["state"] = "running"
     events[-1], events[-2] = events[-2], events[-1]
     with pytest.raises(ValueError, match="stopped interval"):
         receipt.worker_observation(matched, "worker", identity)
