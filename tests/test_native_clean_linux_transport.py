@@ -198,7 +198,7 @@ class KernelExecTraceTests(TestCase):
     def test_failed_interpreter_and_descriptor_control_are_observable(self):
         trace = (
             'READY\nenter\t10\t1\texecve\tp\t/usr/bin/python3\nreturn\t10\t1\t-2\n'
-            'enter\t11\t2\texecveat\tf\t3\nreturn\t11\t2\t0\n'
+            'enter\t11\t2\texecveat\t3\t\nreturn\t11\t2\t0\n'
             '@entries: 2\n@returns: 2\n'
         )
         events = kernel_exec_events(trace)
@@ -206,9 +206,19 @@ class KernelExecTraceTests(TestCase):
         with self.assertRaisesRegex(InterpreterAttemptError, '/usr/bin/python3'):
             require_no_interpreters(events)
 
+    def test_relative_path_and_failed_file_descriptor_are_distinct(self):
+        trace = (
+            'READY\nenter\t6\t12\texecveat\t-100\tbin/python3\nreturn\t6\t12\t-2\n'
+            '@entries: 1\n@returns: 1\n'
+        )
+        events = kernel_exec_events(trace)
+        self.assertEqual(events, [('execveat', 'p', 'bin/python3', -2)])
+        with self.assertRaisesRegex(InterpreterAttemptError, 'bin/python3'):
+            require_no_interpreters(events)
+
     def test_descriptor_exec_cannot_hide_a_failed_interpreter(self):
         trace = (
-            'READY\nenter\t6\t12\texecveat\tf\t9\nreturn\t6\t12\t-13\n'
+            'READY\nenter\t6\t12\texecveat\t9\t\nreturn\t6\t12\t-13\n'
             '@entries: 1\n@returns: 1\n'
         )
         with self.assertRaisesRegex(ValueError, 'descriptor'):
@@ -221,10 +231,10 @@ class KernelExecTraceTests(TestCase):
 
     def test_incomplete_or_unattributed_kernel_events_are_refused(self):
         for entry, result, totals in (
-            ('f\t3', '', '@entries: 1\n@returns: 1\n'),
-            ('f\t', 'return\t6\t12\t0\n', '@entries: 1\n@returns: 1\n'),
-            ('p\t' + 'x' * 191, 'return\t6\t12\t0\n', '@entries: 1\n@returns: 1\n'),
-            ('f\t3', 'return\t6\t12\t0\n', '@entries: 2\n@returns: 1\n'),
+            ('3\t', '', '@entries: 1\n@returns: 1\n'),
+            ('-1\t', 'return\t6\t12\t0\n', '@entries: 1\n@returns: 1\n'),
+            ('-100\t' + 'x' * 127, 'return\t6\t12\t0\n', '@entries: 1\n@returns: 1\n'),
+            ('3\t', 'return\t6\t12\t0\n', '@entries: 2\n@returns: 1\n'),
         ):
             with self.subTest(entry=entry[:12], result=result, totals=totals):
                 trace = 'READY\nenter\t6\t12\texecveat\t' + entry + '\n' + result + totals
@@ -234,7 +244,7 @@ class KernelExecTraceTests(TestCase):
     def test_control_selector_requires_a_missing_interpreter_and_real_fd_exec(self):
         trace = (
             'READY\nenter\t10\t1\texecve\tp\t/usr/bin/python3\nreturn\t10\t1\t-13\n'
-            'enter\t11\t2\texecveat\tf\t3\nreturn\t11\t2\t0\n'
+            'enter\t11\t2\texecveat\t3\t\nreturn\t11\t2\t0\n'
             '@entries: 2\n@returns: 2\n'
         )
         with self.assertRaisesRegex(ValueError, 'ENOENT'):

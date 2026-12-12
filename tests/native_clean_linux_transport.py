@@ -450,12 +450,7 @@ tracepoint:syscalls:sys_enter_execve /cgroup == CGROUP/ {
 tracepoint:syscalls:sys_enter_execveat /cgroup == CGROUP/ {
     @entries = count();
     @stamp[tid] = nsecs;
-    $name = str(uptr(args.filename));
-    if ($name != "") {
-        printf("enter\t%d\t%llu\texecveat\tp\t%s\n", tid, @stamp[tid], $name);
-    } else {
-        printf("enter\t%d\t%llu\texecveat\tf\t%d\n", tid, @stamp[tid], args.fd);
-    }
+    printf("enter\t%d\t%llu\texecveat\t%d\t%s\n", tid, @stamp[tid], args.fd, str(uptr(args.filename)));
 }
 tracepoint:syscalls:sys_exit_execve,tracepoint:syscalls:sys_exit_execveat /cgroup == CGROUP/ {
     @returns = count();
@@ -477,13 +472,14 @@ def kernel_exec_events(trace):
             if name in totals:
                 raise ValueError(f'Duplicate kernel count: {line}')
             totals[name] = int(number)
-        elif match := re.fullmatch(r'enter\t([1-9]\d*)\t([1-9]\d*)\t(execve(?:at)?)\t([pf])\t([^\t]+)', line):
-            tid, stamp, syscall, kind, path = match.groups()
+        elif match := re.fullmatch(r'enter\t([1-9]\d*)\t([1-9]\d*)\t(execve(?:at)?)\t(-?\d+|p)\t([^\t]*)', line):
+            tid, stamp, syscall, directory, path = match.groups()
             key = (tid, stamp)
-            if key in enters or len(path.encode('utf-8')) >= 191 or (
-                    kind == 'f' and (syscall != 'execveat' or not re.fullmatch(r'[0-9]+', path))):
+            if key in enters or len(path.encode('utf-8')) >= 127 or (
+                    syscall == 'execve' and (directory != 'p' or not path)) or (
+                    syscall == 'execveat' and (directory == 'p' or not path and directory.startswith('-'))):
                 raise ValueError(f'Cannot attribute kernel exec: {line}')
-            enters[key] = (syscall, kind, path)
+            enters[key] = (syscall, 'p', path) if path else (syscall, 'f', directory)
         elif match := re.fullmatch(r'return\t([1-9]\d*)\t([1-9]\d*)\t(0|-\d+)', line):
             tid, stamp, code = match.groups()
             key = (tid, stamp)
@@ -538,7 +534,7 @@ def observe_guest_exec(container, output):
     trace = output / 'kernel.exec'
     diagnostics = output / 'kernel.stderr'
     with trace.open('xb') as stdout, diagnostics.open('xb') as stderr:
-        command = ['sudo', '-n', 'env', 'BPFTRACE_MAX_STRLEN=192', 'bpftrace', '-B', 'line', '-kk', '-e', script]
+        command = ['sudo', '-n', 'env', 'BPFTRACE_MAX_STRLEN=128', 'bpftrace', '-B', 'line', '-kk', '-e', script]
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr) as observer:
             try:
                 deadline = time.monotonic() + 15
@@ -911,8 +907,28 @@ def run(archive, image, base_image, output, *, registered=None):
                 trace = evidence(container, "/tmp/installed.exec", output / "installed.exec")
             verify_exec(trace, GUEST_HOST)
             if registered:
+                from .native_linux_guest_plans import observe as observe_plans
+
                 require_guest_cleanup(container)
-                observe_debug(container, debug, debug_output)
+                failures = []
+                try:
+                    observe_debug(container, debug, debug_output)
+                except Exception as error:
+                    failures.append(error)
+                require_guest_cleanup(container)
+                smoke = output / 'smoke'
+                smoke.mkdir()
+                try:
+                    with observe_guest_exec(container, smoke) as trace:
+                        observe_plans(container, smoke)
+                    events = kernel_exec_events(trace.read_text(encoding='utf-8'))
+                    require_no_interpreters(events)
+                    if ('execve', 'p', GUEST_HOST, 0) not in events:
+                        raise ValueError('Missing installed smoke client execution')
+                except Exception as error:
+                    failures.append(error)
+                if failures:
+                    raise RuntimeError('Unverified Linux guest journeys: ' + '; '.join(map(str, failures))) from failures[0]
         finally:
             removed = docker("rm", "-f", container, check=False)
             if registered:
