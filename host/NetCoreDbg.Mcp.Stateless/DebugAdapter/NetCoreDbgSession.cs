@@ -822,7 +822,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     internal static async Task<NetCoreDbgSession> PrepareAttachAsync(
         string debuggerPath, int processId, TimeSpan initializeTimeout, TimeSpan requestTimeout,
         TimeSpan stopTimeout, CancellationToken cancellationToken, Action<string>? resourceEventObserver = null,
-        Action<object>? jobObservationForTest = null, Action<object>? beforeAttachInitializeForTest = null)
+        Action<object>? jobObservationForTest = null, Action<object>? beforeAttachInitializeForTest = null,
+        Action<string>? reportStageFailure = null)
     {
         if (!SupportsAttach) throw new PlatformNotSupportedException("Process-bound attach is unavailable on this platform.");
         ArgumentException.ThrowIfNullOrWhiteSpace(debuggerPath);
@@ -843,7 +844,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         try
         {
             if (!WindowsNativeSceneProcess.IsAlive(target)) throw new InvalidOperationException("The requested process is unavailable or access is denied.");
-            passiveStage = PassiveStockAdapterStage.TryCreate(debuggerPath, cancellationToken);
+            passiveStage = PassiveStockAdapterStage.TryCreate(debuggerPath, cancellationToken, reportStageFailure);
             using var environment = WindowsChildEnvironmentBlock.Create(null, null);
             launch = WindowsProcessTreeOwnership.Start(passiveStage?.ExecutablePath ?? debuggerPath, environment, jobObservationForTest);
             session = new NetCoreDbgSession(launch.Process, launch.Input, launch.Output, launch.Error,

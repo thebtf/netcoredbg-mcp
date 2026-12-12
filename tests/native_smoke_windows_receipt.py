@@ -65,6 +65,7 @@ WINDOWS_OBSERVERS = {
 WINDOWS_OBSERVERS[WINDOWS_QUALIFICATION] = tuple(name for group in WINDOWS_OBSERVERS.values() for name in group)
 WINDOWS_OBSERVERS["diagnostic", "smoke-installed-custody"] = ("custody",)
 WINDOWS_OBSERVERS["diagnostic", "smoke-installed-grid-refresh"] = ("grid-refresh",)
+WINDOWS_OBSERVERS["diagnostic", "smoke-installed-attachment"] = ("attachment",)
 
 
 def selected_observers(mode, scope):
@@ -229,8 +230,7 @@ def profile_rows(profile_root, identity, scenarios):
     return rows, grammar, errors
 
 
-async def observe_profiles(reservation, package, candidate, stock, root, evidence, *, reference):
-    """Run the established profile consumers using these candidate bytes, without rebuilding them."""
+def profile_inputs(reservation, package, candidate, stock, root, evidence):
     stamp, members = reservation_identity(reservation, package, candidate)
     run, attempt, job = (int(os.environ[name]) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "NCD009_JOB_ID"))
     admitted = pair.admission(CARD, PLATFORM, frozen.TESTS.parent, os.environ["GITHUB_SHA"], run_id=run, attempt=attempt, owned_children=0)
@@ -244,17 +244,6 @@ async def observe_profiles(reservation, package, candidate, stock, root, evidenc
     scratch.mkdir()
     private = scratch / "evidence"
     private.mkdir()
-    try:
-        await capture_profiles(stamp, members, reservation, package, candidate, stock, scratch, reference)
-    finally:
-        shutil.copytree(private, evidence / "installed-profiles")
-
-
-async def capture_profiles(stamp, members, reservation, package, candidate, stock, scratch, reference):
-    private = scratch / "evidence"
-    wheel, reference_entry = (Path(reference[key]) for key in ("path", "entry"))
-    require(pair.sha256(wheel) == reference["sha256"] == frozen.DIGEST
-            and pair.sha256(reference_entry) == reference["entrySha256"], "the shared frozen install changed")
     sdk = pair.dotnet_host()
     require(sdk is not None, "the paired profile observer requires the installed .NET SDK")
     identity = {**stamp, "runnerOs": reservation["runnerOs"], "runnerArch": reservation["runnerArch"],
@@ -262,12 +251,66 @@ async def capture_profiles(stamp, members, reservation, package, candidate, stoc
                 "scenarioWorkRoot": str(scratch / "work"),
                 "buildSdk": str(sdk), "server": str(candidate.parent / "NetCoreDbg.Mcp.Stateless.dll"),
                 "serverSha256": members["NetCoreDbg.Mcp.Stateless.dll"], "runtimeSha256": members["coreclr.dll"],
-                "runtimeLibrary": "coreclr.dll", "packageMembers": members, "reference": str(reference_entry),
-                "referenceVersion": "0.23.17", "referenceEntrySha256": reference["entrySha256"],
-                "referenceReleaseCommit": frozen.RELEASE,
-                "wheel": str(wheel), "wheelSha256": frozen.DIGEST, "stockAdapter": str(stock),
+                "runtimeLibrary": "coreclr.dll", "packageMembers": members, "stockAdapter": str(stock),
                 "stockRelease": pair.STOCK_RELEASE, "stockArchiveMemberSha256": reservation["stockSha256"],
                 "stockAdapterSha256": reservation["stockSha256"]}
+    return scratch, identity
+
+
+def run_profile_worker(scratch, scenario, side, worker):
+    worker.parent.mkdir(parents=True, exist_ok=True)
+    worker_file = worker.with_suffix(".json")
+    script = ("import sys; from pathlib import Path; from tests.native_smoke_qualification_capture "
+              "import load, observe_worker; root = Path(sys.argv[1]); "
+              "raise SystemExit(observe_worker(root, load(root / 'evidence/identity.json'), *sys.argv[2:]))")
+    with worker.with_suffix(".log").open("xb") as log:
+        child = subprocess.run([sys.executable, "-B", "-c", script, str(scratch), scenario, side],
+                               cwd=frozen.TESTS.parent, stdout=log, stderr=subprocess.STDOUT,
+                               check=False, timeout=180)
+    record = load(worker_file)
+    require(capture.family_empty(PLATFORM, record["processFamily"]),
+            f"{scenario}/{side}: owned process family did not retire; refusing another installed peer")
+    return worker_file, record, child.returncode
+
+
+async def observe_attachment(reservation, package, candidate, stock, root, evidence):
+    scratch, identity = profile_inputs(reservation, package, candidate, stock, root, evidence)
+    scenario = capture.memory.ATTACH_CASE_MEMORY
+    archive = scratch / "evidence"
+    try:
+        identity.update(capture.prepare_fixtures(scratch, identity, (scenario,)))
+        pair.save(archive / "identity.json", identity)
+        _, _, folder, worker = capture._cell_locations(scratch, scenario, "candidate")
+        _, report, code = run_profile_worker(scratch, scenario, "candidate", worker)
+        require(code == 0 and report["error"] is None and report["members"] == replay.members(folder),
+                "the installed attachment or its retirement was not observed")
+        capture.memory.require_observation(folder, "candidate", PLATFORM, identity["sourceSha"], scenario,
+                                           qualification=True, expected_adapter=(str(stock), identity["stockAdapterSha256"]))
+        replay.attach_baseline(folder, load(folder / "observation.json"), PLATFORM)
+        return {"status": "OBSERVED"}
+    finally:
+        shutil.copytree(archive, evidence / "attachment")
+
+
+async def observe_profiles(reservation, package, candidate, stock, root, evidence, *, reference):
+    """Run the established profile consumers using these candidate bytes, without rebuilding them."""
+    scratch, identity = profile_inputs(reservation, package, candidate, stock, root, evidence)
+    try:
+        await capture_profiles(scratch, identity, reference)
+    finally:
+        shutil.copytree(scratch / "evidence", evidence / "installed-profiles")
+
+
+async def capture_profiles(scratch, identity, reference):
+    stamp = replay.binding(identity)
+    sdk, stock = Path(identity["buildSdk"]), Path(identity["stockAdapter"])
+    private = scratch / "evidence"
+    wheel, reference_entry = (Path(reference[key]) for key in ("path", "entry"))
+    require(pair.sha256(wheel) == reference["sha256"] == frozen.DIGEST
+            and pair.sha256(reference_entry) == reference["entrySha256"], "the shared frozen install changed")
+    identity.update(reference=str(reference_entry), referenceVersion="0.23.17",
+                    referenceEntrySha256=reference["entrySha256"], referenceReleaseCommit=frozen.RELEASE,
+                    wheel=str(wheel), wheelSha256=frozen.DIGEST)
     identity.update(capture.prepare_fixtures(scratch, identity, PLAN_GRAMMAR))
     launcher = scratch / "fixtures" / "NativeStockGuardLauncher"
     shutil.copytree(frozen.TESTS / "fixtures" / launcher.name, launcher, ignore=shutil.ignore_patterns("bin", "obj"))
@@ -297,28 +340,17 @@ async def capture_profiles(stamp, members, reservation, package, candidate, stoc
                 cell.update(status=capture.PENDING_HISTORICAL_COMPARISON, historicalReference=pin)
                 pair.save(folder / "historical-reference.json", pin)
                 continue
-            worker.parent.mkdir(parents=True, exist_ok=True)
-            worker_file = worker.with_suffix(".json")
-            script = ("import sys; from pathlib import Path; from tests.native_smoke_qualification_capture "
-                      "import load, observe_worker; root = Path(sys.argv[1]); "
-                      "raise SystemExit(observe_worker(root, load(root / 'evidence/identity.json'), *sys.argv[2:]))")
-            with worker.with_suffix(".log").open("xb") as log:
-                child = subprocess.run([sys.executable, "-B", "-c", script, str(scratch), scenario, side],
-                                       cwd=frozen.TESTS.parent, stdout=log, stderr=subprocess.STDOUT,
-                                       check=False, timeout=180)
-            record = load(worker_file)
-            require(capture.family_empty(PLATFORM, record["processFamily"]),
-                    f"{scenario}/{side}: owned process family did not retire; refusing another installed peer")
+            worker_file, record, worker_exit = run_profile_worker(scratch, scenario, side, worker)
             singular = (scenario in ("debug-preflight", "named-v1") or (case is not None and
                         case.observer in ("output", "values", "instrumentation", "attached-memory")))
             original_path = folder / ("observation.json" if singular else "observations.json")
             if not original_path.is_file():
-                cell.update(worker=worker_file.relative_to(private).as_posix(), workerExit=child.returncode,
+                cell.update(worker=worker_file.relative_to(private).as_posix(), workerExit=worker_exit,
                             issues=[record["error"] or "missing original installed observation"], rowErrors={})
                 continue
             original = load(original_path)
             observed_rows[side] = original.get("rows", {})
-            cell.update(worker=worker_file.relative_to(private).as_posix(), workerExit=child.returncode,
+            cell.update(worker=worker_file.relative_to(private).as_posix(), workerExit=worker_exit,
                         issues=[item for item in (*original.get("issues", []), original.get("error"),
                                                  original.get("failure")) if item],
                         rowErrors=capture.file_row_errors(observed_rows[side]))
@@ -330,7 +362,7 @@ async def capture_profiles(stamp, members, reservation, package, candidate, stoc
     program = Path(identity["outputFixture"]["program"])
     for directory, journey in (("sources", parity.cursors.JOURNEY), ("ownership", parity.custody.JOURNEY)):
         failures = await parity.observe_cells(scratch / "cursor-work" / directory, private / directory, identity,
-                                              (program, stock, reservation["stockSha256"]), journey,
+                                              (program, stock, identity["stockAdapterSha256"]), journey,
                                               discover_tools=directory == "sources")
         if failures:
             gaps[journey] = failures

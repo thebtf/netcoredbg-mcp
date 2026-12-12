@@ -1882,7 +1882,10 @@ internal static partial class Program
                             {
                                 attachResources!.Observe(eventName);
                                 if (eventName == "stopped") ScheduleLegacyTrace(attachGeneration);
-                            }, _jobObservationForTest, _beforeAttachInitializeForTest).ConfigureAwait(false);
+                            }, _jobObservationForTest, _beforeAttachInitializeForTest,
+                            LegacyTraceDiagnostics?.IsEnabled(LogLevel.Debug) == true
+                                ? message => LegacyTraceDiagnostics.Log(LogLevel.Debug, default, message, null, static (text, _) => text)
+                                : null).ConfigureAwait(false);
                         attachBinding = new NativeSceneSessionBinding(attachToken, _bridgePath, _artifactRoot, _supportsNativeSceneCapture);
                         attachBinding.AttachSession(attached);
                         var attachOutput = new OutputLifetime(attached.OutputBuffer, attached);
@@ -3557,7 +3560,12 @@ internal static partial class Program
                     finally { _legacyGate.Release(); }
                 }
                 lease?.Dispose();
-                if (!callerClassifies && close && slot is not null) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
+                if (!callerClassifies && close && slot is not null)
+                {
+                    diagnostic?.Log(LogLevel.Debug, default, session?.RequiresInspectionDrain() == true, null,
+                        static (inspection, _) => inspection ? "Retiring after uncertain inspection." : "Retiring after uncertain trace.");
+                    await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
+                }
             }
         }
 

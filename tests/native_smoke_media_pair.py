@@ -1340,6 +1340,7 @@ async def observe_media(
         else pair.environment(scratch, candidate, stock)
     )
     env["NETCOREDBG_PATH"] = str(stock)
+    env["LOG_LEVEL"] = "DEBUG"
     env["NETCOREDBG_MCP_ARTIFACT_ROOT"] = str(scratch / "artifacts")
     for key in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONEXECUTABLE"):
         env.pop(key, None)

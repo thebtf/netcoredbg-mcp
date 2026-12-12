@@ -252,6 +252,7 @@ on:
             smoke-installed-actions,
             smoke-installed-custody,
             smoke-installed-grid-refresh,
+            smoke-installed-attachment,
             smoke-installed-generated,
             smoke-installed-frameworks,
             smoke-installed-profiles,
@@ -2664,7 +2665,7 @@ jobs:
       github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
       inputs.card == 'NCD-009' && inputs.install_platform == 'windows-x64' &&
       ((inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows') ||
-       (inputs.mode == 'diagnostic' && contains(fromJSON('["smoke-installed-actions","smoke-installed-custody","smoke-installed-grid-refresh","smoke-installed-generated","smoke-installed-frameworks","smoke-installed-profiles","smoke-installed-media"]'), inputs.scope)))
+       (inputs.mode == 'diagnostic' && contains(fromJSON('["smoke-installed-actions","smoke-installed-custody","smoke-installed-grid-refresh","smoke-installed-attachment","smoke-installed-generated","smoke-installed-frameworks","smoke-installed-profiles","smoke-installed-media"]'), inputs.scope)))
     env:
       NCD009_MODE: ${{ inputs.mode }}
       NCD009_SCOPE: ${{ inputs.scope }}
@@ -2799,7 +2800,7 @@ jobs:
           from tests.native_smoke_generated_pair import observe_generated, observe_grid_refresh
           from tests.native_smoke_frozen_windows import observe_frozen
           from tests.native_smoke_media_pair import observe_media
-          from tests.native_smoke_windows_receipt import assemble, observe_profiles, run_observers, selected_observers
+          from tests.native_smoke_windows_receipt import assemble, observe_attachment, observe_profiles, run_observers, selected_observers
           from tests.native_ui_qualification_pair import install_released_reference
 
           mode, scope = os.environ["NCD009_MODE"], os.environ["NCD009_SCOPE"]
@@ -2869,6 +2870,7 @@ jobs:
                   "frameworks": lambda: observe_frameworks(candidate, stock, reference, reference_bridge,
                                                             root / "frameworks", evidence / "frameworks",
                                                             winforms_fixture=winforms, avalonia_fixture=avalonia),
+                  "attachment": lambda: observe_attachment(receipt, package, candidate, stock, root, evidence),
                   "grid-refresh": lambda: observe_grid_refresh(candidate, stock, program, action_program,
                                                                root / "grid-refresh", evidence / "grid-refresh"),
                   "generated": lambda: observe_generated(candidate, stock, program, root / "generated",
