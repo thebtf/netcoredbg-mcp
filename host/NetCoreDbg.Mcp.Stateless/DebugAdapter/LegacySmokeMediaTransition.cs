@@ -24,7 +24,7 @@ internal sealed class LegacySmokeMediaTransition(LegacySmokeMediaPolicy policy, 
         ? LegacySmokeMediaCorrelation.Text(identity["separator"]) : null;
 
     internal void RememberDiagnostic(JsonObject probe, LegacySmokeAppDiagnostics.MediaBoundary? boundary) =>
-        _diagnosticBoundaries.Add(probe, boundary);
+        _diagnosticBoundaries.Add(probe, boundary is null ? null : boundary with { PublisherPid = Origin?.ProcessId });
 
     internal LegacySmokeAppDiagnostics.MediaBoundary? DiagnosticBoundary(JsonObject probe) =>
         _diagnosticBoundaries.GetValueOrDefault(probe);
@@ -57,7 +57,14 @@ internal sealed class LegacySmokeMediaTransition(LegacySmokeMediaPolicy policy, 
         _receipt = (raw, admitted, evidence);
     }
 
-    internal Task MarkBeforeDispatchAsync(CancellationToken token) => markTraceBeforeDispatch?.Invoke(this, token) ?? Task.CompletedTask;
+    internal Action<CancellationToken>? CapturePublications { get; set; }
+
+    internal async Task MarkBeforeDispatchAsync(CancellationToken token)
+    {
+        if (markTraceBeforeDispatch is not null)
+            await markTraceBeforeDispatch(this, token).ConfigureAwait(false);
+        CapturePublications?.Invoke(token);
+    }
 
     internal void ObserveTrace(JsonObject probe, TraceResult result) => _trace = (probe, result);
 

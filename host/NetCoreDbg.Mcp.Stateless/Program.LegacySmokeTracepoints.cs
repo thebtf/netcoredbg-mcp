@@ -632,13 +632,18 @@ internal static partial class Program
             }
             else if (probe.TryGetPropertyValue("expected", out var expectedPayload) || probe.TryGetPropertyValue("expect", out expectedPayload))
             {
-                result["expected"] = expectedPayload?.DeepClone();
+                result["expected"] = media is null ? expectedPayload?.DeepClone() : LegacySmokeMediaRedactor.Replacement;
                 if (after)
                 {
+                    var actual = media is null ? value : new JsonObject
+                    {
+                        ["hit_count"] = recorded,
+                        ["logs"] = JsonSerializer.SerializeToNode(entries),
+                    };
                     bool matches = expectedPayload is JsonValue expectedNode && expectedNode.TryGetValue<string>(out var pattern)
                         && pattern.StartsWith("contains:", StringComparison.Ordinal)
-                        ? LegacyRuntimeSmokeV2.PyString(value).Contains(pattern[9..], StringComparison.Ordinal)
-                        : JsonNode.DeepEquals(value, expectedPayload);
+                        ? LegacyRuntimeSmokeV2.PyString(actual).Contains(pattern[9..], StringComparison.Ordinal)
+                        : JsonNode.DeepEquals(actual, expectedPayload);
                     if (!matches)
                     {
                         result["status"] = "FAIL";

@@ -175,6 +175,7 @@ internal static class LegacySmokeAppDiagnostics
 
     internal abstract record MediaBoundary
     {
+        internal int? PublisherPid { get; init; }
         internal static MediaBoundary BeforeAction { get; } = new BeforeActionBoundary();
 
         private sealed record BeforeActionBoundary : MediaBoundary;
@@ -213,7 +214,23 @@ internal static class LegacySmokeAppDiagnostics
             string directory = Path.GetDirectoryName(path)!;
             (ulong Device, ulong Low, ulong High) identity;
             if (matcher is null)
-                identity = root.ReadDiagnosticDirectoryIdentity(directory);
+            {
+                // A first publication can create its parent. Bind the nearest existing owned ancestor.
+                while (true)
+                {
+                    try
+                    {
+                        identity = root.ReadDiagnosticDirectoryIdentity(directory);
+                        break;
+                    }
+                    catch (Exception failure) when (MissingFile(failure))
+                    {
+                        var parent = Path.GetDirectoryName(directory);
+                        if (parent is null) return null;
+                        directory = parent;
+                    }
+                }
+            }
             else
             {
                 try
@@ -297,7 +314,10 @@ internal static class LegacySmokeAppDiagnostics
 
         var rawCorrelation = payload?["correlation"] as JsonObject;
         bool admitted = media is MediaFileBoundary && payload is not null && !invalid && Text(freshness?["status"]) != "FAIL";
-        if (admitted && ProcessId(payload!) is { } claimed)
+        var publisher = (payload?["process"] as JsonObject)?["process_id"] ?? (payload?["process"] as JsonObject)?["id"]
+            ?? (payload?["app"] as JsonObject)?["process_id"];
+        if (admitted && publisher is null && (media?.PublisherPid is not null || ProcessId(probe) is not null)) admitted = false;
+        if (admitted && publisher is { } claimed)
         {
             var actual = (freshness?["process"] as JsonObject)?["process_id"];
             if (actual is null && JsonIntegerInput.TryRead(claimed, out long sourcePid) && sourcePid is > 0 and <= int.MaxValue)
@@ -306,7 +326,7 @@ internal static class LegacySmokeAppDiagnostics
                 actual = original["process"]?["process_id"];
             }
             admitted = JsonIntegerInput.TryRead(claimed, out long claimedPid) && JsonIntegerInput.TryRead(actual, out long observedPid) &&
-                claimedPid > 0 && observedPid == claimedPid;
+                claimedPid > 0 && observedPid == claimedPid && (media?.PublisherPid is not int owner || owner == claimedPid);
         }
         observeMedia?.Invoke(rawCorrelation, admitted);
         LegacySmokeMediaRedactor? mediaRedactor = null;

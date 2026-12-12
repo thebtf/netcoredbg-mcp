@@ -230,6 +230,27 @@ public sealed class LegacySmokeMediaCorrelationTests
         Assert.Equal(new[] { Redacted, $"probe-{Redacted}" }, Strings(comparison["sources"]));
     }
 
+    [Fact]
+    public async Task DiagnosticCutIncludesPublicationsDuringPreDispatchPreparation()
+    {
+        var transition = Type("LegacySmokeMediaTransition");
+        var history = Activator.CreateInstance(Type("LegacySmokeReceiptHistory"), nonPublic: true);
+        var ctor = Assert.Single(transition.GetConstructors(Methods));
+        var hookType = ctor.GetParameters()[3].ParameterType;
+        var hook = hookType.GetMethod("Invoke")!.GetParameters()
+            .Select(parameter => System.Linq.Expressions.Expression.Parameter(parameter.ParameterType)).ToArray();
+        int publication = 0;
+        int snapshot = -1;
+        Func<Task> trace = async () => { await Task.Yield(); publication = 1; };
+        var awaitTrace = System.Linq.Expressions.Expression.Lambda(hookType,
+            System.Linq.Expressions.Expression.Invoke(System.Linq.Expressions.Expression.Constant(trace)), hook).Compile();
+        var media = ctor.Invoke([Policy("handler"), Redactor(), history, awaitTrace]);
+        transition.GetProperty("CapturePublications", Methods)!.SetValue(media,
+            (Action<CancellationToken>)(_ => snapshot = publication));
+        await (Task)Call("LegacySmokeMediaTransition", "MarkBeforeDispatchAsync", media, CancellationToken.None)!;
+        Assert.Equal(1, snapshot);
+    }
+
     [Theory]
     [InlineData(0, true, "BLOCKED", "NOT_COMPARABLE")]
     [InlineData(1, true, "PASS", "SAME_MEDIA_INSTANCE")]
@@ -293,6 +314,19 @@ public sealed class LegacySmokeMediaCorrelationTests
             var redactor = Redactor();
             var expected = Compare(Policy("handler"), origin, redactor, Observe("handler", origin, redactor, "handler-engine", "handler-media"));
             Assert.True(JsonNode.DeepEquals(expected?["identity"], envelope["identity"]));
+        }
+        if (retain && afterCount == 1)
+        {
+            probe.Remove("expected_hit_count");
+            probe["expected"] = $"contains:{handlerValue}";
+            var matched = Project(true, watermark);
+            Assert.Equal("PASS", (string?)matched["status"]);
+            Assert.DoesNotContain(handlerValue, matched.ToJsonString(), StringComparison.Ordinal);
+            probe.Remove("expected");
+            probe["expect"] = $"contains:{prepValue}";
+            var mismatch = Project(true, watermark);
+            Assert.Equal("FAIL", (string?)mismatch["status"]);
+            Assert.DoesNotContain(prepValue, mismatch.ToJsonString(), StringComparison.Ordinal);
         }
         Assert.DoesNotContain(prepValue, row.ToJsonString(), StringComparison.Ordinal);
         Assert.DoesNotContain(handlerValue, row.ToJsonString(), StringComparison.Ordinal);

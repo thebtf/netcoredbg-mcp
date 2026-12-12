@@ -85,6 +85,31 @@ public sealed class LegacySmokeMediaDiagnosticsTests
     }
 
     [Fact]
+    public async Task FirstPublicationMayCreateParentsInsideTheOriginalDirectory()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        string root = ModernMcpScratchDirectory.Create();
+        try
+        {
+            var folder = Path.Combine(root, "events", "app");
+            var path = Path.Combine(folder, "report.json");
+            var probe = Probe(path, "wait_json");
+            var boundary = Prepare(probe, root);
+            Assert.NotNull(boundary);
+            Directory.CreateDirectory(folder);
+            Publish(path);
+            var result = await Observe(probe, root, boundary, null, (raw, admitted) =>
+            {
+                Assert.True(admitted);
+                Assert.Equal(Instance, (string?)raw?["media_instance_id"]);
+            });
+            Assert.True((bool?)result["value"]?["wait_json"]?["observed_after_action"]);
+            AssertPublic(result);
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(root); }
+    }
+
+    [Fact]
     public async Task RejectsDifferentDirectoryAtSamePathAndMissingBoundary()
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
@@ -94,6 +119,7 @@ public sealed class LegacySmokeMediaDiagnosticsTests
             string directory = Directory.CreateDirectory(Path.Combine(root, "retained")).FullName;
             var probe = Probe(Path.Combine(directory, "report.json"), "wait_json");
             object? boundary = Prepare(probe, root);
+            Assert.NotNull(boundary);
             Directory.Move(directory, Path.Combine(root, "original"));
             Directory.CreateDirectory(directory);
             Publish(Path.Combine(directory, "report.json"));
@@ -181,7 +207,8 @@ public sealed class LegacySmokeMediaDiagnosticsTests
     [Theory]
     [InlineData(341, true)]
     [InlineData(342, false)]
-    public async Task OriginalProcessClaimCannotBeOverriddenByThePlan(int publisher, bool expected)
+    [InlineData(null, false)]
+    public async Task OriginalProcessClaimCannotBeOverriddenByThePlan(int? publisher, bool expected)
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         string root = ModernMcpScratchDirectory.Create();

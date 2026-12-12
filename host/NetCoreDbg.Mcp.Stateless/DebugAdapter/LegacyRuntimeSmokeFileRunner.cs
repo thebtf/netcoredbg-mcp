@@ -1185,15 +1185,16 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 {
                                     if (media is not null && effect is not null)
                                     {
-                                        foreach (var probe in LeafProbes(transition.After))
+                                        media.CapturePublications = token =>
                                         {
-                                            if (Text(probe["kind"]) == "app_diagnostics" && LegacySmokeMediaTransition.Label(probe) is not null)
+                                            foreach (var probe in LeafProbes(transition.After))
                                             {
+                                                if (Text(probe["kind"]) != "app_diagnostics") continue;
                                                 var request = DiagnosticRequest(probe, prepare: true);
                                                 media.RememberDiagnostic(request, LegacySmokeAppDiagnostics.PrepareMediaBoundary(request,
-                                                    effect.DiagnosticProjectRoot, effect.DiagnosticLaunch, executionToken));
+                                                    effect.DiagnosticProjectRoot, effect.DiagnosticLaunch, token));
                                             }
-                                        }
+                                        };
                                     }
                                     var sourceOrigin = media is null ? null : await ObserveOriginAsync().ConfigureAwait(false);
                                     var completed = await ExecuteActionAsync(action, effect?.Ui, executionToken,
