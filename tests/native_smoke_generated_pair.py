@@ -182,15 +182,16 @@ def generated_plan(template, journal):
     elif template == TEMPLATES[2]:
         matrix = [
             {
-                "id": "row",
+                "id": cause,
                 "value": str(i),
-                "control": "GeneratedRowToggle",
+                "control": control,
                 "grid": "GeneratedGrid",
                 "setting_expression": "WpfSmokeApp.MainWindow.GeneratedRow",
                 "row_index": 0,
                 "row_expected": {"index": 0, "contains": {"Identity": "target"}},
                 "columns": ["Identity", "Effect"],
             }
+            for cause, control in (("row", "GeneratedRowToggle"), ("notify", "GeneratedRowNotify"))
             for i in (1, 0)
         ]
     elif template == TEMPLATES[3]:
@@ -439,6 +440,27 @@ async def observe_side(side, entry, bridge, stock, fixture, decoy, scratch, evid
         install.save(evidence / "observations.json", report)
 
 
+async def observe_grid_refresh(candidate, stock, fixture, decoy, workspace, evidence):
+    require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and sys.platform == "win32"
+            and os.environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp",
+            "Grid refresh requires the isolated hosted Windows executor")
+    template = TEMPLATES[2]
+    bridge = candidate.parent / "bridge" / "FlaUIBridge.exe"
+    identity = {key: frozen.file_identity(path) for key, path in (
+        ("candidate", candidate), ("candidateBridge", bridge), ("stock", stock),
+        ("wpfFixture", fixture), ("providerAppHost", decoy.with_suffix(".exe")),
+    )}
+    root = evidence / "candidate" / template
+    await observe_side("candidate", candidate, bridge, stock, fixture, decoy,
+                       workspace / "candidate" / template, root, template)
+    install.save(evidence / "identity.json", identity)
+    wire, report, project = replay_peer(root, "candidate", template, identity)
+    original, _ = replay_row(root, "candidate", template, wire, report, project, identity)
+    result = {"status": "OBSERVED", "candidate": original}
+    install.save(evidence / "observation.json", result)
+    return result
+
+
 async def observe_generated(
     candidate,
     stock,
@@ -566,7 +588,7 @@ def check_journal(template, matrix, before, after):
                 require(prior["row"] != value, "Grid was already in the requested setting")
                 expected = {
                     **prior,
-                    "cause": "row",
+                    "cause": record["id"],
                     "row": value,
                     "effect": "enabled" if value else "disabled",
                 }
@@ -641,7 +663,7 @@ def check_terminal(plan, result, pairs, journal, *, reference):
             field, dap_name = "toggle", "setting"
             observed_name, observed_kind = "consumer", "ui.property"
         else:
-            case_id, target = f"row.row-0.{record['value']}", "GeneratedRowToggle"
+            case_id, target = f"{record['id']}.row-0.{record['value']}", record["control"]
             field, dap_name = "row", "setting"
             observed_name, observed_kind = "row_effect", "ui.grid"
         require(

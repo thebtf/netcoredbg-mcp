@@ -42,7 +42,7 @@ def journal(*states):
     [
         ("radio-group-set", ["mode.1", "mode.2", "mode.0"], "ui.key_sequence"),
         ("toggle-setting-ab", ["setting.1", "setting.0"], "ui.key_sequence"),
-        ("setting-ab-row-effect", ["row.row-0.1", "row.row-0.0"], "ui.key_sequence"),
+        ("setting-ab-row-effect", ["row.row-0.1", "row.row-0.0", "notify.row-0.1", "notify.row-0.0"], "ui.key_sequence"),
         ("novascript-action-oracle", ["apply"], "ui.invoke"),
     ],
 )
@@ -95,13 +95,29 @@ def test_novascript_refuses_a_true_value_that_predates_its_invoke():
         )
 
 
+def test_grid_matrix_preserves_collection_replacement_and_notification():
+    plan = generated_plan(TEMPLATES[2], PROJECT / JOURNAL)
+    items = plan["generate"]["matrix"]
+    assert [(item["control"], item["value"]) for item in items] == [
+        ("GeneratedRowToggle", "1"), ("GeneratedRowToggle", "0"),
+        ("GeneratedRowNotify", "1"), ("GeneratedRowNotify", "0"),
+    ]
+    states = [{**READY, "cause": cause, "row": value, "effect": "enabled" if value else "disabled"}
+              for cause in ("row", "notify") for value in (1, 0)]
+    assert len(check_journal(TEMPLATES[2], items, journal(READY), journal(READY, *states))) == 4
+    states[-1]["cause"] = "row"
+    with pytest.raises(ValueError, match="wrong or an unrelated"):
+        check_journal(TEMPLATES[2], items, journal(READY), journal(READY, *states))
+
+
 def test_grid_replay_rejects_stale_visible_cells_despite_pass_and_new_dap_value():
     template = "setting-ab-row-effect"
     plan = generated_plan(template, PROJECT / JOURNAL)
     enabled = {**READY, "cause": "row", "row": 1, "effect": "enabled"}
     disabled = {**READY, "cause": "row"}
     matrix = plan["generate"]["matrix"]
-    pairs = check_journal(template, matrix, journal(READY), journal(READY, enabled, disabled))
+    states = [enabled, disabled, {**enabled, "cause": "notify"}, {**disabled, "cause": "notify"}]
+    pairs = check_journal(template, matrix, journal(READY), journal(READY, *states))
 
     def probes(state):
         return [
@@ -131,24 +147,24 @@ def test_grid_replay_rejects_stale_visible_cells_despite_pass_and_new_dap_value(
     }
     result = {
         "status": "PASS",
-        "generated_case_count": 2,
-        "action_count": 2,
+        "generated_case_count": 4,
+        "action_count": 4,
         "cleanup": {"status": "PASS", "attempted": ["ui.disconnect"], "failures": []},
         "cases": [
             {
-                "id": f"row.row-0.{value}",
+                "id": f"{record['id']}.row-0.{record['value']}",
                 "status": "PASS",
                 "rendered_from": record,
-                "actions": [action],
+                "actions": [{**action, "selector": {"automation_id": record["control"]}}],
                 "transitions": [
                     {
                         "status": "PASS",
-                        "actions": [action],
+                        "actions": [{**action, "selector": {"automation_id": record["control"]}}],
                         "probes": {"before": probes(before), "after": probes(after)},
                     }
                 ],
             }
-            for value, record, (before, after) in zip((1, 0), matrix, pairs, strict=True)
+            for record, (before, after) in zip(matrix, pairs, strict=True)
         ],
     }
     check_terminal(plan, result, pairs, PROJECT / JOURNAL, reference=False)

@@ -17,9 +17,15 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         var gridIdentity = smokeViewport ? NativeUiInvokeCommand.ReadRuntimeId(grid) : null;
         if (smokeViewport && gridIdentity is not { Length: > 0 and <= 64 }) return ToolOutcome.Refused(RefusedUnreadable);
         var action = NativeUiGridContract.Text(arguments, "action")!;
-        var data = action == "viewport"
-            ? GridCommands.ReadOwnedViewport(grid, readScope!, arguments)
-            : GridCommands.ReadOwnedGrid(grid, readScope!, action, arguments);
+        var data = action switch
+        {
+            "viewport" => GridCommands.ReadOwnedViewport(grid, readScope!, arguments),
+            "visible_rows" or "snapshot" or "get_state" or "selected_rows" =>
+                GridCommands.ReadAttachedSnapshot(
+                    () => GridCommands.ReadOwnedGrid(grid, readScope!.Fresh(), action, arguments), current!),
+            _ => GridCommands.ReadOwnedGrid(grid, readScope!, action, arguments),
+        };
+        if (data is null) return ToolOutcome.Refused(current() ? RefusedUnreadable : RefusedTargetChanged);
         if (gridIdentity is not null) data["gridRuntimeId"] = System.Text.Json.JsonSerializer.SerializeToNode(gridIdentity);
         return current() ? ToolOutcome.Success(data, null, null) : ToolOutcome.Refused(RefusedTargetChanged);
     }

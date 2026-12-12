@@ -5,6 +5,20 @@ namespace FlaUIBridge.Commands;
 
 public static partial class GridCommands
 {
+    internal static JsonObject? ReadAttachedSnapshot(Func<JsonObject> sample, Func<bool> current)
+    {
+        for (var observation = 0; observation < 2 && current(); observation++)
+        {
+            var result = sample();
+            if (!current()) return null;
+            if (!Detached(result["visible_rows"]) && !Detached(result["selected_rows"])) return result;
+        }
+        return null;
+
+        static bool Detached(JsonNode? rows) => rows is JsonArray items &&
+            items.Any(row => row?["row_index"] is JsonValue index && index.TryGetValue<int>(out var value) && value < 0);
+    }
+
     internal static JsonObject ReadOwnedGrid(
         AutomationElement grid,
         GridReadScope scope,

@@ -14,6 +14,7 @@ public static partial class GridCommands
     private static readonly string[] CellPlaceholderSubstrings =
     {
         "display column index",
+        "column display index:",
         "индекс отображения столбца"
     };
 

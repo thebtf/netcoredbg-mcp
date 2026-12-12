@@ -33,10 +33,9 @@ public partial class MainWindow
     public static volatile int GeneratedToggle;
     public static volatile int GeneratedRow;
 
-    private sealed class GeneratedGridRow(string identity, string effect) : System.ComponentModel.INotifyPropertyChanged
+    private sealed record GeneratedGridRow(string Identity, string Effect) : System.ComponentModel.INotifyPropertyChanged
     {
-        public string Identity { get; } = identity;
-        public string Effect { get; private set; } = effect;
+        public string Effect { get; private set; } = Effect;
         public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
 
         public void SetEffect(string value)
@@ -63,6 +62,7 @@ public partial class MainWindow
         var toggle = new CheckBox { Content = "Toggle setting" };
         var consumer = new TextBox { IsReadOnly = true, Text = "0" };
         var rowToggle = new CheckBox { Content = "Change row" };
+        var rowNotify = new CheckBox { Content = "Notify row change" };
         var grid = new DataGrid
         {
             AutoGenerateColumns = false, IsReadOnly = true, CanUserAddRows = false,
@@ -110,12 +110,14 @@ public partial class MainWindow
         Add(rowToggle, "GeneratedRowToggle");
         Add(grid, "GeneratedGrid");
         Add(apply, "GeneratedApply");
-        var target = new GeneratedGridRow("target", "disabled");
-        grid.ItemsSource = new[] { target, new GeneratedGridRow("decoy", "unchanged") };
+        Add(rowNotify, "GeneratedRowNotify");
+        grid.ItemsSource = new[] { new GeneratedGridRow("target", "disabled"), new GeneratedGridRow("decoy", "unchanged") };
         toggle.Checked += ToggleChanged;
         toggle.Unchecked += ToggleChanged;
         rowToggle.Checked += RowChanged;
         rowToggle.Unchecked += RowChanged;
+        rowNotify.Checked += RowNotified;
+        rowNotify.Unchecked += RowNotified;
         apply.Click += (_, _) => { applyCount++; Publish("apply"); };
         ContentRendered += Ready;
 
@@ -129,9 +131,17 @@ public partial class MainWindow
         void RowChanged(object sender, RoutedEventArgs args)
         {
             GeneratedRow = rowToggle.IsChecked == true ? 1 : 0;
-            target.SetEffect(GeneratedRow == 1 ? "enabled" : "disabled");
-            grid.UpdateLayout();
+            grid.ItemsSource = new[] { new GeneratedGridRow("target", GeneratedRow == 1 ? "enabled" : "disabled"), new GeneratedGridRow("decoy", "unchanged") };
             Publish("row");
+        }
+
+        void RowNotified(object sender, RoutedEventArgs args)
+        {
+            GeneratedRow = rowNotify.IsChecked == true ? 1 : 0;
+            var rows = (GeneratedGridRow[])grid.ItemsSource;
+            rows[0].SetEffect(GeneratedRow == 1 ? "enabled" : "disabled");
+            grid.UpdateLayout();
+            Publish("notify");
         }
 
         void Ready(object? sender, EventArgs args)

@@ -251,6 +251,7 @@ on:
             smoke-installed-windows,
             smoke-installed-actions,
             smoke-installed-custody,
+            smoke-installed-grid-refresh,
             smoke-installed-generated,
             smoke-installed-frameworks,
             smoke-installed-profiles,
@@ -2663,7 +2664,7 @@ jobs:
       github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
       inputs.card == 'NCD-009' && inputs.install_platform == 'windows-x64' &&
       ((inputs.mode == 'qualification' && inputs.scope == 'smoke-installed-windows') ||
-       (inputs.mode == 'diagnostic' && contains(fromJSON('["smoke-installed-actions","smoke-installed-custody","smoke-installed-generated","smoke-installed-frameworks","smoke-installed-profiles","smoke-installed-media"]'), inputs.scope)))
+       (inputs.mode == 'diagnostic' && contains(fromJSON('["smoke-installed-actions","smoke-installed-custody","smoke-installed-grid-refresh","smoke-installed-generated","smoke-installed-frameworks","smoke-installed-profiles","smoke-installed-media"]'), inputs.scope)))
     env:
       NCD009_MODE: ${{ inputs.mode }}
       NCD009_SCOPE: ${{ inputs.scope }}
@@ -2695,6 +2696,12 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter
           'FullyQualifiedName~NativePhysicalDragContractTests|FullyQualifiedName~LegacySmokeDragPlanTests|FullyQualifiedName~LegacySmokeV1UiTests|FullyQualifiedName~LegacySmokeUiBindingTests|FullyQualifiedName~SmokeReceiptKeepsTheOriginalProviderResult'
+      - name: Check attached row lifetime before the installed diagnostic
+        if: inputs.scope == 'smoke-installed-grid-refresh'
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter
+          'FullyQualifiedName~DetachedGridSnapshotNeverSplicesRowsAcrossSources'
       - name: Check the declared media publication boundary
         if: inputs.scope == 'smoke-installed-media'
         shell: pwsh
@@ -2789,7 +2796,7 @@ jobs:
           )
           from tests.native_smoke_actions_pair import observe_actions
           from tests.native_smoke_framework_pair import observe_frameworks
-          from tests.native_smoke_generated_pair import observe_generated
+          from tests.native_smoke_generated_pair import observe_generated, observe_grid_refresh
           from tests.native_smoke_frozen_windows import observe_frozen
           from tests.native_smoke_media_pair import observe_media
           from tests.native_smoke_windows_receipt import assemble, observe_profiles, run_observers, selected_observers
@@ -2820,13 +2827,13 @@ jobs:
 
           receipt.update(jobId=int(os.environ["NCD009_JOB_ID"]), packageSha256=sha256(package),
                          hostSha256=sha256(candidate), stockSha256=sha256(stock))
-          if any(name in selected for name in ("actions", "custody", "generated", "media")):
+          if any(name in selected for name in ("actions", "custody", "generated", "grid-refresh", "media")):
               fixture = checkout / "tests/fixtures/WpfSmokeApp"
               fixture_output = root / "fixture"
               command(["dotnet", "publish", str(fixture / "WpfSmokeApp.csproj"), "-c", "Debug", "-o", str(fixture_output)], checkout, 240)
               program, fixture_source = fixture_output / "WpfSmokeApp.dll", fixture / "MainWindow.xaml.cs"
               receipt.update(fixtureSha256=sha256(program), fixtureSourceSha256=sha256(fixture_source))
-          if any(name in selected for name in ("actions", "custody", "generated")):
+          if any(name in selected for name in ("actions", "custody", "generated", "grid-refresh")):
               action_program = fixture_program("ProviderAttachFixture")
               receipt.update(actionFixtureSha256=sha256(action_program))
           if "frameworks" in selected:
@@ -2861,6 +2868,8 @@ jobs:
                   "frameworks": lambda: observe_frameworks(candidate, stock, reference, reference_bridge,
                                                             root / "frameworks", evidence / "frameworks",
                                                             winforms_fixture=winforms, avalonia_fixture=avalonia),
+                  "grid-refresh": lambda: observe_grid_refresh(candidate, stock, program, action_program,
+                                                               root / "grid-refresh", evidence / "grid-refresh"),
                   "generated": lambda: observe_generated(candidate, stock, program, root / "generated",
                                                           evidence / "generated", reference=reference,
                                                           reference_bridge=reference_bridge, provider_fixture=action_program),

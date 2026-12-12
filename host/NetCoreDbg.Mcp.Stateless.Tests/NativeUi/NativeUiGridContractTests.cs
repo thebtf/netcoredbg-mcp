@@ -15,6 +15,44 @@ public sealed class NativeUiGridContractTests
         RepositoryLayout.Root, Path.Combine("host", HostName), HostName));
     private static readonly Type Registry = Host.GetType(HostName + ".Program+DebugSessionRegistry", throwOnError: true)!;
 
+    [Theory]
+    [InlineData("current", 1, true)]
+    [InlineData("replaced", 2, true)]
+    [InlineData("detached", 2, false)]
+    [InlineData("lost-owner", 1, false)]
+    [InlineData("changed-during-refresh", 2, false)]
+    public void DetachedGridSnapshotNeverSplicesRowsAcrossSources(string mode, int expectedReads, bool available)
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", true)!;
+        var read = grid.GetMethod("ReadAttachedSnapshot", Static)!
+            .CreateDelegate<Func<Func<JsonObject>, Func<bool>, JsonObject?>>();
+        var reads = 0;
+        bool Current() => mode switch
+        {
+            "lost-owner" => reads < 1,
+            "changed-during-refresh" => reads < 2,
+            _ => true,
+        };
+        JsonObject Sample()
+        {
+            reads++;
+            var attached = mode == "current" || reads == 2 && mode != "detached";
+            return new JsonObject
+            {
+                ["visible_rows"] = new JsonArray(
+                    new JsonObject { ["row_index"] = 0, ["cells"] = new JsonObject { ["Effect"] = attached ? "disabled" : "enabled" } },
+                    new JsonObject { ["row_index"] = attached ? 1 : -1,
+                        ["cells"] = new JsonObject { ["Identity"] = attached ? "decoy" : "Item: , Column Display Index: 0" } }),
+            };
+        }
+        var snapshot = read(Sample, Current);
+        Assert.Equal(expectedReads, reads);
+        Assert.Equal(available, snapshot is not null);
+        if (!available) return;
+        Assert.Equal("disabled", (string?)snapshot!["visible_rows"]![0]!["cells"]!["Effect"]);
+        Assert.Equal("decoy", (string?)snapshot["visible_rows"]![1]!["cells"]!["Identity"]);
+    }
+
     [Fact]
     public void BoundedGridScanSkipsSyntheticKeyButFindsTheSameRealAutomationId()
     {

@@ -41,6 +41,7 @@ def test_unknown_dispatch_cannot_start_observers_or_qualify(mode, scope, tmp_pat
 
 @pytest.mark.parametrize(("suffix", "expected"), [
     ("custody", ["custody"]),
+    ("grid-refresh", ["grid-refresh"]),
     ("media", ["media"]), ("profiles", ["installed-profiles"]), ("generated", ["generated"]),
     ("frameworks", ["frameworks"]), ("actions", ["actions", "actions-reference"]),
     ("windows", ["actions", "actions-reference", "frameworks", "generated", "media", "installed-profiles"]),
