@@ -210,10 +210,27 @@ def producer_origin(current, replay, mode):
     return Origin(current.platform, info['head_sha'], run, attempt)
 
 
+def stage_windows_payload(root, inputs):
+    temp = root.parent
+    payload = temp / 'ncd-051-payload'
+    proof = temp / 'ncd-051-host-inputs'
+    require(inputs['platform'] == 'windows-x64' and root == Path(os.environ['RUNNER_TEMP']).resolve() / (
+        f"install-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"), 'wrong Windows guest receiver')
+    verify_install(inputs)
+    target = payload / 'candidate.zip'
+    require(not target.exists(), 'observer archive must not contain a candidate package')
+    Path(inputs['package']).rename(target)
+    inputs['package'] = str(target)
+    with (payload / 'candidate.sha256').open('x', encoding='ascii') as stamp:
+        stamp.write(inputs['packageSha256'] + '\n')
+    save(proof / 'candidate.json', inputs)
+
+
 def receive(root, current):
     origin = producer_origin(current, os.environ.get('CANDIDATE_RUN'), os.environ['CANDIDATE_MODE'])
     inputs = download_registered(root, origin)
-    job_name = {'candidate-install': 'Installed client', 'smoke-installed-windows': 'Installed smoke'}[os.environ['GITHUB_JOB']]
+    job_name = {'candidate-install': 'Installed client', 'smoke-installed-windows': 'Installed smoke',
+                'clean-windows-interactive': 'Installed Windows guest'}[os.environ['GITHUB_JOB']]
     consumer = hosted_job(current, f'{job_name} / {current.platform}')
     require(consumer['status'] == 'in_progress', 'consumer is not running')
     inputs.update(observer=current.stamp(), jobId=consumer['id'], buildSdk=shutil.which('dotnet'),
@@ -221,6 +238,8 @@ def receive(root, current):
     if origin.platform in posix.PLATFORMS and os.environ['CANDIDATE_SCOPE'] != 'candidate-attach':
         latest = subprocess.check_output(['gh', 'api', 'repos/samsung/netcoredbg/releases/latest'])
         (root / 'latest.json').write_bytes(latest)
+    if os.environ['GITHUB_JOB'] == 'clean-windows-interactive':
+        stage_windows_payload(root, inputs)
     save(root / 'received.json', inputs)
 
 
@@ -281,8 +300,12 @@ def main():
     parser.add_argument('operation', choices=['build', 'register', 'receive', 'observe'])
     parser.add_argument('platform', choices=PLATFORMS)
     args = parser.parse_args()
-    root = installer.admit(args.platform)
     env = os.environ
+    guest = env['GITHUB_JOB'] == 'clean-windows-interactive'
+    if guest:
+        require(args.platform == 'windows-x64' and args.operation == 'receive'
+                and env['CANDIDATE_SCOPE'] == 'candidate-windows', 'invalid Windows guest route')
+    root = installer.admit('linux-x64' if guest else args.platform)
     require(env['GITHUB_EVENT_NAME'] == 'workflow_dispatch', 'explicit hosted reservation required')
     origin = Origin(args.platform, env['GITHUB_SHA'], int(env['GITHUB_RUN_ID']), int(env['GITHUB_RUN_ATTEMPT']))
     platform = args.platform

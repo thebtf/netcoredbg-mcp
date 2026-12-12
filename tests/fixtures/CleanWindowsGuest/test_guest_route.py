@@ -1258,6 +1258,22 @@ class GuestRouteTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 boot.require_guest_completion(media, output, evidence)
             self.assertEqual(evidence["desktop_experience"], "observed-in-standard-user-console-session")
+    def test_registered_package_must_bind_the_actual_guest_executables(self):
+        identity = dict(GITHUB_SHA='e' * 40, GITHUB_RUN_ID='400', GITHUB_RUN_ATTEMPT='1')
+        record = dict(card='NCD-047', platform='windows-x64', packageSha256='a' * 64, hostSha256='b' * 64,
+                      observer=dict(card='NCD-047', platform='windows-x64', sourceSha='e' * 40, runId=400, attempt=1),
+                      packageMembers={'bridge/FlaUIBridge.exe': 'c' * 64, 'NetCoreDbg.Mcp.Stateless.dll': 'd' * 64})
+        files = {'candidate.zip': {'sha256': 'a' * 64}}
+        actual = dict(host='b' * 64, bridge='c' * 64, server='d' * 64)
+        boot.require_registered_package(record, identity, files, actual)
+        for member in actual:
+            with self.subTest(member=member), self.assertRaisesRegex(RuntimeError, 'registered Windows package'):
+                boot.require_registered_package(record, identity, files, {**actual, member: '0' * 64})
+        for changed in ({**record, 'packageSha256': '0' * 64},
+                        {**record, 'observer': {**record['observer'], 'runId': 399}}):
+            with self.assertRaisesRegex(RuntimeError, 'registered Windows package'):
+                boot.require_registered_package(changed, identity, files, actual)
+
     def test_wrong_attempt_or_job_cannot_enter_kvm_route(self):
         env = {
             "GITHUB_ACTIONS": "true",
@@ -1287,7 +1303,11 @@ class GuestRouteTests(unittest.TestCase):
         self.assertEqual(boot.host_admission(paired, "Linux", "x86_64", True)["BOOT_SCOPE"], boot.GUEST_PAIRED_SCOPE)
         qualification = {**paired, "BOOT_MODE": "qualification"}
         self.assertEqual(boot.host_admission(qualification, "Linux", "x86_64", True)["BOOT_MODE"], "qualification")
-        for wrong in ({**paired, "BOOT_MODE": "preflight"},
+        registered = {**stock_first, "BOOT_CARD": "NCD-047", "BOOT_SCOPE": "candidate-windows"}
+        self.assertEqual(boot.host_admission(registered, "Linux", "x86_64", True)["BOOT_CARD"], "NCD-047")
+        for wrong in ({**registered, "BOOT_CARD": "NCD-051"}, {**registered, "BOOT_MODE": "qualification"},
+                      {**registered, "GITHUB_JOB": "candidate-install"}, {**paired, "BOOT_CARD": "NCD-047"},
+                      {**paired, "BOOT_MODE": "preflight"},
                       {**qualification, "GITHUB_RUN_ATTEMPT": "2"},
                       {**qualification, "BOOT_SCOPE": "stock-first"},
                       {**stock_first, "BOOT_MODE": "preflight"},

@@ -59,6 +59,7 @@ STOCK_FIRST_SCOPE = "stock-first"
 LOOSE_STOCK_SCOPE = "stock-first-loose"
 STOCK_FIRST_SCOPES = (STOCK_FIRST_SCOPE, LOOSE_STOCK_SCOPE)
 GUEST_PAIRED_SCOPE = "guest-paired"
+ASSEMBLED_SCOPE = "candidate-windows"
 GUEST_FIXTURE = "fixture/CleanWindowsReceiver.exe"
 GUEST_FILES = Path(__file__).resolve().parent / "fixtures" / "CleanWindowsGuest"
 GUEST_SCRIPTS = (
@@ -450,10 +451,24 @@ def retain_failed_boot_markers(scratch, output, evidence):
         evidence["setup_markers_failure"] = {"type": type(error).__name__, "status": "not-retained"}
 
 
+def require_registered_package(record, identity, files, executables):
+    observer = record['observer']
+    require(record['card'] == observer['card'] == 'NCD-047'
+            and record['platform'] == observer['platform'] == 'windows-x64'
+            and observer['sourceSha'] == identity['GITHUB_SHA']
+            and observer['runId'] == int(identity['GITHUB_RUN_ID'])
+            and observer['attempt'] == int(identity['GITHUB_RUN_ATTEMPT'])
+            and record['packageSha256'] == files['candidate.zip']['sha256']
+            and record['hostSha256'] == executables['host']
+            and record['packageMembers']['bridge/FlaUIBridge.exe'] == executables['bridge']
+            and record['packageMembers']['NetCoreDbg.Mcp.Stateless.dll'] == executables['server'],
+            'The registered Windows package differs from the guest input or observing job')
+
+
 def prepare_guest_media(payload, scratch, output, evidence, *, scope="preflight"):
     input_tree = scratch / "input"
     account = "ncd051" + secrets.token_hex(5)
-    guest_paired = scope == GUEST_PAIRED_SCOPE
+    guest_paired = scope in (GUEST_PAIRED_SCOPE, ASSEMBLED_SCOPE)
     files = stage_payload(payload, input_tree / "payload", guest_paired=guest_paired)
     if not guest_paired and files["candidate.zip"]["sha256"] != CANDIDATE_SHA256:
         raise ValueError("Staged archive does not match the authenticated historical package")
@@ -470,6 +485,10 @@ def prepare_guest_media(payload, scratch, output, evidence, *, scope="preflight"
                 and "framework" not in runtime and "frameworks" not in runtime,
                 "Paired guest fixture is not the intended self-contained Windows Desktop runtime")
     executables = installed_executable_hashes(input_tree / "payload" / "candidate.zip", guest_paired=guest_paired)
+    if scope == ASSEMBLED_SCOPE:
+        record = read_observation(payload.parent / "ncd-051-host-inputs/candidate.json")
+        require_registered_package(record, evidence["identity"], files, executables)
+        evidence["candidate"] = record
     scripts = input_tree / "guest"
     scripts.mkdir()
     if scope in STOCK_FIRST_SCOPES:
@@ -1449,8 +1468,9 @@ def host_admission(env, system, machine, interactive):
     scope = env.get("BOOT_SCOPE", "")
     stock_first = interactive and scope in STOCK_FIRST_SCOPES
     paired = interactive and scope == GUEST_PAIRED_SCOPE
+    registered = interactive and scope == ASSEMBLED_SCOPE
     mode = "diagnostic"
-    if interactive and not (stock_first or paired):
+    if interactive and not (stock_first or paired or registered):
         mode = "preflight"
     elif paired and env.get("BOOT_MODE") == "qualification":
         mode = "qualification"
@@ -1460,8 +1480,8 @@ def host_admission(env, system, machine, interactive):
         "GITHUB_EVENT_NAME": "workflow_dispatch",
         "GITHUB_JOB": "clean-windows-interactive" if interactive else "clean-windows-boot",
         "GITHUB_RUN_ATTEMPT": "1",
-        "BOOT_CARD": "NCD-051",
-        "BOOT_SCOPE": scope if stock_first or paired else "preflight",
+        "BOOT_CARD": "NCD-047" if registered else "NCD-051",
+        "BOOT_SCOPE": scope if stock_first or paired or registered else "preflight",
         "BOOT_MODE": mode,
         "BOOT_PLATFORM": "windows-x64",
     }
@@ -1494,7 +1514,7 @@ def main():
     required = host_admission(os.environ, platform.system(), platform.machine(), interactive)
     scope = required["BOOT_SCOPE"]
     stock_first = scope in STOCK_FIRST_SCOPES
-    guest_paired = scope == GUEST_PAIRED_SCOPE
+    guest_paired = scope in (GUEST_PAIRED_SCOPE, ASSEMBLED_SCOPE)
 
     def interrupted(signum, _frame):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
