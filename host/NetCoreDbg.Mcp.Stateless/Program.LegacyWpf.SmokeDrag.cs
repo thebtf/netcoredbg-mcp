@@ -34,7 +34,7 @@ internal static partial class Program
             bool dragDispatched = false;
             bool revealInFlight = false;
             JsonNode? selectionGrid = null;
-            JsonObject? sourceGrid = null;
+            JsonObject? sourceGrid = null, dropGrid = null;
             int? sourceLogicalIndex = null;
             try
             {
@@ -178,7 +178,7 @@ internal static partial class Program
                         partial.Add(new JsonObject { ["path_index"] = i, ["element"] = viewport.DeepClone() });
                     }
                 }
-                if (plan.TryPrepare(source, drop, viewports, out var prepareFailure) is not { } prepared)
+                if (plan.TryPrepare(source, drop, viewports, sourceGrid, dropGrid, out var prepareFailure) is not { } prepared)
                     return (null, NoDrag(prepareFailure!));
                 if (source is not null) route["source_element"] = source.DeepClone();
                 if (drop is not null) route["target_element"] = drop.DeepClone();
@@ -272,6 +272,7 @@ internal static partial class Program
                             if (JsonIntegerInput.TryRead(matches[0]["row_index"], out var index) && index is >= 0 and <= int.MaxValue)
                                 sourceLogicalIndex = (int)index;
                         }
+                        else if (matches.Length == 1) dropGrid = grid["element"] as JsonObject;
                         return matches.Length switch
                         {
                             1 when matches[0]["element"] is JsonObject rowElement && ObservedElement(rowElement) is not null => (rowElement, null),

@@ -45,6 +45,39 @@ def test_editor_state_requires_the_receivers_actual_caret_selection_and_focus(fa
         actions.check_probe_values(case, transition, sample, sample)
 
 
+@pytest.mark.parametrize("failure", ["bind", "geometry"])
+def test_confirmed_launch_retires_on_readiness_or_geometry_failure(monkeypatch, failure):
+    import asyncio
+    from types import SimpleNamespace
+    from . import native_smoke_actions_pair as actions
+
+    calls = []
+
+    async def exchange(_, tool, **kwargs):
+        calls.append(tool)
+        return len(calls), {"success": True}
+
+    async def idle(_):
+        calls.append("idle")
+        return {"state": "idle"}
+
+    async def bind(_):
+        if failure == "bind":
+            raise ValueError("bind")
+        return {"pid": 10}
+
+    async def exercise():
+        target = SimpleNamespace(peer=None, launch={}, bind=bind, identity=None)
+        async with actions.bound_receiver(target, None, {}, "drag"):
+            raise ValueError("geometry")
+
+    monkeypatch.setattr(actions, "tool", exchange)
+    monkeypatch.setattr(actions.smoke, "idle", idle)
+    with pytest.raises(ValueError, match=failure):
+        asyncio.run(exercise())
+    assert calls == ["start_debug", "stop_debug", "idle"]
+
+
 def test_relaunch_does_not_accept_the_previous_window_or_an_unconfirmed_stop():
     from .native_smoke_actions_pair import check_relaunch
 

@@ -143,8 +143,8 @@
                   PreviewMouseLeftButtonDown="CueDataGrid_PreviewMouseLeftButtonDown"
                   PreviewMouseLeftButtonUp="CueDataGrid_PreviewMouseLeftButtonUp"
                   PreviewMouseMove="CueDataGrid_PreviewMouseMove"
-                  DragOver="CueDataGrid_DragOver"
-                  Drop="CueDataGrid_Drop"
+                  PreviewDragOver="CueDataGrid_DragOver"
+                  PreviewDrop="CueDataGrid_Drop"
                   ItemsSource="{Binding CueRows}">
             <DataGrid.Columns>
                 <DataGridTextColumn Header="Start" Binding="{Binding Start}" Width="*"/>

@@ -72,6 +72,23 @@ public sealed class LegacySmokeDragPlanTests
     }
 
     [Fact]
+    public void RowEndpointsCarryTheirOriginalGridThroughEscape()
+    {
+        var plan = Parse("""
+            {"source":{"selector":{"automation_id":"Grid"},"row_index":1},
+             "path":[{"relative_to":"source","x":0.5,"y":0.5},{"relative_to":"drop","x":0.5,"y":0.5}],
+             "drop":{"selector":{"automation_id":"Grid"},"row_index":4},"cancel":{"key":"escape"}}
+            """);
+        var prepared = Assert.IsType<JsonObject>(Prepare(plan!, Source, Drop, [null, null], Viewport, Viewport));
+        var shape = prepared["shape"]!.AsObject();
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(Viewport), shape["from"]!["grid"]));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(Viewport), shape["to"]!["grid"]));
+        Assert.Null(Prepare(plan!, Source, Drop, [null, null], Viewport, null));
+        Assert.Null(Prepare(plan!, Source, Drop, [null, null], Source, Viewport));
+        Assert.Null(Prepare(plan!, Source, Drop, [null, null], Viewport, Source));
+    }
+
+    [Fact]
     public void StraightRouteCrossesTheFrozenThresholdBeforeInterpolating()
     {
         var plan = Parse("""{"source":{"point":{"x":10,"y":20}},"path":[{"x":40,"y":20}]}""");
@@ -87,7 +104,9 @@ public sealed class LegacySmokeDragPlanTests
             ? args[1] : null;
     }
 
-    private static object? Prepare(object plan, string? source, string? drop, JsonObject?[] viewports) =>
+    private static object? Prepare(object plan, string? source, string? drop, JsonObject?[] viewports,
+        string? fromGrid = null, string? toGrid = null) =>
         PlanType.GetMethod("TryPrepare", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(plan,
-            [source is null ? null : JsonNode.Parse(source), drop is null ? null : JsonNode.Parse(drop), viewports, null]);
+            [source is null ? null : JsonNode.Parse(source), drop is null ? null : JsonNode.Parse(drop), viewports,
+             fromGrid is null ? null : JsonNode.Parse(fromGrid), toGrid is null ? null : JsonNode.Parse(toGrid), null]);
 }

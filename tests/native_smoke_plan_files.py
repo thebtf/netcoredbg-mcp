@@ -523,6 +523,10 @@ async def sample(owned: Owned) -> None:
         await asyncio.sleep(interval)
 
 
+class InputReleaseUnconfirmed(RuntimeError):
+    """The shared desktop may still hold a lifetime's input; no next launch is safe."""
+
+
 def cleanup_notes(error):
     notes = []
     if isinstance(error, TimeoutError) and isinstance(error.__cause__, asyncio.CancelledError):
@@ -536,7 +540,8 @@ def cleanup_step(stage):
     primary = sys.exc_info()[1]
     try:
         yield
-    except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError, psutil.Error) as secondary:
+    except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError, psutil.Error,
+            asyncio.TimeoutError) as secondary:
         if primary is None:
             raise
         note = f"{stage}: {type(secondary).__name__}"

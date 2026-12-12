@@ -76,7 +76,8 @@ internal static partial class Program
             try
             {
                 if (v1 && authority.Scene is null && (_legacyWpfScope is not { InitialStateWindow: not null } existing || existing.SessionId != id || existing.Owner != owner)) return null;
-                if (id is null || !SmokeUiSessionMatches(generation, id, owner, draining: v1) ||
+                // Only an already-owned disconnect may run while its own v2 drain holds the gate; new UI operations still refuse.
+                if (id is null || !SmokeUiSessionMatches(generation, id, owner, draining: true) ||
                     !_nativeSceneBindings.TryGetValue(id, out var scene) || authority.Scene is not null && !ReferenceEquals(authority.Scene, scene))
                     return Failure("UI cleanup cannot confirm the original debug launch.");
                 // UI providers are one-shot. Only an unsettled helper can remain; a disconnected run must not release another UI owner's debt.

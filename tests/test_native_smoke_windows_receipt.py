@@ -11,6 +11,24 @@ MARK = "runtime_smoke_mark_event_cursor"
 ID = f"tool:{MARK}/include_trace_source"
 
 
+def test_input_loss_stops_the_shared_desktop_before_another_observer(tmp_path):
+    called = []
+
+    async def lost():
+        called.append("actions")
+        raise receipt.capture.plans.InputReleaseUnconfirmed("left button remains down")
+
+    async def foreign():
+        pytest.fail("the next peer inherited held input")
+
+    with pytest.raises(receipt.capture.plans.InputReleaseUnconfirmed):
+        asyncio.run(receipt.run_observers("diagnostic", "smoke-installed-actions",
+                                          {"actions": lost, "actions-reference": foreign}, tmp_path,
+                                          lambda: pytest.fail("qualified incomplete input")))
+    assert called == ["actions"]
+    assert json.loads((tmp_path / "reservation-outcomes.json").read_text())["actions"]["error"] == "InputReleaseUnconfirmed"
+
+
 @pytest.mark.parametrize(("mode", "scope"), [
     ("diagnostic", "smoke-installed-windows"), ("qualification", "smoke-installed-media"),
     ("auto", "smoke-installed-actions"), ("diagnostic", "smoke-installed-unknown"),

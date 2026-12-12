@@ -195,6 +195,337 @@ def test_debug_stop_retires_only_the_pinned_adapter_tree(tmp_path, monkeypatch):
         owned.debugger_resources(window)
 
 
+def lifecycle_fixture(tmp_path, *, resources=None, gap=None):
+    from . import native_smoke_media_pair as observer
+
+    class Owned:
+        def __init__(self):
+            self.captured = 0
+
+        def capture(self):
+            self.captured += 1
+            if isinstance(gap, str) and gap.startswith("capture"):
+                raise OSError(gap)
+
+        def debugger_resources(self, target):
+            if isinstance(gap, str):
+                raise observer.EvidenceError(gap)
+            return resources or []
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+            self.stop_requested = False
+
+        async def call(self, tool, phase, **arguments):
+            self.calls.append((tool, phase))
+            if tool == "stop_debug":
+                return {"success": True}
+            if tool == observer.plans.STATE:
+                return {"state": "idle"}
+            if tool == "get_trace_log":
+                return {"entries": [], "total": 0, "truncated": False}
+            if tool == "clear_trace_log":
+                return {"cleared": 0}
+            raise AssertionError(tool)
+
+    fixture = observer.Fixture(Session(), Owned(), tmp_path, (7, 1.0), 9, {}, tmp_path, 3)
+    return observer, fixture
+
+
+@pytest.mark.parametrize("gap", [None, "one live stock adapter was not observed", "capture denied"])
+def test_stop_is_attempted_even_when_resource_accounting_is_unverified(tmp_path, gap):
+    observer, fixture = lifecycle_fixture(tmp_path, gap=gap)
+    record = {}
+    error = None
+    try:
+        asyncio.run(observer.retire(fixture, record))
+    except observer.EvidenceError as raised:
+        error = raised
+    assert [call[0] for call in fixture.capture.calls][0] == "stop_debug"
+    assert fixture.stop_requested is True
+    assert ("retiredProcesses" in record) is (gap is None)
+    if gap is None:
+        assert error is None
+    else:
+        assert "unproven" in str(error)
+
+
+def test_an_unaccounted_owner_is_stopped_once_and_never_signalled_blindly(tmp_path):
+    observer, fixture = lifecycle_fixture(tmp_path, gap="one live stock adapter was not observed")
+    with pytest.raises(observer.EvidenceError, match="unproven"):
+        asyncio.run(observer.retire(fixture, {}))
+    with pytest.raises(observer.EvidenceError, match="unproven"):
+        asyncio.run(observer.retire(fixture, {}))
+    assert [call[0] for call in fixture.capture.calls].count("stop_debug") == 1
+
+
+def test_untrusted_inventory_never_waits_on_or_signals_an_unadmitted_process(tmp_path, monkeypatch):
+    from .native_smoke_media_pair import Owned as Process
+
+    observer, fixture = lifecycle_fixture(tmp_path, gap="owned adapter subtree changed")
+    signalled = []
+
+    def never(identity):
+        signalled.append(identity)
+
+    monkeypatch.setattr(Process, "live", classmethod(lambda cls, identity: never(identity)))
+    with pytest.raises(observer.EvidenceError, match="unproven"):
+        asyncio.run(observer.retire(fixture, {}))
+    assert signalled == []
+
+
+def test_teardown_plan_failure_still_stops_the_launched_owner(tmp_path):
+    observer, fixture = lifecycle_fixture(tmp_path)
+
+    async def failing(plan):
+        raise observer.EvidenceError("teardown plan did not validate")
+
+    fixture.capture.validate = failing
+    with pytest.raises(observer.EvidenceError, match="did not validate"):
+        asyncio.run(observer.retire(fixture, {}, cleanup_plan=True))
+    assert [call[0] for call in fixture.capture.calls] == ["stop_debug"]
+    assert fixture.stop_requested is True
+
+
+def test_declared_teardown_order_is_the_only_accepted_retirement(tmp_path):
+    def settle(*, cleanup=None):
+        observer, fixture = lifecycle_fixture(tmp_path, resources=[(11, 2.0)])
+        settled = {
+            "status": "PASS",
+            "run_id": "teardown-run",
+            "cleanup": {
+                "status": "PASS",
+                "attempted": list(observer.TEARDOWN_ATTEMPTED),
+                "failures": [],
+                "process_registry_after": 0,
+                "debug_stop": {"status": "PASS"},
+                **(cleanup or {}),
+            },
+        }
+
+        async def validate(plan):
+            fixture.capture.calls.append(("validate", "validate"))
+            return {"plan_path": "teardown.json"}, {"kind": "file"}
+
+        async def start(args, source):
+            fixture.capture.calls.append((observer.plans.RUN, "admit"))
+            return "teardown-run"
+
+        async def final(run, *, stopped=False):
+            fixture.capture.calls.append((observer.plans.RESULT, "final"))
+            return settled
+
+        fixture.capture.validate = validate
+        fixture.capture.start = start
+        fixture.capture.final = final
+        return observer, fixture
+
+    observer, fixture = settle()
+    record = {}
+    asyncio.run(observer.retire(fixture, record, cleanup_plan=True))
+    assert record["teardownRunId"] == "teardown-run"
+    assert [call[0] for call in fixture.capture.calls] == [
+        "validate", observer.plans.RUN, observer.plans.RESULT,
+        observer.plans.STATE, "get_trace_log",
+    ]
+    assert record["retiredProcesses"] == [(11, 2.0)]
+
+    for field, value in (
+        ("attempted", list(reversed(observer.TEARDOWN_ATTEMPTED))),
+        ("attempted", observer.TEARDOWN_ATTEMPTED[:2]),
+        ("failures", [{"kind": "ui.disconnect"}]),
+        ("process_registry_after", 1),
+        ("debug_stop", {"status": "FAIL"}),
+        ("status", "FAIL"),
+    ):
+        observer, fixture = settle(cleanup={field: value})
+        record = {}
+        with pytest.raises(observer.EvidenceError, match="runtime teardown"):
+            asyncio.run(observer.retire(fixture, record, cleanup_plan=True))
+        assert "teardownRunId" not in record
+
+
+def test_teardown_order_matches_the_declared_plan_steps():
+    from .native_smoke_media_pair import TEARDOWN_ATTEMPTED, TEARDOWN_STEPS
+
+    replayed = [
+        "debug.stop:graceful" if kind == "debug.stop" else kind
+        for kind in reversed(TEARDOWN_STEPS)
+        if kind != "process.registry.assert_empty"
+    ] + [kind for kind in TEARDOWN_STEPS if kind == "process.registry.assert_empty"]
+    assert replayed == list(TEARDOWN_ATTEMPTED)
+
+
+def teardown_evidence(tmp_path):
+    """Build one authentic replacement teardown exchange from its retained originals."""
+    from . import native_smoke_media_pair as media_pair
+    from . import native_smoke_windows_receipt as receipt
+
+    project, private = tmp_path / "project", tmp_path / "private"
+    project.mkdir()
+    private.mkdir()
+    plan = {
+        "schema": "netcoredbg.runtime_smoke.v2",
+        "name": "retire composed WPF smoke owner",
+        "cases": [
+            {"id": "teardown", "transitions": [{"id": "no-effect", "action": {"kind": "noop"}}]}
+        ],
+        "cleanup": {"steps": [{"kind": kind} for kind in media_pair.TEARDOWN_STEPS]},
+    }
+    raw = json.dumps(plan).encode()
+    (project / "teardown.json").write_bytes(raw)
+    (private / "teardown.plan.json").write_bytes(raw)
+    report = {"cases": {"fresh": {"runId": "fresh-run", "teardownRunId": "teardown-run"}}}
+    source = receipt.capture.plans.plan_source(project / "teardown.json", "json")
+    args = {"plan_path": str(project / "teardown.json")}
+    cleanup = {
+        "status": "PASS",
+        "attempted": list(media_pair.TEARDOWN_ATTEMPTED),
+        "failures": [],
+        "process_registry_after": 0,
+        "debug_stop": {"status": "PASS"},
+    }
+    exchanges = {
+        ("validate", receipt.capture.plans.VALIDATE): {
+            "args": args,
+            "data": {"status": "PASS", "can_run": True, "case_count": 1, "validation_errors": [],
+                     "plan_source": source},
+        },
+        ("admit", receipt.capture.plans.RUN): {
+            "args": args,
+            "data": {"status": "RUNNING", "run_id": "teardown-run", "final": False,
+                     "validation": {"status": "PASS", "can_run": True, "case_count": 1,
+                                    "validation_errors": [], "plan_source": source}},
+        },
+        ("full-final", receipt.capture.plans.RESULT): {
+            "args": {"run_id": "teardown-run"},
+            "data": {"run_id": "teardown-run", "final": True, "status": "PASS", "cleanup": cleanup},
+        },
+        ("retired-debugger-state", receipt.capture.plans.STATE): {
+            "args": {},
+            "data": {"state": "idle"},
+        },
+        ("retired-trace-log", "get_trace_log"): {
+            "args": {},
+            "data": {"entries": [], "total": 0, "truncated": False},
+        },
+    }
+    order = list(exchanges)
+    locators = {key: {"id": index, "sent": 10 * index, "received": 10 * index + 1}
+                for index, key in enumerate(order, start=1)}
+
+    def matched(case, phase, tool):
+        key = (phase, tool)
+        row = exchanges[key]
+        return [(row["args"], row["data"], {}, locators[key])]
+
+    return receipt, matched, project, private, report, exchanges, locators
+
+
+def test_replacement_retirement_is_bound_to_its_own_teardown_plan(tmp_path):
+    receipt, matched, project, private, report, exchanges, locators = teardown_evidence(tmp_path)
+    idle, empty = receipt.replacement_teardown(matched, project, private, report)
+    assert idle[1]["state"] == "idle"
+    assert empty[1] == {"entries": [], "total": 0, "truncated": False}
+    assert idle[3] == locators[("retired-debugger-state", receipt.capture.plans.STATE)]
+    assert empty[3] == locators[("retired-trace-log", "get_trace_log")]
+
+
+def test_replacement_retirement_rejects_reused_substituted_or_gapped_evidence(tmp_path):
+    receipt, matched, project, private, report, exchanges, locators = teardown_evidence(tmp_path)
+    result = ("full-final", receipt.capture.plans.RESULT)
+    admit = ("admit", receipt.capture.plans.RUN)
+
+    def rewritten(key, **changes):
+        return {key: {**exchanges[key], "data": {**exchanges[key]["data"], **changes}}}
+
+    def reeled(**cleanup):
+        return rewritten(result, cleanup={**exchanges[result]["data"]["cleanup"], **cleanup})
+
+    variants = {
+        # The replacement's own measured run is not a teardown plan.
+        "reused": ({"fresh": {"runId": "fresh-run", "teardownRunId": "fresh-run"}}, {}),
+        "missing": ({"fresh": {"runId": "fresh-run"}}, {}),
+        # A different admitted run cannot stand in for the declared teardown run.
+        "substituted": ({}, rewritten(admit, run_id="other-run")),
+        # The terminal result must be this run's own final.
+        "foreign-result": ({}, rewritten(result, run_id="other-run")),
+        "open-result": ({}, rewritten(result, final=False)),
+        "failed-result": ({}, rewritten(result, status="FAIL")),
+        # The declared cleanup sequence is the only accepted order.
+        "reordered": ({}, reeled(attempted=["process.registry.assert_empty", "debug.stop:graceful",
+                                            "debug.trace_log.clear", "ui.disconnect"])),
+        "short-order": ({}, reeled(attempted=list(receipt.media.TEARDOWN_ATTEMPTED[:2]))),
+        "uncleared": ({}, reeled(failures=[{"kind": "ui.disconnect",
+                                            "result": {"status": "FAIL"}}])),
+        "registry-not-empty": ({}, reeled(process_registry_after=1)),
+        "stop-not-graceful": ({}, reeled(debug_stop={"status": "FAIL"})),
+        "failed-cleanup": ({}, reeled(status="FAIL")),
+        # Later reads only count after the teardown plan's own final reply.
+        "idle-before-final": ({}, {}),
+        "plan-absent": ({}, {}),
+    }
+    for name, (cases, overrides) in variants.items():
+        variant = {**report, "cases": {**report["cases"], **cases}} if cases else report
+        swapped = dict(exchanges)
+        swapped.update(overrides)
+        if name == "idle-before-final":
+            # The idle and empty reads answer before the teardown plan's final reply.
+            swapped[("retired-debugger-state", receipt.capture.plans.STATE)] = {
+                **exchanges[("retired-debugger-state", receipt.capture.plans.STATE)],
+            }
+        local = {key: {"id": index, "sent": 10 * index, "received": 10 * index + 1}
+                 for index, key in enumerate(swapped, start=1)}
+        if name == "idle-before-final":
+            local[("retired-debugger-state", receipt.capture.plans.STATE)] = {
+                "id": 3, "sent": 29, "received": 30,
+            }
+            local[("retired-trace-log", "get_trace_log")] = {"id": 4, "sent": 31, "received": 32}
+            local[result] = {"id": 9, "sent": 90, "received": 91}
+        if name == "plan-absent":
+            for phase in ("validate", "admit"):
+                swapped.pop((phase, receipt.capture.plans.VALIDATE if phase == "validate"
+                             else receipt.capture.plans.RUN))
+
+        def lookup(case, phase, tool, _swapped=swapped, _local=local, _name=name):
+            key = (phase, tool)
+            if key not in _swapped:
+                raise ValueError(f"{_name}: {key} is absent from the archive")
+            return [(_swapped[key]["args"], _swapped[key]["data"], {}, _local[key])]
+
+        with pytest.raises(ValueError):
+            receipt.replacement_teardown(lookup, project, private, variant)
+
+
+def test_replacement_retirement_rejects_a_substituted_plan_member(tmp_path):
+    receipt, matched, project, private, report, exchanges, locators = teardown_evidence(tmp_path)
+    retained, admitted = private / "teardown.plan.json", project / "teardown.json"
+    original = retained.read_bytes()
+    for substitution in ("changed", "deleted"):
+        if substitution == "changed":
+            retained.write_bytes(original.replace(b"ui.disconnect", b"ui.disconnect "))
+        else:
+            retained.unlink()
+        with pytest.raises(ValueError, match="retained teardown plan"):
+            receipt.replacement_teardown(matched, project, private, report)
+    retained.write_bytes(original)
+    receipt.replacement_teardown(matched, project, private, report)
+    reordered = json.dumps(
+        {**receipt.load(admitted), "cleanup": {"steps": list(reversed(media_pair_steps()))}}
+    ).encode()
+    retained.write_bytes(reordered)
+    admitted.write_bytes(reordered)
+    with pytest.raises(ValueError, match="declared steps"):
+        receipt.replacement_teardown(matched, project, private, report)
+
+
+def media_pair_steps():
+    from .native_smoke_media_pair import TEARDOWN_STEPS
+
+    return [{"kind": kind} for kind in TEARDOWN_STEPS]
+
+
 def test_observation_defects_survive_a_later_success_without_hiding_cleanup_failure(tmp_path):
     capture = Capture(None, tmp_path, tmp_path)
     capture.case = "stale"

@@ -730,6 +730,7 @@ public partial class MainWindow : Window
         }
 
         e.Effects = DragDropEffects.Move;
+        e.Handled = true;
         var direction = ScrollCueGridNearEdge(e.GetPosition(CueDataGrid));
         if (direction is null)
         {
@@ -743,7 +744,6 @@ public partial class MainWindow : Window
         _viewModel.StatusText =
             $"WpfWorkflow DragEdgeScroll direction={direction} sourceIdentity={payload.SourceRow.Phrase} selectedPayloadMode={payload.SelectionMode} firstVisible={firstVisible} lastVisible={lastVisible}";
         Console.WriteLine(_viewModel.StatusText);
-        e.Handled = true;
     }
 
     private void CueDataGrid_Drop(object sender, DragEventArgs e)

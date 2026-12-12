@@ -24,7 +24,7 @@ from .native_smoke_qualification_capture import wire_message
 BEFORE_AFTER = ("before", "after")
 V1 = "v1-mixed-invoke-assert"
 BASELINE = "baseline-owned-invoke"
-DRAG = ("drag-zero-distance", "drag-straight", "drag-shaped-hold", "drag-protected")
+DRAG = actions.DRAG_NAMES
 WAIT_ROWS = (
     ("noop-literal", {"kind": "noop"}, "file"), ("ui-noop-literal", actions.NOOP, "direct"),
     ("wait-zero", {"kind": "wait", "idle_ms": 0}, "file"),
@@ -71,20 +71,6 @@ def identity_for(reference, bridge, stock, provider, wpf, env, cwd):
                          "wpf": file_identity(wpf)},
             "catalogSha256": install.sha256(REFERENCE / "catalog.json"), "installation": installed}
 
-
-def drag_cells(snapshot):
-    start, end = (snapshot["pointer"]["drag"][key] for key in ("start", "end"))
-    waypoint = {"x": (start["x"] + end["x"]) // 2, "y": start["y"] + 15, "hold_ms": 750}
-    base = {"kind": "ui.drag", "source": {"selector": {"automation_id": "OwnedDragSource"}},
-            "drop": {"selector": {"automation_id": "OwnedDragTarget"}}, "duration_ms": 350}
-    return (
-        actions.Cell(DRAG[0], {"kind": "ui.drag", "source": {"point": start}, "path": [start]},
-                     status="BLOCKED", action_status="BLOCKED"),
-        actions.Cell(DRAG[1], {**base, "path": [start, end]}, "straight-drag"),
-        actions.Cell(DRAG[2], {**base, "path": [start, waypoint, end]}, "shaped-drag", "direct", expected=waypoint),
-        actions.Cell(DRAG[3], {**base, "path": [start, waypoint, end], "input_policy": actions.RELAX},
-                     status="BLOCKED", action_status="BLOCKED", protected=True, classification="REQUIRES_GLOBAL_INPUT"),
-    )
 
 
 def headless_plan(name, operands, route, project):
@@ -197,57 +183,54 @@ async def capture_held(peer, owned, program, decoy, desktop, project, evidence, 
     owned.fixture = program
     mutable = project / "wpf-cue-order.txt"
     mutable.write_text("unmodified", encoding="utf-8")
-    request, launched = await actions.tool(peer, "start_debug", program=str(program), cwd=str(program.parent),
-                                          env={"WPF_SMOKE_MUTABLE_FILE": str(mutable)}, pre_build=False,
-                                          stop_at_entry=False, stealth_mode=False)
-    require(launched.get("success") is True, "reference did not start its original WPF drag receiver")
-    window_text = desktop.user.GetWindowTextW
-    window_text.argtypes = (wintypes.HWND, wintypes.LPWSTR, wintypes.INT)
-    window_text.restype = wintypes.INT
-    title = create_unicode_buffer(128)
-    async with asyncio.timeout(15):
-        while True:
-            hwnd = desktop.foreground()
-            pid = desktop.owner(hwnd)
-            owned.capture()
-            matching = [key for key, row in owned.rows.items() if row["pid"] == pid and row["role"] == "debuggee"]
-            if matching and window_text(hwnd, title, len(title)) and title.value == "WPF Smoke Test":
-                identity, = matching
-                break
-            await asyncio.sleep(.05)
-    bound = {"pid": pid, "windows": {"main": {"hwnd": str(hwnd)}}}
-    report["fixtures"]["held-drag"] = {"pid": pid, "birth": identity[1], "hwnd": hwnd, "launchRequest": request}
-    for cell in actions.held_cells():
-        name = cell.name
-        row = report["rows"][name] = {}
-        before = {"receiver": bound, "birth": identity[1], "file": mutable.read_text(encoding="utf-8"),
-                  "nextRequest": peer.next_id, "monotonicNs": perf_counter_ns()}
-        install.save(evidence / f"{name}-before.json", before)
-        untouched = await actions.foreign_sample(decoy, evidence, name + "-before", peer)
-        task = asyncio.create_task(execute(peer, project, evidence, cell.plan(), cell.route, row))
-        held = []
-        try:
-            while not task.done():
-                require(owned.live(identity) is not None and desktop.owner(hwnd) == pid, "reference WPF receiver changed")
-                if desktop.left_down():
-                    require(desktop.foreground() == hwnd, "reference held input left its original fixture")
-                    held.append(perf_counter_ns())
-                await asyncio.wait({task}, timeout=.035)
-            await task
-        finally:
-            if not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-        install.save(evidence / f"{name}-after.json", {**before, "file": mutable.read_text(encoding="utf-8"),
-                     "heldSamplesNs": held, "released": not desktop.left_down(), "nextRequest": peer.next_id,
-                     "monotonicNs": perf_counter_ns()})
-        foreign = await actions.foreign_sample(decoy, evidence, name + "-after", peer)
-        actions.unchanged_decoy(untouched, foreign, bound)
-        actions.check_released(desktop, evidence, name, peer)
-        row["observed"] = True
-    _, stopped = await actions.tool(peer, "stop_debug")
-    require(stopped.get("success") is True, "reference did not stop its held drag fixture")
-    await actions.confirm_retired(peer, identity)
+    launch = {"program": str(program), "cwd": str(program.parent),
+              "env": {"WPF_SMOKE_MUTABLE_FILE": str(mutable)}, "pre_build": False, "stop_at_entry": False}
+    async with actions.started_fixture(peer, launch) as request:
+        window_text = desktop.user.GetWindowTextW
+        window_text.argtypes = (wintypes.HWND, wintypes.LPWSTR, wintypes.INT)
+        window_text.restype = wintypes.INT
+        title = create_unicode_buffer(128)
+        async with asyncio.timeout(15):
+            while True:
+                hwnd = desktop.foreground()
+                pid = desktop.owner(hwnd)
+                owned.capture()
+                matching = [key for key, row in owned.rows.items() if row["pid"] == pid and row["role"] == "debuggee"]
+                if matching and window_text(hwnd, title, len(title)) and title.value == "WPF Smoke Test":
+                    identity, = matching
+                    break
+                await asyncio.sleep(.05)
+        bound = {"pid": pid, "windows": {"main": {"hwnd": str(hwnd)}}}
+        report["fixtures"]["held-drag"] = {"pid": pid, "birth": identity[1], "hwnd": hwnd, "launchRequest": request}
+        for cell in actions.held_cells():
+            name = cell.name
+            row = report["rows"][name] = {}
+            before = {"receiver": bound, "birth": identity[1], "file": mutable.read_text(encoding="utf-8"),
+                      "nextRequest": peer.next_id, "monotonicNs": perf_counter_ns()}
+            install.save(evidence / f"{name}-before.json", before)
+            untouched = await actions.foreign_sample(decoy, evidence, name + "-before", peer)
+            task = asyncio.create_task(execute(peer, project, evidence, cell.plan(), cell.route, row))
+            held = []
+            try:
+                while not task.done():
+                    require(owned.live(identity) is not None and desktop.owner(hwnd) == pid, "reference WPF receiver changed")
+                    if desktop.left_down():
+                        require(desktop.foreground() == hwnd, "reference held input left its original fixture")
+                        held.append(perf_counter_ns())
+                    await asyncio.wait({task}, timeout=.035)
+                await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            install.save(evidence / f"{name}-after.json", {**before, "file": mutable.read_text(encoding="utf-8"),
+                         "heldSamplesNs": held, "released": not desktop.left_down(), "nextRequest": peer.next_id,
+                         "monotonicNs": perf_counter_ns()})
+            foreign = await actions.foreign_sample(decoy, evidence, name + "-after", peer)
+            actions.unchanged_decoy(untouched, foreign, bound)
+            actions.check_released(desktop, evidence, name, peer)
+            row["observed"] = True
+    await actions.wait_retired(identity)
 
 
 async def capture_rows(peer, owned, provider, wpf, project, scratch, evidence, env, report):
@@ -270,32 +253,28 @@ async def capture_rows(peer, owned, provider, wpf, project, scratch, evidence, e
     with (evidence / "decoy.stderr").open("xb") as stderr, actions.DesktopWitness() as desktop:
         async with actions.managed([str(provider.with_suffix(".exe"))], provider.parent, foreign_env, stderr,
                                    report["decoyCleanup"], decoy_dir=decoy_dir):
-            for name, profile, cases in (("pointer", actions.POINTER, actions.pointer_cells()),
-                                         ("keyboard", actions.KEYBOARD, actions.keyboard_cells()),
-                                         ("grid", actions.GRID_PROFILE, actions.grid_cells()), ("drag", actions.DRAG, ())):
+            for name, profile, cases in actions.receiver_groups():
                 directory = scratch / name
                 directory.mkdir()
                 receiver = actions.Receiver(peer, owned, directory, evidence, provider, profile, nonce=nonce)
                 if profile is actions.GRID_PROFILE:
                     receiver.launch["env"][actions.NONCE] = nonce
-                request, launched = await actions.tool(peer, "start_debug", **receiver.launch, stealth_mode=False)
-                require(launched.get("success") is True, f"{name}: released launcher refused its original fixture")
-                report["fixtures"][name] = {**await receiver.bind(desktop), "launchRequest": request}
-                if profile is actions.DRAG:
-                    cases = drag_cells(await receiver.sample("drag-geometry"))
-                for cell in cases:
-                    row = rows[cell.name] = {"fixtureProfile": name}
-                    await bracket(receiver, decoy, desktop, project, evidence, cell.plan(), cell.route, row,
-                                  hold=cell.expected if cell.effect == "shaped-drag" else None)
-                if profile is actions.POINTER:
-                    await bracket(receiver, decoy, desktop, project, evidence, actions.v1_invoke_plan(), "file",
-                                  rows.setdefault(V1, {"fixtureProfile": name}))
-                await receiver.stop()
+                async with actions.bound_receiver(receiver, desktop, report["fixtures"], name):
+                    if profile is actions.DRAG:
+                        cases = actions.drag_cells(await receiver.sample("drag-geometry"))
+                    for cell in cases:
+                        row = rows[cell.name] = {"fixtureProfile": name}
+                        await bracket(receiver, decoy, desktop, project, evidence, cell.plan(), cell.route, row,
+                                      hold=cell.expected if cell.effect == "shaped-drag" else None)
+                    if profile is actions.POINTER:
+                        await bracket(receiver, decoy, desktop, project, evidence, actions.v1_invoke_plan(), "file",
+                                      rows.setdefault(V1, {"fixtureProfile": name}))
             directory = scratch / "baseline"
             directory.mkdir()
             receiver = actions.Receiver(peer, owned, directory, evidence, provider, actions.POINTER, nonce=nonce)
             await capture_baseline(receiver, decoy, desktop, project, evidence, report)
             await capture_held(peer, owned, wpf, decoy, desktop, project, evidence, report)
+            await actions.observe_relaunch(peer, provider, wpf, scratch, project, evidence, rows)
     require(actions.exited_cleanly(report["decoyCleanup"]), "reference decoy did not exit on its own fixture command")
     for name, plan in actions.cleanup_profile_plans().items():
         row = rows[name] = {}
@@ -363,6 +342,8 @@ async def observe_frozen(reference: dict, reference_bridge: Path, stock: Path, p
                         await asyncio.gather(sampler, return_exceptions=True)
     except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
         report["issues"].append(str(error) or type(error).__name__)
+        if isinstance(error, smoke.InputReleaseUnconfirmed):
+            raise
     finally:
         if peer is not None:
             install.save(evidence / "reference-frames.json", peer.frames)
@@ -511,15 +492,16 @@ def fixture_launch(wire, report, project, group, request_limit):
     if group == "held-drag":
         require(env == {"WPF_SMOKE_MUTABLE_FILE": str(project / "wpf-cue-order.txt")}, "held fixture used another receiver file")
     else:
-        profile = {"pointer": actions.POINTER, "keyboard": actions.KEYBOARD, "grid": actions.GRID_PROFILE, "drag": actions.DRAG}[group]
+        profile = next(profile for name, profile, _ in actions.receiver_groups() if name == group)
         expected = {**profile, "NATIVE_DISCOVERY_ORACLE_DIR": str(project.parent / group)}
-        if group == "grid":
+        if profile is actions.GRID_PROFILE:
             token = env[actions.NONCE]
             require(len(token) == 32 and all(char in "0123456789abcdef" for char in token), "Grid launch lacks its receiver nonce")
             expected[actions.NONCE] = token
         require(env == expected, "profile launch used another receiver directory")
     started, _ = wire.take(key, "start_debug", args)
     require(started.get("success") is True, "original start_debug did not admit its fixture")
+    return program
 
 
 def ui_bracket(root, name, locators, report, *, group):
@@ -616,7 +598,7 @@ def observed_probes(observed):
                              "viewport_moved", "direction", "before_order", "after_order", "row_count_preserved",
                              "selected_payload_preserved", "identity_order_preserved")})
             elif row["kind"] == "ui.grid" and isinstance(value, list):
-                value = [(item["index"], item["cells"]["Name"]) for item in value]
+                value = [(item["index"], item["cells"]["Name"], item["cells"]["Note"]) for item in value]
             elif row["kind"] == "app_diagnostics":
                 value = value.get("status") if isinstance(value, dict) else None
             answer[phase].append((row["kind"], row["name"], row["path"], row["status"], value))
@@ -677,6 +659,11 @@ def verify_effect(root, cell, observed, action, before, after, *, reference, gro
                 len(packets) == 1 and packets[0]["kind"] == "move" and packets[0]["mapped"] is True and
                 packets[0]["left"] is packets[0]["right"] is False and actions.position(packets[0]) == point,
                 f"{name}: released hover did not move to the original target without another effect")
+    elif reference and cell.effect == "replacement":
+        text = action["result"]
+        require(action["verified"] is True and text["status"] == "PASS" and text["text"] == action["text"],
+                "released replacement did not confirm the requested editor content")
+        actions.check_effect(cell, {**action, "actual": text["text"]}, old, new, nonce)
     elif reference and cell.effect == "grid-set":
         first, last = actions.grid(old), actions.grid(new)
         selection = action["result"]
@@ -734,10 +721,11 @@ def cleanup_refusal(result, cell, *, reference):
 def plans_for(project):
     groups = {name: ("headless", headless_plan(name, operands, route, project), route,
                      actions.Cell(name, operands)) for name, operands, route in WAIT_ROWS}
-    for group, cells in (("pointer", actions.pointer_cells()), ("keyboard", actions.keyboard_cells()),
-                         ("grid", actions.grid_cells()), ("held-drag", actions.held_cells())):
+    for group, _, cells in actions.receiver_groups():
         groups.update((cell.name, (group, cell.plan(), cell.route, cell)) for cell in cells)
+    groups.update((cell.name, ("held-drag", cell.plan(), cell.route, cell)) for cell in actions.held_cells())
     groups[V1] = "pointer", actions.v1_invoke_plan(), "file", actions.Cell(V1, {"kind": "ui.invoke"}, "invoke")
+    groups[actions.RELAUNCH] = "relaunch", None, "file", None
     groups.update((name, ("drag", None, None, None)) for name in DRAG)
     groups[BASELINE] = "baseline", None, "file", actions.Cell(BASELINE, {"kind": "ui.invoke", "selector": actions.BUTTON}, "invoke")
     for name, plan in actions.cleanup_profile_plans().items():
@@ -746,8 +734,13 @@ def plans_for(project):
 
 
 def dynamic_plan(root, name, project, report, wire):
+    if name == actions.RELAUNCH:
+        limit = report["rows"][name]["validationRequest"]
+        first = fixture_launch(wire, report, project, "pointer", limit)
+        second = fixture_launch(wire, report, project, "held-drag", limit)
+        return actions.relaunch_plan(first, second, project.parent / name), "file", None
     if name in DRAG:
-        cell = drag_cells(load(root / "drag-geometry.json")["observation"])[DRAG.index(name)]
+        cell = actions.drag_cells(load(root / "drag-geometry.json")["observation"])[DRAG.index(name)]
         return cell.plan(), cell.route, cell
     launch = load(root / f"{name}.json")["baseline"]["steps"][0]["launch"]
     request = report["fixtures"]["pointer"]["launchRequest"]
@@ -790,11 +783,6 @@ def released_precondition(cell, action, before, after):
     actions.check_effect(actions.Cell(cell.name, cell.action), action, before, after, None)
 
 
-def window_values(rows, indices):
-    values = [(row["index"], row["cells"]["Name"]) for row in rows]
-    require(values == [(i, f"Virtual row {i}") for i in indices], "wrong row order or identity in Grid window")
-    return values
-
 
 def compare_window(cell, observed, action, old_observed, old_action, before, after):
     first, last = actions.grid(before), actions.grid(after)
@@ -820,8 +808,8 @@ def compare_window(cell, observed, action, old_observed, old_action, before, aft
         indices = [row["index"] for row in former]
         require(indices[:len(visible)] == visible and indices == list(range(len(indices)))
                 and len(indices) <= first["rowCount"], "release lost or reordered visible Grid rows")
-        original = window_values(former, indices)
-        require(window_values(current, [1, 2]) == [item for item in original if 1 <= item[0] <= 2],
+        original = actions.grid_window(former, indices)
+        require(actions.grid_window(current, [1, 2]) == [item for item in original if 1 <= item[0] <= 2],
                 "native Grid window does not match the requested subset of the wheel")
 
 
@@ -901,13 +889,18 @@ def compare_row(name, candidate, released, root_candidates, root_reference):
         return "MATCH", {"effect": "Both peers retained the cleanup barrier and refused the following noop without a new run.",
                          "candidateStatus": "BLOCKED", "referenceStatus": "BLOCKED",
                          "candidateReason": left["reason"], "referenceReason": right["reason"]}
+    if group == "relaunch":
+        for original in (left, right):
+            actions.check_relaunch(original)
+        return "MATCH", {"effect": "Both clients checked text in two distinct applications in one plan.",
+                         "candidateStatus": left["status"], "referenceStatus": right["status"]}
     if name == V1:
         new_action, new_text = v1_steps(left)
         old_action, old_text = v1_steps(right)
         require(new_text == old_text, "retained v1 assertion observed different text")
         for entry, action, root, reference in ((candidate, new_action, root_candidates, False),
                                                 (released, old_action, root_reference, True)):
-            verify_effect(root, cell, {}, action, *entry["bracket"], reference=reference, group=group)
+            actions.check_effect(cell, action, *(item["observation"] for item in entry["bracket"]), None)
         return "MATCH", {"effect": "One Invoke on each original fixture and the same asserted text."}
     if group not in {"headless", "baseline"}:
         actions.check_result(cell, left, left.get("run_id"))
@@ -986,6 +979,17 @@ def compare_row(name, candidate, released, root_candidates, root_reference):
     return "MATCH", {**status, "effect": cell.effect, "probeObservations": observed_probes(observed)}
 
 
+def require_relaunch_idle(wire, row, locators):
+    key = row["idleRequest"]
+    _, sampled = wire.take(key, smoke.STATE, {})
+    previous, _ = wire.received[locators["resultRequestIds"][-1]]
+    _, envelope = tool_envelope(wire.received[key][1]["result"])
+    state = envelope.get("state")
+    event = state.get("event") if isinstance(state, dict) else state
+    require(previous < sampled[0] and event == "idle", "relaunch did not finish in an observed idle debugger")
+    locators["idleRequest"] = key
+
+
 def _replay_peer(root, label, rows):
     reference = label == "reference"
     prefix = "reference" if reference else "actions"
@@ -993,7 +997,9 @@ def _replay_peer(root, label, rows):
     pid, birth, project = original_peer(root, report, reference=reference)
     wire = Wire(root / f"{prefix}-frames.json")
     spec = plans_for(project)
-    require(set(report["rows"]) <= set(spec) | {key for key, _ in actions.CLEANUP_PROFILE_ROWS}, "foreign scenario rows")
+    foreign = set(report["rows"]) - set(spec) - {key for key, _ in actions.CLEANUP_PROFILE_ROWS}
+    if foreign:
+        report["issues"].append(f"foreign scenario rows: {sorted(foreign)}")
     consumed = set()
     observed = {}
     cleanup = None
@@ -1013,7 +1019,10 @@ def _replay_peer(root, label, rows):
             row[label] = locators
             row[f"{label}Status"] = terminal["status"]
             side = {"group": group, "cell": cell, "validation": validation, "result": terminal, "locators": locators}
-            if group not in {"headless", "cleanup"}:
+            if group == "relaunch":
+                phase = "retirement"
+                require_relaunch_idle(wire, local, locators)
+            elif group not in {"headless", "cleanup"}:
                 phase = "receiver"
                 if group != "baseline":
                     fixture_launch(wire, report, project, group, locators["validationRequest"])

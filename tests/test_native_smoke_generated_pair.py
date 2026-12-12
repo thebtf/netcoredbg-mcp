@@ -197,6 +197,164 @@ def test_state_only_uses_the_existing_replay():
         generated_plan("state-only-file-json", PROJECT / JOURNAL)
 
 
+@pytest.mark.parametrize("held", [False, True])
+def test_release_observation_bounds_shared_input_before_the_next_lifetime(tmp_path, held):
+    import json
+    from types import SimpleNamespace
+
+    from . import native_smoke_generated_pair as generated
+
+    desktop = SimpleNamespace(
+        user=SimpleNamespace(GetAsyncKeyState=lambda key: -32767 if held and key == 0x20 else 0),
+        foreground=lambda: 7,
+    )
+    peer = SimpleNamespace(next_id=41)
+    if held:
+        with pytest.raises(generated.smoke.InputReleaseUnconfirmed):
+            generated.release_observation(desktop, tmp_path, TEMPLATES[0], peer)
+    else:
+        generated.release_observation(desktop, tmp_path, TEMPLATES[0], peer)
+    observed = json.loads((tmp_path / f"{TEMPLATES[0]}-release.json").read_text(encoding="utf-8"))
+    assert observed == {
+        "heldKeys": [0x20] if held else [],
+        "foregroundHwnd": 7,
+        "monotonicNs": observed["monotonicNs"],
+        "nextRequest": 41,
+    }
+    assert type(observed["monotonicNs"]) is int and observed["monotonicNs"] > 0
+
+
+def test_unconfirmed_release_retains_the_primary_failure(tmp_path):
+    from types import SimpleNamespace
+
+    from . import native_smoke_generated_pair as generated
+
+    desktop = SimpleNamespace(
+        user=SimpleNamespace(GetAsyncKeyState=lambda key: -32767), foreground=lambda: 0
+    )
+    with pytest.raises(generated.smoke.InputReleaseUnconfirmed) as problem:
+        try:
+            raise ValueError("observation budget")
+        finally:
+            peer = SimpleNamespace(next_id=3)
+            generated.release_observation(desktop, tmp_path, TEMPLATES[1], peer)
+    assert isinstance(problem.value.__cause__, ValueError)
+    assert problem.value.__notes__ == [
+        f"{TEMPLATES[1]}: ValueError preceded the unconfirmed release"
+    ]
+
+
+@pytest.mark.parametrize("holding", [True, False])
+def test_cleanly_retired_failure_does_not_stop_independent_observations(holding):
+    import asyncio
+
+    from . import native_smoke_generated_pair as generated
+
+    started = []
+    entries = (("candidate", "candidate-host", "candidate-bridge"),
+               ("reference", "reference-entry", "reference-bridge"))
+
+    async def observe(side, executable, provider, template):
+        started.append((side, template))
+        if holding:
+            raise generated.smoke.InputReleaseUnconfirmed("the shared desktop could not be read")
+        report = {}
+        generated.capture_failure(report, ValueError("one lifetime's semantic failure"))
+        assert report == {
+            "error": "ValueError: one lifetime's semantic failure",
+            "cleanupNotes": [],
+        }
+
+    if holding:
+        with pytest.raises(generated.smoke.InputReleaseUnconfirmed):
+            asyncio.run(generated.observe_lifetimes(entries, observe))
+        assert started == [(entries[0][0], TEMPLATES[0])]
+        return
+    asyncio.run(generated.observe_lifetimes(entries, observe))
+    assert started == [(side, template) for side, *_ in entries for template in TEMPLATES]
+
+
+def test_a_wrapped_timeout_is_a_cleanly_retired_failure_not_a_held_input():
+    import asyncio
+
+    from . import native_smoke_generated_pair as generated
+
+    report = {}
+    try:
+        raise ValueError("observation budget")
+    except ValueError:
+        try:
+            raise TimeoutError from asyncio.CancelledError()
+        except TimeoutError as timeout:
+            generated.capture_failure(report, timeout)
+    assert report["error"] == "TimeoutError: "
+
+
+def test_release_failure_never_becomes_a_recorded_lifetime_failure():
+    from . import native_smoke_generated_pair as generated
+
+    report = {}
+    with pytest.raises(generated.smoke.InputReleaseUnconfirmed):
+        generated.capture_failure(report, generated.smoke.InputReleaseUnconfirmed("held input"))
+    assert report == {}
+
+
+def test_release_read_failure_also_retains_the_primary_failure(tmp_path):
+    from types import SimpleNamespace
+
+    from . import native_smoke_generated_pair as generated
+
+    def lost(*_):
+        raise OSError("the input desktop is gone")
+
+    desktop = SimpleNamespace(user=SimpleNamespace(GetAsyncKeyState=lost), foreground=lambda: 0)
+    with pytest.raises(generated.smoke.InputReleaseUnconfirmed) as problem:
+        try:
+            raise TimeoutError("observation budget")
+        finally:
+            generated.release_observation(
+                desktop, tmp_path, TEMPLATES[2], SimpleNamespace(next_id=9)
+            )
+    assert isinstance(problem.value.__cause__, TimeoutError)
+    assert problem.value.__notes__ == [f"{TEMPLATES[2]}: desktop read: OSError"]
+    assert not (tmp_path / f"{TEMPLATES[2]}-release.json").exists()
+
+
+def test_a_lost_desktop_interrupts_the_whole_joined_runner(monkeypatch):
+    from . import native_smoke_generated_pair as generated
+
+    class Lost:
+        def __enter__(self):
+            raise OSError("the input desktop is unavailable")
+
+        def __exit__(self, *exception):
+            return False
+
+    monkeypatch.setattr(generated.actions, "DesktopWitness", Lost)
+    with pytest.raises(generated.smoke.InputReleaseUnconfirmed):
+        with generated.DesktopLifetime():
+            pytest.fail("the runner continued without its desktop")
+
+
+def test_a_desktop_lost_on_exit_is_not_a_clean_retirement(monkeypatch):
+    from . import native_smoke_generated_pair as generated
+
+    class Dropping:
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, *exception):
+            raise OSError("coordinate context could not be restored")
+
+    monkeypatch.setattr(generated.actions, "DesktopWitness", Dropping)
+    with pytest.raises(generated.smoke.InputReleaseUnconfirmed):
+        with generated.DesktopLifetime():
+            pass
+    with pytest.raises(generated.smoke.InputReleaseUnconfirmed):
+        with generated.DesktopLifetime():
+            raise ValueError("primary refusal")
+
+
 @pytest.mark.parametrize("failure", ["journal", "timeout", "wrong-birth"])
 def test_launch_owns_cleanup_before_a_receiver_is_trusted(tmp_path, monkeypatch, failure):
     import asyncio
@@ -206,7 +364,9 @@ def test_launch_owns_cleanup_before_a_receiver_is_trusted(tmp_path, monkeypatch,
 
     events = []
     report = {"row": {}, "decoyCleanup": {}}
-    desktop = SimpleNamespace(user=SimpleNamespace(GetAsyncKeyState=lambda key: 0))
+    desktop = SimpleNamespace(
+        user=SimpleNamespace(GetAsyncKeyState=lambda key: 0), foreground=lambda: 0
+    )
     owned = SimpleNamespace(capture=lambda: None, rows={(42, 20.0): {"pid": 42, "role": "debuggee"}})
 
     async def exchange(peer, tool, **args):

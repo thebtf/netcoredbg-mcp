@@ -43,7 +43,8 @@ internal static partial class NativePhysicalClick
     private sealed record Drag(DragEndpoint From, DragEndpoint To, int Duration, ImmutableArray<Modifier> Modifiers, JsonObject Request,
         ShapedGesture? Shape = null, HeldGridGesture? HeldGrid = null) : Intent;
 
-    internal readonly record struct ShapedDragEndpoint(PhysicalClick Point, ShapedDragElement? Element = null);
+    internal readonly record struct ShapedDragEndpoint(PhysicalClick Point, ShapedDragElement? Element = null,
+        ShapedDragElement? Grid = null);
     internal sealed record ShapedDragElement(WindowRect Bounds, ImmutableArray<int> RuntimeId);
     internal readonly record struct ShapedDragWaypoint(PhysicalClick Point, int ElapsedMs, int HoldMs = 0);
     private sealed record ShapedGesture(ShapedDragEndpoint From, ShapedDragEndpoint To,
@@ -77,6 +78,7 @@ internal static partial class NativePhysicalClick
     {
         var result = Position(endpoint.Point);
         result["element"] = endpoint.Element is { } element ? WriteShapedElement(element) : null;
+        if (endpoint.Grid is { } grid) result["grid"] = WriteShapedElement(grid);
         return result;
     }
 
@@ -96,12 +98,16 @@ internal static partial class NativePhysicalClick
 
     private static ShapedDragEndpoint? ReadShapedEndpoint(JsonNode? node)
     {
-        if (node is not JsonObject { Count: 3 } endpoint || !endpoint.ContainsKey("element") || ReadPosition(endpoint) is not { } point)
+        if (node is not JsonObject endpoint || !endpoint.ContainsKey("element") || ReadPosition(endpoint) is not { } point)
             return null;
-        if (endpoint["element"] is null) return new(point);
-        if (!NativeGestureObservation.TryRead(endpoint["element"], out var bounds, out var runtimeId)) return null;
-        var rect = new WindowRect(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
-        return rect.Contains(point) ? new(point, new(rect, ImmutableArray.CreateRange(runtimeId))) : null;
+        var hasGrid = endpoint.ContainsKey("grid");
+        if (endpoint.Count != (hasGrid ? 4 : 3)) return null;
+        if (endpoint["element"] is null) return hasGrid ? null : new(point);
+        if (ReadShapedElement(endpoint["element"]) is not { } element || !element.Bounds.Contains(point)) return null;
+        if (!hasGrid) return new(point, element);
+        if (ReadShapedElement(endpoint["grid"]) is not { } grid || !grid.Bounds.Contains(point) ||
+            grid.RuntimeId.AsSpan().SequenceEqual(element.RuntimeId.AsSpan())) return null;
+        return new(point, element, grid);
     }
 
     private static Drag? ReadShapedDrag(JsonObject input)
@@ -511,7 +517,7 @@ internal static partial class NativePhysicalClick
             ? pinElement(observed.Id, observed.Cache) : null;
         PinnedElement? PinShaped(ShapedDragEndpoint endpoint)
         {
-            var pin = pinShapedEndpoint?.Invoke(endpoint);
+            var pin = endpoint.Grid is { } parent ? pinGridRow?.Invoke(endpoint, parent) : pinShapedEndpoint?.Invoke(endpoint);
             return pin is not null && pin.Point == endpoint.Point &&
                 endpoint.Element!.RuntimeId.AsSpan().SequenceEqual(pin.RuntimeId) ? pin : null;
         }

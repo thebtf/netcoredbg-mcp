@@ -28,7 +28,90 @@ TEMPLATES = (
 )
 JOURNAL = "generated-receiver.json"
 SIDES = ("candidate", "reference")
+RELEASE_KEYS = (0x01, 0x02, 0x10, 0x11, 0x12, 0x1B, 0x20, 0x5B, 0x5C)
 require = actions.require
+
+
+def release_observation(desktop, evidence, template, peer):
+    """One bounded read of the shared desktop before any next lifetime may start."""
+    primary = sys.exc_info()[1]
+    try:
+        held = [key for key in RELEASE_KEYS if desktop.user.GetAsyncKeyState(key) < 0]
+        foreground = desktop.foreground()
+    except (OSError, AttributeError, TypeError, ValueError) as error:
+        failure = smoke.InputReleaseUnconfirmed(
+            f"{template}: the shared desktop could not confirm input release"
+        )
+        if primary is None:
+            raise failure from error
+        failure.__notes__ = [
+            *smoke.cleanup_notes(primary),
+            f"{template}: desktop read: {type(error).__name__}",
+        ]
+        raise failure from primary
+    install.save(
+        evidence / f"{template}-release.json",
+        {
+            "heldKeys": held,
+            "foregroundHwnd": foreground,
+            "monotonicNs": perf_counter_ns(),
+            "nextRequest": getattr(peer, "next_id", None),
+        },
+    )
+    if not held:
+        return
+    error = smoke.InputReleaseUnconfirmed(f"{template}: shared input was not released")
+    if primary is None:
+        raise error
+    error.__notes__ = [
+        *smoke.cleanup_notes(primary),
+        f"{template}: {type(primary).__name__} preceded the unconfirmed release",
+    ]
+    raise error from primary
+
+
+async def observe_lifetimes(entries, observe):
+    """Each template and side starts only after the previous lifetime confirmed release."""
+    for side, executable, provider in entries:
+        for template in TEMPLATES:
+            await observe(side, executable, provider, template)
+
+
+class DesktopLifetime:
+    """Hold the shared desktop as a boundary whose loss ends the joined runner."""
+
+    def __init__(self):
+        self.witness = actions.DesktopWitness()
+
+    def __enter__(self):
+        try:
+            return self.witness.__enter__()
+        except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as error:
+            raise smoke.InputReleaseUnconfirmed(
+                "the shared desktop could not be acquired"
+            ) from error
+
+    def __exit__(self, *exception):
+        primary = exception[1] if len(exception) > 1 else None
+        try:
+            return self.witness.__exit__(*exception)
+        except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as error:
+            failure = smoke.InputReleaseUnconfirmed("the shared desktop could not be released")
+            if primary is None:
+                raise failure from error
+            failure.__notes__ = [
+                *smoke.cleanup_notes(primary),
+                f"desktop release: {type(error).__name__}",
+            ]
+            raise failure from primary
+
+
+def capture_failure(report, error):
+    """Record one lifetime's own failure; only an unconfirmed release stops the run."""
+    if isinstance(error, smoke.InputReleaseUnconfirmed):
+        raise error
+    report["error"] = f"{type(error).__name__}: {error}"
+    report["cleanupNotes"] = smoke.cleanup_notes(error)
 
 
 def generated_plan(template, journal):
@@ -179,71 +262,77 @@ async def capture(peer, owned, fixture, decoy_fixture, scratch, project, evidenc
         "NATIVE_DISCOVERY_ROLE": "decoy",
     }
     report["initial"] = await smoke.idle(peer)
-    with (evidence / "decoy.stderr").open("xb") as stderr, actions.DesktopWitness() as desktop:
-        async with managed(
-            [str(decoy_fixture.with_suffix(".exe"))],
-            decoy_fixture.parent,
-            decoy_env,
-            stderr,
-            report["decoyCleanup"],
-            decoy_dir=decoy_dir,
-        ):
-            await decoy_observation(decoy_dir)
-            launch = launch_arguments(fixture, journal)
-            report["launchRequest"], launched = await actions.tool(peer, "start_debug", **launch)
-            require(
-                launched.get("success") is True, f"generated fixture launch refused: {launched}"
-            )
-            process = target = None
-            try:
-                async with asyncio.timeout(15):
-                    while not journal.is_file():
-                        await asyncio.sleep(0.05)
-                original = read_journal(journal)
-                report["receiver"] = identity = receiver(original)
-                owned.capture()
-                (target,) = (
-                    key
-                    for key, row in owned.rows.items()
-                    if row["pid"] == identity["pid"] and row["role"] == "debuggee"
-                )
-                candidate = Owned.live(target)
+    with (evidence / "decoy.stderr").open("xb") as stderr, DesktopLifetime() as desktop:
+        try:
+            async with managed(
+                [str(decoy_fixture.with_suffix(".exe"))],
+                decoy_fixture.parent,
+                decoy_env,
+                stderr,
+                report["decoyCleanup"],
+                decoy_dir=decoy_dir,
+            ):
+                await decoy_observation(decoy_dir)
+                launch = launch_arguments(fixture, journal)
+                report["launchRequest"], launched = await actions.tool(peer, "start_debug", **launch)
                 require(
-                    candidate is not None and abs(target[1] - tick_seconds(identity["birthTicks"])) < 1,
-                    "generated journal did not come from its original debuggee lifetime",
+                    launched.get("success") is True, f"generated fixture launch refused: {launched}"
                 )
-
-                process = candidate
-
-                def sample(label):
-                    raw = journal.read_bytes()
-                    snapshot = json.loads(raw)
+                process = target = None
+                try:
+                    async with asyncio.timeout(15):
+                        while not journal.is_file():
+                            await asyncio.sleep(0.05)
+                    original = read_journal(journal)
+                    report["receiver"] = identity = receiver(original)
+                    owned.capture()
+                    (target,) = (
+                        key
+                        for key, row in owned.rows.items()
+                        if row["pid"] == identity["pid"] and row["role"] == "debuggee"
+                    )
+                    candidate = Owned.live(target)
                     require(
-                        receiver(snapshot) == identity
-                        and Owned.live(target) is not None
-                        and desktop.owner(int(identity["hwnd"])) == identity["pid"],
-                        "generated receiver changed its original live window or process",
+                        candidate is not None
+                        and abs(target[1] - tick_seconds(identity["birthTicks"])) < 1,
+                        "generated journal did not come from its original debuggee lifetime",
                     )
-                    (evidence / f"{label}-receiver.json").write_bytes(raw)
-                    install.save(
-                        evidence / f"{label}.json",
-                        {
-                            "nextRequest": peer.next_id,
-                            "monotonicNs": perf_counter_ns(),
-                            "spaceReleased": desktop.user.GetAsyncKeyState(0x20) >= 0,
-                        },
+
+                    process = candidate
+
+                    def sample(label):
+                        raw = journal.read_bytes()
+                        snapshot = json.loads(raw)
+                        require(
+                            receiver(snapshot) == identity
+                            and Owned.live(target) is not None
+                            and desktop.owner(int(identity["hwnd"])) == identity["pid"],
+                            "generated receiver changed its original live window or process",
+                        )
+                        (evidence / f"{label}-receiver.json").write_bytes(raw)
+                        install.save(
+                            evidence / f"{label}.json",
+                            {
+                                "nextRequest": peer.next_id,
+                                "monotonicNs": perf_counter_ns(),
+                                "spaceReleased": desktop.user.GetAsyncKeyState(0x20) >= 0,
+                            },
+                        )
+                    before, after = f"{template}-before", f"{template}-after"
+                    sample(before)
+                    foreign = await actions.foreign_sample(decoy, evidence, before, peer)
+                    await execute(
+                        peer, project, evidence, template, report["row"]
                     )
-                before, after = f"{template}-before", f"{template}-after"
-                sample(before)
-                foreign = await actions.foreign_sample(decoy, evidence, before, peer)
-                await execute(
-                    peer, project, evidence, template, report["row"]
-                )
-                sample(after)
-                later = await actions.foreign_sample(decoy, evidence, after, peer)
-                actions.unchanged_decoy(foreign, later, bound_window(original))
-            finally:
-                await finish_generated(peer, desktop, evidence, template, report, process, target)
+                    sample(after)
+                    later = await actions.foreign_sample(decoy, evidence, after, peer)
+                    actions.unchanged_decoy(foreign, later, bound_window(original))
+                finally:
+                    await finish_generated(
+                        peer, desktop, evidence, template, report, process, target
+                    )
+        finally:
+            release_observation(desktop, evidence, template, peer)
 
 
 async def observe_side(side, entry, bridge, stock, fixture, decoy, scratch, evidence, template):
@@ -305,8 +394,7 @@ async def observe_side(side, entry, bridge, stock, fixture, decoy, scratch, evid
                         sampler.cancel()
                         await asyncio.gather(sampler, return_exceptions=True)
     except (OSError, RuntimeError, TypeError, ValueError, KeyError, smoke.psutil.Error) as error:
-        report["error"] = f"{type(error).__name__}: {error}"
-        report["cleanupNotes"] = smoke.cleanup_notes(error)
+        capture_failure(report, error)
     finally:
         install.save(evidence / "wire.json", frames)
         install.save(evidence / "observations.json", report)
@@ -390,15 +478,13 @@ async def observe_generated(
         },
     }
     install.save(evidence / "identity.json", identity)
-    for side, executable, provider in (
-        ("candidate", candidate, bridge),
-        ("reference", entry, reference_bridge),
-    ):
-        for template in TEMPLATES:
-            await observe_side(
-                side, executable, provider, stock, fixture, decoy,
-                workspace / side / template, evidence / side / template, template,
-            )
+    await observe_lifetimes(
+        (("candidate", candidate, bridge), ("reference", entry, reference_bridge)),
+        lambda side, executable, provider, template: observe_side(
+            side, executable, provider, stock, fixture, decoy,
+            workspace / side / template, evidence / side / template, template,
+        ),
+    )
     result = compare_generated(evidence)
     install.save(evidence / "comparison.json", result)
     return result

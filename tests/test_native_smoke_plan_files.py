@@ -38,6 +38,29 @@ def test_failed_teardown_without_prior_failure_is_a_failure():
             raise TimeoutError()
 
 
+def test_asyncio_timeout_keeps_the_original_failure_on_python_310():
+    import asyncio
+
+    with pytest.raises(ValueError, match="original refusal") as problem:
+        try:
+            raise ValueError("original refusal")
+        finally:
+            with smoke.cleanup_step("close client"):
+                raise asyncio.TimeoutError()
+    assert problem.value.__notes__ == ["close client: TimeoutError"]
+    with pytest.raises(asyncio.TimeoutError):
+        with smoke.cleanup_step("close client"):
+            raise asyncio.TimeoutError()
+
+
+def test_unconfirmed_input_release_is_its_own_signal():
+    assert issubclass(smoke.InputReleaseUnconfirmed, RuntimeError)
+    assert not issubclass(smoke.InputReleaseUnconfirmed, (ValueError, TimeoutError))
+    with pytest.raises(smoke.InputReleaseUnconfirmed):
+        with smoke.cleanup_step("check input release"):
+            raise smoke.InputReleaseUnconfirmed("shared input was not released")
+
+
 def test_exact_plan_source_is_required_for_admitted_file(tmp_path: Path):
     source = smoke.plan_source(tmp_path / "plan.yaml", "yaml")
     reply = {"status": "PASS", "can_run": True, "case_count": 1, "validation_errors": []}

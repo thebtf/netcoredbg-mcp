@@ -218,6 +218,76 @@ public sealed class LegacySmokeUiBindingTests
         if (expected == "BLOCKED") Assert.Equal("DISAGREEING_SOURCES", (string?)probe?["classification"]);
     }
 
+    [Fact]
+    public async Task ScopedUiDisconnectIsAdmittedOnlyForTheOriginalOwnerDuringItsOwnDrain()
+    {
+        const string session = "drain-scope-session";
+        const string owner = "drain-scope-owner";
+        var nested = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        var registryType = Host.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", true)!;
+        var scopeType = registryType.GetNestedType("LegacyWpfScope", BindingFlags.NonPublic)!;
+        var authorityType = registryType.GetNestedType("SmokeUiAuthority", BindingFlags.NonPublic)!;
+        var leaseType = registryType.GetNestedType("ScopedKeyLease", BindingFlags.NonPublic)!;
+        var bindingType = Host.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneSessionBinding", true)!;
+        await using var registry = (IAsyncDisposable)registryType.GetConstructor(nested, [typeof(string), typeof(string), typeof(string)])!
+            .Invoke([null, null, null]);
+        var binding = bindingType.GetConstructor(nested, [typeof(string), typeof(string), typeof(string), typeof(bool)])!
+            .Invoke([session, null, null, false]);
+        Assert.NotNull(binding);
+        var scope = Activator.CreateInstance(scopeType, nested, null, [session, owner], null)!;
+        var bindings = (System.Collections.IDictionary)registryType.GetField("_nativeSceneBindings", nested)!.GetValue(registry)!;
+        bindings[session] = binding;
+        registryType.GetField("_legacySessionGeneration", nested)!.SetValue(registry, 7L);
+        registryType.GetField("_legacySessionId", nested)!.SetValue(registry, session);
+        registryType.GetField("_legacyHasOwner", nested)!.SetValue(registry, true);
+        registryType.GetField("_legacyOwner", nested)!.SetValue(registry, owner);
+        registryType.GetField("_legacyDrainingSmoke", nested)!.SetValue(registry, true);
+        registryType.GetField("_legacyWpfScope", nested)!.SetValue(registry, scope);
+        var disconnect = registryType.GetMethod("DisconnectLegacySmokeUiAsync", nested)!;
+        var matches = registryType.GetMethod("SmokeUiSessionMatches", nested)!;
+        var leaseField = registryType.GetField("_scopedKeyLease", nested)!;
+        object Authority(bool withScene)
+        {
+            var authority = Activator.CreateInstance(authorityType, nonPublic: true)!;
+            if (withScene) authorityType.GetField("Scene", nested)!.SetValue(authority, binding);
+            return authority;
+        }
+        async Task<JsonObject?> Disconnect(long generation, string id, string who, bool v1 = false, bool withScene = true) =>
+            await (Task<JsonObject?>)disconnect.Invoke(registry, [generation, id, who, Authority(withScene), v1])!;
+        bool Admitted(string who, bool draining) => (bool)matches.Invoke(registry, [7L, session, who, draining])!;
+
+        Assert.True(Admitted(owner, draining: true));
+        Assert.False(Admitted(owner, draining: false));
+        Assert.False(Admitted("foreign-scope-owner", draining: true));
+        Assert.False(Admitted("foreign-scope-owner", draining: false));
+
+        var foreign = await Disconnect(7L, session, "foreign-scope-owner");
+        Assert.Equal("FAIL", (string?)foreign?["status"]);
+        Assert.Equal("UI cleanup cannot confirm the original debug launch.", (string?)foreign?["reason"]);
+
+        var original = await Disconnect(7L, session, owner);
+        Assert.Equal("PASS", (string?)original?["status"]);
+        Assert.Equal("ui backend disconnected", (string?)original?["reason"]);
+
+        var staleGeneration = await Disconnect(6L, session, owner);
+        Assert.Equal("FAIL", (string?)staleGeneration?["status"]);
+        var staleSession = await Disconnect(7L, "other-session", owner);
+        Assert.Equal("FAIL", (string?)staleSession?["status"]);
+
+        leaseField.SetValue(registry, leaseType.GetConstructors(nested).Single().Invoke([scope, binding]));
+        try
+        {
+            var leased = await Disconnect(7L, session, owner);
+            Assert.Equal("FAIL", (string?)leased?["status"]);
+            Assert.Equal("UI cleanup cannot release a caller's retained keyboard custody.", (string?)leased?["reason"]);
+        }
+        finally { leaseField.SetValue(registry, null); }
+
+        registryType.GetField("_legacyDrainingSmoke", nested)!.SetValue(registry, false);
+        Assert.True(Admitted(owner, draining: false));
+        Assert.Null(await Disconnect(7L, session, owner, v1: true, withScene: false));
+    }
+
     private static Type Resolve(string name) => Host.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter." + name, true)!;
     private static JsonNode ActionOf(JsonObject result) => result["cases"]![0]!["transitions"]![0]!["actions"]![0]!;
     private static (string, JsonObject?, string?, JsonNode?) Complete(string json) => ("Completed", JsonNode.Parse(json)!.AsObject(), null, null);

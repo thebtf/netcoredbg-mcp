@@ -29,12 +29,26 @@ def test_verified_mismatch_requires_actual_readback_after_one_delivery():
             frozen.actions.check_target_evidence(cell, {"target": target, "postcondition": {**post, **drift}})
 
 
+def test_empty_note_requires_a_column_and_the_same_original_text():
+    row = {"index": 0, "cells": {"Name": "Virtual row 0", "Note": "Item: Virtual row 0, Column Display Index: 1"}}
+    def observe(item):
+        return frozen.observed_probes({"probes": {"before": [], "after": [
+            {"name": "rows", "kind": "ui.grid", "path": "ui.grid.rows", "status": "PASS", "value": [item]}]}})
+
+    assert observe(row) != observe({**row, "cells": {**row["cells"], "Note": "substituted"}})
+    with pytest.raises(ValueError, match="Grid data"):
+        frozen.actions.grid_window([{"index": 0, "cells": {"Name": "Virtual row 0"}}], [0])
+
+
 def test_row_window_requires_requested_rows_in_order_with_the_same_names():
-    rows = [{"index": i, "cells": {"Name": f"Virtual row {i}"}} for i in (1, 2, 3)]
-    assert frozen.window_values(rows[:2], [1, 2]) == [(1, "Virtual row 1"), (2, "Virtual row 2")]
+    rows = [{"index": i, "cells": {"Name": f"Virtual row {i}", "Note": f"Note {i}"}} for i in (1, 2, 3)]
+    assert frozen.actions.grid_window(rows[:2], [1, 2]) == [(1, "Virtual row 1", "Note 1"), (2, "Virtual row 2", "Note 2")]
     for drift in (rows, rows[:1], rows[1::-1], [rows[0], dict(rows[2], index=2)]):
         with pytest.raises(ValueError, match="row order or identity"):
-            frozen.window_values(drift, [1, 2])
+            frozen.actions.grid_window(drift, [1, 2])
+    for cells in ({"Name": "Virtual row 2"}, {"Name": "Virtual row 2", "Note": "Note 3"}):
+        with pytest.raises(ValueError, match="Grid data"):
+            frozen.actions.grid_window([rows[0], {"index": 2, "cells": cells}], [1, 2])
 
 
 @pytest.mark.parametrize("foreign", ["focus", "packet", "selection", "cursor"])
@@ -69,7 +83,7 @@ def test_window_compares_only_requested_identities_but_keeps_original_viewport()
 
     witness = sample(1)
     witness["virtualGrid"]["visibleIndices"] = [0, 1, 2, 3, 4]
-    rows = [{"index": i, "cells": {"Name": f"Virtual row {i}"}} for i in range(6)]
+    rows = [{"index": i, "cells": {"Name": f"Virtual row {i}", "Note": f"Note {i}"}} for i in range(6)]
 
     def probe(values):
         return {"probes": {phase: [dict(name="window", kind="ui.grid", path="ui.grid.window", status="PASS",
@@ -255,6 +269,46 @@ def test_following_noop_must_be_refused_for_the_same_kind_of_cleanup_barrier(tmp
         frozen.compare_row(name, actual, released, tmp_path, tmp_path)
 
 
+@pytest.mark.parametrize("before, state", [(False, "idle"), (True, "idle"), (False, "running")])
+def test_relaunch_proves_idle_only_after_its_own_terminal(tmp_path, before, state):
+    idle = call(3, frozen.smoke.STATE, {}, {"session": None})
+    idle[1]["text"] = json.dumps({"jsonrpc": "2.0", "id": 3,
+                                   "result": {"structuredContent": {"state": state, "data": {"session": None}}}})
+    terminal = call(2, frozen.smoke.RESULT, {"run_id": "bound"}, {"status": "PASS"})
+    wire = original(tmp_path, idle + terminal if before else terminal + idle)
+    locators = {"resultRequestIds": [2]}
+    if before or state != "idle":
+        with pytest.raises(ValueError, match="idle debugger"):
+            frozen.require_relaunch_idle(wire, {"idleRequest": 3}, locators)
+    else:
+        frozen.require_relaunch_idle(wire, {"idleRequest": 3}, locators)
+        assert locators["idleRequest"] == 3
+
+
+@pytest.mark.parametrize("substitute", [False, True])
+def test_relaunch_uses_the_two_original_launches(tmp_path, substitute):
+    project = PureWindowsPath(r"C:\case\project")
+    provider, wpf = project.parent / "ProviderAttachFixture.dll", project.parent / "WpfSmokeApp.dll"
+    report = {"fixtures": {"pointer": {"launchRequest": 2}, "held-drag": {"launchRequest": 3}},
+              "rows": {frozen.actions.RELAUNCH: {"validationRequest": 4}}}
+    common = {"cwd": str(project.parent), "pre_build": False, "stop_at_entry": False, "stealth_mode": False}
+    pointer = {**common, "program": str(provider), "env": {
+        **frozen.actions.POINTER, "NATIVE_DISCOVERY_ORACLE_DIR": str(project.parent / "pointer")}}
+    held = {**common, "program": str(provider if substitute else wpf),
+            "env": {"WPF_SMOKE_MUTABLE_FILE": str(project / "wpf-cue-order.txt")}}
+    wire = original(tmp_path, [*call(2, "start_debug", pointer, {"success": True}),
+                               *call(3, "start_debug", held, {"success": True})])
+    name = frozen.actions.RELAUNCH
+    if substitute:
+        with pytest.raises(ValueError, match="fixture launch"):
+            frozen.dynamic_plan(tmp_path, name, project, report, wire)
+        return
+    plan, _, _ = frozen.dynamic_plan(tmp_path, name, project, report, wire)
+    assert plan["launch"]["program"] == str(provider)
+    assert plan["steps"][2]["args"]["program"] == str(wpf)
+    assert plan["launch"]["env"]["NATIVE_DISCOVERY_ORACLE_DIR"] == str(project.parent / name)
+
+
 @pytest.mark.parametrize("missing", ["candidate", "reference"])
 def test_partial_recording_keeps_the_other_peers_terminal_without_matching(tmp_path, missing):
     root = tmp_path / "kept"
@@ -300,6 +354,12 @@ def test_partial_recording_keeps_the_other_peers_terminal_without_matching(tmp_p
         assert case[label]["runRequest"] == 3
         assert case["gaps"][missing]["phase"] == "peer"
         assert (label not in case["gaps"]) is observed
+    report["rows"]["foreign-case"] = {"observed": True}
+    (root / f"{prefix}-observations.json").write_text(json.dumps(report))
+    partial = frozen.compare_ordinary(*paths)
+    assert partial["status"] == "UNPROVEN" and partial["rows"][name][label]["runRequest"] == 3
+    assert any("foreign scenario" in issue for issue in partial["issues"])
+    del report["rows"]["foreign-case"]
     row.update(status="PASS", observed=True)
     (root / f"{prefix}-observations.json").write_text(json.dumps(report))
     case = frozen.compare_ordinary(*paths)["rows"][name]

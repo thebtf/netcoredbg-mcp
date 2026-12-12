@@ -345,11 +345,11 @@ internal sealed class LegacySmokeDragPlan
             ? new(new(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom), [.. runtimeId]) : null;
 
     internal JsonObject? TryPrepare(JsonObject? sourceObservation, JsonObject? dropObservation,
-        IReadOnlyList<JsonObject?> viewportObservations, out string? reason)
+        IReadOnlyList<JsonObject?> viewportObservations, JsonObject? sourceGrid, JsonObject? dropGrid, out string? reason)
     {
         reason = "The source or drop has no exact owned provider identity and bounds.";
-        var source = ResolveEndpoint(Source, sourceObservation, null);
-        var target = ResolveEndpoint(Drop, dropObservation, source?.Point);
+        var source = ResolveEndpoint(Source, sourceObservation, sourceGrid, null);
+        var target = ResolveEndpoint(Drop, dropObservation, dropGrid, source?.Point);
         if (source is not { } startPin || target is not { } to) return null;
         var first = Path[0];
         var last = Path[^1];
@@ -421,7 +421,8 @@ internal sealed class LegacySmokeDragPlan
         return prepared;
     }
 
-    private static ShapedDragEndpoint? ResolveEndpoint(Endpoint endpoint, JsonObject? observation, NativePhysicalClick.PhysicalClick? source)
+    private static ShapedDragEndpoint? ResolveEndpoint(Endpoint endpoint, JsonObject? observation, JsonObject? grid,
+        NativePhysicalClick.PhysicalClick? source)
     {
         var element = ObservedElement(observation);
         if (endpoint is Endpoint.Point point)
@@ -435,6 +436,8 @@ internal sealed class LegacySmokeDragPlan
                 _ => null,
             };
         }
-        return element is null ? null : new(Center(element.Bounds), element);
+        if (element is null) return null;
+        if (endpoint is not Endpoint.Row) return new(Center(element.Bounds), element);
+        return ObservedElement(grid) is { } parent ? new(Center(element.Bounds), element, parent) : null;
     }
 }

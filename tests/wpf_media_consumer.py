@@ -158,6 +158,7 @@ def _plan(
     tracepoint_file: Path,
     tracepoint_line: int,
     worker_thread: int,
+    receipt_timeout_ms: int = 2000,
 ) -> dict[str, Any]:
     transition: dict[str, Any] = {
         "id": "play",
@@ -231,7 +232,7 @@ def _plan(
         "correlation_source": "play-action",
         "receipt": {
             "selector": {"automation_id": "mediaReceipt"},
-            "timeout_ms": 2000,
+            "timeout_ms": receipt_timeout_ms,
             "poll_interval_ms": 25,
         },
     }

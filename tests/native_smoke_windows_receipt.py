@@ -93,6 +93,10 @@ async def run_observers(mode, scope, lanes, evidence, qualify):
                         and not record.get("gaps"),
                         "incomplete smoke observations")
             outcomes[name] = "OBSERVED"
+        except capture.plans.InputReleaseUnconfirmed as error:
+            outcomes[name] = {"stage": stage, "error": type(error).__name__}
+            pair.save(evidence / "reservation-outcomes.json", outcomes)
+            raise
         except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError, IndexError) as error:
             outcomes[name] = {"stage": stage, "error": type(error).__name__}
     pair.save(evidence / "reservation-outcomes.json", outcomes)
@@ -505,6 +509,71 @@ def worker_observation(matched, label, expected):
             "before": before[3], "resume": resume[3], "after": after[3]}
 
 
+def replacement_teardown(matched, project, private, report):
+    """Credit the replacement retirement only to its own retained teardown plan.
+
+    A dead process and an empty log do not say which plan retired the owner, so bind
+    the declared cleanup sequence to this run's validation, admission and terminal
+    RESULT, then require both later state reads to start after that final reply.
+    """
+    replacement = report["cases"]["fresh"]
+    run = replacement.get("teardownRunId")
+    require(isinstance(run, str) and run and run != replacement.get("runId"),
+            "replacement teardown is not its own admitted run")
+    retained = private / "teardown.plan.json"
+    admitted_plan = project / "teardown.json"
+    require(retained.is_file() and retained.read_bytes() == admitted_plan.read_bytes(),
+            "retained teardown plan differs from the admitted input")
+    declared = [step.get("kind") for step in load(retained)["cleanup"]["steps"]]
+    require(
+        declared == list(media.TEARDOWN_STEPS),
+        "retained teardown plan changed its declared steps",
+    )
+    expected = []
+    for kind in reversed(declared):
+        if kind == "process.registry.assert_empty":
+            continue
+        expected.append("debug.stop:graceful" if kind == "debug.stop" else kind)
+    expected.extend(kind for kind in declared if kind == "process.registry.assert_empty")
+    args = {"plan_path": str(admitted_plan)}
+    src = capture.plans.plan_source(admitted_plan, "json")
+    (checked,), (admitted,), (finished,), (idle,), (empty,) = (
+        matched("teardown", phase, tool)
+        for phase, tool in (
+            ("validate", capture.plans.VALIDATE),
+            ("admit", capture.plans.RUN),
+            ("full-final", capture.plans.RESULT),
+            ("retired-debugger-state", capture.plans.STATE),
+            ("retired-trace-log", "get_trace_log"),
+        )
+    )
+    cleanup = finished[1].get("cleanup") or {}
+    require(
+        checked[0] == admitted[0] == args
+        and capture.plans.validation_error(checked[1], src) is None
+        and capture.plans.validation_error(admitted[1].get("validation", {}), src) is None
+        and capture.plans.run_id_of(admitted[1]) == run
+        and finished[0] == {"run_id": run}
+        and finished[1].get("run_id") == run
+        and finished[1].get("final") is True
+        and finished[1].get("status") == "PASS"
+        and checked[3]["received"] < admitted[3]["sent"] < admitted[3]["received"]
+        and finished[3]["sent"] > admitted[3]["received"]
+        and idle[3]["sent"] > finished[3]["received"]
+        and empty[3]["sent"] > idle[3]["received"],
+        "replacement retirement was not the retained teardown plan's own run",
+    )
+    require(
+        cleanup.get("status") == "PASS"
+        and cleanup.get("attempted") == expected
+        and cleanup.get("failures") == []
+        and cleanup.get("process_registry_after") == 0
+        and cleanup.get("debug_stop", {}).get("status") == "PASS",
+        "replacement teardown did not clear the declared order",
+    )
+    return idle, empty
+
+
 def media_originals(evidence, private, candidate, reservation):
     from .native_media_publication import validate_publication
 
@@ -712,13 +781,18 @@ def media_originals(evidence, private, candidate, reservation):
             and clear[1].get("cleared") == len(original_hits), "original trace lifetime did not close before replacement")
     media.require_trace_history(history[1], original_hits)
     media.require_trace_history(empty[1], [])
-    (final_idle,) = matched("teardown", "retired-debugger-state", capture.plans.STATE)
-    (final_empty,) = matched("teardown", "retired-trace-log", "get_trace_log")
-    require(final_idle[1].get("state") == "idle" and final_idle[3]["received"] < final_empty[3]["sent"],
-            "replacement debugger did not retire")
+    final_idle, final_empty = replacement_teardown(matched, project, private, report)
+    require(
+        final_idle[1].get("state") == "idle"
+        and final_idle[3]["received"] < final_empty[3]["sent"],
+        "replacement debugger did not retire",
+    )
     media.require_trace_history(final_empty[1], [])
     records["held"]["lifecycle"]["retire"] = [item[3] for item in shutdown]
     records["fresh"]["lifecycle"]["retire"] = [final_idle[3], final_empty[3]]
+    records["fresh"]["teardown"] = {"runId": report["cases"]["fresh"]["teardownRunId"],
+                                    "plan": private_plan_reference(private / "teardown.plan.json",
+                                                                   project / "teardown.json")}
     original = report["cases"]["held"]
     replacement = report["cases"]["fresh"]
     require(original["process"] != replacement["process"]

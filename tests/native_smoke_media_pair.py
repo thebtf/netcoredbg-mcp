@@ -282,6 +282,18 @@ def assert_comparison(result: dict, case: MediaCase) -> None:
 # continue_execution observes the next stop for up to 30 seconds. Its own
 # observation window is separate from the transport's ordinary reply deadline.
 CONTINUE_OBSERVATION_SECONDS = 30
+# The installed receiver answers this action through the owned WPF window, which
+# is slower than the inline reference path the 2 s default was measured on.
+INSTALLED_RECEIPT_MS = 5000
+RETIREMENT_WAIT_SECONDS = 10
+# Cleanup steps run in reverse declaration order and registry assertions run last.
+TEARDOWN_STEPS = ("process.registry.assert_empty", "debug.stop", "debug.trace_log.clear", "ui.disconnect")
+TEARDOWN_ATTEMPTED = (
+    "ui.disconnect",
+    "debug.trace_log.clear",
+    "debug.stop:graceful",
+    "process.registry.assert_empty",
+)
 
 
 class MediaPeer(Peer):
@@ -675,6 +687,7 @@ def media_plan(fixture: Fixture, name: str) -> dict:
         tracepoint_file=fixture.source,
         tracepoint_line=line,
         worker_thread=fixture.thread,
+        receipt_timeout_ms=INSTALLED_RECEIPT_MS,
     )
     (case,) = plan["cases"]
     case["id"] = name
@@ -1034,57 +1047,76 @@ def require_trace_history(history, expected):
             "retired trace history differs from the original handler hits")
 
 
-async def retire(fixture, record, *, cleanup_plan=False):
+def retirement_resources(fixture):
+    """Bind the owned adapter subtree once, or report why it cannot be trusted."""
+    try:
+        fixture.owned.capture()
+        return fixture.owned.debugger_resources(fixture.process), None
+    except (ValueError, OSError) as error:
+        return None, str(error) if isinstance(error, EvidenceError) else type(error).__name__
+
+
+async def stop_owner(fixture, record, cleanup_plan):
+    """Send the one authorised stop for this MCP session, before any accounting."""
     capture = fixture.capture
-    fixture.owned.capture()
-    resources = fixture.owned.debugger_resources(fixture.process)
-    if cleanup_plan:
-        capture.case = "teardown"
-        plan = {
-            "schema": "netcoredbg.runtime_smoke.v2",
-            "name": "retire composed WPF smoke owner",
-            "cases": [
-                {"id": "teardown", "transitions": [{"id": "no-effect", "action": {"kind": "noop"}}]}
-            ],
-            "cleanup": {
-                "steps": [
-                    {"kind": kind}
-                    for kind in (
-                        "process.registry.assert_empty",
-                        "debug.stop",
-                        "debug.trace_log.clear",
-                        "ui.disconnect",
-                    )
-                ]
-            },
-        }
-        args, source = await capture.validate(plan)
-        fixture.stop_requested = True
-        stopped = await capture.final(await capture.start(args, source))
-        cleanup = stopped["cleanup"]
-        require(
-            stopped.get("status") == "PASS"
-            and cleanup.get("status") == "PASS"
-            and cleanup.get("attempted")
-            == [
-                "ui.disconnect",
-                "debug.trace_log.clear",
-                "debug.stop:graceful",
-                "process.registry.assert_empty",
-            ]
-            and cleanup.get("failures") == []
-            and cleanup.get("process_registry_after") == 0
-            and cleanup.get("debug_stop", {}).get("status") == "PASS",
-            "runtime teardown did not clear the exact owned UI/debugger and registry",
-        )
-        record["teardownRunId"] = stopped["run_id"]
-    else:
+    if fixture.stop_requested:
+        return
+    if not cleanup_plan:
+        # One authorised signal: a stop whose delivery is unknown is never replayed.
         fixture.stop_requested = True
         stopped = await capture.call("stop_debug", "retire-owned-debugger")
         require(stopped.get("success") is True, "the original debugger did not confirm stop")
-    async with asyncio.timeout(10):
-        while any(Owned.live(identity) is not None for identity in resources):
-            await asyncio.sleep(0.04)
+        return
+    capture.case = "teardown"
+    plan = {
+        "schema": "netcoredbg.runtime_smoke.v2",
+        "name": "retire composed WPF smoke owner",
+        "cases": [
+            {"id": "teardown", "transitions": [{"id": "no-effect", "action": {"kind": "noop"}}]}
+        ],
+        "cleanup": {"steps": [{"kind": kind} for kind in TEARDOWN_STEPS]},
+    }
+    try:
+        args, source = await capture.validate(plan)
+    except (AssertionError, KeyError, TypeError, ValueError):
+        # No run identity exists yet, so no cleanup can own this shutdown. Stop the
+        # launched owner once and keep the observation's retirement unproven.
+        capture.case = "teardown-setup"
+        fixture.stop_requested = True
+        with plans.cleanup_step("fallback stop"):
+            stopped = await capture.call("stop_debug", "retire-fallback-stop")
+            require(stopped.get("success") is True, "the fallback stop did not confirm")
+        raise
+    # From admission onward the run owns its own cleanup. A second signal here could
+    # land on an already-retired session, so an unknown admission stays unproven
+    # instead of being retried.
+    started = await capture.start(args, source)
+    fixture.stop_requested = True
+    stopped = await capture.final(started)
+    cleanup = stopped["cleanup"]
+    require(
+        stopped.get("status") == "PASS"
+        and cleanup.get("status") == "PASS"
+        and cleanup.get("attempted") == list(TEARDOWN_ATTEMPTED)
+        and cleanup.get("failures") == []
+        and cleanup.get("process_registry_after") == 0
+        and cleanup.get("debug_stop", {}).get("status") == "PASS",
+        "runtime teardown did not clear the exact owned UI/debugger and registry",
+    )
+    record["teardownRunId"] = stopped["run_id"]
+
+
+async def retire(fixture, record, *, cleanup_plan=False):
+    capture = fixture.capture
+    resources, gap = retirement_resources(fixture)
+    await stop_owner(fixture, record, cleanup_plan)
+    if resources is not None:
+        try:
+            async with asyncio.timeout(RETIREMENT_WAIT_SECONDS):
+                while any(Owned.live(identity) is not None for identity in resources):
+                    await asyncio.sleep(0.04)
+        except TimeoutError:
+            gap = "owned adapter subtree did not exit"
     state = await capture.call(plans.STATE, "retired-debugger-state")
     require(state.get("state") == "idle", "old debugger was not idle")
     if not cleanup_plan:
@@ -1093,6 +1125,10 @@ async def retire(fixture, record, *, cleanup_plan=False):
         cleared = await capture.call("clear_trace_log", "clear-retired-history")
         require(cleared.get("cleared") == len(fixture.hits), "wrong number of retired trace entries cleared")
     require_trace_history(await capture.call("get_trace_log", "retired-trace-log"), [])
+    require(
+        gap is None and resources is not None,
+        f"retirement is unproven: {gap or 'no owned adapter subtree was admitted'}",
+    )
     record["retiredProcesses"] = resources
 
 
@@ -1320,8 +1356,9 @@ async def observe_media(
                                 await capture.read(STOP, capture.active, "failure-cleanup-stop")
                     finally:
                         with plans.cleanup_step("retire debugger"):
-                            if fixture is not None and not fixture.stop_requested and Owned.live(fixture.process) is not None:
-                                await retire(fixture, record["cleanup"])
+                            if fixture is not None and not fixture.stop_requested:
+                                with capture.proof("retirement"):
+                                    await retire(fixture, record.setdefault("failedRetirement", {}))
                 finally:
                     try:
                         await plans.close_peer(process, owned, record["cleanup"])

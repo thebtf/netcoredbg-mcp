@@ -58,7 +58,7 @@ internal static partial class NativePhysicalClick
     private static Drag? ReadHeldGridDrag(JsonObject input)
     {
         if (input.Count != 1 || input["shape"] is not JsonObject { Count: 8 } shape ||
-            ReadShapedEndpoint(shape["from"]) is not { Element: { } source } from ||
+            ReadShapedEndpoint(shape["from"]) is not { Element: { } source, Grid: null } from ||
             ReadShapedElement(shape["grid"]) is not { } grid || grid.RuntimeId.AsSpan().SequenceEqual(source.RuntimeId.AsSpan()) ||
             !grid.Bounds.Contains(from.Point) || (long)grid.Bounds.Right - grid.Bounds.Left is < 3 or > 65_536 ||
             (long)grid.Bounds.Bottom - grid.Bounds.Top is < 3 or > 65_536 ||
