@@ -1,0 +1,705 @@
+"""Join NCD-047 profile evidence against one independently verified candidate.
+
+The packager supplies the registration after verifying the package upload and installed
+bytes. The caller supplies the hosted job and immutable upload metadata independently
+of the observation ZIP. The offline judge still owns acceptance and receipt verification.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from pathlib import PurePosixPath, PureWindowsPath
+from zipfile import Path as ZipPath
+
+from . import native_assembled_profiles as indexed
+from .native_assembled_profiles import FamilyUpload as FamilyUpload
+
+FAMILIES = {
+    "windows-x64": frozenset(("debugger", "ui", "smoke")),
+    **{p: frozenset(("debugger", "posix")) for p in indexed.PLATFORMS if p != "windows-x64"},
+}
+RESTRICTIONS = frozenset(("PAIRED_ACTIVE_GUARD_OBSERVED", "PAIRED_PLATFORM_REFUSALS_OBSERVED"))
+STAMP = (*indexed.STAMP, "packageArtifact", "packageFile")
+
+
+def _context(registration, uploads, current, diagnostic):
+    indexed.check_registration(registration)
+    indexed.check_header(registration, {key: current[key] for key in STAMP}, "selected candidate")
+    platform = registration["platform"]
+    families = {upload.family for upload in uploads}
+    indexed.need(
+        len(families) == len(uploads) and families <= FAMILIES[platform],
+        "duplicate or inapplicable profile family",
+    )
+    indexed.need(not diagnostic or len(uploads) == 1, "grade each diagnostic original separately")
+    jobs = {registration["producerJobId"], *(u.job.get("id") for u in uploads)}
+    artifacts = {registration["packageArtifactId"], *(u.artifact_id for u in uploads)}
+    indexed.need(
+        len(jobs) == len(artifacts) == len(uploads) + 1,
+        "duplicate or swapped producer/observer job or artifact",
+    )
+
+
+def _observer(upload, registration, diagnostic):
+    if upload.family != "posix":
+        return indexed.observer_stamp(upload, registration, current=not diagnostic)
+    platform, job = registration["platform"], upload.job
+    job_name = "Installed client" if diagnostic else "Installed behavior"
+    indexed.need(
+        job.get("name") == f"{job_name} / {platform}"
+        and job.get("status") == "completed"
+        and (
+            job.get("conclusion") == "success" or diagnostic and job.get("conclusion") == "failure"
+        )
+        and all(indexed.positive(job.get(key)) for key in ("id", "run_id", "run_attempt"))
+        and indexed.positive(upload.artifact_id)
+        and indexed.hex_digest(upload.archive_sha256)
+        and indexed.hex_digest(job.get("head_sha"), 40),
+        "invalid observer metadata",
+    )
+    suffix = f"{platform}-{job['run_id']}-{job['run_attempt']}"
+    observer = dict(
+        card=indexed.CARD,
+        platform=platform,
+        sourceSha=job["head_sha"],
+        runId=job["run_id"],
+        attempt=job["run_attempt"],
+        packageArtifact=f"package-NCD-047-{suffix}",
+        packageFile=registration["packageFile"],
+    )
+    if not diagnostic:
+        indexed.check_header(
+            observer, {key: registration[key] for key in STAMP}, "current observer"
+        )
+    prefix = "diagnostic-install" if diagnostic else "profiles-behavior"
+    indexed.need(
+        upload.artifact_name == f"{prefix}-NCD-047-{suffix}", "wrong upload name or evidence mode"
+    )
+    return observer
+
+
+def _bind_install(inputs, registration, observer, job_id):
+    indexed.check_header(
+        inputs, {key: registration[key] for key in indexed.REGISTRATION}, "candidate registration"
+    )
+    indexed.check_header(
+        inputs, {"observer": observer, "jobId": job_id}, "installed observation owner"
+    )
+    platform = registration["platform"]
+    windows = platform == "windows-x64"
+    path = PureWindowsPath if windows else PurePosixPath
+    host = path(inputs["host"])
+    image = indexed.HOST if windows else indexed.HOST.removesuffix(".exe")
+    indexed.need(
+        host.is_absolute()
+        and host.name == image
+        and path(inputs["server"]) == host.with_name(indexed.SERVER)
+        and path(inputs["package"]).name == registration["packageFile"],
+        "substituted installed entry or package path",
+    )
+
+
+def _pointer(upload, archive, members):
+    return {
+        "artifactId": upload.artifact_id,
+        "artifact": upload.artifact_name,
+        "archiveSha256": upload.archive_sha256,
+        "observer": {
+            "jobId": upload.job["id"],
+            "sourceSha": upload.job["head_sha"],
+            "runId": upload.job["run_id"],
+            "attempt": upload.job["run_attempt"],
+        },
+        "members": {name: archive.digests[name] for name in sorted(members)},
+    }
+
+
+def _literal_exchanges(node):
+    if isinstance(node, dict):
+        if node.get("method") == "tools/call" and "id" in node:
+            yield node, None
+        elif (
+            isinstance(node.get("request"), dict) and node["request"].get("method") == "tools/call"
+        ):
+            yield node["request"], node.get("response")
+        else:
+            for value in node.values():
+                yield from _literal_exchanges(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _literal_exchanges(value)
+
+
+def _ui_wires(archive, root):
+    wires = {"candidate": defaultdict(list), "reference": defaultdict(list)}
+    for member in archive.entries:
+        if not member.startswith(root + "/") or not member.endswith(("-wire.json", "/frames.json")):
+            continue
+        labels = member.replace("/", "-").split("-")
+        sides = wires.keys() & set(labels)
+        if len(sides) != 1:
+            continue
+        (side,) = sides
+        pending, sent = {}, set()
+        for direction, message in archive.wire(member):
+            ident = message.get("id")
+            if direction == "sent" and message.get("method") == "tools/call":
+                indexed.need(
+                    type(ident) is int and ident not in sent, f"duplicate UI request: {member}"
+                )
+                sent.add(ident)
+                pending[ident] = message
+            if direction == "received" and ident in sent and "method" not in message:
+                request = pending.pop(ident, None)
+                indexed.need(
+                    request is not None and indexed.exchange_matches(request, message),
+                    f"wrong or duplicate UI reply: {member}",
+                )
+                if "result" in message and message["result"].get("isError", False) is False:
+                    wires[side][request["params"]["name"]].append((member, request, message))
+    return wires
+
+
+def _replay_windows_root(archive, root, bound):
+    import hashlib
+
+    members = {name for name in archive.entries if name.startswith(root + "/")}
+    indexed.need(
+        sum(archive.entries[name].file_size for name in members) <= indexed.ARCHIVE_LIMIT,
+        f"Windows original tree exceeds archive budget: {root}",
+    )
+    folder = ZipPath(archive.zip, root + "/")
+    if root == "clipboard":
+        from .native_ui_text_clipboard_qualification import RAW, replay_prepared_text_clipboard
+
+        stamp = archive.json(f"{root}/{RAW}/identity.json")
+        indexed.check_header(
+            stamp,
+            {**bound, "members": archive.json("prepared-pair.json")["package"]["members"]},
+            "text and clipboard origin",
+        )
+        groups = replay_prepared_text_clipboard(folder, stamp)
+    elif root == "monitor":
+        from .native_monitor_receipt import Capture, replay_groups, verify_runtime
+
+        class ArchiveCapture(Capture):
+            def bounded(self, path):
+                entry = archive.entries.get(path.at)
+                indexed.need(
+                    entry and 0 < entry.file_size <= indexed.MEMBER_LIMIT,
+                    f"missing or oversized monitor original: {path.at}",
+                )
+                self.budget[0] -= entry.file_size
+                indexed.need(self.budget[0] >= 0, "monitor originals exceed replay budget")
+                return path
+
+        stamp = archive.json(f"{root}/identity.json")
+        indexed.check_header(
+            stamp,
+            {**bound, "packageMembers": archive.json("prepared-pair.json")["package"]["members"]},
+            "monitor origin",
+        )
+        capture = ArchiveCapture(folder, stamp, expected_card="NCD-006")
+        groups = replay_groups(capture)
+        verify_runtime(capture)
+    else:
+        from .native_raster_receipt import replay_prepared_raster
+
+        stamp = archive.json(f"{root}/raw/identity.json")
+        installed = archive.json("candidate.json")
+        indexed.check_header(
+            stamp,
+            {
+                **bound,
+                "hostSha256": installed["hostSha256"],
+                "bridgeSha256": installed["packageMembers"][indexed.BRIDGE],
+            },
+            "raster origin",
+        )
+        displays = archive.json(f"{root}/raw/displays.json")
+        groups = replay_prepared_raster(folder, stamp, displays)
+    for member in members - archive.digests.keys():
+        with archive.zip.open(archive.entries[member]) as stream:
+            archive.digests[member] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return {row["id"]: row for rows in groups.values() for row in rows}, members
+
+
+def _windows_ui(archive, upload, rows, expected, observer):
+    from .native_ui_qualification_job import catalog_owners
+
+    owners, wires_by_root, replayed, seen, observations = catalog_owners(), {}, {}, set(), {}
+    bound = {
+        **{key: observer[key] for key in indexed.STAMP},
+        "card": "NCD-006",
+        "jobId": upload.job["id"],
+        "packageSha256": archive.json("candidate.json")["packageSha256"],
+    }
+    for row in rows:
+        ident = row["id"]
+        tool = ident.removeprefix("tool:").partition("/")[0]
+        indexed.need(
+            ident in expected and ident not in seen, f"duplicate or foreign Windows UI row: {ident}"
+        )
+        seen.add(ident)
+        root = owners[tool]
+        indexed.need(row.get("evidenceRoot") == root, f"foreign Windows UI root for {ident}")
+        pointer = dict(
+            row.get("sourceEvidence")
+            or _pointer(
+                upload,
+                archive,
+                {
+                    "candidate.json",
+                    "partial-ui.json",
+                    "prepared-pair.json",
+                },
+            )
+        )
+        if root in {"clipboard", "monitor", "raster"}:
+            if root not in replayed:
+                replayed[root] = _replay_windows_root(archive, root, bound)
+            originals, sources = replayed[root]
+            expected_row = originals.get(ident, {})
+            if expected_row and all(
+                row.get(key) == value for key, value in expected_row.items() if key != "status"
+            ):
+                pointer["members"] = {
+                    **pointer["members"],
+                    **{name: archive.digests[name] for name in sorted(sources)},
+                }
+                observations[ident] = {**row, "sourceEvidence": pointer}
+            continue
+        if root not in wires_by_root:
+            wires_by_root[root] = _ui_wires(archive, root)
+        wires = wires_by_root[root]
+        sources = {}
+        for side, field in (("candidate", "actual"), ("reference", "reference")):
+            recorded = [
+                (req, reply)
+                for req, reply in _literal_exchanges(row[field])
+                if indexed.proves_request(req, ident)
+            ]
+            requests = (
+                [
+                    req
+                    for req, _ in _literal_exchanges(row["request"])
+                    if indexed.proves_request(req, ident)
+                ]
+                if side == "candidate"
+                else []
+            )
+            sources[side] = {
+                member
+                for member, req, reply in wires[side][tool]
+                if indexed.proves_request(req, ident)
+                and (not requests or req in requests)
+                and (
+                    not recorded
+                    or any(
+                        req == saved and (response is None or response == reply)
+                        for saved, response in recorded
+                    )
+                )
+            }
+        paired = all(sources.values())
+        if (
+            paired
+            and isinstance(row.get("observed"), str)
+            and row["observed"].strip()
+            and all(
+                isinstance(row.get(k), dict) and row[k] for k in ("request", "actual", "reference")
+            )
+        ):
+            pointer["members"] = {
+                **pointer["members"],
+                **{name: archive.digests[name] for name in sorted(set.union(*sources.values()))},
+            }
+            observations[ident] = {**row, "sourceEvidence": pointer}
+    return observations
+
+
+def _indexed(archive, upload, registration, observer, catalog, expected, diagnostic):
+    install = archive.json("candidate.json")
+    _bind_install(install, registration, observer, upload.job["id"])
+    if upload.family == "ui" and diagnostic and "partial-ui.json" in archive.entries:
+        prepared = archive.json("prepared-pair.json")
+        indexed.check_header(
+            prepared,
+            {
+                **{k: observer[k] for k in indexed.STAMP},
+                "card": "NCD-006",
+                "jobId": upload.job["id"],
+                "purpose": "qualification",
+            },
+            "UI prepared pair",
+        )
+        package = prepared["package"]
+        members = {**registration["packageMembers"], indexed.HOST: registration["hostSha256"]}
+        members.pop("YamlDotNet.dll")
+        indexed.need(
+            package["path"] == install["package"]
+            and package["sha256"] == registration["packageSha256"]
+            and package["members"] == members
+            and prepared["wheel"]["sha256"] == indexed.WHEEL_SHA,
+            "substituted Windows UI pair",
+        )
+        partial = archive.json("partial-ui.json")["observations"]
+        rows = [
+            row
+            for group in partial.values()
+            for row in group
+            if row.get("status") == "PRODUCT_WORKS"
+        ]
+    else:
+        rows, _ = indexed.family_reader(archive, upload, observer, registration, catalog, expected)
+    if upload.family == "ui":
+        return _windows_ui(archive, upload, rows, expected, observer)
+    return {row["id"]: row for row in rows}
+
+
+def _posix_cell(archive, report, inputs, scenario, side):
+    from . import native_posix_behavior as behavior
+    from .native_posix_qualification import INTEL_COMPANION
+
+    key = f"{scenario}/{side}"
+    prefix = f"behavior/{key}/"
+    hashes = report["replayedCells"][key]
+    indexed.need(
+        key not in report["issues"]
+        and {"observations.json", "frames.json", "stderr.txt"} <= hashes.keys()
+        and hashes.keys()
+        == {name.removeprefix(prefix) for name in archive.entries if name.startswith(prefix)},
+        f"missing or unverified POSIX original cell: {key}",
+    )
+    for name, digest in hashes.items():
+        member = prefix + name
+        if archive.entries[member].file_size == 0 and name == "stderr.txt":
+            archive.digests[member] = indexed.sha(b"")
+        else:
+            archive.read(member)
+        indexed.need(archive.digests[member] == digest, f"substituted POSIX original: {member}")
+    record = archive.json(prefix + "observations.json")
+    platform = inputs["platform"]
+    candidate = side == "candidate"
+    entry = inputs["host" if candidate else "reference"]
+    digest = inputs["hostSha256"] if candidate else report["referenceEntrySha256"]
+    process = record["installedProcess"]
+    indexed.need(
+        (record["scenario"], record["side"]) == (scenario, side)
+        and not record["issues"]
+        and record["entrySha256"] == digest
+        and record["command"]
+        == [entry, *(["--legacy-compat"] if candidate else []), "--project", record["project"]]
+        and process["parentPid"] == record["observerPid"]
+        and process["cwd"] == record["cwd"]
+        and (
+            not candidate
+            or process["executable"] == entry
+            and process["argv"] == record["command"]
+            and process["imageSha256"] == digest
+        ),
+        f"substituted POSIX process: {key}",
+    )
+    if scenario in behavior.FIXTURE_SCENARIOS:
+        adapter = (
+            inputs["packageMembers"][f"{INTEL_COMPANION}/netcoredbg"]
+            if candidate and platform == "macos-x64"
+            else inputs["stockAdapterSha256"]
+        )
+        fixture = PurePosixPath(inputs["project"]).parent / "bin/Debug/net8.0/NativePauseApp.dll"
+        indexed.need(
+            record["adapterSha256"] == adapter and record["target"]["program"] == str(fixture),
+            f"substituted POSIX fixture or adapter: {key}",
+        )
+    behavior.validate_cleanup(record, platform.startswith("linux-"))
+    return ZipPath(archive.zip, prefix), record, {prefix + name for name in hashes}
+
+
+def _ui_claims(catalog, expected, ui_cases, originals):
+    scopes = defaultdict(dict)
+    for key, route in ui_cases.items():
+        properties = catalog["tools"][route["tool"]]["inputSchema"]["properties"]
+        defaults = {field for field, schema in properties.items() if "default" in schema}
+        for field in ("", *(defaults | set(route["operands"]))):
+            ident = f"tool:{route['tool']}" + (f"/{field}" if field else "")
+            indexed.need(ident in expected, f"unassigned POSIX UI operand: {ident}")
+            scopes[ident][key] = route
+    observations, gaps = {}, {}
+    for ident, routes in scopes.items():
+        unresolved = {
+            key: row["status"] for key, row in routes.items() if row["status"] not in RESTRICTIONS
+        }
+        if unresolved or not any(
+            row["status"] == "PAIRED_PLATFORM_REFUSALS_OBSERVED" for row in routes.values()
+        ):
+            gaps[ident] = unresolved or {
+                key: "guard does not establish a platform restriction" for key in routes
+            }
+            continue
+        observations[ident] = {
+            "id": ident,
+            "observed": "The installed console pair reproduced platform restrictions and guards.",
+            "request": {key: row["operands"] for key, row in routes.items()},
+            "reference": {key: row["originals"]["reference"] for key, row in routes.items()},
+            "actual": {key: row["originals"]["candidate"] for key, row in routes.items()},
+            "sourceEvidence": originals,
+        }
+    return observations, gaps
+
+
+def _same_ui_originals(saved, replayed):
+    """Compare the exchanges, not the derived classifications of a prior diagnostic."""
+    if saved.keys() != replayed.keys():
+        return False
+    for key, row in saved.items():
+        current = replayed[key]
+        # A diagnostic may refine an unknown outcome, never add or remove a proved claim.
+        if row["status"] != current["status"] and (
+            row["status"] != "PAIRED_REQUESTS_EFFECT_UNVERIFIED" or current["status"] in RESTRICTIONS
+        ):
+            return False
+        if any(row[field] != current[field] for field in ("tool", "route", "operands", "preconditions")):
+            return False
+        if row["originals"].keys() != current["originals"].keys():
+            return False
+        for side, original in row["originals"].items():
+            live = current["originals"][side]
+            if original["wire"] != live["wire"] or original["phases"].keys() != live["phases"].keys():
+                return False
+            for phase, packet in original["phases"].items():
+                other = live["phases"][phase]
+                for field in ("requestId", "arguments", "wireOutcome", "sources"):
+                    if (field in packet) != (field in other) or packet.get(field) != other.get(field):
+                        return False
+    return True
+
+
+async def _posix(archive, upload, registration, observer, catalog, expected, diagnostic):
+    from . import native_posix_active_smoke as active
+    from . import native_posix_behavior as behavior
+    from . import native_posix_smoke_controls as controls
+
+    inputs_name, report_name = "behavior/inputs.json", "behavior/comparison.json"
+    inputs, report = archive.json(inputs_name), archive.json(report_name)
+    _bind_install(inputs, registration, observer, upload.job["id"])
+    indexed.check_header(
+        report,
+        {
+            "binding": {k: inputs[k] for k in behavior.BINDING},
+            "mode": "diagnostic" if diagnostic else "qualification",
+            "wheelSha256": indexed.WHEEL_SHA,
+            "referenceRelease": indexed.RELEASE,
+        },
+        "POSIX comparison",
+    )
+    indexed.need(
+        inputs["wheelSha256"] == indexed.WHEEL_SHA
+        and indexed.hex_digest(report["referenceEntrySha256"])
+        and not {"observer", "postCaptureIdentity"} & report["issues"].keys(),
+        "incomplete POSIX replay identity",
+    )
+    indexed.need(
+        diagnostic or not report["issues"], "failed POSIX cells in the current observation"
+    )
+    captures, sources = defaultdict(dict), defaultdict(set)
+    for key in report["replayedCells"]:
+        scenario, side = key.split("/")
+        indexed.need(
+            scenario in behavior.scenarios(inputs["platform"]) and side in behavior.SIDES,
+            f"unknown POSIX replay cell: {key}",
+        )
+        folder, record, members = _posix_cell(archive, report, inputs, scenario, side)
+        platform = inputs["platform"]
+        if scenario == behavior.UI:
+            calls = behavior.ui_exchanges(folder, record)
+        elif scenario == behavior.ACTIVE_SMOKE:
+            calls = await active.replay_cell(folder, record, platform)
+        elif scenario in controls.TOOLS:
+            calls = await controls.replay_cell(folder, record, platform)
+        else:
+            calls = behavior.smoke_replay(folder, record, platform, scenario, side)
+        wire = f"{key}/frames.json"
+        captures[scenario][side] = {
+            "calls": calls,
+            "wire": {"member": wire, "sha256": archive.digests[f"behavior/{wire}"]},
+        }
+        sources[scenario].update(members)
+    workbook = behavior.workbook(ZipPath(archive.zip, "behavior/"), captures)
+    indexed.need(
+        workbook["smokeProfiles"] == report["smokeProfiles"]
+        and (behavior.UI not in captures or workbook["uiCases"] == report["uiCases"]
+             or (diagnostic and _same_ui_originals(report["uiCases"], workbook["uiCases"]))),
+        "POSIX workbook differs from replayed originals",
+    )
+    context = {inputs_name, report_name}
+    observations, gaps = {}, {}
+    if behavior.UI in captures:
+        observations, gaps = _ui_claims(
+            catalog,
+            expected["ui"],
+            workbook["uiCases"],
+            _pointer(upload, archive, context | sources[behavior.UI]),
+        )
+    for ident, row in workbook["smokeProfiles"].items():
+        indexed.need(
+            ident in expected["smoke"] and row.keys() == set(behavior.SIDES),
+            f"foreign or unpaired POSIX smoke profile: {ident}",
+        )
+        scenario = row["candidate"]["wire"]["member"].split("/", 1)[0]
+        indexed.need(
+            row["reference"]["wire"]["member"].startswith(scenario + "/"),
+            "swapped POSIX smoke scenario",
+        )
+        observations[ident] = {
+            "id": ident,
+            "observed": f"Replayed the installed {scenario} smoke scenario on both sides.",
+            "request": {side: row[side]["arguments"] for side in behavior.SIDES},
+            "reference": row["reference"],
+            "actual": row["candidate"],
+            "sourceEvidence": _pointer(upload, archive, context | sources[scenario]),
+        }
+    return observations, gaps
+
+
+async def _join(registration, uploads, current, *, diagnostic):
+    _context(registration, uploads, current, diagnostic)
+    catalog, expected = indexed.frozen_catalog(indexed.CATALOG)
+    platform = registration["platform"]
+    windows = platform == "windows-x64"
+    family_for = {ident: family for family, ids in expected.items() for ident in ids}
+    claims = {
+        ident: {
+            "family": "posix-ui" if family == "ui" and not windows else family,
+            "state": "MISSING",
+            "reason": "no replayed original for this profile",
+        }
+        for ident, family in sorted(family_for.items())
+    }
+    evidence = {}
+    for upload in uploads:
+        observer = _observer(upload, registration, diagnostic)
+        with indexed.verified_archive(upload) as archive:
+            if upload.family == "posix":
+                rows, gaps = await _posix(
+                    archive, upload, registration, observer, catalog, expected, diagnostic
+                )
+                for ident, reasons in gaps.items():
+                    claims[ident].update(state="UNRESOLVED", reason=reasons)
+            else:
+                rows = _indexed(
+                    archive,
+                    upload,
+                    registration,
+                    observer,
+                    catalog,
+                    expected[upload.family],
+                    diagnostic,
+                )
+        indexed.need(
+            not evidence.keys() & rows.keys() and rows.keys() <= claims.keys(),
+            "duplicate or foreign profile",
+        )
+        for ident, row in rows.items():
+            claims[ident] = {
+                "family": claims[ident]["family"],
+                "state": "OBSERVED",
+                "observed": row["observed"],
+                "sourceEvidence": row["sourceEvidence"],
+            }
+        evidence.update(rows)
+    return claims, evidence
+
+
+async def grade_platform(registration: Mapping, upload: FamilyUpload) -> dict:
+    """Regrade one archived diagnostic. Its claims cannot be used as assembly input."""
+    claims, _ = await _join(registration, (upload,), registration, diagnostic=True)
+    return {
+        "mode": "diagnostic",
+        "producer": {key: registration[key] for key in indexed.REGISTRATION},
+        "claims": claims,
+        "gaps": [ident for ident, claim in claims.items() if claim["state"] != "OBSERVED"],
+    }
+
+
+class IncompleteCoverageError(ValueError):
+    """The selected candidate has unproved profile claims."""
+
+    def __init__(self, gaps):
+        self.gaps = gaps
+        super().__init__("unproved current profiles: " + ", ".join(gaps))
+
+
+async def require_current_profiles(
+    registration: Mapping,
+    uploads: Sequence[FamilyUpload],
+    *,
+    current: Mapping,
+) -> dict:
+    """Return verifier-ready profile documents or raise, with no case receipt or disk writes.
+
+    Pass the verified producer registration, the selected current Origin.stamp(),
+    and one independently identified upload per applicable observer family.
+    """
+    claims, evidence = await _join(registration, uploads, current, diagnostic=False)
+    gaps = {ident: claim for ident, claim in claims.items() if claim["state"] != "OBSERVED"}
+    if gaps:
+        raise IncompleteCoverageError(gaps)
+    header = {key: registration[key] for key in indexed.REGISTRATION}
+    documents, index = {}, []
+    for ident, claim in claims.items():
+        row = evidence[ident]
+        source = row["sourceEvidence"]
+        family = claim["family"]
+        name = source.get("traceMember", f"traces/{ident.replace(':', '-').split('/')[0]}.json")
+        locator = f"traces/{family}-{name.removeprefix('traces/')}"
+        documents.setdefault(locator, {**header, "records": []})["records"].append(
+            {**row, "status": "PRODUCT_WORKS"}
+        )
+        index.append(
+            {"id": ident, "source": locator, "observed": row["observed"], "status": "PRODUCT_WORKS"}
+        )
+    sizes = [len(indexed.json_bytes(trace)) for trace in documents.values()]
+    indexed.need(
+        max(sizes) <= indexed.MEMBER_LIMIT and sum(sizes) <= indexed.TRACE_BUDGET,
+        "assembled traces exceed the independent judge's budget",
+    )
+    documents["profiles.json"] = {**header, "rows": index}
+    indexed.need(
+        len(indexed.json_bytes(documents["profiles.json"])) <= indexed.MEMBER_LIMIT,
+        "assembled index exceeds the independent judge's budget",
+    )
+    return documents
+
+
+async def require_current_matrix(
+    registrations: Mapping, uploads: Mapping, *, current: Mapping
+) -> dict:
+    """Join the five registered platforms from one expected source, run and attempt."""
+    indexed.need(
+        registrations.keys() == uploads.keys() == FAMILIES.keys(),
+        "missing or foreign candidate platform",
+    )
+    selection = {key: current[key] for key in ("sourceSha", "runId", "attempt")}
+    jobs, artifacts, matrix = set(), set(), {}
+    for platform, registration in registrations.items():
+        indexed.need(registration.get("platform") == platform, "swapped candidate platform")
+        indexed.check_header(registration, selection, "candidate matrix reservation")
+        family_uploads = uploads[platform]
+        job_ids = {registration["producerJobId"], *(upload.job["id"] for upload in family_uploads)}
+        artifact_ids = {
+            registration["packageArtifactId"],
+            *(upload.artifact_id for upload in family_uploads),
+        }
+        indexed.need(
+            not (jobs & job_ids or artifacts & artifact_ids), "duplicate matrix job or artifact"
+        )
+        jobs.update(job_ids)
+        artifacts.update(artifact_ids)
+    for platform, registration in registrations.items():
+        matrix[platform] = await require_current_profiles(
+            registration,
+            uploads[platform],
+            current=registration,
+        )
+    return matrix

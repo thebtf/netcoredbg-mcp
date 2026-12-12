@@ -2670,6 +2670,51 @@ jobs:
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
+  candidate-verify:
+    name: NCD-047 / ${{ matrix.platform }}
+    needs:
+      [
+        candidate-package,
+        candidate-install,
+        candidate-behavior,
+        candidate-debugger,
+        candidate-linux,
+        clean-windows-interactive,
+        smoke-installed-windows,
+        parity,
+      ]
+    if: >-
+      !cancelled() && inputs.card == 'NCD-047' && inputs.scope == 'candidate-assembled' &&
+      inputs.mode == 'qualification' && needs.candidate-package.result == 'success'
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    strategy: *candidate-strategy
+    env: *candidate-environment
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install mcp==1.25.0 psutil==7.2.2 Pillow==12.2.0
+      - name: Replay each original on this exact registration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B -m tests.native_assembled_coordinator collect
+      - id: receipt
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-047-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/accept-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+      - name: Bind the normalized evidence archive to the platform job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVIDENCE_DIGEST: ${{ steps.receipt.outputs.artifact-digest }}
+        run: python -B -m tests.native_assembled_coordinator emit
+
   verify-stock-metadata:
     name: Verify publisher metadata
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope)
