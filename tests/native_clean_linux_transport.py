@@ -11,11 +11,15 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 import uuid
+from builtins import BaseExceptionGroup
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 from zipfile import ZipFile
@@ -171,6 +175,7 @@ class ExecAttempt(NamedTuple):
     result: str
     descriptor: bool
     line: str
+    argv: tuple[str, ...]
 
 
 class ExecTrace(NamedTuple):
@@ -179,6 +184,7 @@ class ExecTrace(NamedTuple):
     parents: dict[int, int]
     exits: dict[int, int | str]
     ptrace_denials: list[tuple[int, int, str, str]]
+    thread_groups: dict[int, int]
 
 
 SPAWN = ('clone', 'clone3', 'fork', 'vfork')
@@ -191,10 +197,11 @@ FD_ALIAS = re.compile(r'(?:^|/)(?:proc/[^/]+/(?:task/[^/]+/)?fd|dev/fd)/')
 
 def exec_attempt(pid, syscall, args, result, line):
     prefix = rf'(?P<fd>{DIRFD}),\s*' if syscall == 'execveat' else ''
-    match = re.match(prefix + rf'(?P<path>{QUOTED_PATH}),', args)
+    match = re.match(prefix + rf'(?P<path>{QUOTED_PATH}),\s*\[(?P<argv>(?:{QUOTED_PATH}(?:,\s*{QUOTED_PATH})*)?)\],', args)
     if match is None or re.fullmatch(r'0|-1 [A-Z][A-Z0-9]+(?: \(.*\))?', result) is None:
         raise ValueError(f'Cannot attribute an exec operation: {line}')
     path = os.fsdecode(ast.literal_eval('b' + match['path']))
+    argv = tuple(os.fsdecode(ast.literal_eval('b' + item)) for item in re.findall(QUOTED_PATH, match['argv']))
     descriptor = False
     if syscall == 'execveat' and not path.startswith('/'):
         fd = match['fd']
@@ -208,14 +215,14 @@ def exec_attempt(pid, syscall, args, result, line):
     if path and FD_ALIAS.search(str(PurePosixPath(path))):
         raise ValueError(f'Cannot attribute an exec descriptor alias: {line}')
     return ExecAttempt(pid, syscall, path, result.split()[1] if result.startswith('-1 ') else result,
-                       descriptor, line)
+                       descriptor, line, argv)
 
 
 def read_exec_trace(trace, executable, *, family=False):
     """Rejoin split syscalls and require a closed, single-root family for new observations."""
     pending, parents, exits, images = {}, {}, {}, {}
     execs, ptrace_denials = [], []
-    seen = set()
+    seen, threads = set(), set()
     root = None
     for line in trace.splitlines():
         row = re.fullmatch(r'\s*([1-9]\d*)\s+(.*)', line)
@@ -268,6 +275,12 @@ def read_exec_trace(trace, executable, *, family=False):
                 if child == root or child in parents:
                     raise ValueError(f'Duplicate traced child: {line}')
                 parents[child] = pid
+                if syscall in ('clone', 'clone3') and (flags := re.search(r'\bflags=([^,}]*)', args)):
+                    options = flags[1].split('|')
+                    if 'CLONE_THREAD' in options:
+                        threads.add(child)
+                    elif 'CLONE_PARENT' in options:
+                        raise ValueError(f'Trace contains a clone outside its parent lineage: {line}')
                 if pid in images:
                     images.setdefault(child, images[pid])
             elif not re.fullmatch(r'-1 [A-Z][A-Z0-9]+(?: \(.*\))?', result):
@@ -278,9 +291,11 @@ def read_exec_trace(trace, executable, *, family=False):
                 ptrace_denials.append((pid, target, images[pid], f'{pid} {text}'))
     if pending:
         raise ValueError(f'Trace ended with an incomplete syscall for {sorted(pending)}')
-    if not execs or (execs[0].pid, execs[0].path, execs[0].result) != (root, executable, '0') or sum(
-            event.path == executable and event.result == '0' for event in execs) != 1:
-        raise ValueError('Trace is missing the exact entry exec or it started more than once')
+    if not execs or (execs[0].pid, execs[0].path, execs[0].result) != (root, executable, '0'):
+        raise ValueError('Trace is missing the exact entry exec')
+    if not family and any(event.path == executable and event.result == '0' for event in execs[1:]):
+        raise ValueError('The unclassified entry image started more than once')
+    groups = {root: root}
     if family:
         owned = {root}
         while descendants := {child for child, parent in parents.items() if parent in owned and child not in owned}:
@@ -289,7 +304,17 @@ def read_exec_trace(trace, executable, *, family=False):
             raise ValueError('Trace contains an unattributed process or missing child')
         if exits.keys() != owned:
             raise ValueError('Trace lacks retirement of the exact process family')
-    return ExecTrace(root, execs, parents, exits, ptrace_denials)
+        for pid in parents:
+            chain = []
+            task = pid
+            while task not in groups:
+                chain.append(task)
+                task = parents[task]
+            for task in reversed(chain):
+                groups[task] = groups[parents[task]] if task in threads else task
+        if any(event.pid in threads for event in execs):
+            raise ValueError('Trace contains an exec from a non-leader thread')
+    return ExecTrace(root, execs, parents, exits, ptrace_denials, groups)
 
 
 def require_no_interpreters(observed):
@@ -298,12 +323,46 @@ def require_no_interpreters(observed):
             raise InterpreterAttemptError(event.line)
 
 
-def verify_exec(trace: str, executable: str, *, family=False):
+def verify_exec(trace: str, executable: str, *, family=False, argv=None, record=None):
     observed = read_exec_trace(trace, executable, family=family)
+    if record is not None:
+        record.update(traceRoot=observed.root, trace=exec_receipt(observed))
     require_no_interpreters(observed)
+    if argv is not None and observed.execs[0].argv != tuple(argv):
+        raise ValueError('Trace did not execute the exact entry command')
     if observed.exits.get(observed.root) != 0:
         raise ValueError('The exact installed executable did not show a natural zero exit')
     return observed
+
+
+def exec_receipt(observed):
+    return {'root': observed.root, 'execs': [event._asdict() for event in observed.execs],
+            'parentTasks': observed.parents, 'threadGroups': observed.thread_groups,
+            'exits': observed.exits, 'ptraceDenials': observed.ptrace_denials}
+
+
+def require_execs(observed, expected):
+    if observed.execs != expected or any(event.result != '0' for event in expected):
+        raise ValueError('Trace contains unexpected or failed exec operations')
+
+
+def describe_failure(error):
+    if isinstance(error, BaseExceptionGroup):
+        return '; '.join(describe_failure(cause) for cause in error.exceptions)
+    return f'{type(error).__name__}: {error}'
+
+
+@contextmanager
+def collect_after(record, phase):
+    first = sys.exception()
+    try:
+        yield
+    except Exception as error:
+        if first is None:
+            raise
+        failure = describe_failure(error)
+        record.setdefault('secondaryErrors', {})[phase] = failure
+        first.add_note(f'{phase}: {failure}')
 
 
 class ObservedStream:
@@ -350,7 +409,7 @@ async def session(container, output, *, registered=False):
     project = ('--project', '/opt/project') if registered else ('--project-from-cwd',)
     cmd = StdioServerParameters(command="docker", args=[
         "exec", "-i", container,
-        *traced(GUEST_HOST, "/tmp/installed.exec", "--legacy-compat", *project),
+        *traced(GUEST_HOST, "/tmp/installed.exec", "--legacy-compat", *project, family=registered),
     ])
     with ((output / "stdio.jsonl").open("w", encoding="utf-8") as wire,
           (output / "stdio.stderr").open("w", encoding="utf-8") as err):
@@ -419,6 +478,9 @@ GUEST_FIXTURE = '/opt/debug-fixture/NativePauseApp.dll'
 GUEST_OWNER = '/opt/debug-control/guest-owner'
 RUNTIME_VERSION = '8.0.34'
 STAGED_ADAPTER = re.compile(r'/tmp/\.native-passive-stage-[0-9a-f]{32}/netcoredbg')
+LINUX_HELPER = 'netcoredbg-mcp-linux-launch'
+STDOUT_HELPER = 'netcoredbg-adapter-stdout'
+GROUP_PROXY = '--unix-process-group-proxy'
 
 # Opt in only this original fixture to its own session supervisor and that supervisor's descendants.
 # Neither Yama nor the guest's capability and seccomp configuration is changed.
@@ -521,6 +583,36 @@ def prepared_debug(inputs, scratch, output):
               control: '/opt/debug-control'}
     return {'mounts': mounts, 'adapter': f"/opt/debug-stock/{adapter.relative_to(stock).as_posix()}",
             'stock': {'releaseId': release['id'], 'tag': tag, 'asset': asset, 'adapterSha256': digest(adapter)}}
+
+
+def installer_user(installed):
+    info = (installed / LINUX_HELPER).stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('The installed launch helper is not a regular file')
+    if info.st_uid == 0:
+        return '65532:65532'
+    if info.st_gid == 0:
+        raise ValueError('The installed non-root helper owner has a root group')
+    return f'{info.st_uid}:{info.st_gid}'
+
+
+def verify_guest_helpers(container, installed, members, user, output):
+    metadata = {}
+    for name in (LINUX_HELPER, STDOUT_HELPER):
+        host = (installed / name).stat(follow_symlinks=False)
+        remote = f'/opt/installed/{name}'
+        line = docker('exec', container, 'stat', '-c', '%u %g %a %f', '--', remote).stdout.split()
+        uid, gid, mode, kind = (int(value, base) for value, base in zip(line, (10, 10, 8, 16), strict=True))
+        sha = docker('exec', container, 'sha256sum', '--', remote).stdout.split()[0]
+        executable = docker('exec', container, 'test', '-x', remote, check=False).returncode
+        metadata[name] = {'uid': uid, 'gid': gid, 'mode': oct(mode), 'sha256': sha, 'executableStatus': executable,
+                          'installUid': host.st_uid, 'installGid': host.st_gid, 'installMode': oct(stat.S_IMODE(host.st_mode))}
+        write_json(output / 'installed-helpers.json', metadata)
+        if (not stat.S_ISREG(kind) or not stat.S_ISREG(host.st_mode)
+                or (uid, gid, mode) != (host.st_uid, host.st_gid, stat.S_IMODE(host.st_mode))
+                or uid not in (0, int(user.split(':')[0])) or mode & 0o6022 or executable != 0
+                or sha != members[name]):
+            raise ValueError(f'Installed helper identity, owner or execute mode differs: {name}')
 
 
 def debug_mount_hashes(container, debug, output):
@@ -703,6 +795,11 @@ async def owned_original(container, work, number, attached, record):
             type(sample['startedUnixMs']) is not int or sample['startedUnixMs'] <= 0):
         raise ValueError(f'Original CLR did not report the expected managed state: {sample}')
     live = assert_live_fixture(container, sample['pid'])
+    if live['argv'] != [GUEST_RUNTIME + '/dotnet', 'exec', '--fx-version', RUNTIME_VERSION, GUEST_FIXTURE]:
+        raise ValueError(f'The original fixture command changed: {live["argv"]}')
+    if not attached and live['tracerPid'] != 0:
+        raise ValueError('The independently held target has an unexpected native tracer')
+    record.setdefault('originalProcessSamples', []).append(live)
     if 'original' in record and (any(live[key] != record['original'][key] for key in ('pid', 'startTicks')) or
                                   sample['startedUnixMs'] != record['originalSamples'][0]['startedUnixMs']):
         raise ValueError('Managed attach samples came from different original fixture lifetimes')
@@ -736,8 +833,6 @@ async def debug_session(container, output, debug, files, record, work, argv):
                 record['phase'] = 'original-unattached'
                 record['originalSamples'] = []
                 record['original'] = await owned_original(container, work, 1, False, record)
-                if record['original']['tracerPid'] != 0:
-                    raise ValueError('The independently held target already has a tracer before launch')
                 record['phase'] = 'stock-launch'
                 nonce = uuid.uuid4().hex
                 record['launchNonce'] = nonce
@@ -796,30 +891,80 @@ async def debug_session(container, output, debug, files, record, work, argv):
     record['peerExit'] = 0
 
 
+def verify_stock_proxy(observed, path):
+    adapters = [event for event in observed.execs if event.path == path]
+    if len(adapters) != 1 or adapters[0].argv != (path, '--interpreter=vscode') or adapters[0].result != '0':
+        raise ValueError(f'Trace did not show one exact stock adapter command: {path}')
+    adapter, = adapters
+    proxy_pid = observed.thread_groups.get(observed.parents.get(adapter.pid))
+    events = [event for event in observed.execs if event.pid == proxy_pid]
+    helper_path = f'/opt/installed/{STDOUT_HELPER}'
+    if len(events) != 2 or [event.path for event in events] != [helper_path, GUEST_HOST]:
+        raise ValueError('Trace did not show the inherited stdout helper re-exec as candidate proxy')
+    helper, proxy = events
+    if (observed.thread_groups.get(observed.parents.get(proxy.pid)) != observed.root
+            or len(proxy.argv) != 5 or proxy.argv[:3] != (GUEST_HOST, GROUP_PROXY, path)
+            or not all(fd.isascii() and fd.isdecimal() and int(fd) > 2 for fd in proxy.argv[3:])
+            or helper.argv != (helper_path, *proxy.argv[:-1], '')
+            or helper.result != '0' or proxy.result != '0'):
+        raise ValueError('Trace did not bind the exact group proxy command to the original installed host')
+    return helper, proxy, adapter
+
+
 def verify_debug_family(observed, record):
+    pending = {'original', 'launchAdapter', 'launchTarget', 'attachAdapter'} - record.keys()
+    if pending:
+        raise ValueError(f'Stock journey is missing live evidence: {sorted(pending)}')
     original = record['original']
-    if {original['pid'], original['ppid']} & {observed.root, *observed.parents}:
+    if {original['pid'], original['ppid']} & observed.thread_groups.keys():
         raise ValueError('The independently held original appeared in the product trace family')
     if observed.exits[observed.root] != 0:
         raise ValueError('The traced installed debugger peer did not exit naturally')
-    for key, path in (('launchAdapter', record['launchAdapter']['image']),
-                      ('launchTarget', record['launchTarget']['exe']),
-                      ('attachAdapter', record['attachAdapter']['image'])):
-        matches = [event.pid for event in observed.execs if event.path == path and event.result == '0']
-        if matches != [record[key]['pid']]:
-            raise ValueError(f'Trace did not bind the exact live {key}: {matches}')
-    launcher = record['launchAdapter']['pid']
-    parent = observed.parents.get(record['launchTarget']['pid'])
-    while parent is not None and parent != launcher:
-        parent = observed.parents.get(parent)
-    if parent != launcher or record['launchTarget']['ppid'] != launcher:
-        raise ValueError('The launched CLR was not descended from the witnessed stock adapter')
+    launched = record['launchAdapter']
+    launch = verify_stock_proxy(observed, launched['image'])
+    proxy, adapter = launch[1:]
+    if (adapter.pid, proxy.pid) != (launched['pid'], launched['ppid']):
+        raise ValueError('Trace did not bind the exact live launchAdapter')
+    attached = record['attachAdapter']
+    attached_path = attached['image']
+    attach = [event for event in observed.execs if event.path == attached_path]
+    if (not STAGED_ADAPTER.fullmatch(attached_path) or len(attach) != 1 or attach[0].pid != attached['pid']
+            or attach[0].argv != (attached_path, '--interpreter=vscode') or attached['ppid'] != observed.root
+            or observed.thread_groups.get(observed.parents.get(attached['pid'])) != observed.root):
+        raise ValueError('Trace did not bind the exact live attachAdapter as a direct child of the host')
+    target = record['launchTarget']
+    launcher = launch[-1].pid
+    images = [event for event in observed.execs if event.pid == target['pid']]
+    helper_path = f'/opt/installed/{LINUX_HELPER}'
+    if (len(images) != 2 or images[0].path != helper_path or images[1].path != target['exe']
+            or len(images[0].argv) != 3 or images[0].argv[0] != helper_path
+            or not re.fullmatch(rf'{observed.root}:/tmp/ncdl-[0-9a-f]{{32}}/s', images[0].argv[1])
+            or images[0].argv[2] != GUEST_FIXTURE or images[1].argv != tuple(target['argv'])
+            or not images[1].descriptor or target['ppid'] != launcher
+            or observed.thread_groups.get(observed.parents.get(target['pid'])) != launcher):
+        raise ValueError('Trace did not bind the launch helper handoff to the exact live CLR under stock')
+    require_execs(observed, [observed.execs[0], *launch, *images, *attach])
+    processes = {observed.root, proxy.pid, launcher, target['pid'], attached['pid']}
+    if set(observed.thread_groups.values()) != processes:
+        raise ValueError('Trace contains an unexplained debugger child process')
+    # Group shutdown intentionally kills the proxy. The externally owned CLR is checked separately.
+    for pid, status in observed.exits.items():
+        group = observed.thread_groups[pid]
+        expected = {'SIGKILL'} if group == proxy.pid else {0}
+        if group == target['pid']:
+            expected = {0, 'SIGKILL', 'SIGTERM'}
+        if pid != group:
+            expected = expected | {0}
+        if status not in expected:
+            raise ValueError(f'Unexpected debugger family exit: task {pid}, process {group}, status {status}')
+    return {'launchProxy': proxy.pid, 'launchAdapter': launcher, 'launchTarget': target['pid'],
+            'attachAdapter': attached['pid']}
 
 
-def run_debug_session(container, debug, files, output, record, *, observed):
-    work = '/tmp/n47d' if observed else '/tmp/n47c'
-    peer_args = ('--legacy-compat', '--project', '/opt/project')
-    peer = traced(GUEST_HOST, work + '/installed.exec', *peer_args, family=True) if observed else [GUEST_HOST, *peer_args]
+def run_debug_session(container, debug, files, output, record):
+    work = '/tmp/n47d'
+    command = (GUEST_HOST, '--legacy-compat', '--project', '/opt/project')
+    peer = traced(command[0], work + '/installed.exec', *command[1:], family=True)
     argv = ['exec', '-i', container, '/bin/sh', '-c', DEBUG_PEER, 'debug-peer', debug['adapter'], work, *peer]
     record.update(command=['docker', *argv], work=work)
     (output / 'peer.sh').write_text(DEBUG_PEER, encoding='utf-8')
@@ -827,30 +972,22 @@ def run_debug_session(container, debug, files, output, record, *, observed):
         asyncio.run(debug_session(container, output, debug, files, record, work, argv))
     finally:
         for name in ('original.stdout', 'original.stderr', 'original.exit', 'debug-peer.exit'):
-            result = docker('exec', container, 'cat', work + '/' + name, check=False)
-            (output / name).write_text(result.stdout + result.stderr, encoding='utf-8')
-        if observed:
-            evidence(container, work + '/installed.exec', output / 'installed.exec')
+            with collect_after(record, name):
+                evidence(container, work + '/' + name, output / name)
+        with collect_after(record, 'installed.exec'):
+            raw = evidence(container, work + '/installed.exec', output / 'installed.exec')
+            observed = verify_exec(raw, GUEST_HOST, family=True, argv=command, record=record)
+            if conflict := (ptrace_conflict(observed, debug['adapter']) or
+                            ptrace_conflict(observed, debug['adapter'], staged=True)):
+                record['interference'] = conflict
+            if any(event.path == debug['adapter'] for event in observed.execs):
+                record['launchProxy'] = verify_stock_proxy(observed, debug['adapter'])[1].pid
+    if 'interference' in record:
+        raise ValueError(f'The trace interfered with the stock debugger: {record["interference"]}')
+    record['roles'] = verify_debug_family(observed, record)
 
 
-def record_ptrace_control(container, debug, files, output, conflict):
-    output.mkdir()
-    record = {'qualification': False, 'mode': 'unobserved-ptrace-control', 'phase': 'startup',
-              'interference': conflict, 'completed': False}
-    try:
-        try:
-            run_debug_session(container, debug, files, output, record, observed=False)
-        finally:
-            asyncio.run(await_guest(lambda: guest_quiet(container, output), 'standalone control cleanup'))
-            record['guestIdle'] = True
-        record['completed'] = True
-    except Exception as error:
-        record['error'] = str(error)
-    finally:
-        write_json(output / 'observation.json', record)
-
-
-def observe_debug(container, debug, output, label):
+def observe_debug(container, debug, output, label, user):
     info = json.loads(docker('inspect', container).stdout)[0]
     host = info['HostConfig']
     mounts = {mount['Destination']: mount for mount in info['Mounts']}
@@ -864,7 +1001,7 @@ def observe_debug(container, debug, output, label):
     label_name, _, label_value = label.partition('=')
     if (host['Privileged'] or not host['ReadonlyRootfs'] or host['CapAdd'] or host['CapDrop'] != ['ALL']
             or set(host['SecurityOpt']) != {'no-new-privileges'} or host['PidMode'] or host['NetworkMode'] != 'none'
-            or info['Config']['User'] != '65532:65532' or info['Config']['Labels'].get(label_name) != label_value
+            or info['Config']['User'] != user or info['Config']['Labels'].get(label_name) != label_value
             or not expected_ro <= mounts.keys()
             or any(mounts[path]['RW'] for path in expected_ro)):
         raise ValueError('The clean debugger guest did not retain its non-privileged isolation')
@@ -881,28 +1018,19 @@ def observe_debug(container, debug, output, label):
     require_descriptor(raw, target)
     record = {'qualification': False, 'mode': 'observed', 'phase': 'startup', 'completed': False}
     try:
-        failure = None
         try:
-            run_debug_session(container, debug, files, output, record, observed=True)
-        except Exception as error:
-            failure = error
-            record['error'] = str(error)
-        asyncio.run(await_guest(lambda: guest_quiet(container, output), 'complete guest process cleanup'))
-        record['guestIdle'] = True
-        observed = read_exec_trace((output / 'installed.exec').read_text(encoding='utf-8'), GUEST_HOST, family=True)
-        require_no_interpreters(observed)
-        record['traceRoot'] = observed.root
-        if failure is not None:
-            if record['phase'] in ('stock-launch', 'stock-attach') and (conflict := ptrace_conflict(
-                    observed, debug['adapter'], staged=record['phase'] == 'stock-attach')):
-                record['interference'] = conflict
-                record['control'] = 'ptrace-control/observation.json'
-                record_ptrace_control(container, debug, files, output / 'ptrace-control', conflict)
-            raise failure
-        verify_debug_family(observed, record)
+            run_debug_session(container, debug, files, output, record)
+        finally:
+            with collect_after(record, 'guest process retirement'):
+                asyncio.run(await_guest(lambda: guest_quiet(container, output), 'complete guest process cleanup'))
+                record['guestIdle'] = True
         record.update(phase='observed', completed=True)
+    except Exception as error:
+        record['error'] = describe_failure(error)
+        raise
     finally:
-        write_json(output / 'observation.json', record)
+        with collect_after(record, 'observation.json'):
+            write_json(output / 'observation.json', record)
 
 
 def run_installed(inputs, image, base_image, output):
@@ -926,7 +1054,9 @@ def run(archive, image, base_image, output, *, registered=None):
             raise ValueError("Wrong-digest control was accepted")
         installed = admit_registered(registered) if registered else install(archive, Path(folder))
         extra = []
+        user = '65532:65532'
         if registered:
+            user = installer_user(installed)
             project = transport_project(Path(folder))
             extra = ['--mount', f'type=bind,source={project},target=/opt/project,readonly']
             debug_output = output / 'debug'
@@ -936,7 +1066,7 @@ def run(archive, image, base_image, output, *, registered=None):
                 extra.extend(('--mount', f'type=bind,source={source},target={guest},readonly'))
         container = docker(
             "create", "--label", label, "--network", "none", "--read-only", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges", "--user", "65532:65532", "--env", "HOME=/tmp",
+            "--security-opt", "no-new-privileges", "--user", user, "--env", "HOME=/tmp",
             "--tmpfs", "/tmp:rw,nosuid,nodev", "--workdir", "/tmp",
             "--mount", f"type=bind,source={installed},target=/opt/installed,readonly",
             *extra, image, "/bin/sleep", "infinity",
@@ -946,13 +1076,18 @@ def run(archive, image, base_image, output, *, registered=None):
             observed_guest = docker("inspect", "--format",
                                     '{{.Image}} {{.HostConfig.NetworkMode}} {{.Config.User}}',
                                     container).stdout.strip()
-            if observed_guest != f"{image} none 65532:65532":
+            if observed_guest != f"{image} none {user}":
                 raise ValueError(f"Unexpected guest identity: {observed_guest}")
             apphost_hash = docker("exec", container, "sha256sum", GUEST_HOST).stdout.split()[0]
             expected_host = registered['hostSha256'] if registered else HOST_SHA
             if apphost_hash != expected_host:
                 raise ValueError('Mounted guest apphost does not match the accepted package')
             if registered:
+                uid, gid = (int(value) for value in user.split(':'))
+                actual_ids = [int(docker('exec', container, 'id', flag).stdout) for flag in ('-u', '-g')]
+                if uid == 0 or gid == 0 or actual_ids != [uid, gid]:
+                    raise ValueError('The guest did not run as the expected non-root installer identity')
+                verify_guest_helpers(container, installed, registered['packageMembers'], user, debug_output)
                 guest = guest_admission(registered['platform'], image, image_platform(image),
                                         docker('exec', container, 'uname', '-m').stdout.strip())
                 mounted = docker('exec', container, 'sha256sum', GUEST_SERVER).stdout.split()[0]
@@ -984,37 +1119,61 @@ def run(archive, image, base_image, output, *, registered=None):
             require_failed_python(trace, family=registered is not None)
             if control.returncode != 127:
                 raise ValueError("Interpreter control did not fail with exit 127")
+            transport = {'qualification': False, 'completed': False}
+            project = ('--project', '/opt/project') if registered else ('--project-from-cwd',)
+            entry = (GUEST_HOST, '--legacy-compat', *project)
             try:
-                asyncio.run(session(container, output, registered=registered is not None))
+                try:
+                    asyncio.run(session(container, output, registered=registered is not None))
+                finally:
+                    with collect_after(transport, 'installed.exec'):
+                        trace = evidence(container, "/tmp/installed.exec", output / "installed.exec")
+                        observed = verify_exec(trace, GUEST_HOST, family=registered is not None, argv=entry,
+                                               record=transport)
+                        if registered:
+                            require_execs(observed, observed.execs[:1])
+                            if (set(observed.thread_groups.values()) != {observed.root}
+                                    or any(status != 0 for status in observed.exits.values())):
+                                raise ValueError('The catalog journey did not retire its single host process naturally')
+                transport['completed'] = True
+            except Exception as error:
+                transport['error'] = describe_failure(error)
+                raise
             finally:
-                trace = evidence(container, "/tmp/installed.exec", output / "installed.exec")
-            verify_exec(trace, GUEST_HOST)
+                if registered:
+                    with collect_after(transport, 'transport-observation.json'):
+                        write_json(output / 'transport-observation.json', transport)
             if registered:
                 from .native_linux_guest_plans import observe as observe_plans
 
                 require_guest_cleanup(container)
                 failures = []
                 try:
-                    observe_debug(container, debug, debug_output, label)
+                    observe_debug(container, debug, debug_output, label, user)
                 except Exception as error:
                     failures.append(error)
-                require_guest_cleanup(container)
-                smoke = output / 'smoke'
-                smoke.mkdir()
                 try:
+                    require_guest_cleanup(container)
+                    smoke = output / 'smoke'
+                    smoke.mkdir()
                     observe_plans(container, smoke)
                 except Exception as error:
                     failures.append(error)
                 if failures:
-                    raise RuntimeError('Unverified Linux guest journeys: ' + '; '.join(map(str, failures))) from failures[0]
+                    for error in failures[1:]:
+                        failures[0].add_note('File-plan journey: ' + describe_failure(error))
+                    raise failures[0]
         finally:
-            removed = docker("rm", "-f", container, check=False)
-            if registered:
-                write_json(output / 'guest-removal.json', {
-                    'container': container, 'code': removed.returncode,
-                    'stdout': removed.stdout, 'stderr': removed.stderr,
-                })
-            removed.check_returncode()
+            removal = {'container': container}
+            try:
+                with collect_after(removal, 'guest removal'):
+                    removed = docker("rm", "-f", container, check=False)
+                    removal.update(code=removed.returncode, stdout=removed.stdout, stderr=removed.stderr)
+                    removed.check_returncode()
+            finally:
+                if registered:
+                    with collect_after(removal, 'guest-removal.json'):
+                        write_json(output / 'guest-removal.json', removal)
     print("CLEAN_LINUX_TRANSPORT_OK: external MCP session, native EOF, and both controls")
 
 

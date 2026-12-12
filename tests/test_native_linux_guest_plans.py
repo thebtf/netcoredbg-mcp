@@ -4,9 +4,10 @@ import asyncio
 import json
 from pathlib import PurePosixPath
 from types import SimpleNamespace
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 
 from . import native_linux_guest_plans as plans
+from .native_clean_linux_transport import verify_exec
 from .native_protocol_subscriptions import NotificationWire
 
 
@@ -112,6 +113,25 @@ class Replay:
         else:
             raise AssertionError(f"Unexpected tool: {params}")
         self.reply(request, result={"content": [{"type": "text", "text": json.dumps({"data": data})}]})
+
+
+class GuestFileWorkerTraceControls(TestCase):
+    def test_worker_must_be_owned_by_the_original_host_and_exit_naturally(self):
+        host = plans.GUEST_HOST
+        worker = plans.WORKER_ARGUMENT
+        trace = (f'41 execve("{host}", ["{host}", "--legacy-compat"], 0x10) = 0\n'
+                 '41 clone(flags=CLONE_THREAD|CLONE_VM) = 42\n'
+                 '42 vfork( <unfinished ...>\n'
+                 f'43 execve("{host}", ["{host}", "{worker}"], 0x11) = 0\n'
+                 '42 <... vfork resumed>) = 43\n'
+                 '43 +++ exited with 0 +++\n42 +++ exited with 0 +++\n41 +++ exited with 0 +++\n')
+        argv = (host, '--legacy-compat')
+        self.assertEqual(plans.verify_worker_family(verify_exec(trace, host, family=True, argv=argv)), 43)
+        for change, message in ((trace.replace(worker, '--legacy-compat'), 'exact installed file worker'),
+                                (trace.replace('CLONE_THREAD|CLONE_VM', 'SIGCHLD'), 'only child process'),
+                                (trace.replace('43 +++ exited with 0', '43 +++ exited with 1'), 'retire naturally')):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                plans.verify_worker_family(verify_exec(change, host, family=True, argv=argv))
 
 
 class GuestFilePlanControls(IsolatedAsyncioTestCase):

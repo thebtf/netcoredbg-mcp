@@ -11,11 +11,16 @@ from tests.native_clean_linux_transport import (
     CARD,
     GUEST_HOST,
     GUEST_OWNER,
+    GUEST_FIXTURE,
+    GROUP_PROXY,
+    LINUX_HELPER,
+    STDOUT_HELPER,
     HOST_NAME,
     PACKAGE_FILE,
     SERVER_NAME,
     InterpreterAttemptError,
     admit_registered,
+    collect_after,
     digest,
     guest_admission,
     install,
@@ -249,23 +254,58 @@ class ProcessFamilyTraceTests(TestCase):
         with self.assertRaisesRegex(ValueError, 'descriptor alias'):
             verify_exec(START + '41 execve("/proc/self/fd/7", [], 0x11) = 0\n' + EXIT, GUEST_HOST, family=True)
 
-    def test_debug_family_requires_bound_stock_pids_and_an_independent_original(self):
-        raw = (self.HOST + self.CHILD + self.CLONE + '42 clone(flags=SIGCHLD) = 43\n'
-               '43 execveat(6</opt/runtime/dotnet>, "", [], 0x11, AT_EMPTY_PATH) = 0\n'
-               '43 +++ killed by SIGKILL +++\n' + self.CHILD_EXIT + '41 clone(flags=SIGCHLD) = 44\n'
-               '44 execve("/tmp/staged/netcoredbg", [], 0x11) = 0\n44 +++ exited with 0 +++\n' + EXIT)
-        observed = verify_exec(raw, GUEST_HOST, family=True)
+    def test_debug_family_binds_launch_proxy_direct_attach_and_original(self):
+        import json
+
+        def image(pid, path, *args, descriptor=False):
+            argv = json.dumps(args)
+            if descriptor:
+                return f'{pid} execveat(6<{path}>, "", {argv}, 0x11, AT_EMPTY_PATH) = 0\n'
+            return f'{pid} execve("{path}", {argv}, 0x11) = 0\n'
+
+        def stock(proxy, adapter, path):
+            wrapper = f'/opt/installed/{STDOUT_HELPER}'
+            return (f'41 vfork() = {proxy}\n'
+                    + image(proxy, wrapper, wrapper, GUEST_HOST, GROUP_PROXY, path, '151', '')
+                    + image(proxy, GUEST_HOST, GUEST_HOST, GROUP_PROXY, path, '151', '3')
+                    + f'{proxy} vfork() = {adapter}\n' + image(adapter, path, path, '--interpreter=vscode'))
+
+        launch = '/opt/stock/netcoredbg'
+        attach = '/tmp/.native-passive-stage-' + 'c' * 32 + '/netcoredbg'
+        helper = f'/opt/installed/{LINUX_HELPER}'
+        runtime = '/opt/runtime/dotnet'
+        rendezvous = '41:/tmp/ncdl-' + 'a' * 32 + '/s'
+        trace = (START + stock(42, 43, launch) + '43 vfork() = 44\n'
+                 + image(44, helper, helper, rendezvous, GUEST_FIXTURE)
+                 + image(44, runtime, 'dotnet', GUEST_FIXTURE, descriptor=True)
+                 + '44 +++ killed by SIGKILL +++\n43 +++ exited with 0 +++\n42 +++ killed by SIGKILL +++\n'
+                 + '41 vfork() = 46\n' + image(46, attach, attach, '--interpreter=vscode')
+                 + '46 +++ exited with 0 +++\n' + EXIT)
+        observed = verify_exec(trace, GUEST_HOST, family=True)
         record = {
             'original': {'pid': 12, 'ppid': 11},
-            'launchAdapter': {'pid': 42, 'image': '/opt/stock/netcoredbg'},
-            'launchTarget': {'pid': 43, 'ppid': 42, 'exe': '/opt/runtime/dotnet'},
-            'attachAdapter': {'pid': 44, 'image': '/tmp/staged/netcoredbg'},
+            'launchAdapter': {'pid': 43, 'ppid': 42, 'image': launch},
+            'launchTarget': {'pid': 44, 'ppid': 43, 'exe': runtime, 'argv': ['dotnet', GUEST_FIXTURE]},
+            'attachAdapter': {'pid': 46, 'ppid': 41, 'image': attach},
         }
-        verify_debug_family(observed, record)
+        self.assertEqual(verify_debug_family(observed, record)['launchProxy'], 42)
         with self.assertRaisesRegex(ValueError, 'independently held original'):
-            verify_debug_family(observed, {**record, 'original': {'pid': 43, 'ppid': 42}})
+            verify_debug_family(observed, {**record, 'original': {'pid': 44, 'ppid': 43}})
         with self.assertRaisesRegex(ValueError, 'exact live attachAdapter'):
-            verify_debug_family(observed, {**record, 'attachAdapter': {'pid': 42, 'image': '/tmp/staged/netcoredbg'}})
+            verify_debug_family(observed, {**record, 'attachAdapter': {**record['attachAdapter'], 'pid': 43}})
+        wrong_proxy = verify_exec(trace.replace('"151", "3"', '"151", "1"'), GUEST_HOST, family=True)
+        with self.assertRaisesRegex(ValueError, 'exact group proxy command'):
+            verify_debug_family(wrong_proxy, record)
+
+    def test_lost_cleanup_evidence_cannot_replace_the_first_failure(self):
+        record = {}
+        with self.assertRaisesRegex(ValueError, 'original request'):
+            try:
+                raise ValueError('original request')
+            finally:
+                with collect_after(record, 'trace'):
+                    raise OSError('capture unavailable')
+        self.assertEqual(record['secondaryErrors'], {'trace': 'OSError: capture unavailable'})
 
     def test_ptrace_control_requires_denial_from_stock_for_an_active_traced_target(self):
         tail = '43 +++ killed by SIGKILL +++\n' + self.CHILD_EXIT + EXIT

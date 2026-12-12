@@ -12,7 +12,8 @@ from pathlib import Path, PurePosixPath
 
 from .installed_reference_consumer import PROTOCOL, require
 from .native_clean_linux_transport import (
-    GUEST_HOST, await_guest, docker, evidence, guest_quiet, traced, verify_exec, write_json,
+    GUEST_HOST, await_guest, collect_after, describe_failure, docker, evidence,
+    guest_quiet, require_execs, traced, verify_exec, write_json,
 )
 from .native_expression_consumer import file_json_plan, tool_envelope
 from .native_protocol_subscriptions import NotificationWire
@@ -32,6 +33,7 @@ EVIDENCE = "runtime_smoke_evidence_bundle"
 STOP = "runtime_smoke_stop"
 TAIL = "runtime_smoke_tail_events"
 WAIT = "runtime_smoke_wait_for_result"
+WORKER_ARGUMENT = "--linux-file-observation-worker"
 SOURCE = "get_source_context"
 STATE = "get_debug_state"
 
@@ -214,28 +216,47 @@ async def _session(command, output, root, inputs, snapshot, record):
                 await _exercise(wire, root, inputs, snapshot, record)
         finally:
             try:
-                proc.stdin.close()
-                with (output / "after-eof.stdout").open("xb") as raw:
-                    async with asyncio.timeout(12):
-                        while chunk := await proc.stdout.read(4096):
-                            raw.write(chunk)
-                        record["stdoutEof"] = True
-                        record["peerExit"] = await proc.wait()
-                require(record["peerExit"] == 0, f"Installed peer exited with {record['peerExit']}")
-            except TimeoutError:
-                record["eofTimedOut"] = True
-                if proc.returncode is None:
-                    # Kill only the local Docker connector. The guest owner retains the container.
-                    with suppress(ProcessLookupError):
-                        proc.kill()
-                    await asyncio.wait_for(proc.wait(), 5)
-                raise
+                with collect_after(record, "client EOF"):
+                    try:
+                        proc.stdin.close()
+                        with (output / "after-eof.stdout").open("xb") as raw:
+                            async with asyncio.timeout(12):
+                                while chunk := await proc.stdout.read(4096):
+                                    raw.write(chunk)
+                                record["stdoutEof"] = True
+                                record["peerExit"] = await proc.wait()
+                        require(record["peerExit"] == 0, f"Installed peer exited with {record['peerExit']}")
+                    except TimeoutError:
+                        record["eofTimedOut"] = True
+                        if proc.returncode is None:
+                            # Kill only the local Docker connector. The guest owner retains the container.
+                            with collect_after(record, "connector retirement"), suppress(ProcessLookupError):
+                                proc.kill()
+                                await asyncio.wait_for(proc.wait(), 5)
+                        raise
             finally:
-                with (output / "stdio.jsonl").open("x", encoding="utf-8", newline="\n") as trace:
-                    for row in wire.frames:
-                        trace.write(json.dumps(row) + "\n")
+                with collect_after(record, "stdio.jsonl"):
+                    with (output / "stdio.jsonl").open("x", encoding="utf-8", newline="\n") as trace:
+                        for row in wire.frames:
+                            trace.write(json.dumps(row) + "\n")
         wire.accept_tail((output / "after-eof.stdout").read_bytes())
         record["cancelReplyObserved"] = _cancel_reply(wire, record["cancelledRequest"])
+
+
+def verify_worker_family(observed):
+    start = observed.execs[0]
+    workers = [event for event in observed.execs[1:]
+               if event.path == GUEST_HOST and event.argv == (GUEST_HOST, WORKER_ARGUMENT)]
+    if len(workers) != 1:
+        raise ValueError("Trace did not show one exact installed file worker command")
+    worker, = workers
+    if (worker.pid == observed.root or observed.thread_groups.get(observed.parents.get(worker.pid)) != observed.root
+            or set(observed.thread_groups.values()) != {observed.root, worker.pid}):
+        raise ValueError("Trace did not show the file worker as the original host's only child process")
+    require_execs(observed, [start, worker])
+    if any(status != 0 for status in observed.exits.values()):
+        raise ValueError(f"File-plan host or worker did not retire naturally: {observed.exits}")
+    return worker.pid
 
 
 def observe(container: str, output: Path) -> dict:
@@ -249,8 +270,9 @@ def observe(container: str, output: Path) -> dict:
     inputs = _inputs(root, nonce)
     # Keep the startup project outside the granted root so CWD fallback cannot open a plan.
     remote_trace = str(workspace / "installed.exec")
+    entry = (GUEST_HOST, "--legacy-compat")
     command = ["docker", "exec", "-i", "-w", "/opt/project", container,
-               *traced(GUEST_HOST, remote_trace, "--legacy-compat", family=True)]
+               *traced(entry[0], remote_trace, *entry[1:], family=True)]
     record = {"container": container, "root": str(root), "command": command, "fileChecks": [],
               "qualification": False, "completed": False}
 
@@ -278,17 +300,24 @@ def observe(container: str, output: Path) -> dict:
         try:
             asyncio.run(_session(command, output, root, inputs, snapshot, record))
         finally:
-            raw = evidence(container, remote_trace, output / "installed.exec")
-        record["traceRoot"] = verify_exec(raw, GUEST_HOST, family=True).root
+            with collect_after(record, "installed.exec"):
+                raw = evidence(container, remote_trace, output / "installed.exec")
+                trace = verify_exec(raw, GUEST_HOST, family=True, argv=entry, record=record)
+                record["fileWorkerPid"] = verify_worker_family(trace)
         asyncio.run(await_guest(lambda: guest_quiet(container, output), "file-plan guest process retirement"))
         observed = True
+    except Exception as error:
+        record["error"] = describe_failure(error)
+        raise
     finally:
         try:
-            if owned and (observed or guest_quiet(container, output)):
-                docker("exec", container, "rm", "-r", "--", str(workspace))
-                docker("exec", container, "test", "!", "-e", str(workspace))
-                record["workspaceRemoved"] = True
+            with collect_after(record, "workspace cleanup"):
+                if owned and (observed or guest_quiet(container, output)):
+                    docker("exec", container, "rm", "-r", "--", str(workspace))
+                    docker("exec", container, "test", "!", "-e", str(workspace))
+                    record["workspaceRemoved"] = True
         finally:
             record["completed"] = observed and record.get("workspaceRemoved") is True
-            write_json(output / "observation.json", record)
+            with collect_after(record, "observation.json"):
+                write_json(output / "observation.json", record)
     return record
