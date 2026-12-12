@@ -67,6 +67,24 @@ KEYBOARD = {
 }
 DRAG = {"NATIVE_DISCOVERY_POINTER": "1", "NATIVE_DISCOVERY_OWNED_DRAG": "1"}
 GRID_PROFILE = {**SCENE, "NATIVE_DISCOVERY_GRID_VIEWPORT_WITNESS": "1"}
+WAIT_TICK_MS = 16
+WAIT_MINIMUM_MS = 50
+WAIT_POSITIVE_MS = 600
+WAIT_INPUTS = (
+    ("wait-zero", {"kind": "wait", "idle_ms": 0}, "file"),
+    ("wait-positive-string", {"kind": "wait", "idle_ms": str(WAIT_POSITIVE_MS)}, "start"),
+    ("wait-positive-number", {"kind": "wait", "idle_ms": float(WAIT_POSITIVE_MS)}, "file"),
+    ("wait-default", {"kind": "wait"}, "file"),
+)
+WAIT_REFUSALS = (
+    ("negative", -1), ("fractional", 1.5), ("bool", True), ("invalid", "abc"), ("ceiling", 2_147_483_648),
+)
+HEADLESS_ROWS = (
+    ("noop-literal", {"kind": "noop"}, "file"), ("ui-noop-literal", NOOP, "direct"), *WAIT_INPUTS,
+)
+WAIT_ROWS = (*HEADLESS_ROWS, *(
+    (f"wait-refuses-{label}", {"kind": "wait", "idle_ms": value}, "file") for label, value in WAIT_REFUSALS
+))
 
 
 def require(condition, message):
@@ -1318,6 +1336,7 @@ async def execute(peer, project, evidence, plan, name, mode, index, *, cleanup_b
     index["validationRequest"], admitted = await tool(peer, smoke.VALIDATE, **args)
     check_admission(admitted, source, plan, name)
     entry = {"file": smoke.RUN, "start": START, "direct": DIRECT}[mode]
+    started = perf_counter_ns()
     index["runRequest"], result = await tool(peer, entry, **args)
     run_id = result.get("run_id")
     if cleanup_blocked:
@@ -1333,6 +1352,7 @@ async def execute(peer, project, evidence, plan, name, mode, index, *, cleanup_b
         if mode == "file":
             check_admission(result.get("validation", {}), source, plan, name)
         result = await terminal_result(peer, run_id, index)
+        index["executionNs"] = perf_counter_ns() - started
     index.update(runId=run_id, route=entry, plan=path.name, status=result.get("status"))
     return result, run_id
 
@@ -1611,14 +1631,7 @@ async def headless(peer, project, evidence, rows):
     marker = project / "headless-sentinel.json"
     install.save(marker, {"marker": "unchanged"})
     (evidence / "sentinel-before.json").write_bytes(marker.read_bytes())
-    for name, operands, mode in (
-        ("noop-literal", {"kind": "noop"}, "file"),
-        ("ui-noop-literal", NOOP, "direct"),
-        ("wait-zero", {"kind": "wait", "idle_ms": 0}, "file"),
-        ("wait-positive-string", {"kind": "wait", "idle_ms": "60"}, "start"),
-        ("wait-positive-number", {"kind": "wait", "idle_ms": 60.0}, "file"),
-        ("wait-default", {"kind": "wait"}, "file"),
-    ):
+    for name, operands, mode in HEADLESS_ROWS:
         witness = ProbeCheck(
             {
                 "kind": "file.json",
@@ -1630,7 +1643,6 @@ async def headless(peer, project, evidence, rows):
         )
         cell = Cell(name, operands, route=mode, probes=(witness,))
         row = rows[name] = {}
-        first = perf_counter_ns()
         result, run_id = await execute(peer, project, evidence, cell.plan(), name, mode, row)
         transition, action = check_result(cell, result, run_id)
         require(
@@ -1640,19 +1652,10 @@ async def headless(peer, project, evidence, rows):
             and json.loads(marker.read_bytes()) == {"marker": "unchanged"},
             "headless action changed its phase witnesses",
         )
-        if name.startswith("wait-positive"):
-            require(
-                50 <= action["duration_ms"] <= (perf_counter_ns() - first) / 1_000_000,
-                "wait did not occupy its observed action interval",
-            )
+        if operands["kind"] == "wait":
+            check_wait_duration(name, action, operands, row["executionNs"])
         row["observed"] = True
-    for label, value in (
-        ("negative", -1),
-        ("fractional", 1.5),
-        ("bool", True),
-        ("invalid", "abc"),
-        ("ceiling", 2_147_483_648),
-    ):
+    for label, value in WAIT_REFUSALS:
         name = f"wait-refuses-{label}"
         cell = Cell(name, {"kind": "wait", "idle_ms": value})
         plan = cell.plan()
@@ -1664,6 +1667,18 @@ async def headless(peer, project, evidence, rows):
         check_wait_refusal(name, result, run_id, deadline=deadline)
         row["observed"] = True
     (evidence / "sentinel-after.json").write_bytes(marker.read_bytes())
+
+
+def check_wait_duration(name, action, operands, elapsed_ns, *, reference=False):
+    requested = int(operands.get("idle_ms", 0))
+    normalized, duration = action.get("idle_ms"), action.get("duration_ms")
+    require(type(normalized) is int and normalized == requested, f"{name}: normalized wait differs from request")
+    # The frozen wheel schedules and reports on coarse Windows ticks. The observer uses a separate clock.
+    tick = WAIT_TICK_MS if reference else 0
+    floor = max(WAIT_MINIMUM_MS, requested - 2 * WAIT_TICK_MS) if requested else 0
+    require(type(duration) is int and duration >= floor, f"{name}: reported wait below {floor} ms")
+    require(type(elapsed_ns) is int and elapsed_ns >= max(floor, duration - tick) * 1_000_000,
+            f"{name}: wait exceeds its observed execution interval")
 
 
 def check_wait_refusal(name, result, run_id, *, deadline):

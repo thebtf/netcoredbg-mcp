@@ -451,6 +451,33 @@ def test_profile_cleanup_must_attempt_explicit_and_default_on_the_same_run():
         check_profile_refusal(result, "cleanup-run")
 
 
+@pytest.mark.parametrize("request_ms", ["600", 600.0])
+def test_wait_requires_matching_operand_and_independent_elapsed_time(request_ms):
+    from .native_smoke_actions_pair import check_wait_duration
+
+    operands = {"kind": "wait", "idle_ms": request_ms}
+    reported = {"idle_ms": 600, "duration_ms": 593}
+    check_wait_duration("timed", reported, operands, 605_000_000)
+    for wrong in ({"idle_ms": "600"}, {"idle_ms": 0}, {"duration_ms": 62}, {"duration_ms": True}):
+        with pytest.raises(ValueError):
+            check_wait_duration("timed", {**reported, **wrong}, operands, 605_000_000, reference=True)
+    for elapsed in (None, True, 40_000_000):
+        with pytest.raises(ValueError, match="execution interval"):
+            check_wait_duration("timed", reported, operands, elapsed, reference=True)
+    with pytest.raises(ValueError, match="execution interval"):
+        check_wait_duration("timed", reported, operands, 588_000_000)
+    check_wait_duration("timed", reported, operands, 588_000_000, reference=True)
+
+
+@pytest.mark.parametrize("duration", [46, 47])
+def test_short_reference_wait_is_not_accepted_on_wall_time_alone(duration):
+    from .native_smoke_actions_pair import check_wait_duration
+
+    with pytest.raises(ValueError, match="below 50 ms"):
+        check_wait_duration("short", {"idle_ms": 60, "duration_ms": duration}, {"idle_ms": "60"},
+                            62_000_000, reference=True)
+
+
 def test_oversized_wait_must_expire_without_completing_an_action():
     result = {
         "run_id": "same",

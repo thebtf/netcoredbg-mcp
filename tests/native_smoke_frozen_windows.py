@@ -24,16 +24,7 @@ BEFORE_AFTER = ("before", "after")
 V1 = "v1-mixed-invoke-assert"
 BASELINE = "baseline-owned-invoke"
 DRAG = actions.DRAG_NAMES
-WAIT_ROWS = (
-    ("noop-literal", {"kind": "noop"}, "file"), ("ui-noop-literal", actions.NOOP, "direct"),
-    ("wait-zero", {"kind": "wait", "idle_ms": 0}, "file"),
-    ("wait-positive-string", {"kind": "wait", "idle_ms": "60"}, "start"),
-    ("wait-positive-number", {"kind": "wait", "idle_ms": 60.0}, "file"),
-    ("wait-default", {"kind": "wait"}, "file"),
-    *((f"wait-refuses-{label}", {"kind": "wait", "idle_ms": value}, "file") for label, value in (
-        ("negative", -1), ("fractional", 1.5), ("bool", True), ("invalid", "abc"), ("ceiling", 2_147_483_648),
-    )),
-)
+WAIT_ROWS = actions.WAIT_ROWS
 ROUTES = {"file": smoke.RUN, "start": actions.START, "direct": actions.DIRECT}
 
 
@@ -109,11 +100,13 @@ async def execute(peer, project, evidence, plan, route, row):
     row["validationRequest"], validation = await actions.tool(peer, smoke.VALIDATE, **kwargs)
     if validation["can_run"] is not True:
         require(route == "file", "reference refused an inline plan before a safe execution route was available")
+    started = perf_counter_ns()
     row["runRequest"], result = await actions.tool(peer, ROUTES[route], **kwargs)
     if route != "direct" and result.get("status") == "RUNNING":
         run_id = result["run_id"]
         row["runId"] = run_id
         result = await actions.terminal_result(peer, run_id, row)
+        row["executionNs"] = perf_counter_ns() - started
     row["status"] = result["status"]
     return result
 
@@ -730,14 +723,15 @@ def dynamic_plan(root, name, project, report, wire):
     return baseline_plan(launch, project)[0], "file", actions.Cell(name, {"kind": "ui.invoke", "selector": actions.BUTTON}, "invoke")
 
 
-def headless_effect(result, cell, observed, action):
+def headless_effect(side, cell, observed, action, *, reference):
+    result = side["result"]
     kind = cell.action["kind"]
     require(result["status"] == "PASS" and observed["status"] == action["status"] == "PASS" and
             action["route"] == ("wait" if kind == "wait" else "noop"), f"{cell.name}: wrong ordinary wait/noop")
     require([observed["probes"][phase][0]["value"] for phase in BEFORE_AFTER] == ["unchanged"] * 2,
             f"{cell.name}: original file probe did not observe the unchanged sentinel")
-    if cell.name.startswith("wait-positive"):
-        require(action["duration_ms"] >= 50, f"{cell.name}: wait reported no occupied interval")
+    if kind == "wait":
+        actions.check_wait_duration(cell.name, action, cell.action, side.get("executionNs"), reference=reference)
 
 
 TARGET_REQUIREMENTS = frozenset({
@@ -1000,8 +994,8 @@ def compare_row(name, candidate, released, root_candidates, root_reference):
                     old_action["requested"]["action"] == cell.action["kind"], "not the inherited protected refusal")
     probes = compare_probes(cell, observed, old_observed)
     if group == "headless":
-        headless_effect(left, cell, observed, action)
-        headless_effect(right, cell, old_observed, old_action)
+        headless_effect(candidate, cell, observed, action, reference=False)
+        headless_effect(released, cell, old_observed, old_action, reference=True)
         for root in (root_candidates, root_reference):
             require(load(root / "sentinel-before.json") == load(root / "sentinel-after.json") == {"marker": "unchanged"},
                     "original headless sentinel changed")
@@ -1060,6 +1054,8 @@ def _replay_peer(root, label, rows):
             row[label] = locators
             row[f"{label}Status"] = terminal["status"]
             side = {"group": group, "cell": cell, "validation": validation, "result": terminal, "locators": locators}
+            if group == "headless":
+                side["executionNs"] = local.get("executionNs")
             if group == "relaunch":
                 phase = "retirement"
                 require_relaunch_idle(wire, local, locators)
