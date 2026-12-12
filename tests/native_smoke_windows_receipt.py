@@ -78,8 +78,10 @@ async def run_observers(mode, scope, lanes, evidence, qualify):
     selected = selected_observers(mode, scope)
     outcomes = {}
     for name in selected:
+        stage = "capture"
         try:
             record = await lanes[name]()
+            stage = "validate"
             if name == "installed-profiles":
                 require(not load(evidence / name / "replayed.json")["gaps"], "incomplete profile observations")
             elif name == "frameworks":
@@ -91,8 +93,8 @@ async def run_observers(mode, scope, lanes, evidence, qualify):
                         and not record.get("gaps"),
                         "incomplete smoke observations")
             outcomes[name] = "OBSERVED"
-        except (OSError, RuntimeError, TypeError, ValueError, KeyError, IndexError) as error:
-            outcomes[name] = type(error).__name__
+        except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError, IndexError) as error:
+            outcomes[name] = {"stage": stage, "error": type(error).__name__}
     pair.save(evidence / "reservation-outcomes.json", outcomes)
     if "actions" in selected:
         comparison = compare_ordinary(evidence / "actions", evidence / "actions-reference")

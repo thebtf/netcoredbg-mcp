@@ -2217,6 +2217,7 @@ async def observe_actions(
                         await asyncio.gather(sampler, return_exceptions=True)
     except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
         report["issues"].append(str(error) or type(error).__name__)
+        report["issues"].extend(getattr(error, "__notes__", ()))
     finally:
         if peer is not None:
             install.save(evidence / "actions-frames.json", peer.frames)

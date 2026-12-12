@@ -538,9 +538,10 @@ class Fixture:
                 "the stopped worker did not evaluate the fixture's pair in one frame",
             )
         finally:
-            await captured.call(
-                "remove_breakpoint", "worker-disarm", file=str(self.source), line=line
-            )
+            with plans.cleanup_step("remove worker breakpoint"):
+                await captured.call(
+                    "remove_breakpoint", "worker-disarm", file=str(self.source), line=line
+                )
         await captured.call("continue_execution", "worker-resume", thread_id=self.thread)
         async with asyncio.timeout(media.RENDEZVOUS_TIMEOUT_SECONDS):
             while (await captured.call(plans.STATE, "worker-resumed")).get("state") != "running":
@@ -1269,14 +1270,14 @@ async def observe_media(
                 require(not capture.peer.late_replies, "uncorrelated late MCP reply")
             finally:
                 try:
-                    if capture.active is not None:
-                        await capture.read(STOP, capture.active, "failure-cleanup-stop")
-                    if (
-                        fixture is not None
-                        and not fixture.stop_requested
-                        and Owned.live(fixture.process) is not None
-                    ):
-                        await retire(fixture, record["cleanup"])
+                    try:
+                        with plans.cleanup_step("stop run"):
+                            if capture.active is not None:
+                                await capture.read(STOP, capture.active, "failure-cleanup-stop")
+                    finally:
+                        with plans.cleanup_step("retire debugger"):
+                            if fixture is not None and not fixture.stop_requested and Owned.live(fixture.process) is not None:
+                                await retire(fixture, record["cleanup"])
                 finally:
                     try:
                         await plans.close_peer(process, owned, record["cleanup"])

@@ -2758,6 +2758,11 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath $dir
           $tool = @(Get-ChildItem -LiteralPath $dir -Filter 'age.exe' -File -Recurse)
           if ($tool.Count -ne 1) { throw 'Expected the single pinned age executable' }
+          $check = Join-Path $dir 'recipient-check.age'
+          'NCD-009 transport probe' | & $tool[0].FullName --encrypt --recipient $env:NCD009_RECIPIENT --output $check
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $check -PathType Leaf)) {
+            throw 'Cannot encrypt to the configured evidence recipient'
+          }
           "NCD009_AGE_EXE=$($tool[0].FullName)" >> $env:GITHUB_ENV
       - name: Observe the installed product in one isolated Windows session
         shell: pwsh

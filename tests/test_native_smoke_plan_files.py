@@ -5,6 +5,24 @@ import pytest
 from tests import native_smoke_plan_files as smoke
 
 
+def test_cleanup_preserves_the_original_failure_and_each_release_outcome():
+    with pytest.raises(ValueError, match="original refusal") as problem:
+        try:
+            raise ValueError("original refusal")
+        finally:
+            with smoke.cleanup_step("stop run"):
+                raise TimeoutError("sensitive stop detail")
+            with smoke.cleanup_step("retire debugger"):
+                raise OSError("sensitive host detail")
+    assert problem.value.__notes__ == ["stop run: TimeoutError", "retire debugger: OSError"]
+
+
+def test_failed_teardown_without_prior_failure_is_a_failure():
+    with pytest.raises(TimeoutError):
+        with smoke.cleanup_step("close client"):
+            raise TimeoutError()
+
+
 def test_exact_plan_source_is_required_for_admitted_file(tmp_path: Path):
     source = smoke.plan_source(tmp_path / "plan.yaml", "yaml")
     reply = {"status": "PASS", "can_run": True, "case_count": 1, "validation_errors": []}

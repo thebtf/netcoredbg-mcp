@@ -58,7 +58,20 @@ def test_partial_profile_is_not_a_successful_diagnostic(tmp_path):
     with pytest.raises(ValueError, match="incomplete installed"):
         asyncio.run(receipt.run_observers("diagnostic", "smoke-installed-profiles", {"installed-profiles": partial},
                                           tmp_path, lambda: pytest.fail("partial receipt")))
-    assert receipt.load(tmp_path / "reservation-outcomes.json")["installed-profiles"] != "OBSERVED"
+    failure = receipt.load(tmp_path / "reservation-outcomes.json")["installed-profiles"]
+    assert failure["stage"] == "validate" and failure["error"] == "ValueError"
+
+
+def test_capture_does_not_publish_exception_payloads(tmp_path):
+    async def failure():
+        raise ValueError("private diagnostic text")
+
+    with pytest.raises(ValueError, match="incomplete installed"):
+        asyncio.run(receipt.run_observers("diagnostic", "smoke-installed-media", {"media": failure},
+                                          tmp_path, lambda: pytest.fail("issued receipt")))
+    assert receipt.load(tmp_path / "reservation-outcomes.json") == {
+        "media": {"stage": "capture", "error": "ValueError"}
+    }
 
 
 @pytest.mark.parametrize("report", [{"status": "UNPROVEN"}, {"status": "OBSERVED", "issues": ["incomplete"]},
