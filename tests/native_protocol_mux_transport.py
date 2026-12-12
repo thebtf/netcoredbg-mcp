@@ -45,6 +45,7 @@ import psutil
 from . import native_installed_pair as pair
 from . import native_protocol_mux as mux
 from .installed_reference_consumer import require
+from .native_debugger_platforms import ADDITIONAL
 from .native_replacement_probe import RecordingWire
 
 CLIENTS = ("a", "b")
@@ -70,7 +71,7 @@ def admission(side_plan: dict, executable, *, environ=None) -> dict:
     """Refuse unless this is a hosted side whose daemon only this capture can dial."""
     environ = os.environ if environ is None else environ
     require(
-        {"namespace", "endpoint", "private", "clients", "env"} <= set(side_plan),
+        {"platform", "namespace", "endpoint", "private", "clients", "env"} <= set(side_plan),
         "the transport takes one derived side, not a whole plan",
     )
     space = side_plan["namespace"]
@@ -83,9 +84,20 @@ def admission(side_plan: dict, executable, *, environ=None) -> dict:
         Path(space["control"]).is_relative_to(Path(side_plan["private"])),
         "the daemon namespace is not inside this side's private root",
     )
-    key = "windows-x64" if "pipe" in space else "linux-x64"
+    key = side_plan["platform"]
     mux.attestable(key)
-    runner_os, sys_platform = pair.RUNNERS[key]
+    if key in ADDITIONAL:
+        from .native_install_runner import PLATFORMS
+
+        runner_os, arch, _, _ = PLATFORMS[key]
+        sys_platform = "darwin" if runner_os == "macOS" else "linux"
+        require((environ.get("GITHUB_JOB"), environ.get("CANDIDATE_SCOPE"), environ.get("INSTALL_PLATFORM"),
+                 environ.get("RUNNER_ARCH")) == ("candidate-debugger", "candidate-debugger", key, arch),
+                "Expected the exact assembled debugger mux reservation")
+    else:
+        runner_os, sys_platform = pair.RUNNERS[key]
+    require(("pipe" in space) == (key == "windows-x64")
+            and side_plan["endpoint"] == mux.endpoint(space), "Expected the derived platform endpoint")
     require(
         environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
         "the transport only runs on a disposable hosted runner",

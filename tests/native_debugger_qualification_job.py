@@ -146,9 +146,17 @@ def capture_groups(prepared, checkout: Path) -> dict:
     from . import native_value_qualification as values
 
     platform = prepared.origin["platform"]
+    from .native_debugger_platforms import ADDITIONAL
+
+    mux_input = None
+    if platform in ADDITIONAL:
+        directory = prepared.scratch / "mux-input"
+        reserved = directory / mux.download(platform)[0]
+        mux_input, mux_record = mux.stage(platform, directory, pre_staged=reserved if reserved.exists() else None)
+        pair.save(prepared.evidence / "mux-input.json", mux_record)
     lifecycle_result = lifecycle.capture(prepared, checkout)
-    protocol_result = protocol.capture(prepared, checkout)
-    mux_engine = prepared.scratch / mux_active.JOURNEY / "mux-bin" / mux.download(platform)[0]
+    protocol_result = protocol.capture(prepared, checkout, mux_input=mux_input)
+    mux_engine = mux_input or prepared.scratch / mux_active.JOURNEY / "mux-bin" / mux.download(platform)[0]
     race_result = controlled.capture(prepared, lifecycle_result, mux_engine)
     phases = (
         lifecycle_result.observations,
@@ -178,6 +186,7 @@ def run_installed(inputs, root, checkout):
     header = {**inputs["observer"], "packageSha256": inputs["packageSha256"], "jobId": inputs["jobId"]}
     cases = evidence.write_index(prepared.evidence, header, groups,
                                  profiles=evidence.required_profiles(), cases=evidence.CASES)
+    evidence._structured_budget(prepared.evidence)
     pair.save(prepared.evidence / "candidate.json", {**inputs, "cases": cases, "ownedCleanup": True})
 
 

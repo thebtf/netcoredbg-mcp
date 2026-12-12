@@ -273,12 +273,30 @@ def observe_attach(root, inputs):
     save(evidence / 'attachment.json', {'candidate': inputs, 'stock': stock, 'attach': result})
 
 
+def observe_posix_families(root, inputs):
+    from .native_posix_behavior import capture_installed
+    from .native_posix_provision_choice import stock_adapter
+
+    stock, evidence = {}, root / 'evidence'
+    adapter = stock_adapter(inputs['platform'], root, evidence, stock)
+    save(evidence / 'adapter.json', stock)
+    prepared = dict(inputs, stockAdapter=str(adapter), stockAdapterSha256=stock['asset']['memberSha256'])
+    asyncio.run(capture_installed(root, prepared, evidence / 'behavior'))
+    verify_install(inputs)
+
+
 def observe(root, origin):
     inputs = json.loads((root / 'received.json').read_bytes())
     require_consumer(inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE'])
     if os.environ['GITHUB_JOB'] == 'candidate-debugger':
         from .native_debugger_qualification_job import run_installed
 
+        from .native_debugger_platforms import ADDITIONAL
+
+        if origin.platform in ADDITIONAL:
+            from .native_protocol_mux import stage
+
+            stage(origin.platform, root / 'mux-input')
         run_installed(inputs, root, installer.REPO)
         return
     if os.environ['GITHUB_JOB'] == 'candidate-linux':
@@ -289,11 +307,14 @@ def observe(root, origin):
         save(root / 'evidence/candidate.json', inputs)
         return
     verify_install(inputs)
-    if os.environ['CANDIDATE_SCOPE'] == 'candidate-recovery':
+    if os.environ['CANDIDATE_SCOPE'] in ('candidate-recovery', 'candidate-portability'):
         from .native_assembled_recovery import observe_recovery
 
-        inputs = installer.prepare_observers(root, inputs, fixture=None)
+        include_behavior = origin.platform in posix.PLATFORMS and os.environ['CANDIDATE_SCOPE'] == 'candidate-portability'
+        inputs = installer.prepare_observers(root, inputs, fixture='NativePauseApp' if include_behavior else None)
         asyncio.run(observe_recovery(root, inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE']))
+        if include_behavior:
+            observe_posix_families(root, inputs)
         return
     inputs = installer.prepare_observers(root, inputs)
     if os.environ['CANDIDATE_SCOPE'] == 'candidate-attach':

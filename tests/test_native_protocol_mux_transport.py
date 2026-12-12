@@ -210,6 +210,7 @@ def side_plan(tmp_path: Path, *, platform: str = PLATFORM) -> dict:
             }
         )
     return {
+        "platform": platform,
         "namespace": space,
         "endpoint": mux.endpoint(space),
         "private": str(private),
@@ -305,6 +306,7 @@ def test_a_plan_for_another_platform_is_refused(tmp_path):
     private = PurePosixPath("/tmp/ncd/r/p")
     space = mux.namespace("linux-x64", private / "t")
     plan = {
+        "platform": other,
         "namespace": space,
         "endpoint": mux.endpoint(space),
         "private": str(private),

@@ -10,6 +10,7 @@ from . import native_lifecycle_launch as launch
 from . import native_lifecycle_launch_options as options
 from . import native_lifecycle_observations as observe
 from . import native_lifecycle_shim_alternate as alternate
+from .native_debugger_platforms import darwin_adjacent_shim, replay_platform, shim_name, shim_source
 from .native_lifecycle_acceptance_ownership import _Capture, _cold, _lifetime
 
 require = launch.require
@@ -159,13 +160,16 @@ def _parent_adapter(c, record, adapter, *, alternate_selection=False):
 def _stock(c, identity, record, start, debugger):
     shim = c.stages["shimSelection"]
     target = dict(zip(("pid", "birth"), _lifetime(record)))
-    windows = identity["platform"] == "windows-x64"
+    platform = identity["platform"]
+    windows = platform == "windows-x64"
     image = _parent_adapter(c, record, shim["adapter"])
-    path = image.with_name(launch.SHIM_NAMES[identity["platform"]])
+    path = image.with_name(shim_name(platform))
+    if platform.startswith("macos-"):
+        darwin_adjacent_shim(shim["loader"], _lifetime(shim["adapter"]), platform)
     baseline, module = shim["stock"], shim["module"]
     require(image == debugger and image.name == identity["stockAdapter"] and image.is_absolute() and
             shim["startRequestId"] == _id(start) and shim["target"] == target and
-            shim["source"] == ("windows-toolhelp-modules" if windows else "linux-executable-mappings") and
+            shim["source"] == shim_source(platform) and
             shim["selection"] == "stock-adjacent" and shim["alternateSelection"] == "not-exercised" and
             shim["nativePrivateStagingPlatformApplicable"] is windows and
             baseline == shim["stockAfterStops"] and baseline["adapterSha256"] == identity["stockAdapterSha256"] and
@@ -281,7 +285,7 @@ def _full(c, identity):
     generation = initial["generation"]
     require(re.fullmatch(r"[0-9a-f]{12}-g1", generation) is not None and initial["label"] == generation,
             "Initial launch fixture generation is malformed")
-    console_stealth = True if identity["platform"] == "linux-x64" and not _archived_stock(identity) else None
+    console_stealth = True if identity["platform"] != "windows-x64" and not _archived_stock(identity) else None
     peer_sample = stages.get("peerEnvironmentBeforeLaunch")
     removal = None
     if peer_sample is not None or not _archived_stock(identity):
@@ -576,7 +580,7 @@ def _alternate(c, identity, full):
 
 def prove_launch(output: Path, identity: dict) -> dict:
     """Return AC-037-1 launch evidence. The caller must reject every gap for current captures."""
-    windows = identity["platform"] == alternate.PLATFORM
+    windows = replay_platform(identity) == alternate.PLATFORM
     gaps = []
     side_evidence = {}
     optional = [(launch.LAUNCH_OPTIONS, _launch_options)]

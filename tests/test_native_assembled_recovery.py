@@ -12,6 +12,34 @@ ORIGINAL = b'{"mcpServers": { "netcoredbg": {"command":"netcoredbg-mcp"}, "anoth
 CANDIDATE = {'command': '/installed/candidate', 'args': ['--legacy-compat', '--project-from-cwd']}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('server_id', [0, 2])
+async def test_client_handles_roots_while_search_is_outstanding(tmp_path, server_id):
+    import asyncio
+    from types import SimpleNamespace
+    from .native_assembled_recovery import Peer
+
+    class Input:
+        def __init__(self):
+            self.sent = []
+
+        def write(self, data):
+            self.sent.append(json.loads(data))
+
+        async def drain(self):
+            pass
+
+    peer = SimpleNamespace(stdin=Input(), stdout=asyncio.StreamReader())
+    for frame in ({'method': 'roots/list', 'id': server_id}, {'id': 2, 'result': {'marker': 'owned'}}):
+        peer.stdout.feed_data((json.dumps({'jsonrpc': '2.0', **frame}) + '\n').encode())
+    client = Peer(peer, tmp_path)
+    client.next_id = 2
+    result = await client.request('tools/call', {'name': 'find_code_symbol', 'arguments': {'name': 'Marker'}})
+    root, = peer.stdin.sent[1]['result']['roots']
+    assert peer.stdin.sent[1]['id'] == server_id and root['uri'] == tmp_path.resolve().as_uri()
+    assert result == {'marker': 'owned'}
+
+
 def test_exact_client_bytes_are_restored_even_when_candidate_fails(tmp_path):
     store = tmp_path / 'client.json'
     store.write_bytes(ORIGINAL)

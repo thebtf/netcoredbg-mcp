@@ -148,7 +148,7 @@ def verify_symbol_rows(calls, fixtures, platform):
             "Missing symbol lookup results for a granted root or selector")
 
 
-def success_rows(output, inputs, side):
+def success_rows(output, inputs, side, *, posix_stock=False):
     source_path, build_path = (output / kind / side for kind in ("source", "build"))
     expected_entry = inputs["host" if side == "candidate" else "reference"]
     records = {
@@ -199,7 +199,7 @@ def success_rows(output, inputs, side):
     )
     diagnostics = [step(row.request, row.response) for row in build.values()]
     enc = output / "enc"
-    if inputs["platform"] == "linux-x64":
+    if inputs["platform"] == "linux-x64" or posix_stock:
         unsupported = load(enc / "enc-setup.json")
         require(
             unsupported["argv"][0] == inputs["host"]

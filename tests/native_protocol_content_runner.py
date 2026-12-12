@@ -573,7 +573,8 @@ def capture_negotiation(sides, adapter, output, profile, *, separate_workspace=F
     return records
 
 
-def capture_console_observers(platform, sides, adapter, checkout, work, output, retain, *, owner_observer=None):
+def capture_console_observers(platform, sides, adapter, checkout, work, output, retain, *,
+                              owner_observer=None, mux_input=None):
     """Capture the staged assembler's own peers. No build/install of either product here."""
     fixture = work / "fixture"
     fixture.mkdir()
@@ -629,7 +630,7 @@ def capture_console_observers(platform, sides, adapter, checkout, work, output, 
         mux_sides = {side: (peer, argv, stage / side) for side, (peer, argv, _) in sides.items()}
         capture_mux(platform, mux_sides, adapter, stage, evidence, active_checkout=checkout,
                     other_client_stop=other_stop, retain=retain,
-                    owner_observer=None if other_stop else owner_observer)
+                    owner_observer=None if other_stop else owner_observer, mux_input=mux_input)
 
 
 def run_owned(args, checkout, scratch, output):
@@ -889,7 +890,7 @@ def allocate_mux_root(platform, environ):
 
 
 def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None,
-                other_client_stop=False, retain=None, owner_observer=None):
+                other_client_stop=False, retain=None, owner_observer=None, mux_input=None):
     from .native_protocol_mux_transport import capture as capture_transport
 
     launch = {
@@ -905,7 +906,7 @@ def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None,
     # an exclusive directory under this disposable account; never change its parent ACLs.
     root = allocate_mux_root(platform, os.environ)
     pair.save(output / "raw" / "mux-namespace.json", {"ownedRoot": str(root)})
-    plan = mux.plan(platform, work / "mux-bin", root, launch)
+    plan = mux.plan(platform, work / "mux-bin", root, launch, pre_staged=mux_input)
     results = {}
     for side in SIDES:
         settings = plan["sides"][side]

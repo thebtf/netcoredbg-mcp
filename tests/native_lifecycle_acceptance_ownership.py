@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from xml.etree import ElementTree
 
 from . import native_lifecycle_startup_failure as startup
+from .native_debugger_platforms import ADDITIONAL, STANDALONE, linux_attach_retry, replay_platform
 from .native_lifecycle_driver import clean_eof, validate_mux_archive
 from .native_lifecycle_launch import (
     ATTACH_RETAINED_ERROR, ATTACH_RETRY_WITNESS, BIRTH_TOLERANCE_MS, FACTS_PREFIX, MUX_OTHER, MUX_OWNER,
@@ -320,9 +321,15 @@ def _attach_retry(c, calls, target, adapter):
     require(observer_args.count("--root") == 1 and observer_args.index("--root") + 1 < len(observer_args),
             "No unique private observer root for the CLR lease")
     root = PurePosixPath(observer_args[observer_args.index("--root") + 1])
+    temporary = root / "tmp"
+    if c.platform in ADDITIONAL:
+        require(observer_args.count("--attach-temp") == 1, "Missing the original short socket namespace")
+        temporary = PurePosixPath(observer_args[observer_args.index("--attach-temp") + 1])
+        require(temporary.parent == PurePosixPath("/tmp") and temporary.name.startswith("n47-"),
+                "Wrong private Linux CLR socket namespace")
     require(stage == adapter.parent and stage.parent == PurePosixPath("/tmp") and
             re.fullmatch(r"\.native-passive-stage-[0-9a-f]{32}", stage.name) is not None and
-            root.is_absolute() and ".." not in root.parts and lease.parent == root / "tmp" and
+            root.is_absolute() and ".." not in root.parts and lease.parent == temporary and
             re.fullmatch(r"netcoredbg-clr-[0-9a-f]{32}", lease.name) is not None and
             resources["adapterSha256"] == c.record["identity"]["stockAdapterSha256"] and
             resources["adapter"] == c.stage["adapter"] and resources["targetPid"] == target[0],
@@ -340,7 +347,7 @@ def _attach_retry(c, calls, target, adapter):
 
 def _attach(c):
     stage = c.stage
-    linux_candidate = c.native and c.platform == "linux-x64"
+    linux_candidate = c.native and linux_attach_retry(c.platform)
     identity = c.record["identity"]
     historical = linux_candidate and (identity["runId"], identity["attempt"], identity["sourceSha"]) in HISTORICAL_LINUX_ATTACH
     needs_retry = linux_candidate and not historical
@@ -860,8 +867,9 @@ def prove_ownership(output: Path, identity: dict) -> dict:
 
 def replay_ownership(output: Path, identity: dict) -> dict:
     """Rebuild installed ownership observations without relying on managed test receipts."""
-    platform = identity.get("platform")
-    require(platform in {"linux-x64", "windows-x64"} and identity.get("card") in {"NCD-007", "NCD-037"}
+    platform = replay_platform(identity)
+    require((identity.get("card") == "NCD-007" or
+             (platform in STANDALONE and identity.get("card") == "NCD-037"))
             and identity.get("journey") == "compound", "wrong installed ownership identity")
     traces = {}
     gaps = []
@@ -874,7 +882,8 @@ def replay_ownership(output: Path, identity: dict) -> dict:
                 require(capture.anchor not in seen, "repeated peer lifetime across isolated scopes")
                 seen.add(capture.anchor)
                 trace[scope] = replay(capture)
-                if scope == "attach" and capture.native and platform == "linux-x64" and trace[scope]["retainedRetry"] is None:
+                if (scope == "attach" and capture.native and linux_attach_retry(platform)
+                        and trace[scope]["retainedRetry"] is None):
                     gaps.append({"path": (capture.raw / _ATTACH_RETRY_RAW).relative_to(output).as_posix(),
                                  "error": _ATTACH_RETRY_GAP})
                 if scope == "owner-tools" and trace[scope]["hygieneExplicit"] is None:

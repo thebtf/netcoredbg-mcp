@@ -17,10 +17,12 @@ from .installed_python_reference import (
 from .installed_reference_consumer import require
 from .native_protocol_qualification import ReleasedWheel
 
+from .native_debugger_platforms import ADDITIONAL, ASSEMBLED, STANDALONE, admit_assembled, replay_platform
+
 CARD = "NCD-007"
 JOB = "debugger-qualification"
 LABEL = "007-qual"
-PLATFORMS = ("windows-x64", "linux-x64")
+PLATFORMS = STANDALONE
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,7 @@ class PreparedDebuggerPair:
     reference: ReleasedWheel
     adapter: Path
     origin: dict
+    stock_archive: Path
 
 
 def admit(platform: str, checkout: Path) -> dict:
@@ -109,18 +112,36 @@ def prepare(platform: str, checkout: Path) -> PreparedDebuggerPair:
 def prepare_installed(inputs, scratch, evidence, checkout):
     from .native_assembled_candidate import require_consumer, verify_install
 
-    observer = inputs["observer"]
+    from .native_install_runner import PLATFORMS as HOSTS, REPO
+
     platform = inputs["platform"]
-    require(platform in PLATFORMS and os.environ.get("GITHUB_JOB") == "candidate-debugger",
-            "Expected the registered debugger consumer")
-    current = pair.admission("NCD-047", platform, checkout, os.environ["GITHUB_SHA"],
-                             run_id=observer["runId"], attempt=observer["attempt"], owned_children=0)
+    require(platform in ASSEMBLED and checkout.resolve() == REPO,
+            "Expected the registered debugger consumer checkout")
+    reserved = admit_assembled(platform)
+    os_label, arch, _, _ = HOSTS[platform]
+    run, attempt = (int(os.environ[name]) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
+    image = f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}"
+    require(run > 0 and attempt > 0 and inputs["runnerImage"] == image, "Wrong debugger consumer identity")
+    current = {"card": "NCD-047", "platform": platform, "sourceSha": os.environ["GITHUB_SHA"],
+               "runId": run, "attempt": attempt, "runnerImage": image, "runnerOs": os_label,
+               "runnerArch": arch, "ownedChildren": 0}
     require_consumer(inputs, {**inputs, **current}, os.environ["CANDIDATE_MODE"])
     candidate = Path(inputs["host"])
-    require(candidate.parent == scratch / "installed" and evidence == scratch / "evidence"
-            and not evidence.exists(), "Expected a fresh debugger reservation")
+    require(scratch == reserved and scratch.resolve(strict=True) == scratch
+            and candidate.parent == scratch / "installed" and evidence == scratch / "evidence"
+            and Path(inputs["package"]).parent == scratch and not evidence.exists(),
+            "Expected a fresh debugger reservation")
     verify_install(inputs)
     evidence.mkdir()
+    if platform in ADDITIONAL:
+        from .native_posix_provision_choice import HOSTS as STOCK_HOSTS, inspect_image
+
+        raw = evidence / "host-image"
+        raw.mkdir()
+        image = inspect_image(candidate, {}, raw, {})
+        require(image["executable"] and image["architecture"] == STOCK_HOSTS[platform][3]
+                and image["sha256"] == inputs["hostSha256"], "Wrong native architecture or bytes for the installed apphost")
+        pair.save(raw / "image.json", image)
     # The family readers retain their own schema; the outer job owns the assembly verdict.
     stamp = {**current, "card": CARD, "jobId": inputs["jobId"], "assembly": inputs,
              "hostSha256": inputs["hostSha256"], "packageSha256": inputs["packageSha256"],
@@ -134,7 +155,17 @@ def install_reference_pair(scratch, evidence, package, candidate, stamp):
     _, executable = install_reference(scratch / "reference", wheel, release_dependencies(scratch))
     reference = ReleasedWheel(wheel, executable)
     reference.verify()
-    adapter = pair.stock_adapter(platform, scratch)
+    stock = {}
+    if platform in ADDITIONAL:
+        from .native_posix_provision_choice import stock_adapter
+
+        adapter = stock_adapter(platform, scratch, evidence, stock)
+        asset = stock["asset"]
+        archive = scratch / f"{asset['tag']}-{asset['name']}"
+        pair.save(evidence / "stock.json", stock)
+    else:
+        adapter = pair.stock_adapter(platform, scratch)
+        archive = scratch / pair.STOCK[platform][0]
     origin = {
         **stamp,
         "scope": "qualification",
@@ -146,5 +177,8 @@ def install_reference_pair(scratch, evidence, package, candidate, stamp):
         "referenceFiles": reference.package_files(platform),
         "stockAdapter": {"path": str(adapter), "sha256": pair.sha256(adapter)},
     }
+    if stock:
+        origin["stockAsset"] = stock["asset"]
+    replay_platform(origin)
     pair.save(evidence / "origin.json", origin)
-    return PreparedDebuggerPair(scratch, evidence, package, candidate, reference, adapter, origin)
+    return PreparedDebuggerPair(scratch, evidence, package, candidate, reference, adapter, origin, archive)

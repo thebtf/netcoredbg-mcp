@@ -17,7 +17,8 @@ from pathlib import Path
 import psutil
 
 from .installed_python_reference import DIGEST, RELEASE, WHEEL
-from .installed_reference_consumer import CLIENT, PROTOCOL, Wire
+from .installed_reference_consumer import CLIENT, PROTOCOL
+from .native_expression_consumer import Peer
 from .native_assembled_candidate import require_consumer, verify_install
 from .native_install_journey import Family, same_file
 from .native_install_preservation import NO_WINDOW, bare_environment
@@ -141,7 +142,6 @@ async def exchange(store, entry, root, work, evidence, project, marker, *, platf
     selection, executable = registration(store, entry, root, env, native=native)
     env.update(selection.get('env', {}))
     family = Family()
-    frames = []
     label = 'candidate' if native else 'restored'
     receipt = {'configSha256': sha256(store), 'selection': selection, 'resolvedCommand': str(executable),
                'commandSha256': sha256(executable), 'cwd': str(project), 'forced': False}
@@ -149,10 +149,10 @@ async def exchange(store, entry, root, work, evidence, project, marker, *, platf
         process = await asyncio.create_subprocess_exec(
             str(executable), *selection['args'], cwd=project, env=env, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=stderr, creationflags=NO_WINDOW)
-        wire = Wire(process, frames=frames)
+        wire = Peer(process, project)
         try:
             initialized = await wire.request('initialize', {'protocolVersion': PROTOCOL,
-                                                             'clientInfo': CLIENT, 'capabilities': {}})
+                                                             'clientInfo': CLIENT, 'capabilities': {'roots': {}}})
             expected = ('netcoredbg-mcp-stateless', '1.0.0') if native else ('netcoredbg-mcp', '1.25.0')
             server = initialized['serverInfo']
             require(initialized['protocolVersion'] == PROTOCOL and (server['name'], server['version']) == expected,
@@ -195,7 +195,7 @@ async def exchange(store, entry, root, work, evidence, project, marker, *, platf
                         await asyncio.wait_for(process.wait(), 5)
             finally:
                 receipt['cleanup'] = await family.closed()
-                save(evidence / f'{label}-wire.json', frames)
+                save(evidence / f'{label}-wire.json', wire.frames)
                 save(evidence / f'{label}-peer.json', receipt)
     require(receipt['cleanup']['complete'] and not receipt['cleanup']['remaining'] and not receipt['forced'],
             f'{label}: owned process cleanup was not confirmed')
