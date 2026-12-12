@@ -70,7 +70,9 @@ public sealed class LegacySmokeUiBindingTests
         Assert.Equal(status, (string?)row["status"]);
         Assert.True(row.TryGetPropertyValue("value", out var value));
         Assert.Equal(status == "PASS" ? actual : null, (string?)value);
-        if (status == "FAIL") Assert.Empty(step["actions"]!.AsArray());
+        var action = Assert.Single(step["actions"]!.AsArray())!.AsObject();
+        Assert.Equal("noop", (string?)action["route"]);
+        Assert.Equal("PASS", (string?)action["status"]);
     }
 
     [Theory]

@@ -141,7 +141,6 @@ public partial class MainWindow
         dispatcher.SetApartmentState(ApartmentState.STA);
         dispatcher.Start();
 
-        // Generated probes inspect frame zero of the initial thread, not a named caller below a runtime wait.
         Thread.CurrentThread.Priority = ThreadPriority.Lowest;
         using var budget = new System.Threading.Timer(_ => _samplingComplete = true, null,
             TimeSpan.FromMinutes(4), Timeout.InfiniteTimeSpan);

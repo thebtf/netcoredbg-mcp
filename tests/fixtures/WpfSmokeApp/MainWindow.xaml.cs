@@ -704,7 +704,6 @@ public partial class MainWindow : Window
         var source = FindCueRowFromEventSource(e.OriginalSource) ?? FindVisibleCueRowAtPoint(point).Row;
         if (source is null) return;
         _pendingCueDrag = (point, BuildCueDragPayload(source));
-        // The grid's built-in range selector would otherwise capture the same press.
         if (CueDataGrid.SelectedItems.Contains(source)) e.Handled = true;
     }
 
