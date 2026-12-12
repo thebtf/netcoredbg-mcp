@@ -5343,7 +5343,8 @@ internal static partial class Program
                         (raw, admitted) => media.ObserveDiagnostic(probe, raw, admitted && media.AfterPhase)),
                 "app_diagnostics" => LegacySmokeAppDiagnostics.ObserveAsync(probe, diagnosticProject,
                     (expected, observationToken) => ObserveLegacyDiagnosticFreshnessAsync(expected, diagnosticProject, generation, sessionId, owner, observationToken),
-                    token, effect?.DiagnosticLaunch, effect?.DiagnosticAcquisitionProgress),
+                    token, effect?.DiagnosticLaunch, effect?.DiagnosticAcquisitionProgress,
+                    darwinObservation: effect?.DiagnosticFileObservation),
                 "debug.evaluate" when effect?.Media is not null && LegacySmokeMediaTransition.Label(probe) is not null =>
                     ObserveLegacySmokeMediaEvaluationAsync(probe, generation, sessionId, owner, effect, token),
                 "debug.evaluate" when effect is not null => ObserveLegacySmokeEvaluationAsync(probe["expression"]!.GetValue<string>(),

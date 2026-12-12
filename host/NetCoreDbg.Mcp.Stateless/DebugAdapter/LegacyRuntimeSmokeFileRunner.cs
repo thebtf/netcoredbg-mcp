@@ -269,7 +269,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 {
                     if (++probeCount > 16) return "up to 16 probes per case are supported";
                     if (probeNode is not JsonObject candidate) return "each probe must be an object";
-                    string? reason = UnsupportedProbe(candidate, allowLaunchDiagnostics: hasLaunchDiagnostics);
+                    string? reason = UnsupportedProbe(candidate, allowLaunchDiagnostics: hasLaunchDiagnostics, media: media is not null);
                     if (reason is not null) return reason;
                     if (Text(candidate["kind"]) == "oracle_pack" && candidate["sources"] is JsonArray sources)
                     {
@@ -577,11 +577,11 @@ internal static class LegacyRuntimeSmokeFileRunner
             foreach (var item in generated ?? LegacyRuntimeSmokeV2.Generate(root, [])) yield return (item, true);
     }
 
-    private static string? UnsupportedProbe(JsonObject probe, bool allowLaunchDiagnostics = false)
+    private static string? UnsupportedProbe(JsonObject probe, bool allowLaunchDiagnostics = false, bool media = false)
     {
         if (probe["name"] is not null && Text(probe["name"]) is null) return "probe name must be a string";
         if (LegacySmokeUiProbe.Supports(Text(probe["kind"]))) return null;
-        if (Text(probe["kind"]) == "app_diagnostics") return LegacySmokeAppDiagnostics.Unsupported(probe, allowLaunchDiagnostics);
+        if (Text(probe["kind"]) == "app_diagnostics") return LegacySmokeAppDiagnostics.Unsupported(probe, allowLaunchDiagnostics, media);
         if (Text(probe["kind"]) == "debug.tracepoint")
         {
             if (!Only(probe, "kind", "phase", "phases", "name", "file", "line", "expression", "expected_hit_count", "expected_route", "expected", "expect", "correlation_source", "identity"))
@@ -606,7 +606,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         (Text(input["kind"]) is not ("file.json" or "output.since" or "output.field" or "debug.evaluate" or "app_diagnostics" or "process.metric" or "debug.tracepoint") &&
                             !LegacySmokeUiProbe.Supports(Text(input["kind"]))))
                         return "native oracle_pack source kind is unsupported";
-                    if (UnsupportedProbe(input, allowLaunchDiagnostics) is { } reason) return reason;
+                    if (UnsupportedProbe(input, allowLaunchDiagnostics, media) is { } reason) return reason;
                 }
             }
             return null;
@@ -1083,9 +1083,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 observation = MissingObserver(probe, kind);
                             else
                             {
-                                if (kind == "app_diagnostics" && effect is { DiagnosticProgress: { } publish })
+                                if (kind == "app_diagnostics" && effect is not null)
                                 {
-                                    effect.DiagnosticAcquisitionProgress = (field, metadata) =>
+                                    if (LegacySmokeAppDiagnostics.UsesDarwinWorker(request))
+                                        effect.DiagnosticFileObservation = fileObservation ??= new LinuxFileObservationSession();
+                                    if (effect.DiagnosticProgress is { } publish) effect.DiagnosticAcquisitionProgress = (field, metadata) =>
                                     {
                                         var row = DiagnosticRow(probe, afterPhase, probeIndex, "RUNNING");
                                         if (selectedMedia) row["progress"] = new JsonObject { ["field"] = field };
@@ -1099,7 +1101,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                                         publish(row);
                                     };
                                     try { observation = await probeObserver(request, executionToken).ConfigureAwait(false); }
-                                    finally { effect.DiagnosticAcquisitionProgress = null; }
+                                    finally
+                                    {
+                                        effect.DiagnosticAcquisitionProgress = null;
+                                        effect.DiagnosticFileObservation = null;
+                                    }
                                 }
                                 else observation = await probeObserver(request, executionToken).ConfigureAwait(false);
                             }

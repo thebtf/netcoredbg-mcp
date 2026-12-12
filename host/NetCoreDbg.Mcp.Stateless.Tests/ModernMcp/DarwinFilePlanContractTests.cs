@@ -152,6 +152,60 @@ public sealed class DarwinFilePlanContractTests
         }
     }
 
+    [Theory]
+    [InlineData("observed")]
+    [InlineData("missing")]
+    [InlineData("outside")]
+    [InlineData("link")]
+    public async Task DiagnosticWaitReturnsOnlyTheOriginalScopedPublication(string variant)
+    {
+        if (!OperatingSystem.IsMacOSVersionAtLeast(15, 5)) return;
+        using var files = new FilePlanFixture();
+        string file = Path.Combine(files.Project, "published.json");
+        string outside = Path.Combine(files.Root, "outside.json");
+        string witness = Guid.NewGuid().ToString("N");
+        var publication = new JsonObject { ["observations"] = new JsonArray(new JsonObject
+        {
+            ["status"] = "PASS", ["value"] = new JsonObject { ["marker"] = witness },
+        }) };
+        if (variant != "missing")
+            await File.WriteAllTextAsync(variant == "observed" ? file : outside, publication.ToJsonString());
+        if (variant == "link") File.CreateSymbolicLink(file, outside);
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2","name":"diagnostic-wait","cases":[{"id":"report","transitions":[
+              {"id":"read","settle":{"idle_ms":0},"probes":[{"kind":"app_diagnostics","name":"result","phase":"after",
+               "schema":"netcoredbg.runtime_smoke.diagnostics.v1","app":{"name":"headless"},"status":"PASS","observations":[],
+               "redaction":{"omit_fields":[]},"limits":{"max_text_length":240,"max_list_items":8,"max_json_bytes":32768}}]}]}]}
+            """)!.AsObject();
+        plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!["wait_json"] = new JsonObject
+        {
+            ["path"] = variant == "outside" ? outside : file, ["timeout_ms"] = 0, ["poll_interval_ms"] = 40,
+        };
+        await using var driver = await files.StartAsync();
+        var started = ReadData(await driver.CallToolAsync("runtime_smoke_start", new JsonObject { ["plan"] = plan }));
+        string id = Assert.IsType<string>((string?)started["run_id"]);
+        var waited = ReadData(await driver.CallToolAsync("runtime_smoke_wait_for_result",
+            new JsonObject { ["run_id"] = id, ["timeout_ms"] = 8000 }));
+        Assert.True((bool?)waited["final"]);
+        var result = ReadData(await driver.CallToolAsync("runtime_smoke_get_result", new JsonObject { ["run_id"] = id }));
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        var observation = AfterProbe(result);
+        var value = Assert.IsType<JsonObject>(observation["value"]);
+        if (variant == "observed")
+        {
+            Assert.Equal("PASS", (string?)observation["status"]);
+            Assert.Equal(witness, (string?)value["observations"]?[0]?["value"]?["marker"]);
+            Assert.Equal(file, (string?)value["wait_json"]?["matched_path"]);
+            Assert.NotNull(value["wait_json"]?["cursor"]?["mtime_ns"]);
+        }
+        else
+        {
+            Assert.Equal("BLOCKED", (string?)observation["status"]);
+            Assert.False((bool?)value["wait_json"]?["observed"]);
+            Assert.DoesNotContain(witness, result.ToJsonString());
+        }
+    }
+
     private static JsonObject Plan(string path, string expected) => new()
     {
         ["schema"] = "netcoredbg.runtime_smoke.v2",

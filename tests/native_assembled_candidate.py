@@ -284,6 +284,11 @@ def observe_posix_families(root, inputs):
     result = asyncio.run(capture_installed(root, prepared, evidence / 'behavior'))
     verify_install(inputs)
     if os.environ['CANDIDATE_SCOPE'] == 'candidate-darwin':
+        for side in ('reference', 'candidate'):
+            selected = f'darwin-diagnostics/{side}'
+            outcomes = result['smokePairs']['darwin-diagnostics']['originals'][side]
+            require(selected not in result['issues'] and 'diagnostics' in outcomes,
+                    f'Incomplete diagnostic file controls for {selected}: {result["issues"].get(selected)}')
         for scenario in ('plan-files', 'direct-plan'):
             for side in ('reference', 'candidate'):
                 selected = f'{scenario}/{side}'

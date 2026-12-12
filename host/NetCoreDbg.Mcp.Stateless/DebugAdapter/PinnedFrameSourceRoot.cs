@@ -60,6 +60,9 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
             : OpenDarwinSource(relative);
     }
 
+    internal (byte[] Content, DarwinRegularJsonFile.DiagnosticTimestamp Modified) ReadDarwinDiagnostic(string full, int maximumBytes) =>
+        DarwinRegularJsonFile.ReadScopedDiagnostic(directory, darwinDevice, RelativeWorkspacePath(full), maximumBytes);
+
     internal bool HasDiagnosticArtifact(string full)
     {
         var relative = RelativeWorkspacePath(full);

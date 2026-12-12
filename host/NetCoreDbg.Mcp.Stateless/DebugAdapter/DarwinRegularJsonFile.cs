@@ -63,6 +63,62 @@ internal static class DarwinRegularJsonFile
         catch { file.Dispose(); throw; }
     }
 
+    internal static (byte[] Content, DiagnosticTimestamp Modified) ReadScopedDiagnostic(SafeFileHandle root,
+        uint device, string relative, int maximumBytes)
+    {
+        var attributes = new byte[12 + MaximumPathBytes];
+        RequireLocalApfs(root, attributes);
+        int rootFd = root.DangerousGetHandle().ToInt32();
+        var original = MetadataAt(rootFd, relative, NoFollow | NoFollowAny);
+        RequireRegular(original);
+        if (original.Device != device) throw new IOException("The diagnostic file is not on its project directory's file system.");
+
+        // The metadata check and open are not atomic on Darwin. Check the original object again before reading.
+        using var file = OpenDescriptor(rootFd, relative, OpenBeneath);
+        var opened = DescriptorMetadata(file, relative);
+        RequireRegular(opened);
+        if (!SameObject(original, opened)) throw new IOException("The opened diagnostic file is not the inspected object.");
+        RequireLocalApfs(file, attributes);
+        var before = ReadVersion(file, relative);
+        if (before.Links != 1) throw new IOException("The diagnostic file has more than one directory entry.");
+
+        using var stream = new FileStream(file, FileAccess.Read, 8192, isAsync: false);
+        if (!LinuxFileObservationWire.TryReadBounded(stream, maximumBytes, out var content, out var refusal))
+            throw new IOException(refusal);
+        if (before != ReadVersion(file, relative) || before.Size != content.Length ||
+            !SameObject(opened, MetadataAt(rootFd, relative, NoFollow | NoFollowAny)))
+            throw new IOException("Diagnostic JSON changed during the read.");
+        return (content, new(before.ModifiedSeconds, before.ModifiedNanoseconds));
+    }
+
+    private static DiagnosticVersion ReadVersion(SafeFileHandle file, string path)
+    {
+        var request = new AttributeList { BitmapCount = 5, Common = 0xC00, File = 0x201 }; // MODTIME, CHGTIME, LINKCOUNT, DATALENGTH
+        const int size = 48;
+        if (GetDescriptorVersion(file, in request, out var version, size, 0) != 0) throw IoError(path);
+        if (version.Length != size || version.ModifiedNanoseconds is < 0 or >= 1_000_000_000)
+            throw new IOException("Darwin returned invalid diagnostic modification metadata.");
+        return version;
+    }
+
+    internal readonly record struct DiagnosticTimestamp(long Seconds, long Nanoseconds)
+    {
+        internal decimal TotalNanoseconds => (decimal)Seconds * 1_000_000_000 + Nanoseconds;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private readonly record struct DiagnosticVersion
+    {
+        internal readonly uint Length;
+        internal readonly long ModifiedSeconds, ModifiedNanoseconds, ChangedSeconds, ChangedNanoseconds;
+        internal readonly uint Links;
+        internal readonly long Size;
+    }
+
+    [DllImport("libc", EntryPoint = "fgetattrlist", SetLastError = true)]
+    private static extern int GetDescriptorVersion(SafeFileHandle file, in AttributeList list, out DiagnosticVersion result,
+        nuint size, nuint options);
+
     private static Identity MetadataAt(int directory, string path, nuint options)
     {
         var request = new AttributeList { BitmapCount = 5, Common = IdentityAttributes };

@@ -41,6 +41,7 @@ WRAPPERS = state.PROBE_PROFILES
 UI = "ui-discovery"
 OUTPUT = "fixture-output"
 ACTIVE_SMOKE = "smoke-active-fixture"
+DIAGNOSTICS = "darwin-diagnostics"
 FIXTURE_SCENARIOS = (UI, OUTPUT, ACTIVE_SMOKE)
 STATE = plans.STATE
 UI_FILE = "ncd047-file-dialog.txt"
@@ -63,8 +64,10 @@ def scenarios(platform, scope=None):
     if scope == "candidate-controls":
         return controls.DURABLE, ACTIVE_SMOKE
     if scope == "candidate-darwin":
-        return FILES, DIRECT, controls.DURABLE, ACTIVE_SMOKE
+        return FILES, DIRECT, controls.DURABLE, ACTIVE_SMOKE, DIAGNOSTICS
     base = (FILES, DIRECT, WRAPPERS) if platform.startswith("linux-") else (FILES, DIRECT)
+    if platform.startswith("macos-"):
+        base = (*base, DIAGNOSTICS)
     return (*base, *FIXTURE_SCENARIOS, *controls.TOOLS)
 
 
@@ -392,7 +395,10 @@ async def capture_cell(root, evidence, inputs, scenario, side, family):
                                                   "argv": command, "imageSha256": install.sha256(Path(actual.exe()))}
                     tools = set(await peer.load_tools())
                     required = {STATE}
-                    if scenario in controls.TOOLS:
+                    if scenario == DIAGNOSTICS:
+                        from . import native_darwin_diagnostic_controls as diagnostics
+                        required.update(diagnostics.REQUIRED_TOOLS)
+                    elif scenario in controls.TOOLS:
                         required.update(controls.TOOLS[scenario])
                     elif scenario == ACTIVE_SMOKE:
                         required.update(active_smoke.TOOLS)
@@ -409,7 +415,9 @@ async def capture_cell(root, evidence, inputs, scenario, side, family):
                         elif scenario == WRAPPERS:
                             required.update((probes.VALIDATE_PROBE, probes.RUN_PROBE))
                     install.require(required <= tools, f"missing public routes: {sorted(required - tools)}")
-                    if scenario in controls.TOOLS:
+                    if scenario == DIAGNOSTICS:
+                        await diagnostics.capture(peer, project, folder, record, side=side)
+                    elif scenario in controls.TOOLS:
                         await controls.capture(peer, project, folder, record, scenario)
                     elif scenario == ACTIVE_SMOKE:
                         await active_smoke.capture(peer, owned, project, folder, record, scenario,
@@ -875,6 +883,9 @@ async def capture_installed(root: Path, inputs: dict, evidence: Path) -> dict:
                         install.require(record["project"] == str(cell_project) and record["target"]["program"] == str(program)
                                         and record["adapterSha256"] == install.sha256(observed_adapter),
                                         f"{selected}: fixture or adapter evidence differs")
+                    if scenario == DIAGNOSTICS:
+                        outcomes[selected]["diagnostics"] = record["diagnosticOutcomes"]
+                        continue
                     if scenario == UI:
                         calls = ui_exchanges(folder, record)
                     elif scenario == ACTIVE_SMOKE:
