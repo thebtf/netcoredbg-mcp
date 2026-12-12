@@ -454,20 +454,7 @@ tracepoint:syscalls:sys_enter_execveat /cgroup == CGROUP/ {
     if ($name != "") {
         printf("enter\t%d\t%llu\texecveat\tp\t%s\n", tid, @stamp[tid], $name);
     } else {
-        $fdtable = ((struct task_struct *)curtask)->files->fdt;
-        $fd = args.fd;
-        $resolved = 0;
-        if ($fd >= 0 && $fd < $fdtable->max_fds) {
-            $file = $fdtable->fd[$fd];
-            if ($file != 0) {
-                printf("enter\t%d\t%llu\texecveat\tf\t%s\n", tid, @stamp[tid],
-                       str($file->f_path.dentry->d_name.name));
-                $resolved = 1;
-            }
-        }
-        if (!$resolved) {
-            printf("enter\t%d\t%llu\texecveat\tf\t\n", tid, @stamp[tid]);
-        }
+        printf("enter\t%d\t%llu\texecveat\tf\t%d\n", tid, @stamp[tid], args.fd);
     }
 }
 tracepoint:syscalls:sys_exit_execve,tracepoint:syscalls:sys_exit_execveat /cgroup == CGROUP/ {
@@ -494,7 +481,7 @@ def kernel_exec_events(trace):
             tid, stamp, syscall, kind, path = match.groups()
             key = (tid, stamp)
             if key in enters or len(path.encode('utf-8')) >= 191 or (
-                    kind == 'f' and (syscall != 'execveat' or '/' in path)):
+                    kind == 'f' and (syscall != 'execveat' or not re.fullmatch(r'[0-9]+', path))):
                 raise ValueError(f'Cannot attribute kernel exec: {line}')
             enters[key] = (syscall, kind, path)
         elif match := re.fullmatch(r'return\t([1-9]\d*)\t([1-9]\d*)\t(0|-\d+)', line):
@@ -516,12 +503,15 @@ def require_kernel_controls(events, missing):
     control = ('execve', 'p', missing, -2)
     if [event for event in events if event[2] == missing] != [control]:
         raise ValueError('Failed interpreter control did not record exactly one ENOENT attempt')
-    if events.count(('execveat', 'f', 'true', 0)) != 1:
-        raise ValueError('Descriptor control did not execute the real non-interpreter image')
+    descriptor = [event for event in events if event[1] == 'f']
+    if len(descriptor) != 1 or descriptor[0][3] != 0:
+        raise ValueError('Descriptor control did not record one successful execution')
 
 
 def require_no_interpreters(events):
     for event in events:
+        if event[1] == 'f':
+            raise ValueError(f'Cannot exclude an interpreter behind a descriptor: {event!r}')
         if INTERPRETER.fullmatch(PurePosixPath(event[2]).name):
             raise InterpreterAttemptError(repr(event))
 
