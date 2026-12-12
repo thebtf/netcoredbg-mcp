@@ -54,6 +54,44 @@ def test_released_range_proves_its_size_with_selected_rows(fault):
         frozen.check_original_range(result, [1, 2], names)
 
 
+@pytest.mark.parametrize("fault", [None, "gap", "extra", "selected", "order", "edge", "movement", "receipt"])
+def test_viewport_checks_realized_rows_against_the_receiver(fault):
+    order = list(frozen.actions.CUE_NAMES)
+    source, target = frozen.actions.CUE_SOURCE, frozen.actions.CUE_TARGET
+    order.remove(source)
+    order.insert(order.index(target) + 1, source)
+    receipt = "edgeFirstVisible=15 edgeLastVisible=22 dropOriginTarget=" + target
+
+    def view(first):
+        rows = [{"index": i, "identity": order[i], "derived": False} for i in range(first, 23)]
+        selected = {"index": order.index(source), "identity": source, "derived": False}
+        return {"value": {"first_visible_index": first, "last_visible_index": 22, "row_count": len(order),
+                          "visible_rows": rows, "selected_rows": [selected]},
+                "comparison": {"after_order": order[first:23], "selected_payload_preserved": True,
+                               "direction": "down", "viewport_moved": True, "row_count_preserved": True}}
+
+    current, previous = view(16), view(15)
+    if fault == "gap":
+        previous["value"]["visible_rows"].pop(2)
+    if fault == "extra":
+        previous = view(14)
+    if fault == "selected":
+        current["value"]["selected_rows"][0]["index"] = 17
+    if fault == "order":
+        previous["comparison"]["after_order"].reverse()
+    if fault == "edge":
+        current["value"]["last_visible_index"] = 21
+    if fault == "movement":
+        previous["comparison"]["direction"] = "up"
+    if fault == "receipt":
+        receipt = "edgeFirstVisible=16 edgeLastVisible=22 dropOriginTarget=" + target
+    if fault is None:
+        frozen.compare_drop_views(current, previous, receipt)
+    else:
+        with pytest.raises(ValueError):
+            frozen.compare_drop_views(current, previous, receipt)
+
+
 @pytest.mark.parametrize("state", [None, False, "true", 1])
 @pytest.mark.parametrize("field", ["visible", "enabled"])
 def test_correction_needs_both_observed_conditions_on_the_original_target(field, state):

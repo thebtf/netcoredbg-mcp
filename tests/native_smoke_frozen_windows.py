@@ -806,6 +806,48 @@ def compare_reveal(cell, observed, action, before, after):
             "not the wheel's offscreen selection evidence gap")
 
 
+def compare_drop_views(native, wheel, receipt):
+    order = list(actions.CUE_NAMES)
+    order.remove(actions.CUE_SOURCE)
+    order.insert(order.index(actions.CUE_TARGET) + 1, actions.CUE_SOURCE)
+    source = order.index(actions.CUE_SOURCE)
+    first, last = wheel["value"]["first_visible_index"], wheel["value"]["last_visible_index"]
+    require(f"edgeFirstVisible={first} edgeLastVisible={last} " in receipt,
+            "released row window is not the receiver's realized edge range")
+    for view, start in ((wheel, first), (native, first + 1)):
+        value, delta = view["value"], view["comparison"]
+        require(0 <= start < source <= last < len(order) and value["row_count"] == len(order)
+                and value["first_visible_index"] == start and value["last_visible_index"] == last,
+                "reported window does not contain the actual drop and selected row")
+        expected = [{"index": index, "identity": order[index], "derived": False}
+                    for index in range(start, last + 1)]
+        require(same_json(value["visible_rows"], expected)
+                and same_json(value["selected_rows"], [expected[source - start]])
+                and delta["after_order"] == order[start:last + 1]
+                and delta["direction"] == "down" and delta["viewport_moved"] is True
+                and delta["row_count_preserved"] is True and delta["selected_payload_preserved"] is True,
+                "row identity, movement or selection differs from the persisted reorder")
+    require(all(same_json(native["comparison"].get(key), wheel["comparison"].get(key))
+                for key in (native["comparison"].keys() | wheel["comparison"].keys()) - {"after_order"}),
+            "viewport comparisons disagree beyond the realized leading row")
+
+
+def compare_probes(cell, observed, original):
+    current, previous = observed_probes(observed), observed_probes(original)
+    if current == previous:
+        return {"probeObservations": current}
+    require(cell is not None and cell.action is not None and cell.action.get("kind") == "ui.drag"
+            and cell.action.get("drop", {}).get("ensure_visible") is True
+            and current["before"] == previous["before"] and current["after"][1:] == previous["after"][1:]
+            and current["after"][0][:4] == previous["after"][0][:4],
+            "ordinary UI/text/Grid/oracle probe observations differ")
+    view, receipt = observed["probes"]["after"]
+    other, _ = original["probes"]["after"]
+    compare_drop_views(view, other, receipt["value"])
+    return {"probeObservations": current, "referenceProbeObservations": previous,
+            "viewportProjection": "displayed rows versus realized rows at the receiver edge"}
+
+
 def paired_outcome(name, row):
     if row["status"] == "REFERENCE_LIMIT":
         return name == "click-noninvoke-inherited" and row.get("approvedMainDelta") == 472
@@ -933,7 +975,7 @@ def compare_row(name, candidate, released, root_candidates, root_reference):
         if cell.classification == "REQUIRES_GLOBAL_INPUT":
             require(old_action["reason"] == "global input prohibited by no_global_input policy" and
                     old_action["requested"]["action"] == cell.action["kind"], "not the inherited protected refusal")
-    require(observed_probes(observed) == observed_probes(old_observed), "ordinary UI/text/Grid/oracle probe observations differ")
+    probes = compare_probes(cell, observed, old_observed)
     if group == "headless":
         headless_effect(left, cell, observed, action)
         headless_effect(right, cell, old_observed, old_action)
@@ -952,7 +994,7 @@ def compare_row(name, candidate, released, root_candidates, root_reference):
                         cleanup["attempted"] == ["ui.disconnect", "debug.stop:graceful", "process.registry.assert_empty"] and
                         cleanup["debug_stop"]["status"] == "PASS" and cleanup["process_registry_after"] == 0,
                         "baseline action did not confirm ordered owned session cleanup")
-    return "MATCH", {**status, "effect": cell.effect, "probeObservations": observed_probes(observed)}
+    return "MATCH", {**status, "effect": cell.effect, **probes}
 
 
 def require_relaunch_idle(wire, row, locators):
