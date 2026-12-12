@@ -37,7 +37,14 @@ def require_reference_site(path):
     match env.get("PARITY_CARD"):
         case "NCD-030":
             install = "installed-read"
-        case "NCD-006" if env.get("PARITY_MODE") == env.get("PARITY_DISPATCH_MODE") == "qualification":
+        case "NCD-006" if env.get("PARITY_MODE") == "qualification" and (
+            env.get("PARITY_DISPATCH_MODE") == "qualification" or (
+                env.get("PARITY_DISPATCH_MODE") == env.get("CANDIDATE_MODE") == "diagnostic"
+                and env.get("CANDIDATE_SCOPE") == "candidate-ui" and attempt == 1
+                and env.get("PARITY_RUN_TITLE") == "Candidate diagnostic / candidate-ui / windows-x64"
+                and re.fullmatch(r"[1-9][0-9]*/[1-9][0-9]*", env.get("CANDIDATE_RUN", ""))
+            )
+        ):
             install = "installed-ui-qualification"
         case _:
             raise ValueError("not an admitted provider witness route")

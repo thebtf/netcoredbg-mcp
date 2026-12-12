@@ -330,6 +330,20 @@ def hosted_run(monkeypatch, tmp_path, **overrides):
     return pair.admitted_run("a" * 40)
 
 
+def test_complete_registered_consumer_requires_the_matching_observer_run(monkeypatch, tmp_path):
+    boundary = hosted_run(monkeypatch, tmp_path, CANDIDATE_SCOPE="candidate-ui", CANDIDATE_MODE="diagnostic",
+                          CANDIDATE_RUN="220/1", PARITY_DISPATCH_MODE="diagnostic",
+                          PARITY_RUN_TITLE="Candidate diagnostic / candidate-ui / windows-x64")
+    assert boundary["registered"] is True
+    assert boundary["runId"] == 77 and boundary["jobId"] == 9123
+    for name, value in (("PARITY_RUN_TITLE", "Native replacement / NCD-006"),
+                        ("CANDIDATE_RUN", ""), ("PARITY_DISPATCH_MODE", "qualification")):
+        with monkeypatch.context() as env:
+            env.setenv(name, value)
+            with pytest.raises(ValueError):
+                pair.admitted_run("a" * 40)
+
+
 def test_admitted_run_accepts_the_legacy_hosted_image(monkeypatch, tmp_path):
     boundary = hosted_run(monkeypatch, tmp_path, ImageOS="win25", ImageVersion="20261203.1")
     assert boundary["runnerImage"] == "win25:20261203.1"

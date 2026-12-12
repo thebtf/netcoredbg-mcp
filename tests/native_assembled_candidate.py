@@ -231,6 +231,7 @@ def receive(root, current):
     inputs = download_registered(root, origin)
     job_name = {'candidate-install': 'Installed client', 'smoke-installed-windows': 'Installed smoke',
                 'candidate-linux': 'Installed Linux guest', 'candidate-debugger': 'Installed debugger',
+                'parity': 'Installed UI',
                 'clean-windows-interactive': 'Installed Windows guest'}[os.environ['GITHUB_JOB']]
     consumer = hosted_job(current, f'{job_name} / {current.platform}')
     require(consumer['status'] == 'in_progress', 'consumer is not running')
@@ -339,7 +340,14 @@ def main():
                            root / origin.package, root / 'installed')
         print(MARKER + json.dumps(row, separators=(',', ':')))
     elif args.operation == 'receive':
-        root.mkdir()
+        if name == 'parity':
+            from .native_ui_qualification_pair import run_scratch
+
+            require(platform == 'windows-x64' and env['CANDIDATE_SCOPE'] == 'candidate-ui', 'wrong UI receiver')
+            root = run_scratch(origin.run, origin.attempt)
+            require(root.is_dir() and root == Path(env['PARITY_SCRATCH']).resolve(), 'unowned UI scratch')
+        else:
+            root.mkdir()
         receive(root, origin)
     else:
         observe(root, origin)

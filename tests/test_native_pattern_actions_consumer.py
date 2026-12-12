@@ -63,6 +63,8 @@ async def test_avalonia_fallback_toggles_by_name_and_type_inside_its_scope(tmp_p
 
 @pytest.mark.parametrize(("card", "mode", "dispatch", "layout", "owner", "accepted"), [
     ("NCD-006", "qualification", "qualification", "integrated", "current", True),
+    ("NCD-006", "qualification", "diagnostic", "integrated", "current", True),
+    ("NCD-006", "qualification", "diagnostic", "integrated", "other-run", False),
     ("NCD-030", "qualification", "qualification", "standalone", "current", True),
     ("NCD-030", "owned-reads", "", "standalone", "current", True),
     ("NCD-006", "qualification", "qualification", "standalone", "current", False),
@@ -91,7 +93,8 @@ def test_fallback_witness_admits_only_its_routes_frozen_site(tmp_path, card, mod
                GITHUB_SHA="c" * 40, GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="1",
                RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Windows", RUNNER_ARCH="X64",
                RUNNER_TEMP=str(tmp_path), PARITY_SCRATCH=str(scratch), PARITY_CARD=card, PARITY_MODE=mode,
-               PARITY_DISPATCH_MODE=dispatch)
+               PARITY_DISPATCH_MODE=dispatch, CANDIDATE_MODE="diagnostic", CANDIDATE_SCOPE="candidate-ui",
+               CANDIDATE_RUN="123/1", PARITY_RUN_TITLE="Candidate diagnostic / candidate-ui / windows-x64")
     probe = """
 import runpy, sys
 from pathlib import Path

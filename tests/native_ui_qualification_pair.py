@@ -174,7 +174,14 @@ def admitted_run(source_sha: str) -> dict:
     )
     require(env.get("GITHUB_SHA") == source_sha, "the checkout is not the registered run source")
     purpose = env.get("PARITY_MODE", "")
-    title = _RUN_TITLES.get((purpose, env.get("PARITY_DISPATCH_MODE", "")))
+    registered = env.get("CANDIDATE_SCOPE") == "candidate-ui"
+    if registered:
+        require(purpose == "qualification" and env.get("CANDIDATE_MODE") == "diagnostic"
+                and env.get("PARITY_DISPATCH_MODE") == "diagnostic" and env.get("CANDIDATE_RUN"),
+                "invalid registered UI consumer")
+        title = "Candidate diagnostic / candidate-ui / windows-x64"
+    else:
+        title = _RUN_TITLES.get((purpose, env.get("PARITY_DISPATCH_MODE", "")))
     require(
         env.get("PARITY_CARD") == CARD
         and env.get("PARITY_INSTALL_PLATFORM") == PLATFORM
@@ -206,7 +213,10 @@ def admitted_run(source_sha: str) -> dict:
     scratch = Path(configured)
     require(scratch.is_dir(), "the run's qualification scratch is missing")
     require(scratch.resolve() == owned, "unowned qualification scratch")
-    return {**stamp, "jobId": job_id, "scratch": owned, "purpose": purpose}
+    boundary = {**stamp, "jobId": job_id, "scratch": owned, "purpose": purpose}
+    if registered:
+        boundary["registered"] = True
+    return boundary
 
 
 def staged_file(path: Path, scratch: Path, label: str) -> Path:

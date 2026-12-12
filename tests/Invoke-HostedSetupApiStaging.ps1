@@ -19,6 +19,10 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -n
         ($env:GITHUB_JOB -ceq 'parity' -and $env:PARITY_CARD -ceq 'NCD-006' -and
         (($env:PARITY_MODE -ceq 'qualification' -and $env:PARITY_DISPATCH_MODE -ceq 'qualification' -and
             $env:PARITY_RUN_TITLE -ceq 'Native replacement / NCD-006') -or
+        ($env:PARITY_MODE -ceq 'qualification' -and $env:PARITY_DISPATCH_MODE -ceq 'diagnostic' -and
+            $env:CANDIDATE_SCOPE -ceq 'candidate-ui' -and $env:CANDIDATE_MODE -ceq 'diagnostic' -and
+            $env:CANDIDATE_RUN -cmatch '\A[1-9][0-9]*/[1-9][0-9]*\z' -and
+            $env:PARITY_RUN_TITLE -ceq 'Candidate diagnostic / candidate-ui / windows-x64') -or
         ($env:PARITY_MODE -ceq 'ui-downstream' -and $env:PARITY_DISPATCH_MODE -ceq 'diagnostic' -and
         $env:PARITY_RUN_TITLE -ceq 'Native diagnostic / NCD-006 / ui-downstream')) -and
         $env:PARITY_INSTALL_PLATFORM -ceq 'windows-x64' -and $env:PARITY_READ_PROFILE -ceq 'both' -and

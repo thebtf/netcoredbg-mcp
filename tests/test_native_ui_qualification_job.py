@@ -119,6 +119,13 @@ def test_index_keeps_equal_wire_names_bound_to_their_original_family(tmp_path):
         )
 
 
+def test_assembly_cannot_emit_an_independent_ui_receipt():
+    stamp = dict(card="NCD-006", platform="windows-x64", sourceSha="a" * 40, runId=2, attempt=1, jobId=7,
+                 purpose="qualification", registered=True)
+    with pytest.raises(ValueError, match="standalone"):
+        job.linked_receipt(stamp, stamp, "c" * 64, "d" * 64)
+
+
 def test_receipt_cannot_publish_evidence_from_a_different_attempt():
     stamp = dict(
         card="NCD-006", platform="windows-x64", sourceSha="a" * 40, runId=2, attempt=1, jobId=7,

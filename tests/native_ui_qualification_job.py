@@ -261,6 +261,15 @@ def capture(boundary: dict) -> None:
     purpose = boundary["purpose"]
     formal = purpose == "qualification"
     package = staged_file(Path(os.environ["PARITY_PACKAGE"]), scratch, "candidate package")
+    if boundary.get("registered"):
+        from .native_assembled_candidate import require_consumer, verify_install
+
+        inputs = load(scratch / "received.json")
+        observation = {**boundary, "card": "NCD-047", "packageSha256": sha256(package),
+                       "hostSha256": inputs["hostSha256"]}
+        require_consumer(inputs, observation, os.environ["CANDIDATE_MODE"])
+        require(package == Path(inputs["package"]), "wrong registered UI package path")
+        verify_install(inputs)
     debugger = staged_file(Path(os.environ["PARITY_DEBUGGER"]), scratch, "stock adapter")
     wheel, bridge = scratch / WHEEL, scratch / "reference-bridge/FlaUIBridge.exe"
     names = FIXTURES if formal else ("wpf", "winforms", "avalonia")
@@ -288,6 +297,11 @@ def capture(boundary: dict) -> None:
         else:
             groups = capture_families(prepared, debugger, output)
     attest(package, prepared)
+    if boundary.get("registered"):
+        verify_install(inputs)
+        require(prepared.identity["members"]["NetCoreDbg.Mcp.Stateless.exe"] == inputs["hostSha256"],
+                "unregistered UI profile apphost")
+        save(output / "candidate.json", inputs)
     if groups is not None:
         write_qualification(prepared, output, boundary, groups)
 
@@ -302,10 +316,14 @@ def write_qualification(prepared, output: Path, boundary: dict, groups: dict) ->
         "packageMembers": {name: member_hashes[name] for name in evidence.MEMBERS},
     }
     receipt = evidence.write_evidence(output, stamp, groups, owned_cleanup=True)
-    save(scratch / PENDING, {**receipt, "purpose": boundary["purpose"]})
+    if boundary.get("registered"):
+        save(output / "ui-family.json", receipt)
+    else:
+        save(scratch / PENDING, {**receipt, "purpose": boundary["purpose"]})
 
 
 def linked_receipt(boundary: dict, pending: dict, archive: str, package_archive: str) -> dict:
+    require(not boundary.get("registered"), "a candidate cannot publish a standalone UI receipt")
     require(boundary["purpose"] == pending.get("purpose") == "qualification",
             "Only formal qualification can publish an evidence receipt")
     require(all(pending.get(key) == boundary[key] for key in (
