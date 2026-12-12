@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using ModelContextProtocol;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
@@ -42,9 +43,17 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
         evidence.Bytes(filename, File.ReadAllBytes(source));
         var arguments = new Dictionary<string, object?> { ["file"] = filename, ["line"] = 1, ["radius"] = 0 };
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var pending = client.CallToolAsync("get_source_context", arguments, cancellationToken: cancel.Token).AsTask();
+        var requestId = new RequestId("held-source");
+        var pending = client.SendRequestAsync(new JsonRpcRequest
+        {
+            Id = requestId,
+            Method = "tools/call",
+            Params = new JsonObject { ["name"] = "get_source_context", ["arguments"] = JsonSerializer.SerializeToNode(arguments) },
+        }, cancel.Token);
         await _heldRoots.Task.WaitAsync(token);
         Probe.Require(!pending.IsCompleted, "The source request did not wait for the real roots callback.");
+        await client.SendNotificationAsync(NotificationMethods.CancelledNotification,
+            new CancelledNotificationParams { RequestId = requestId }, cancellationToken: token);
         cancel.Cancel();
         try
         {
@@ -52,6 +61,7 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
             throw new InvalidDataException("The held SDK request did not cancel.");
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+        catch (McpProtocolException error) when ((int)error.ErrorCode == 0 && error.Message == "Request cancelled") { }
         var recovered = await DataAsync(client, "get_source_context", arguments, token);
         Probe.Require(Probe.SamePath(recovered.GetProperty("project_root").GetString()!, workspace) &&
             recovered.GetProperty("lines").EnumerateArray().Single().GetProperty("text").GetString() == line,
@@ -59,7 +69,7 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
         SaveInstalledManifest();
     }
 
-    internal async Task CheckLiveAsync(McpClient client, Process peer, Process fixture, CancellationToken token)
+    internal async Task CheckLiveAsync(McpClient client, Process fixture, CancellationToken token)
     {
         var identity = ProcessIdentity.Read(fixture);
         var threads = await DataAsync(client, "get_threads", null, token);
@@ -68,7 +78,6 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
         var state = await DataAsync(client, "get_debug_state", null, token);
         Probe.Require(state.GetProperty("debuggeePid").GetInt32() == fixture.Id && state.GetProperty("debuggeeAlive").GetBoolean(),
             "The public debugger's live PID differs from the original receiver.");
-        RecordModules(peer, fixture);
 
         var effect = Path.Combine(staged.Oracle, "smoke-effect.json");
         var absent = Path.Combine(staged.Oracle, "never-published.json");
@@ -180,45 +189,6 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
         var members = Directory.EnumerateFiles(installed, "*", SearchOption.AllDirectories)
             .ToDictionary(path => Path.GetRelativePath(installed, path).Replace('\\', '/'), Hash, StringComparer.Ordinal);
         evidence.Json("guest-installed-members.json", members);
-    }
-
-    private void RecordModules(Process peer, Process fixture)
-    {
-        using var current = Process.GetCurrentProcess();
-        var snapshots = new List<ModuleSnapshot> { Read("client", current), Read("peer", peer), Read("fixture", fixture) };
-        foreach (var (role, image) in new[] { ("stock", staged.Stock), ("bridge", staged.Bridge) })
-        {
-            var candidates = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(image));
-            try
-            {
-                foreach (var candidate in candidates)
-                    if (!candidate.HasExited && candidate.SessionId == current.SessionId &&
-                        Probe.SamePath(ProcessIdentity.Read(candidate).ImagePath, image))
-                        snapshots.Add(Read(role, candidate));
-            }
-            finally { foreach (var candidate in candidates) candidate.Dispose(); }
-            Probe.Require(snapshots.Any(snapshot => snapshot.Role == role), $"No live staged {role} process to inventory.");
-        }
-        evidence.Json("guest-loaded-modules.json", snapshots);
-    }
-
-    private sealed record ModuleSnapshot(string Role, ProcessIdentity Process, string ImageSha256, string[] Modules, string? RuntimeSha256);
-
-    private static ModuleSnapshot Read(string role, Process process)
-    {
-        var identity = ProcessIdentity.Read(process);
-        var modules = process.Modules.Cast<ProcessModule>().Select(module => module.FileName).ToArray();
-        Probe.Require(!process.HasExited && ProcessIdentity.Read(process) == identity &&
-            modules.Any(path => Probe.SamePath(path, identity.ImagePath)), "The loaded module inventory lost its observed process lifetime.");
-        return new(role, identity, Hash(identity.ImagePath), modules, RuntimeHash(role, identity, modules));
-    }
-
-    private static string? RuntimeHash(string role, ProcessIdentity identity, string[] modules)
-    {
-        if (role is not ("client" or "peer" or "fixture")) return null;
-        var expected = Path.Combine(Path.GetDirectoryName(identity.ImagePath)!, "coreclr.dll");
-        var runtime = modules.Single(path => Probe.SamePath(path, expected));
-        return Hash(runtime);
     }
 
     private static string Hash(string path)

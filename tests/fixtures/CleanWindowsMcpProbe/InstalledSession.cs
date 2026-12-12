@@ -84,6 +84,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
         var responses = new RecordedPipe(peerProcess.StandardOutput.BaseStream, inbound);
         McpClient? client = null;
         Process? fixtureProcess = null;
+        GuestModuleObserver? modules = null;
         bool eofSent = false;
         bool invokeAttempted = false;
         bool invokeReplyObserved = false;
@@ -108,7 +109,14 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             Probe.Require(catalog.NextCursor is null && requiredTools.All(
                 name => catalog.Tools.Count(tool => tool.Name == name) == 1), "The installed MCP catalog lacks the required tools.");
             if (journey is not null)
+            {
                 await journey.CheckRootsAsync(client, token);
+                modules = new GuestModuleObserver(staged, evidence, consumer.SessionId);
+                await modules.Armed.WaitAsync(token);
+                using var current = Process.GetCurrentProcess();
+                modules.Observe("client", current, consumer);
+                modules.Observe("peer", peerProcess, peer);
+            }
 
             launchStartedUtc = DateTime.UtcNow;
             var start = await client.CallToolAsync("start_debug", new Dictionary<string, object?>
@@ -134,6 +142,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 long.Parse(fixture.StartTicks, System.Globalization.CultureInfo.InvariantCulture) >= long.Parse(peer.StartTicks, System.Globalization.CultureInfo.InvariantCulture) &&
                 handle > 0 && fixtureProcess.MainWindowHandle.ToInt64() == handle,
                 "The original receiver HWND and staged fixture process did not bind the client's session.");
+            modules?.Observe("fixture", fixtureProcess, fixture);
 
             receiver.Send("pattern-sample");
             var before = await receiver.WaitAsync("receiver-before.json", token);
@@ -157,7 +166,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 invokeResult.GetProperty("controlType").GetString() == "Button", "The MCP response did not identify the original PatternInvoke button.");
 
             if (journey is not null)
-                await journey.CheckLiveAsync(client, peerProcess, fixtureProcess, token);
+                await journey.CheckLiveAsync(client, fixtureProcess, token);
 
             receiver.Send("exit");
             var exited = await receiver.WaitAsync("receiver-exit.json", token);
@@ -229,7 +238,11 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 });
             throw;
         }
-        finally { fixtureProcess?.Dispose(); }
+        finally
+        {
+            fixtureProcess?.Dispose();
+            if (modules is not null) await modules.SaveAsync();
+        }
     }
 
     private static Process Launch(ClientSettings config, string workspace) => Process.Start(config.StartInfo(workspace))

@@ -44,9 +44,10 @@ def require_wire(directory, paths, fixture):
 
     callbacks = [frame for frame in incoming if "id" in frame and "method" in frame]
     callback_ids = [frame["id"] for frame in callbacks]
-    require(len(callbacks) == 4 and all(frame["method"] == "roots/list" for frame in callbacks) and
-            all(type(value) in (str, int) for value in callback_ids) and len(set(callback_ids)) == 4,
-            "Expected the original held roots request and three answered roots requests")
+    parents = [calls[1], calls[2], calls[6], calls[stop_index + 3]]
+    require(len(callbacks) == len(parents) + 1 and all(frame["method"] == "roots/list" for frame in callbacks) and
+            all(type(value) in (str, int) for value in callback_ids) and len(set(callback_ids)) == len(callback_ids),
+            "Expected held roots and answered roots for recovery, launch, and both file plans")
     callback_replies = [frame for frame in outgoing if "method" not in frame]
     require(all("id" in frame and (("error" in frame) != ("result" in frame)) for frame in callback_replies) and
             len({frame["id"] for frame in callback_replies}) == len(callback_replies),
@@ -56,13 +57,14 @@ def require_wire(directory, paths, fixture):
             all(frame["id"] == callback_ids[0] for frame in callback_replies if "error" in frame) and
             all(frame.get("method") == "tools/call" or frame is cancelled or frame in callback_replies for frame in outgoing[3:]),
             "A held callback was answered or a later callback was not correctly correlated")
-    parents = [calls[1], calls[6], calls[stop_index + 3]]
     for parent, answer in zip(parents, successful, strict=True):
         root, = answer["result"]["roots"]
         uri = urlsplit(root["uri"])
+        index = calls.index(parent)
         require(uri.scheme == "file" and not (uri.netloc or uri.query or uri.fragment) and
                 observed_path(unquote(uri.path).removeprefix("/")) == paths["workspace"] and
-                outgoing.index(parent) < outgoing.index(answer), "Roots reply did not grant just the owned workspace")
+                outgoing.index(parent) < outgoing.index(answer) < outgoing.index(calls[index + 1]),
+                "Roots reply did not grant just the owned workspace within the original request")
 
     replies = {}
     for frame in incoming:
@@ -74,6 +76,13 @@ def require_wire(directory, paths, fixture):
         replies[key] = frame
     require([key for key in replies if key != calls[0]["id"]] == [key for key in request_ids if key != calls[0]["id"]],
             "Sequential successful SDK replies changed order or were missing")
+    require(incoming.index(replies[catalog["id"]]) < incoming.index(callbacks[0]) and
+            incoming.index(callbacks[0]) < incoming.index(callbacks[1]), "The original lookup did not hold the first roots request")
+    for parent, callback in zip(parents, callbacks[1:], strict=True):
+        preceding = calls[calls.index(parent) - 1]
+        prior = replies[catalog["id"]] if preceding is calls[0] else replies[preceding["id"]]
+        require(incoming.index(prior) < incoming.index(callback) < incoming.index(replies[parent["id"]]),
+                "A server roots callback is outside the original request's reply window")
     cancelled_reply = replies.get(calls[0]["id"])
     require(cancelled_reply is None or cancelled_reply.get("error") == {"code": 0, "message": "Request cancelled"},
             "The cancelled request produced a successful, foreign or mismatched error reply")
@@ -175,78 +184,107 @@ def require_installed_members(directory, registered):
     return members
 
 
-def require_module_retirement(receipts, paths, processes, evidence, members):
-    directory = receipts / "client"
+def require_retirement(receipts, paths, processes):
     audit = read_observation(receipts / "process-audit.json")
     starts = json.loads((receipts / "process-starts.json").read_text(encoding="utf-8-sig"))
     exits = json.loads((receipts / "process-exits.json").read_text(encoding="utf-8-sig"))
-    snapshots = json.loads((directory / "guest-loaded-modules.json").read_text(encoding="utf-8"))
-    staged = evidence["media"]["payload_files"]
     client_alias = audit["inputDevice"]["device"] + str(paths["client"])[2:]
 
     def image(raw):
         return paths["client"] if raw.casefold() == client_alias.casefold() else PureWindowsPath(raw)
 
-    def locate(process):
-        observed, = [event for event in starts if event["pid"] == process["pid"] and
-                     image(event["image"]) == observed_path(process["imagePath"]) and
-                     abs(windows_ticks(event["createdUtc"]) - int(process["startTicks"])) <= 20_000_000]
-        return observed
+    events = [*starts, *exits]
+    records = {event["recordId"] for event in events}
+    require(len(records) == len(events) and all(positive_int(record) and
+            audit["firstRecordId"] < record <= audit["endRecordId"] for record in records),
+            "Invalid or repeated record in the bounded process lifetime audit")
+    setup = read_observation(receipts / "client" / "setup-process.json")
+    known = {}
+    for role, process in {**processes, "setup": setup}.items():
+        matches = [event for event in starts if event["pid"] == process["pid"] and
+                   image(event["image"]) == observed_path(process["imagePath"]) and
+                   (role == "setup" or abs(windows_ticks(event["createdUtc"]) - int(process["startTicks"])) <= 20_000_000)]
+        require(len(matches) == 1, f"Missing unique audited start for the original {role}")
+        known[role] = matches[0]["recordId"]
 
+    births = {event["recordId"] for event in starts}
+    latest, owned, terminal = {}, {}, {}
+    for event in sorted(events, key=lambda row: row["recordId"]):
+        record, pid = event["recordId"], event["pid"]
+        current = latest.get(pid)
+        if record in births:
+            if current is not None and current["recordId"] in owned:
+                require(current["recordId"] in terminal, "An owned PID was reused before its audited exit")
+            parent = latest.get(event["parentPid"])
+            if record == known["client"] or (event["parentPid"] != pid and parent is not None and
+                    parent["recordId"] in owned and parent["recordId"] not in terminal and
+                    image(event["parentImage"] or "") == image(parent["image"])):
+                owned[record] = event
+            latest[pid] = event
+        elif current is not None and current["recordId"] in owned:
+            birth = current["recordId"]
+            require(birth not in terminal and image(event["image"]) == image(current["image"]) and
+                    windows_ticks(event["createdUtc"]) >= windows_ticks(current["createdUtc"]) and
+                    re.fullmatch(r"0x[0-9a-f]{1,8}", event["status"], re.IGNORECASE),
+                    "Duplicated, foreign or malformed exit for an original process")
+            terminal[birth] = event
+
+    require(set(known.values()) <= owned.keys(), "Known processes are not descendants of the admitted SDK client")
+    def actor(event):
+        target = event["targetSid"]
+        return event["creatorSid"] if target in (None, "", "S-1-0-0") else target
+
+    client = owned[known["client"]]
+    require(all(event["recordId"] in owned and event["integritySid"] == client["integritySid"] and actor(event) == actor(client)
+                for event in starts if image(event["image"]) in (paths["stock"], paths["bridge"])),
+            "An admitted stock or bridge image started outside the owned process tree or principal")
+    require(owned.keys() == terminal.keys(), "An original process has no audited exit")
+    retired = [{"startRecordId": record, "exitRecordId": terminal[record]["recordId"], "pid": start["pid"],
+                "image": start["image"], "status": terminal[record]["status"], "startedUtc": start["createdUtc"],
+                "exitedUtc": terminal[record]["createdUtc"]} for record, start in owned.items()]
+    return retired, known
+
+
+def require_live_modules(directory, paths, processes, staged, members, retired, known):
+    observation = read_observation(directory / "guest-loaded-modules.json")
+    require(observation["errors"] == [], f"Live module observer failed: {observation['errors']}")
     role_hashes = {"client": staged["client/CleanWindowsMcpProbe.exe"]["sha256"],
                    "peer": members["NetCoreDbg.Mcp.Stateless.exe"],
                    "fixture": staged["fixture/CleanWindowsReceiver.exe"]["sha256"],
                    "stock": staged["stock/netcoredbg.exe"]["sha256"], "bridge": members["bridge/FlaUIBridge.exe"]}
     runtimes = {"client": staged["client/coreclr.dll"]["sha256"], "peer": members["coreclr.dll"],
                 "fixture": staged["fixture/coreclr.dll"]["sha256"]}
+    expected = {role: {known[role]} for role in processes}
+    for role in ("stock", "bridge"):
+        expected[role] = {row["startRecordId"] for row in retired if PureWindowsPath(row["image"]) == paths[role]}
     role_records = {role: set() for role in role_hashes}
-    for snap in snapshots:
+    for snap in observation["snapshots"]:
         role, process = snap["role"], snap["process"]
-        event = locate(process)
+        ticks = [process["startTicks"], snap["firstObservedTicks"], snap["lastObservedTicks"]]
+        require(all(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{17}", value) for value in ticks),
+                "Module snapshot has invalid lifetime timestamps")
+        born, first, last = map(int, ticks)
+        lifetimes = [row for row in retired if row["startRecordId"] in expected[role] and row["pid"] == process["pid"] and
+                     abs(windows_ticks(row["startedUtc"]) - born) <= 20_000_000 and
+                     windows_ticks(row["startedUtc"]) <= first <= last <= windows_ticks(row["exitedUtc"])]
+        require(born <= first and len(lifetimes) == 1, "Module observation did not occur inside an audited lifetime")
+        record = lifetimes[0]["startRecordId"]
         exe = paths["host" if role == "peer" else role]
         loaded = [observed_path(value) for value in snap["modules"]]
         require(observed_path(process["imagePath"]) == exe and exe in loaded and snap["imageSha256"] == role_hashes[role] and
                 process["sessionId"] == processes["client"]["sessionId"] and
-                (role not in processes or process == processes[role]) and event["recordId"] not in role_records[role] and
+                (role not in processes or process == processes[role]) and record not in role_records[role] and
                 not any(re.fullmatch(r"(?:lib)?(?:python|pypy|micropython|graalpy|ironpython)[^\\/]*\.(dll|exe|pyd)",
                                      module.name, re.IGNORECASE) for module in loaded),
                 "Module snapshot is foreign, duplicated or contains an interpreter image")
         if role in runtimes:
             require(exe.parent / "coreclr.dll" in loaded and snap["runtimeSha256"] == runtimes[role],
                     "A sampled .NET process did not load the staged self-contained CLR")
-        role_records[role].add(event["recordId"])
-    require(all(len(role_records[role]) == 1 for role in processes) and role_records["bridge"] and role_records["stock"],
-            "Missing live module inventory from the original client, peer, receiver, bridge or stock")
-
-    setup = read_observation(directory / "setup-process.json")
-    client_start = locate(processes["client"])
-    owned = {client_start["recordId"]: client_start}
-    latest = {client_start["pid"]: client_start}
-    for event in sorted(starts, key=lambda row: row["recordId"]):
-        if event["recordId"] <= client_start["recordId"]:
-            continue
-        parent = latest.get(event["parentPid"])
-        if (parent and event["parentPid"] != event["pid"] and parent["recordId"] in owned and
-                image(event["parentImage"] or "") == image(parent["image"])):
-            owned[event["recordId"]] = event
-        latest[event["pid"]] = event
-    require(set().union(*role_records.values()) <= owned.keys() and
-            any(event["pid"] == setup["pid"] and image(event["image"]) == paths["host"] for event in owned.values()),
-            "Sampled processes are not descendants of the admitted SDK client")
-    expected_zero = {locate(process)["recordId"] for process in processes.values()}
-    retired = []
-    for record, start in sorted(owned.items()):
-        next_birth = min((row["recordId"] for row in starts if row["pid"] == start["pid"] and row["recordId"] > record),
-                         default=audit["endRecordId"] + 1)
-        terminal, = [row for row in exits if record < row["recordId"] < next_birth and
-                     row["pid"] == start["pid"] and image(row["image"]) == image(start["image"])]
-        require(windows_ticks(terminal["createdUtc"]) >= windows_ticks(start["createdUtc"]) and
-                re.fullmatch(r"0x[0-9a-f]{1,8}", terminal["status"], re.IGNORECASE) and
-                (record not in expected_zero or int(terminal["status"], 16) == 0),
-                "Original process exit is missing, unbound or nonzero for the client/peer/fixture")
-        retired.append({"startRecordId": record, "exitRecordId": terminal["recordId"], "pid": start["pid"],
-                        "image": start["image"], "status": terminal["status"]})
-    return retired
+        role_records[role].add(record)
+    for role, expected_records in expected.items():
+        require(expected_records and role_records[role] == expected_records,
+                f"Live module captures do not cover every audited {role} lifetime")
+    return {role: sorted(records) for role, records in role_records.items()}
 
 
 def require_product_journey(receipts, paths, processes, evidence):
@@ -254,7 +292,16 @@ def require_product_journey(receipts, paths, processes, evidence):
     fixture = processes["fixture"]
     args, results, stop_index, held_start, cancelled_reply = require_wire(directory, paths, fixture)
     held, effect = require_file_plans(directory, paths["workspace"], fixture, args, results, stop_index, held_start)
+    journey = {"heldRunId": held, "effectRunId": effect, "cancelReplyObserved": cancelled_reply}
+    evidence["windows_product_journey"] = journey
+    retired, known = require_retirement(receipts, paths, processes)
+    journey["retiredProcesses"] = retired
+    require(all(int(row["status"], 16) == 0 for row in retired if row["startRecordId"] in known.values()),
+            "An audited client, setup, peer or receiver exit was nonzero")
     members = require_installed_members(directory, evidence["candidate"])
-    retired = require_module_retirement(receipts, paths, processes, evidence, members)
-    evidence["windows_product_journey"] = {"heldRunId": held, "effectRunId": effect,
-        "cancelReplyObserved": cancelled_reply, "retiredProcesses": retired}
+    try:
+        records = require_live_modules(directory, paths, processes, evidence["media"]["payload_files"], members, retired, known)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as error:
+        journey["loadedModules"] = {"status": "unverified", "error": str(error)}
+        raise
+    journey["loadedModules"] = {"status": "observed", "startRecordIds": records}

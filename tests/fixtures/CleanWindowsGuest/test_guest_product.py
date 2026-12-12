@@ -85,3 +85,69 @@ class TestGuestProductEvidence(TestCase):
         with patch.object(product, "read_observation", return_value=substituted):
             with self.assertRaisesRegex(RuntimeError, "entire registered candidate"):
                 product.require_installed_members(PureWindowsPath("C:/owned"), identity)
+
+    def test_module_evidence_covers_every_audited_bridge_lifetime(self):
+        workspace = PureWindowsPath(r"C:\owned\client")
+        paths = {"client": PureWindowsPath(r"E:\payload\client\CleanWindowsMcpProbe.exe"),
+                 "host": workspace / "installed/NetCoreDbg.Mcp.Stateless.exe",
+                 "fixture": workspace / "fixture/CleanWindowsReceiver.exe",
+                 "stock": workspace / "stock/netcoredbg.exe", "bridge": workspace / "installed/bridge/FlaUIBridge.exe"}
+        hashes = {role: str(index) * 64 for index, role in enumerate(("client", "peer", "fixture", "stock", "bridge"), 1)}
+        runtime = "f" * 64
+        staged = {path: {"sha256": digest} for path, digest in (
+            ("client/CleanWindowsMcpProbe.exe", hashes["client"]), ("client/coreclr.dll", runtime),
+            ("fixture/CleanWindowsReceiver.exe", hashes["fixture"]), ("fixture/coreclr.dll", runtime),
+            ("stock/netcoredbg.exe", hashes["stock"]))}
+        members = {"NetCoreDbg.Mcp.Stateless.exe": hashes["peer"], "coreclr.dll": runtime,
+                   "bridge/FlaUIBridge.exe": hashes["bridge"]}
+        births = (("client", 3372, 577, "32"), ("peer", 6944, 607, "33"), ("stock", 3280, 609, "34"),
+                  ("fixture", 3860, 614, "35"), ("bridge", 6008, 615, "36"),
+                  ("bridge", 4992, 620, "37"), ("bridge", 4220, 624, "38"))
+        processes, known, retired, snapshots = {}, {}, [], []
+        for role, pid, record, second in births:
+            exe = paths["host" if role == "peer" else role]
+            started = f"2026-12-13T02:24:{second}.0000000Z"
+            ended = f"2026-12-13T02:24:{second}.8000000Z"
+            born = product.windows_ticks(started)
+            process = {"pid": pid, "sessionId": 1, "imagePath": str(exe), "startTicks": str(born)}
+            managed = role in ("client", "peer", "fixture")
+            if managed:
+                processes[role], known[role] = process, record
+            retired.append({"startRecordId": record, "pid": pid, "image": str(exe),
+                            "startedUtc": started, "exitedUtc": ended})
+            snapshots.append({"role": role, "process": process, "imageSha256": hashes[role],
+                              "modules": [str(exe), str(exe.parent / "coreclr.dll")] if managed else [str(exe)],
+                              "runtimeSha256": runtime if managed else None,
+                              "firstObservedTicks": str(born + 1_000_000), "lastObservedTicks": str(born + 4_000_000)})
+
+        def verify(rows):
+            with patch.object(product, "read_observation", return_value={"snapshots": rows, "errors": []}):
+                return product.require_live_modules(workspace, paths, processes, staged, members, retired, known)
+
+        self.assertEqual(verify(snapshots)["bridge"], [615, 620, 624])
+        with self.assertRaisesRegex(RuntimeError, "every audited bridge"):
+            verify(snapshots[:-1])
+        with self.assertRaisesRegex(RuntimeError, "duplicated"):
+            verify([*snapshots, snapshots[-1]])
+        bridge = snapshots[-1]
+        last = str(product.windows_ticks(retired[-1]["exitedUtc"]) + 1)
+        with self.assertRaisesRegex(RuntimeError, "inside an audited lifetime"):
+            verify([*snapshots[:-1], {**bridge, "lastObservedTicks": last}])
+        with self.assertRaisesRegex(RuntimeError, "interpreter"):
+            verify([*snapshots[:-1], {**bridge, "modules": [*bridge["modules"], r"C:\foreign\python313.dll"]}])
+
+    def test_module_failure_preserves_successful_wire_plans_and_process_retirement(self):
+        workspace = PureWindowsPath(r"C:\owned\client")
+        evidence = {"candidate": {}, "media": {"payload_files": {}}}
+        retired = [{"startRecordId": 577, "status": "0x0"}]
+        with (patch.object(product, "require_wire", return_value=([], [], 0, {}, True)),
+              patch.object(product, "require_file_plans", return_value=("held-id", "effect-id")),
+              patch.object(product, "require_installed_members", return_value={}),
+              patch.object(product, "require_retirement", return_value=(retired, {"client": 577})),
+              patch.object(product, "require_live_modules", side_effect=RuntimeError("missing bridge evidence"))):
+            with self.assertRaisesRegex(RuntimeError, "missing bridge evidence"):
+                product.require_product_journey(workspace, {"workspace": workspace}, {"fixture": {}}, evidence)
+        self.assertEqual(evidence["windows_product_journey"], {
+            "heldRunId": "held-id", "effectRunId": "effect-id", "cancelReplyObserved": True, "retiredProcesses": retired,
+            "loadedModules": {"status": "unverified", "error": "missing bridge evidence"},
+        })

@@ -1260,17 +1260,18 @@ def require_guest_completion(media, output, evidence, *, stock_first=False, gues
                     and re.fullmatch(r"[1-9][0-9]{17}", process["startTicks"])
                     and observed_path(process["imagePath"]) == paths["host" if role == "peer" else role],
                     f"Original {role} lifetime is not bound to the terminal receipt and admitted image")
-        if evidence.get("identity", {}).get("BOOT_SCOPE") == ASSEMBLED_SCOPE:
-            from tests.native_clean_windows_product import require_product_journey
-
-            require_product_journey(receipts, paths, processes, evidence)
-        else:
+        assembled = evidence.get("identity", {}).get("BOOT_SCOPE") == ASSEMBLED_SCOPE
+        if not assembled:
             require_sdk_journey(receipts, paths)
         require_receiver(receipts / "client", processes["fixture"], terminal["receiverHwnd"])
         require_process_audit(receipts, guest, session, consumer, processes, rejected_pid, paths, evidence["media"])
         require(terminal["stdinClosed"] is True and terminal["stdoutEof"] is True and terminal["forcedCleanup"] is False
                 and zero_exit(terminal["peerExitCode"]) and zero_exit(terminal["fixtureExitCode"]),
                 "Original consumer evidence does not establish natural EOF and fixture retirement")
+        if assembled:
+            from tests.native_clean_windows_product import require_product_journey
+
+            require_product_journey(receipts, paths, processes, evidence)
         if direct is not None:
             return {"directControl": direct, "ordinaryReceiver": processes["fixture"], "receiverHwnd": terminal["receiverHwnd"]}
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
