@@ -2383,7 +2383,9 @@ jobs:
     name: Installed client / ${{ matrix.platform }}
     if: >-
       !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
-      inputs.card == 'NCD-047' && inputs.scope == 'candidate-install' && inputs.mode == 'diagnostic'
+      inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' &&
+      (inputs.scope == 'candidate-install' || (inputs.scope == 'candidate-attach' && inputs.candidate_run != '' &&
+       contains(fromJSON('["linux-x64","linux-arm64","macos-x64","macos-arm64"]'), inputs.install_platform)))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 60
     strategy: *candidate-strategy
