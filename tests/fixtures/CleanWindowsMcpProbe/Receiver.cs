@@ -127,7 +127,9 @@ internal sealed record Observation(JsonElement Raw)
     {
         Probe.Require(Raw.GetProperty("phase").GetString() == "exited" && Raw.GetProperty("exitRequested").GetBoolean() &&
             Raw.GetProperty("cleanup").GetString() == "closed-all" && Raw.GetProperty("windows").GetArrayLength() == 0 &&
-            JsonNode.DeepEquals(JsonNode.Parse(Controls.GetRawText()), JsonNode.Parse(after.Controls.GetRawText())),
+            JsonNode.DeepEquals(JsonNode.Parse(Controls.GetRawText()), JsonNode.Parse(after.Controls.GetRawText())) &&
+            (!after.Raw.TryGetProperty("smokeControls", out var smoke) ||
+             JsonNode.DeepEquals(JsonNode.Parse(Raw.GetProperty("smokeControls").GetRawText()), JsonNode.Parse(smoke.GetRawText()))),
             "Receiver did not close voluntarily with the same final effect.");
     }
 }

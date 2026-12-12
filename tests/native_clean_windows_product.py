@@ -12,7 +12,7 @@ from tests.native_clean_windows_boot import (
 )
 
 
-def require_wire(directory, paths, fixture):
+def require_wire(directory, paths, fixture, *, failed_effect=False):
     outgoing = read_sdk_wire(directory / "stdio.client-to-server.jsonl")
     incoming = read_sdk_wire(directory / "stdio.server-to-client.jsonl")
     initialize, initialized, catalog = outgoing[:3]
@@ -25,9 +25,12 @@ def require_wire(directory, paths, fixture):
             "get_threads", "get_debug_state", "runtime_smoke_run_plan", "runtime_smoke_evidence_bundle"],
             "The expanded journey must inspect the original live receiver")
     stop_index = names.index("runtime_smoke_stop")
+    terminal = ["runtime_smoke_stop", "runtime_smoke_get_result", "runtime_smoke_tail_events",
+                "runtime_smoke_run_plan", "runtime_smoke_wait_for_result", "runtime_smoke_get_result"]
+    suffix = names[stop_index:]
+    expected = (terminal[:-1], terminal) if failed_effect else (terminal + ["stop_debug", "get_debug_state"],)
     require(stop_index >= 8 and all(name == "runtime_smoke_evidence_bundle" for name in names[7:stop_index]) and
-            names[stop_index:] == ["runtime_smoke_stop", "runtime_smoke_get_result", "runtime_smoke_tail_events",
-                "runtime_smoke_run_plan", "runtime_smoke_wait_for_result", "runtime_smoke_get_result", "stop_debug", "get_debug_state"],
+            suffix in expected,
             "Unexpected, repeated or missing lifecycle mutation in the SDK journey")
     args = [frame["params"].get("arguments", {}) for frame in calls]
     marker_name = "WindowsGuestMarker.cs"
@@ -86,8 +89,11 @@ def require_wire(directory, paths, fixture):
     cancelled_reply = replies.get(calls[0]["id"])
     require(cancelled_reply is None or cancelled_reply.get("error") == {"code": 0, "message": "Request cancelled"},
             "The cancelled request produced a successful, foreign or mismatched error reply")
-    kept = [initialize, initialized, catalog, calls[2], calls[3], calls[-2]]
-    require_sdk_journey(directory.parent, paths, wire=(kept, [replies[frame["id"]] for frame in kept if "id" in frame]))
+    kept = [initialize, initialized, catalog, calls[2], calls[3]]
+    if not failed_effect:
+        kept.append(calls[-2])
+    require_sdk_journey(directory.parent, paths, wire=(kept, [replies[frame["id"]] for frame in kept if "id" in frame]),
+                        completed=not failed_effect)
     catalog_names = [tool["name"] for tool in replies[catalog["id"]]["result"]["tools"]]
     require(all(catalog_names.count(name) == 1 for name in names), "The original tools/list did not admit the journey")
     results = [content_envelope(replies[call["id"]]["result"])["data"] for call in calls[1:]]
@@ -100,14 +106,15 @@ def require_wire(directory, paths, fixture):
     require(isinstance(threads, list) and bool(threads) and all(positive_int(row["id"]) for row in threads) and
             state["debuggeePid"] == fixture["pid"] and state["debuggeeAlive"] is True,
             "Stock threads response and public debugger state do not bind the live receiver")
-    require(results[-1]["state"] == "idle" and results[-1]["debuggeePid"] is None and results[-1]["debuggeeAlive"] is False,
-            "No idle debugger readback before SDK stdin EOF")
+    if not failed_effect:
+        require(results[-1]["state"] == "idle" and results[-1]["debuggeePid"] is None and results[-1]["debuggeeAlive"] is False,
+                "No idle debugger readback before SDK stdin EOF")
     return args, results, stop_index, held_start, cancelled_reply is not None
 
 
-def require_file_plans(directory, workspace, fixture, args, results, stop_index, held_start):
+def require_plan_prefix(directory, workspace, fixture, args, results, stop_index, held_start):
     held_id = held_start["run_id"]
-    stopped, retained, tail, effect_start, waited, effect = results[stop_index - 1:stop_index + 5]
+    stopped, retained, tail, effect_start = results[stop_index - 1:stop_index + 3]
     effect_id = effect_start["run_id"]
     require(isinstance(held_id, str) and held_id and isinstance(effect_id, str) and effect_id and effect_id != held_id,
             "The recovery plan did not admit a distinct owned run")
@@ -145,14 +152,37 @@ def require_file_plans(directory, workspace, fixture, args, results, stop_index,
     require(file_check["existedAfterStop"] is False and observed_path(file_check["path"]) == absent and
             file_check["receiver"] == fixture and file_check["runId"] == held_id,
             "The cancelled file appeared or the original fixture was not live at stop")
+    return held_id, effect_id, actual_effect
+
+
+def require_file_plans(directory, workspace, fixture, args, results, stop_index, held_start):
+    held_id, effect_id, transition_plan = require_plan_prefix(directory, workspace, fixture, args, results, stop_index, held_start)
+    waited, effect = results[stop_index + 3:stop_index + 5]
+    target = workspace / "oracle" / "smoke-effect.json"
     selector = {"automation_id": "SmokeInvoke", "root_id": "ScopedRoot"}
-    target = oracle / "smoke-effect.json"
-    probe, = actual_effect["probes"]
-    require(actual_effect["action"] == {"kind": "ui.invoke", "selector": selector} and
+    armed = read_observation(directory / "receiver-effect-armed.json")["smokeControls"]
+    settled = read_observation(directory / "receiver-effect-settled.json")["smokeControls"]
+    exited = read_observation(directory / "receiver-exit.json")["smokeControls"]
+    arm = armed["arm"]
+    ready = {"path": armed["path"], "automationId": "SmokeInvoke", "arm": arm, "invokeCount": 0,
+             "pointerCount": 0, "publication": "armed", "writeError": None,
+             "callbackUtcTicks": None, "publicationUtcTicks": None}
+    clocks = {key: settled[key] for key in ("callbackUtcTicks", "publicationUtcTicks")}
+    require(re.fullmatch(r"[a-f0-9]{32}", arm) is not None and observed_path(armed["path"]) == target and
+            armed == ready and settled == {**ready, **clocks, "invokeCount": 1, "publication": "published"} and
+            all(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{17}", value) for value in clocks.values()) and settled == exited and
+            all(type(state[key]) is int for state in (armed, settled, exited) for key in ("invokeCount", "pointerCount")),
+            "Original receiver did not arm and retire with one non-pointer publication on the owned path")
+    acquire, probe = transition_plan["probes"]
+    require(transition_plan["action"] == {"kind": "ui.invoke", "selector": selector} and
+            transition_plan["settle"] == {"idle_ms": 0} and
+            (acquire["kind"], acquire["phase"], acquire["name"]) == ("app_diagnostics", "after", "receiver-publication") and
+            acquire["wait_json"] == {"path": probe["path"], "timeout_ms": 4000, "poll_interval_ms": 40,
+                                     "condition": {"jsonpath": "$.arm", "expected": arm}} and
             {key: probe[key] for key in ("kind", "phase", "jsonpath", "expected")} ==
             {"kind": "file.json", "phase": "after", "jsonpath": "$.pid", "expected": fixture["pid"]} and
             observed_path(probe["path"]) == target,
-            "The effect plan did not target the receiver's independent output after protected Invoke")
+            "The protected effect plan did not wait for the same fresh artifact before the file probe")
     require(args[stop_index + 4:stop_index + 6] == [{"run_id": effect_id, "timeout_ms": 10000}, {"run_id": effect_id}] and
             waited["run_id"] == effect_id and waited["final"] is True and waited["status"] == "PASS" and effect["run_id"] == effect_id and
             effect["final"] is True and effect["status"] == "PASS" and effect["cleanup"]["status"] == "PASS" and
@@ -160,18 +190,64 @@ def require_file_plans(directory, workspace, fixture, args, results, stop_index,
     case, = effect["cases"]
     transition, = case["transitions"]
     action, = transition["actions"]
-    file_result, = transition["probes"]["after"]
+    acquisition, file_result = transition["probes"]["after"]
+    require(acquisition["kind"] == "app_diagnostics" and acquisition["name"] == "receiver-publication" and
+            acquisition["status"] == "PASS", "Missing publication wait before the FILE probe")
+    observed = acquisition["value"]["wait_json"]
+    require(observed["observed"] is True and
+            observed_path(observed["path"]) == observed_path(observed["matched_path"]) == target and
+            observed["timeout_ms"] == 4000 and positive_int(observed["polls"]) and
+            observed["condition"] == {"jsonpath": "$.arm", "expected": arm, "value": arm, "matched": True},
+            "Product did not observe the original armed publication before the file probe")
     require(case["id"] == transition["id"] == "effect" and case["status"] == transition["status"] == "PASS" and
             action["kind"] == "ui.invoke" and action["status"] == "PASS" and action["delivery"] == "Completed" and
+            action["selector"] == selector and effect["action_count"] == waited["result"]["action_count"] == 1 and
             action.get("outcome_unknown") is not True and action["input_policy"] == {"no_global_input": True} and
             action["input_classification"] == "APP_DISPATCH_SAFE" and action["operator_isolated"] is True and
             action["physical_fallback_attempted"] is False, "The reported action was not an isolated completed Invoke")
     witness = read_observation(directory / "smoke-effect.json")
     require(file_result["kind"] == "file.json" and file_result["status"] == "PASS" and
             observed_path(file_result["resolved_path"]) == target and file_result["value"] == fixture["pid"] and
-            witness == {"pid": fixture["pid"], "processStartTicks": fixture["startTicks"], "invokeCount": 1, "pointerCount": 0},
+            witness == {"pid": fixture["pid"], "processStartTicks": fixture["startTicks"], "arm": arm,
+                        "invokeCount": 1, "pointerCount": 0} and
+            all(type(witness[key]) is int for key in ("pid", "invokeCount", "pointerCount")),
             "Product file probe and original receiver effect disagree")
     return held_id, effect_id
+
+
+def inspect_failed_effect(directory):
+    fixture = read_observation(directory / "fixture-process.json")
+    workspace = observed_path(read_observation(directory / "peer-process.json")["imagePath"]).parent.parent
+    paths = {"workspace": workspace, "fixture": observed_path(fixture["imagePath"])}
+    args, results, index, held, cancelled = require_wire(directory, paths, fixture, failed_effect=True)
+    held_id, effect_id, plan = require_plan_prefix(directory, workspace, fixture, args, results, index, held)
+    waited = results[index + 3]
+    require(args[index + 4] == {"run_id": effect_id, "timeout_ms": 10000} and
+            waited["run_id"] == effect_id and waited["final"] is True and waited["status"] != "PASS",
+            "No correlated failed terminal effect wait")
+    diagnostic = {"heldRunId": held_id, "effectRunId": effect_id, "cancelReplyObserved": cancelled,
+                  "status": waited["status"], "reason": waited["reason"],
+                  "actionCount": waited["result"]["action_count"], "requested": plan["probes"][-1]["path"]}
+    completed, = [event for event in waited["events"] if event["kind"] == "completed"]
+    require(completed["run_id"] == effect_id and positive_int(completed["timestamp"]), "Foreign terminal event")
+    diagnostic["completedUtcMs"] = completed["timestamp"]
+    if len(results) > index + 4:
+        effect = results[index + 4]
+        require(args[index + 5] == {"run_id": effect_id} and effect["run_id"] == effect_id and
+                effect["final"] is True and effect["status"] == waited["status"],
+                "Detailed failure did not describe the original terminal effect")
+        diagnostic["details"] = effect["cases"]
+    settled_path = directory / "receiver-effect-settled.json"
+    if settled_path.is_file():
+        armed = read_observation(directory / "receiver-effect-armed.json")
+        settled = read_observation(settled_path)
+        controls = settled["smokeControls"]
+        require(all(row["pid"] == fixture["pid"] and row["processStartTicks"] == fixture["startTicks"] and
+                    row["phase"] == "main" for row in (armed, settled)) and
+                controls["arm"] == armed["smokeControls"]["arm"] and
+                settled["windows"] == armed["windows"], "Failed effect samples do not bind the original live receiver")
+        diagnostic["receiverAfterTerminal"] = controls
+    return diagnostic
 
 
 def require_installed_members(directory, registered):

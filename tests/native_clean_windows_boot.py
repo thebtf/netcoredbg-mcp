@@ -721,30 +721,31 @@ def receiver_environment_matches(environment, paths, oracle):
             and observed_path(environment["NATIVE_DISCOVERY_ORACLE_DIR"]) == oracle)
 
 
-def require_sdk_journey(receipts, paths, *, wire=None):
+def require_sdk_journey(receipts, paths, *, wire=None, completed=True):
     if wire is None:
         outgoing = read_sdk_wire(receipts / "client/stdio.client-to-server.jsonl")
         incoming = read_sdk_wire(receipts / "client/stdio.server-to-client.jsonl")
     else:
         outgoing, incoming = wire
     require([frame.get("method") for frame in outgoing] == [
-        "initialize", "notifications/initialized", "tools/list", "tools/call", "tools/call", "tools/call"],
-        "Expected one original SDK sequence with initialize, tools/list, and three scoped tool calls")
-    initialize, initialized, catalog, launch, invoke, stop = outgoing
+        "initialize", "notifications/initialized", "tools/list", *["tools/call"] * (3 if completed else 2)],
+        "Expected the original SDK initialization and scoped tool calls")
+    initialize, initialized, catalog, launch, invoke, *stop = outgoing
     require("id" not in initialized and initialize["params"]["protocolVersion"] == "2025-11-25"
             and initialize["params"]["clientInfo"]["name"] == "CleanWindowsMcpProbe",
             "Original SDK initialization does not identify the expected client and protocol")
     tool_names = ("start_debug", "ui_invoke", "stop_debug")
-    launch_params, invoke_params, stop_params = (frame["params"] for frame in (launch, invoke, stop))
-    require(tuple(params.get("name") for params in (launch_params, invoke_params, stop_params)) == tool_names
-            and invoke_params["arguments"] == {"automation_id": "PatternInvoke"}
-            and stop_params.get("arguments") in (None, {}), "Missing the one exact original PatternInvoke request")
+    launch_params, invoke_params, *stop_params = (frame["params"] for frame in (launch, invoke, *stop))
+    require(tuple(params.get("name") for params in (launch_params, invoke_params, *stop_params)) ==
+            (tool_names if completed else tool_names[:2]) and invoke_params["arguments"] == {"automation_id": "PatternInvoke"}
+            and all(params.get("arguments") in (None, {}) for params in stop_params),
+            "Missing the one exact original PatternInvoke request")
     arguments = launch_params["arguments"]
     require(observed_path(arguments["program"]) == paths["fixture"] and observed_path(arguments["cwd"]) == paths["fixture"].parent
             and arguments.get("pre_build") is False and arguments.get("stop_at_entry") is False
             and receiver_environment_matches(arguments["env"], paths, paths["workspace"] / "oracle"),
             "Original SDK launch does not target the admitted receiver and private oracle")
-    request_ids = [frame["id"] for frame in (initialize, catalog, launch, invoke, stop)]
+    request_ids = [frame["id"] for frame in (initialize, catalog, launch, invoke, *stop)]
     require(all(type(cid) in (int, str) for cid in request_ids) and len(set(request_ids)) == len(request_ids),
             "Original SDK requests do not have distinct correlation IDs")
     replies = []
@@ -757,36 +758,42 @@ def require_sdk_journey(receipts, paths, *, wire=None):
     seen_ids = [frame["id"] for frame in replies]
     require(all(type(cid) in (int, str) for cid in seen_ids) and seen_ids == request_ids,
             "Original SDK replies do not match the request correlation IDs")
-    ready, tools, launched, invoked, stopped = (frame["result"] for frame in replies)
+    ready, tools, launched, invoked, *stopped = (frame["result"] for frame in replies)
     catalog_names = [tool["name"] for tool in tools["tools"]]
     require(ready["protocolVersion"] == "2025-11-25" and tools.get("nextCursor") is None
             and all(catalog_names.count(name) == 1 for name in tool_names),
             "Original SDK initialize and tools/list replies do not admit the journey")
     start = content_envelope(launched)["data"]
     result = content_envelope(invoked)["data"]
-    end = content_envelope(stopped)
     require(start["success"] is True and observed_path(start["program"]) == paths["fixture"],
             "Original SDK start_debug reply does not identify the receiver")
     require(result.get("invoked") is True and result.get("automationId") == "PatternInvoke"
             and result.get("name") == "Pattern action" and result.get("controlType") == "Button"
             and result.get("method") == "InvokePattern", "Original SDK Invoke reply does not confirm the scoped button")
-    require(end.get("state") == "idle" and end["data"].get("success") is True,
-            "Original SDK stop_debug reply did not confirm a clean stop")
+    if completed:
+        end = content_envelope(stopped[0])
+        require(end.get("state") == "idle" and end["data"].get("success") is True,
+                "Original SDK stop_debug reply did not confirm a clean stop")
 
 
-def require_receiver(directory, fixture, hwnd, *, direct=False):
+def require_receiver(directory, fixture, hwnd, *, direct=False, product=False):
     require(positive_int(hwnd), "Terminal receipt did not identify a live receiver HWND")
     counters = None
     prefix = "direct-" if direct else ""
-    names = ("ready", "exit") if direct else ("ready", "before", "after", "exit")
-    for seq, name in enumerate(names):
+    steps = [("ready", None)]
+    if not direct:
+        steps += [("before", "pattern-sample"), ("after", "pattern-sample")]
+    if product:
+        steps += [("effect-armed", "smoke-arm"), ("effect-settled", "pattern-sample")]
+    steps.append(("exit", "exit"))
+    for seq, (name, action) in enumerate(steps):
         original = read_observation(directory / f"{prefix}receiver-{name}.json")
         require(original["pid"] == fixture["pid"] and original["processStartTicks"] == fixture["startTicks"]
                 and original["schemaVersion"] == 1 and original["seq"] == seq and original["rejections"] == [],
                 f"Raw receiver {name} does not match the owned fixture PID, lifetime and sequence")
         if seq:
             command = read_observation(directory / f"{prefix}receiver-command-{seq}.json")
-            require(command == {"seq": seq, "action": "exit" if name == "exit" else "pattern-sample"},
+            require(command == {"seq": seq, "action": action},
                     f"Raw receiver {name} is not paired to the original command")
         if name == "exit":
             require(original["phase"] == "exited" and original["exitRequested"] is True and original["windows"] == []
@@ -1200,6 +1207,14 @@ def require_guest_completion(media, output, evidence, *, stock_first=False, gues
         require(not (guest_paired and stock_first)
                 and guest_paired == (evidence["media"].get("fixture_profile") == GUEST_PAIRED_SCOPE),
                 "Guest completion cannot substitute another fixture profile")
+        if (guest.get("status") != expected and evidence.get("identity", {}).get("BOOT_SCOPE") == ASSEMBLED_SCOPE
+                and (receipts / "client/failed-terminal.json").is_file()):
+            from tests.native_clean_windows_product import inspect_failed_effect
+
+            try:
+                evidence["windows_effect_failure"] = inspect_failed_effect(receipts / "client")
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+                evidence["windows_effect_failure"] = {"status": "unverified", "error": str(error)}
         require(guest.get("status") == expected and guest.get("taskLogonType") == "Interactive"
                 and guest.get("taskRunLevel") == "Limited" and zero_exit(guest.get("lastTaskResult")),
                 f"Guest did not complete the admitted journey: {guest.get('phase', 'no receipt')}")
@@ -1263,7 +1278,7 @@ def require_guest_completion(media, output, evidence, *, stock_first=False, gues
         assembled = evidence.get("identity", {}).get("BOOT_SCOPE") == ASSEMBLED_SCOPE
         if not assembled:
             require_sdk_journey(receipts, paths)
-        require_receiver(receipts / "client", processes["fixture"], terminal["receiverHwnd"])
+        require_receiver(receipts / "client", processes["fixture"], terminal["receiverHwnd"], product=assembled)
         require_process_audit(receipts, guest, session, consumer, processes, rejected_pid, paths, evidence["media"])
         require(terminal["stdinClosed"] is True and terminal["stdoutEof"] is True and terminal["forcedCleanup"] is False
                 and zero_exit(terminal["peerExitCode"]) and zero_exit(terminal["fixtureExitCode"]),

@@ -166,7 +166,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 invokeResult.GetProperty("controlType").GetString() == "Button", "The MCP response did not identify the original PatternInvoke button.");
 
             if (journey is not null)
-                await journey.CheckLiveAsync(client, fixtureProcess, token);
+                after = await journey.CheckLiveAsync(client, fixtureProcess, receiver, handle, token);
 
             receiver.Send("exit");
             var exited = await receiver.WaitAsync("receiver-exit.json", token);

@@ -69,7 +69,7 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
         SaveInstalledManifest();
     }
 
-    internal async Task CheckLiveAsync(McpClient client, Process fixture, CancellationToken token)
+    internal async Task<Observation> CheckLiveAsync(McpClient client, Process fixture, Receiver receiver, long hwnd, CancellationToken token)
     {
         var identity = ProcessIdentity.Read(fixture);
         var threads = await DataAsync(client, "get_threads", null, token);
@@ -120,11 +120,36 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
             "Cancellation did not retire only the held run while preserving the original fixture.");
         evidence.Json("held-file-check.json", new { runId = heldRun, path = absent, existedAfterStop = File.Exists(absent), receiver = identity });
 
+        receiver.Send("smoke-arm");
+        var armed = await receiver.WaitAsync("receiver-effect-armed.json", token);
+        armed.RequireIdentity(identity);
+        var controls = armed.Raw.GetProperty("smokeControls");
+        var arm = controls.GetProperty("arm").GetString();
+        Probe.Require(armed.LiveWindow() == hwnd && controls.GetProperty("automationId").GetString() == "SmokeInvoke",
+            "The armed receiver did not expose the original SmokeInvoke selector.");
+        Probe.Require(Probe.SamePath(controls.GetProperty("path").GetString()!, effect),
+            "The armed receiver publication path differs from the file plan path.");
+        Probe.Require(controls.GetProperty("publication").GetString() == "armed" &&
+            Guid.TryParseExact(arm, "N", out _) && !File.Exists(effect),
+            "The original receiver did not arm a fresh file for SmokeInvoke at the plan path.");
+
         var effectRun = await StartPlanAsync(client, "effect", new JsonObject
         {
             ["action"] = new JsonObject { ["kind"] = "ui.invoke", ["selector"] = new JsonObject
                 { ["automation_id"] = "SmokeInvoke", ["root_id"] = "ScopedRoot" } },
             ["probes"] = new JsonArray(new JsonObject
+            {
+                ["kind"] = "app_diagnostics", ["phase"] = "after", ["name"] = "receiver-publication",
+                ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1",
+                ["app"] = new JsonObject { ["name"] = "CleanWindowsReceiver" }, ["status"] = "PASS",
+                ["observations"] = new JsonArray(), ["redaction"] = new JsonObject { ["omit_fields"] = new JsonArray() },
+                ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32768 },
+                ["wait_json"] = new JsonObject
+                {
+                    ["path"] = effect, ["timeout_ms"] = 4000, ["poll_interval_ms"] = 40,
+                    ["condition"] = new JsonObject { ["jsonpath"] = "$.arm", ["expected"] = arm },
+                },
+            }, new JsonObject
             {
                 ["kind"] = "file.json", ["phase"] = "after", ["path"] = effect, ["name"] = "owned-receiver",
                 ["jsonpath"] = "$.pid", ["expected"] = fixture.Id,
@@ -132,19 +157,33 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
         }, token);
         Probe.Require(heldRun != effectRun, "Recovery did not issue a distinct smoke run.");
         var waited = await DataAsync(client, WaitResult, new() { ["run_id"] = effectRun, ["timeout_ms"] = 10000 }, token);
-        Probe.Require(SameRun(waited, effectRun, final: true) && waited.GetProperty("status").GetString() == "PASS",
-            "The admitted UI plan did not reach a successful terminal wait.");
         var result = await DataAsync(client, "runtime_smoke_get_result", new() { ["run_id"] = effectRun }, token);
-        Probe.Require(SameRun(result, effectRun, final: true) && result.GetProperty("status").GetString() == "PASS" &&
-            result.GetProperty("cleanup").GetProperty("status").GetString() == "PASS", "The real file plan failed or did not clean up.");
-        var original = File.ReadAllBytes(effect);
-        evidence.Bytes("smoke-effect.json", original);
-        using var captured = JsonDocument.Parse(original);
+        receiver.Send("pattern-sample");
+        var settled = await receiver.WaitAsync("receiver-effect-settled.json", token);
+        settled.RequireIdentity(identity);
+        Probe.Require(settled.LiveWindow() == hwnd, "The receiver changed during the file plan.");
+        var settledControls = settled.Raw.GetProperty("smokeControls");
+        byte[]? original = null;
+        try { original = File.ReadAllBytes(effect); }
+        catch (FileNotFoundException) { }
+        if (original is not null)
+            evidence.Bytes("smoke-effect.json", original);
+
+        Probe.Require(SameRun(waited, effectRun, final: true) && waited.GetProperty("status").GetString() == "PASS" &&
+            SameRun(result, effectRun, final: true) && result.GetProperty("status").GetString() == "PASS" &&
+            result.GetProperty("cleanup").GetProperty("status").GetString() == "PASS",
+            $"The file plan did not pass. Tool: {waited.GetProperty("reason").GetString()}; receiver: {settledControls}.");
+        Probe.Require(original is not null && settledControls.GetProperty("arm").GetString() == arm &&
+            settledControls.GetProperty("publication").GetString() == "published" &&
+            settledControls.GetProperty("invokeCount").GetInt32() == 1 && settledControls.GetProperty("pointerCount").GetInt32() == 0,
+            "The original receiver did not finish one non-pointer publication.");
+        using var captured = JsonDocument.Parse(original!);
         var outcome = captured.RootElement;
         Probe.Require(outcome.GetProperty("pid").GetInt32() == identity.Pid &&
-            outcome.GetProperty("processStartTicks").GetString() == identity.StartTicks &&
+            outcome.GetProperty("processStartTicks").GetString() == identity.StartTicks && outcome.GetProperty("arm").GetString() == arm &&
             outcome.GetProperty("invokeCount").GetInt32() == 1 && outcome.GetProperty("pointerCount").GetInt32() == 0 &&
             !fixture.HasExited, "The admitted receiver did not independently record exactly one non-pointer smoke Invoke.");
+        return settled;
     }
 
     internal async Task CheckIdleAsync(McpClient client, CancellationToken token)
