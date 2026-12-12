@@ -104,6 +104,35 @@ def test_held_action_checks_release_even_when_no_terminal_can_be_read(tmp_path, 
             asyncio.run(observe())
 
 
+@pytest.mark.parametrize("cover, hidden", [(42, False), (77, False), (77, True)])
+def test_capture_owner_cannot_stand_in_for_z_order(monkeypatch, cover, hidden):
+    import ctypes
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from . import native_smoke_actions_pair as actions
+
+    user = Mock()
+    user.GetTopWindow.return_value = cover
+    user.GetWindow.return_value = 42
+    user.IsWindowVisible.return_value = not hidden
+    user.GetWindowThreadProcessId.return_value = 10
+
+    def rect(hwnd, pointer):
+        pointer._obj.right = pointer._obj.bottom = 200
+        return True
+
+    user.GetWindowRect.side_effect = rect
+    dwm = Mock()
+    dwm.DwmGetWindowAttribute.return_value = 0
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name: dwm, raising=False)
+    desk = SimpleNamespace(user=user, owner=lambda handle: 4)
+    record = actions.covering_window(desk, 42, actions.wintypes.POINT(50, 50))
+    if cover == 42 or hidden:
+        assert record is None
+    else:
+        assert record["hwnd"] == cover and record["thread"] == 10 and record["pid"] == 4
+
+
 def test_relaunch_does_not_accept_the_previous_window_or_an_unconfirmed_stop():
     from .native_smoke_actions_pair import check_relaunch
 

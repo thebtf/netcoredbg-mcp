@@ -2098,6 +2098,33 @@ class GuiThreadInfo(ctypes.Structure):
                 ("caretBounds", wintypes.RECT)]
 
 
+def covering_window(desktop, target, point):
+    user = desktop.user
+    user.GetTopWindow.argtypes = (wintypes.HWND,)
+    user.GetTopWindow.restype = wintypes.HWND
+    user.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+    user.GetWindow.restype = wintypes.HWND
+    dwm = ctypes.WinDLL("dwmapi").DwmGetWindowAttribute
+    dwm.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.DWORD)
+    hwnd = user.GetTopWindow(None)
+    rect, cloaked = wintypes.RECT(), wintypes.DWORD()
+    for _ in range(1024):
+        if hwnd == target:
+            return None
+        if not hwnd:
+            break
+        if (user.IsWindowVisible(hwnd) and user.GetWindowRect(hwnd, ctypes.byref(rect))
+                and rect.left <= point.x < rect.right and rect.top <= point.y < rect.bottom
+                and (dwm(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) or not cloaked.value)):
+            name = create_unicode_buffer(256)
+            user.GetClassNameW(hwnd, name, len(name))
+            return {"hwnd": hwnd, "class": name.value, "pid": desktop.owner(hwnd),
+                    "thread": user.GetWindowThreadProcessId(hwnd, None),
+                    "bounds": [rect.left, rect.top, rect.right, rect.bottom]}
+        hwnd = user.GetWindow(hwnd, 2)
+    return {"unresolved": True}
+
+
 def observe_capture(desktop, hwnd):
     user = desktop.user
     info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
@@ -2119,7 +2146,9 @@ def observe_capture(desktop, hwnd):
             "captureVisible": bool(capture and user.IsWindowVisible(capture)),
             "capturePid": desktop.owner(capture) if capture else 0,
             "captureThread": user.GetWindowThreadProcessId(capture, None) if capture else 0,
-            "hit": hit, "point": [point.x, point.y] if hit else None}
+            "hit": hit, "point": [point.x, point.y] if hit else None,
+            "cover": covering_window(desktop, hwnd, point) if hit else {"unresolved": True},
+            "held": [key for key in (1, 2, 4, 5, 6, 16, 17, 18, 27, 91, 92) if user.GetAsyncKeyState(key) < 0]}
 
 
 async def held_action(operation, desktop, identity, hwnd, evidence, name):
