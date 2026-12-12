@@ -525,13 +525,14 @@ async def sample(owned: Owned) -> None:
 
 @contextmanager
 def cleanup_step(stage):
-    primary = sys.exception()
+    primary = sys.exc_info()[1]
     try:
         yield
-    except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError) as secondary:
+    except (AssertionError, OSError, RuntimeError, TypeError, ValueError, KeyError, psutil.Error) as secondary:
         if primary is None:
             raise
-        primary.add_note(f"{stage}: {type(secondary).__name__}")
+        note = f"{stage}: {type(secondary).__name__}"
+        primary.__notes__ = [*getattr(primary, "__notes__", ()), note]
 
 
 async def close_peer(process: asyncio.subprocess.Process, owned: Owned, cleanup: dict) -> None:
@@ -630,6 +631,7 @@ async def observe(side: str, executable: Path, adapter: Path, workspace: Path, e
                             pass
     except (OSError, ValueError, RuntimeError, psutil.Error) as error:
         record["issues"].append(f"{type(error).__name__}: {error}")
+        record["cleanupNotes"] = getattr(error, "__notes__", [])
     finally:
         pair.save(evidence / "frames.json", frames)
         cleanup = record["cleanup"]

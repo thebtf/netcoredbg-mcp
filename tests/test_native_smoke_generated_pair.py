@@ -197,6 +197,57 @@ def test_state_only_uses_the_existing_replay():
         generated_plan("state-only-file-json", PROJECT / JOURNAL)
 
 
+@pytest.mark.parametrize("failed", [None, "runtime_smoke_stop", "stop_debug", "release", "retire"])
+def test_exhausted_wait_cancels_only_the_admitted_run_and_observes_input_and_exit(tmp_path, monkeypatch, failed):
+    import asyncio
+    from types import SimpleNamespace
+    from . import native_smoke_generated_pair as generated
+
+    calls = []
+    process = object()
+    report = {"row": {"runId": "active", "waitRequests": [3, 4]}}
+
+    async def exchange(peer, tool, **args):
+        calls.append((tool, args))
+        if failed == tool:
+            raise OSError("sensitive stop failure")
+        if tool == "runtime_smoke_stop":
+            return 5, {"run_id": "active", "final": True}
+        return 6, {"success": True}
+
+    def release(*_):
+        calls.append(("release", {}))
+        if failed == "release":
+            raise ValueError("sensitive input failure")
+
+    async def retire(processes, identities):
+        assert processes == [process] and identities == {process: {"pid": 42, "birth": 12.5}}
+        calls.append(("retire", {}))
+        return ([process], []) if failed == "retire" else ([], [{"exitCode": 0}])
+
+    async def idle(_):
+        return {"state": "idle"}
+
+    async def observe():
+        try:
+            raise ValueError("observation budget")
+        finally:
+            desktop = SimpleNamespace(user=SimpleNamespace(GetAsyncKeyState=lambda key: 0))
+            await generated.finish_generated(None, desktop, tmp_path, TEMPLATES[0], report, process, (42, 12.5))
+
+    monkeypatch.setattr(generated.actions, "tool", exchange)
+    monkeypatch.setattr(generated.actions, "check_released", release)
+    monkeypatch.setattr(generated, "wait_windows_processes", retire)
+    monkeypatch.setattr(generated.smoke, "idle", idle)
+    with pytest.raises(ValueError, match="observation budget") as problem:
+        asyncio.run(observe())
+    assert calls == [("runtime_smoke_stop", {"run_id": "active"}), ("release", {}), ("stop_debug", {}), ("retire", {})]
+    if failed:
+        assert len(problem.value.__notes__) == 1 and "sensitive" not in problem.value.__notes__[0]
+    else:
+        assert report["retirement"] == {"exitCode": 0} and report["final"]["state"] == "idle"
+
+
 @pytest.mark.parametrize("waits", [1, 2])
 def test_generated_run_waits_for_one_admission_and_one_terminal_result(tmp_path, monkeypatch, waits):
     import asyncio

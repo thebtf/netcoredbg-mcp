@@ -17,6 +17,21 @@ def test_cleanup_preserves_the_original_failure_and_each_release_outcome():
     assert problem.value.__notes__ == ["stop run: TimeoutError", "retire debugger: OSError"]
 
 
+def test_process_inspection_failure_keeps_the_original_result_and_only_safe_notes():
+    import psutil
+
+    with pytest.raises(ValueError, match="original refusal") as problem:
+        try:
+            raise ValueError("original refusal")
+        finally:
+            with smoke.cleanup_step("inspect receiver"):
+                raise psutil.AccessDenied(pid=429, msg="sensitive diagnostic")
+    assert problem.value.__notes__ == ["inspect receiver: AccessDenied"]
+    with pytest.raises(psutil.AccessDenied):
+        with smoke.cleanup_step("inspect receiver"):
+            raise psutil.AccessDenied(pid=429)
+
+
 def test_failed_teardown_without_prior_failure_is_a_failure():
     with pytest.raises(TimeoutError):
         with smoke.cleanup_step("close client"):

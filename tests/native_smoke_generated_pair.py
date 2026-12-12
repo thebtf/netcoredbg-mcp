@@ -159,6 +159,34 @@ async def execute(peer, project, evidence, template, row):
     raise ValueError(f"{template}: durable run did not finish within the observation budget")
 
 
+async def finish_generated(peer, desktop, evidence, template, report, process, target):
+    row = report["row"]
+    try:
+        if row.get("runId") and "resultRequest" not in row:
+            with smoke.cleanup_step("cancel generated run"):
+                row["stopRunRequest"], stopped = await actions.tool(peer, "runtime_smoke_stop", run_id=row["runId"])
+                require(stopped.get("run_id") == row["runId"] and stopped.get("final") is True,
+                        "generated run cancellation was not confirmed")
+    finally:
+        try:
+            with smoke.cleanup_step("check input release"):
+                actions.check_released(desktop, evidence, template, peer)
+                require(desktop.user.GetAsyncKeyState(0x20) >= 0, "generated input left Space held")
+        finally:
+            try:
+                with smoke.cleanup_step("stop generated debugger"):
+                    report["stopRequest"], stopped = await actions.tool(peer, "stop_debug")
+                    require(stopped.get("success") is True, "ordinary stop did not retire the generated fixture")
+            finally:
+                with smoke.cleanup_step("retire generated receiver"):
+                    pending, waits = await wait_windows_processes(
+                        [process], {process: {"pid": target[0], "birth": target[1]}}
+                    )
+                    require(not pending, "generated fixture did not retire after stop")
+                    (report["retirement"],) = waits
+                    report["final"] = await smoke.idle(peer)
+
+
 async def capture(peer, owned, fixture, decoy_fixture, scratch, project, evidence, env, report, template):
     journal = project / JOURNAL
     decoy_dir = scratch / "decoy"
@@ -221,26 +249,18 @@ async def capture(peer, owned, fixture, decoy_fixture, scratch, project, evidenc
                     },
                 )
 
-            before, after = f"{template}-before", f"{template}-after"
-            sample(before)
-            foreign = await actions.foreign_sample(decoy, evidence, before, peer)
-            await execute(
-                peer, project, evidence, template, report["row"]
-            )
-            sample(after)
-            later = await actions.foreign_sample(decoy, evidence, after, peer)
-            actions.unchanged_decoy(foreign, later, bound_window(original))
-            actions.check_released(desktop, evidence, template, peer)
-            report["stopRequest"], stopped = await actions.tool(peer, "stop_debug")
-            require(
-                stopped.get("success") is True, "ordinary stop did not retire the generated fixture"
-            )
-            pending, waits = await wait_windows_processes(
-                [process], {process: {"pid": identity["pid"], "birth": target[1]}}
-            )
-            require(not pending, "generated fixture did not retire after stop")
-            (report["retirement"],) = waits
-            report["final"] = await smoke.idle(peer)
+            try:
+                before, after = f"{template}-before", f"{template}-after"
+                sample(before)
+                foreign = await actions.foreign_sample(decoy, evidence, before, peer)
+                await execute(
+                    peer, project, evidence, template, report["row"]
+                )
+                sample(after)
+                later = await actions.foreign_sample(decoy, evidence, after, peer)
+                actions.unchanged_decoy(foreign, later, bound_window(original))
+            finally:
+                await finish_generated(peer, desktop, evidence, template, report, process, target)
 
 
 async def observe_side(side, entry, bridge, stock, fixture, decoy, scratch, evidence, template):
@@ -301,8 +321,9 @@ async def observe_side(side, entry, bridge, stock, fixture, decoy, scratch, evid
                     if sampler is not None:
                         sampler.cancel()
                         await asyncio.gather(sampler, return_exceptions=True)
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError, smoke.psutil.Error) as error:
         report["error"] = f"{type(error).__name__}: {error}"
+        report["cleanupNotes"] = getattr(error, "__notes__", [])
     finally:
         install.save(evidence / "wire.json", frames)
         install.save(evidence / "observations.json", report)
