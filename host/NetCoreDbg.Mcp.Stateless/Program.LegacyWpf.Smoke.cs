@@ -19,6 +19,7 @@ internal static partial class Program
             internal NativeSceneSessionBinding.InitialStateRoot? Original;
             internal JsonObject? Window;
             internal bool Disconnected;
+            internal bool PlanLaunch { get; init; }
         }
 
         private async Task<LegacySmokeUiReply> BindLegacySmokeUiAsync(long generation, string? id, string? owner,
@@ -98,6 +99,18 @@ internal static partial class Program
             static JsonObject Failure(string reason) => new() { ["status"] = "FAIL", ["reason"] = reason };
         }
 
+        private static async Task<bool> AwaitSmokeWindowAsync(Func<bool> current, Func<bool> ready, CancellationToken token)
+        {
+            var start = Stopwatch.GetTimestamp();
+            while (current() && Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(10))
+            {
+                token.ThrowIfCancellationRequested();
+                if (ready()) return current();
+                await Task.Delay(50, token).ConfigureAwait(false);
+            }
+            return false;
+        }
+
         private async Task<LegacySmokeUiReply> CallLegacyWpfAsync(LegacySmokeUiWork work, SmokeUiAuthority authority,
             long generation, LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session,
             SessionSlot slot, CancellationToken token)
@@ -112,6 +125,9 @@ internal static partial class Program
                 await scope.WindowSample.WaitAsync(retired.Token).ConfigureAwait(false);
                 entered = true;
                 if (!OwnerCurrent()) return LegacySmokeUiReply.Refused("The original UI owner is no longer current.");
+                if (authority.PlanLaunch && scope.InitialStateWindow is null &&
+                    !await AwaitSmokeWindowAsync(OwnerCurrent, binding.HasBoundWindow, retired.Token).ConfigureAwait(false))
+                    return LegacySmokeUiReply.Refused("The launch did not publish an owned window before retirement or timeout.");
                 await BindInitialWindowOnceAsync(scope, binding, OwnerCurrent, retired.Token).ConfigureAwait(false);
                 if (!OwnerCurrent() || scope.InitialStateWindow is not { } original)
                     return LegacySmokeUiReply.Refused("The original window is unavailable.");

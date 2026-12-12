@@ -719,19 +719,34 @@ public partial class MainWindow : Window
 
         _pendingCueDrag = null;
         e.Handled = true;
-        DragDrop.DoDragDrop(CueDataGrid, drag.Payload, DragDropEffects.Move);
+        Point? last = null;
+        void OnFeedback(object sender, GiveFeedbackEventArgs args)
+        {
+            if (!GetCursorPos(out var screen)) return;
+            var point = CueDataGrid.PointFromScreen(new Point(screen.X, screen.Y));
+            if (point == last) return;
+            last = point;
+            TrackCueEdge(point, drag.Payload);
+        }
+
+        CueDataGrid.GiveFeedback += OnFeedback;
+        try { DragDrop.DoDragDrop(CueDataGrid, drag.Payload, DragDropEffects.Move); }
+        finally { CueDataGrid.GiveFeedback -= OnFeedback; }
     }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out System.Drawing.Point point);
 
     private void CueDataGrid_DragOver(object sender, DragEventArgs e)
     {
-        if (!TryGetCueDragPayload(e, out var payload))
-        {
-            return;
-        }
-
+        if (!TryGetCueDragPayload(e, out _)) return;
         e.Effects = DragDropEffects.Move;
         e.Handled = true;
-        var direction = ScrollCueGridNearEdge(e.GetPosition(CueDataGrid));
+    }
+
+    private void TrackCueEdge(Point point, CueDragPayload payload)
+    {
+        var direction = ScrollCueGridNearEdge(point);
         if (direction is null)
         {
             return;

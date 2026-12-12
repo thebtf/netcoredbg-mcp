@@ -11,6 +11,35 @@ public sealed class LegacySmokeUiBindingTests
     private static readonly Assembly Host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(
         RepositoryLayout.Root, Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
 
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(3, true)]
+    [InlineData(4, false)]
+    public async Task FirstWindowMustArriveBeforeTheLaunchRetires(int available, bool expected)
+    {
+        var method = Host.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", true)!
+            .GetMethod("AwaitSmokeWindowAsync", Any)!;
+        var samples = 0;
+        Func<bool> current = () => samples < 3 || available == 3;
+        Func<bool> ready = () => ++samples == available;
+        var bound = (Task<bool>)method.Invoke(null, [current, ready, CancellationToken.None])!;
+        Assert.Equal(expected, await bound);
+        Assert.Equal(Math.Min(3, available), samples);
+    }
+
+    [Fact]
+    public async Task CancelledLaunchDoesNotReadAnotherWindow()
+    {
+        var method = Host.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", true)!
+            .GetMethod("AwaitSmokeWindowAsync", Any)!;
+        using var source = new CancellationTokenSource();
+        var samples = 0;
+        Func<bool> ready = () => { samples++; source.Cancel(); return false; };
+        var bound = (Task<bool>)method.Invoke(null, [(Func<bool>)(() => true), ready, source.Token])!;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => bound);
+        Assert.Equal(1, samples);
+    }
+
     [Fact]
     public void SmokePauseRetainsTheApplicationThreadUntilExitAndHonorsUserSelection()
     {

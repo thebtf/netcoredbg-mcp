@@ -1347,6 +1347,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             : null;
     }
 
+    internal bool HasBoundWindow() => TryGetBoundWindowHandle(out _);
+
     private bool TryGetBoundWindowHandle(out long hwnd)
     {
         hwnd = 0;
