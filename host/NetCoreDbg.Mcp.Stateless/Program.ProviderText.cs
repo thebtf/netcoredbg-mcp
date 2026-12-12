@@ -170,13 +170,21 @@ internal static partial class Program
             if (clipboard)
             {
                 if (!_nativeSceneBindings.TryGetValue(id, out var binding)) return Reply(ProviderTextWire.Blocked("process_identity_unavailable"));
-                if (!binding.HasClipboardBackend) return Task.FromResult(LegacyError("FlaUI bridge required for Clipboard (STA threading)", state));
-                if (!binding.IsPackagedClipboardBackend) return Task.FromResult(LegacyError("The packaged clipboard provider is unavailable.", state));
+                if (_desktopUiAvailable)
+                {
+                    if (!binding.HasClipboardBackend) return Task.FromResult(LegacyError("FlaUI bridge required for Clipboard (STA threading)", state));
+                    if (!binding.IsPackagedClipboardBackend) return Task.FromResult(LegacyError("The packaged clipboard provider is unavailable.", state));
+                }
             }
             var session = _legacyAttachSession ?? _sessions.GetValueOrDefault(id);
             var slot = _legacyAttachSlot ?? _slots.GetValueOrDefault(id);
             if (session is null || slot is null || slot.TryAcquire() is not { } lifetime)
                 return Reply(ProviderTextWire.Blocked("no_active_session"));
+            if (!_desktopUiAvailable)
+            {
+                lifetime.Dispose();
+                return Task.FromResult(DesktopUiUnavailable(state, clipboard ? null : ProviderTextWire.Blocked("desktop_ui_backend_unavailable")));
+            }
             var target = clipboard ? session.AcquireProviderTextTarget() : session.AcquireProviderTextWriteTarget();
             if (target is null)
             {

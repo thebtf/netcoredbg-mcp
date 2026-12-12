@@ -172,13 +172,17 @@ def test_blocked_and_idle_rows_never_count_as_paired_active_requests():
     ({"status": "APPLICATION_FAILURE_UNCLASSIFIED", "platformRefusal": "windows-grid"},
      "PAIRED_PLATFORM_REFUSALS_OBSERVED"),
     ({"status": "APPLICATION_FAILURE_UNCLASSIFIED"}, "PAIRED_REQUESTS_EFFECT_UNVERIFIED"),
+    ({"status": "CANDIDATE_FILE_DIALOG_PATH_VALIDATION_REFUSAL"}, "PAIRED_DIFFERENT_PRE_DISPATCH_REFUSALS_OBSERVED"),
     ({"status": "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT"}, "PAIRED_REQUESTS_UI_DELTA_OBSERVED"),
     ({"status": "PROTOCOL_OR_TOOL_ERROR"}, "PAIRED_REQUESTS_PROTOCOL_OR_TOOL_FAILURE"),
 ])
 def test_original_refusal_and_unproven_effects_get_different_pair_results(candidate, expected):
     catalog = behavior.load(behavior.REFERENCE / "catalog.json")["catalog"]["tools"]
     text_delta = candidate["status"] == "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT"
-    selected = "ui_text/set" if text_delta else "ui_grid/viewport"
+    if candidate["status"] == "CANDIDATE_FILE_DIALOG_PATH_VALIDATION_REFUSAL":
+        selected = "ui_file_dialog/default-accept"
+    else:
+        selected = "ui_text/set" if text_delta else "ui_grid/viewport"
     planned = behavior.ui_profiles.build_profiles(Path(behavior.UI_FILE))
     profile, = (p for p in planned if behavior.ui_profiles.identity(p) == selected)
     captures = {}
@@ -193,3 +197,20 @@ def test_original_refusal_and_unproven_effects_get_different_pair_results(candid
     assert result["uiCases"][selected]["status"] == expected
     assert (selected not in result["unresolvedUiProfiles"]) is (expected == "PAIRED_PLATFORM_REFUSALS_OBSERVED")
     assert result["uiProfileAccounting"]["verifiedUiEffects"] == 0
+
+
+@pytest.mark.parametrize(("key", "requirements"), [
+    ("ui_diff/captured", {"two-snapshots"}),
+    ("ui_monitor_wait/retained-options", {"started-monitor"}),
+    ("ui_click_at/owned-point", {"owned-coordinates", "owned-pointer-target"}),
+    ("ui_take_screenshot/strict-target", {"owned-physical-window"}),
+    ("ui_send_keys_focused/keys", {"active-input-receiver"}),
+    ("ui_file_dialog/default-accept", {"owned-file-dialog"}),
+    ("ui_get_held_modifiers/default", set()),
+])
+def test_omissions_identify_the_exact_unverified_windows_resource(key, requirements):
+    catalog = behavior.load(behavior.REFERENCE / "catalog.json")["catalog"]["tools"]
+    result = behavior.ui_workbook(catalog, {})
+    assert result["uiCases"][key]["windowsPrerequisites"] == {
+        name: {side: {"status": "UNVERIFIED"} for side in SIDES} for name in requirements
+    }

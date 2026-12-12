@@ -2390,7 +2390,8 @@ jobs:
       github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
       ((inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' && inputs.card == 'NCD-047' && github.ref == 'refs/heads/task/NCD-047' && github.run_attempt == '1' && !inputs.candidate_run &&
         inputs.install_platform == 'all' && inputs.ui_batch == 'all' && inputs.read_profile == 'both') ||
-       (inputs.card == 'NCD-047' && (inputs.scope == 'candidate-install' || (inputs.scope == 'candidate-darwin' && contains(fromJSON('["all","macos-x64","macos-arm64"]'), inputs.install_platform))) && inputs.mode == 'diagnostic' && !inputs.candidate_run))
+       (inputs.card == 'NCD-047' && (inputs.scope == 'candidate-install' ||
+        (inputs.scope == 'candidate-ui-refusals' && contains(fromJSON('["all","macos-x64","macos-arm64","linux-x64","linux-arm64"]'), inputs.install_platform)) || (inputs.scope == 'candidate-darwin' && contains(fromJSON('["all","macos-x64","macos-arm64"]'), inputs.install_platform))) && inputs.mode == 'diagnostic' && !inputs.candidate_run))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 30
     strategy: &candidate-strategy
@@ -2450,6 +2451,7 @@ jobs:
        (inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' &&
       ((inputs.scope == 'candidate-darwin' && !inputs.candidate_run && needs.candidate-package.result == 'success') ||
        ((inputs.scope == 'candidate-posix' || inputs.scope == 'candidate-controls' || inputs.scope == 'candidate-ui-refusals') && inputs.candidate_run != '' && inputs.install_platform != 'windows-x64') ||
+       (inputs.scope == 'candidate-ui-refusals' && !inputs.candidate_run && needs.candidate-package.result == 'success') ||
        (inputs.scope == 'candidate-wrappers' && inputs.candidate_run != '' && contains(fromJSON('["all","macos-x64","macos-arm64"]'), inputs.install_platform)) ||
        inputs.scope == 'candidate-install' || ((inputs.scope == 'candidate-recovery' || inputs.scope == 'candidate-portability') && inputs.candidate_run != '') ||
        (inputs.scope == 'candidate-attach' && inputs.candidate_run != '' &&

@@ -23,6 +23,12 @@ from .native_expression_consumer import tool_envelope
 IDLE_ERROR = "No debug session is active. Start debugging first."
 ANNOTATION_MISSING = "No annotation data. Call ui_take_annotated_screenshot first."
 REFUSAL_ENVELOPE_FIELDS = {"error", "state", "next_actions", "message"}
+ACTIVE_STATES = ("running", "launch", "continued")
+DESKTOP_UNAVAILABLE_CODE = "UI_DESKTOP_BACKEND_UNAVAILABLE"
+DESKTOP_UNAVAILABLE_ERROR = "The desktop UI backend is available only on Windows."
+FILE_DIALOG_PATH_ERROR = "path must be a full Windows file path, not a device or directory"
+FILE_DIALOG_PATH_REFUSAL = "CANDIDATE_FILE_DIALOG_PATH_VALIDATION_REFUSAL"
+FILE_DIALOG_NOT_DISPATCHED = {"input_status": "not_dispatched", "application_outcome": "not_attempted"}
 CONTROL = "Ncd047Control"
 ABSENT = "Ncd047AbsentControl"
 UI_FIELDS = ("focus", "selection", "value", "text", "enabled", "visible", "window")
@@ -365,6 +371,30 @@ def classify(profile: Profile, exchange: dict, *, bindings: dict, side: str,
         "Drag endpoints are not verified. For AutomationIds, refresh the selected window tree first."
     ):
         return "DRAG_CACHE_PREREQUISITE_OBSERVED"
+    if phase == "active" and side == "candidate" and reported_state in ACTIVE_STATES and (
+            type(target_pid) is int and target_pid > 0):
+        if (envelope.get("code") == DESKTOP_UNAVAILABLE_CODE
+                and envelope.get("error") == DESKTOP_UNAVAILABLE_ERROR
+                and profile.route not in FRESH_CONTROLS
+                and profile.tool not in STORE_READS
+                and not (profile.tool == "ui_events" and arguments["action"] != "start")):
+            if profile.tool == "ui_file_dialog":
+                receipt_matches = data == FILE_DIALOG_NOT_DISPATCHED
+            elif profile.tool == "ui_text" and arguments["action"] == "set_text":
+                receipt_matches = (arguments.get("replacement_mode") == "provider_value"
+                                   and data.get("verified") is False and data == {
+                                       "status": "BLOCKED", "effect_state": "not_started", "verified": False,
+                                       "reason": "desktop_ui_backend_unavailable",
+                                   })
+            else:
+                receipt_matches = "data" not in envelope
+            if receipt_matches and envelope.keys() <= REFUSAL_ENVELOPE_FIELDS | {"code", "data"}:
+                return "CANDIDATE_WINDOWS_BACKEND_UNAVAILABLE"
+        if (profile.tool == "ui_file_dialog" and envelope.get("error") == FILE_DIALOG_PATH_ERROR
+                and data == FILE_DIALOG_NOT_DISPATCHED and envelope.keys() <= REFUSAL_ENVELOPE_FIELDS | {"data"}):
+            path = arguments["path"].replace("\\", "/")
+            if path.startswith("/") and not path.startswith("//"):
+                return FILE_DIALOG_PATH_REFUSAL
     backend_error = error
     if (side == "reference" and profile.route == "grid-viewport" and not error
             and data.get("status") == "BLOCKED" and data.get("operation") == "ui backend connect"):
@@ -417,6 +447,7 @@ ACTIVE_GUARDS = {
 BACKEND_OBSERVATIONS = {
     "REFERENCE_WINDOWS_BACKEND_MISSING", "REFERENCE_WIN32_API_MISSING",
     "CANDIDATE_HELPER_UNAVAILABLE_CAUSE_UNPROVEN", "CANDIDATE_CLIPBOARD_BRIDGE_REQUIRED",
+    "CANDIDATE_WINDOWS_BACKEND_UNAVAILABLE",
 }
 
 
@@ -502,12 +533,46 @@ WINDOW_INPUT_TOOLS = {
 }
 
 
+STORE_READS = {"ui_diff", "ui_monitor_events", "ui_monitor_poll", "ui_monitor_wait"}
+POINTER_TOOLS = {
+    "ui_click", "ui_click_at", "ui_click_annotated", "ui_double_click", "ui_drag", "ui_hover", "ui_right_click",
+}
+KEYBOARD_TOOLS = {"ui_key_sequence", "ui_send_keys", "ui_send_keys_batch", "ui_send_keys_focused"}
+
+
+def windows_requirements(profile: Profile) -> tuple[str, ...]:
+    """Resources a positive effect or readback would need, separate from refusal probes."""
+    tool, args = profile.tool, profile.arguments
+    if profile.route in FRESH_CONTROLS or tool == "ui_get_held_modifiers":
+        return ()
+    requirements = profile.prerequisites
+    if tool in STORE_READS or tool == "ui_events" and args["action"] != "start":
+        return requirements
+    if tool in POINTER_TOOLS or tool == "ui_grid" and requires_input_receiver(profile):
+        return (*requirements, "owned-pointer-target")
+    if tool in KEYBOARD_TOOLS | {"ui_hold_modifiers", "ui_release_modifiers"}:
+        return (*requirements, "active-input-receiver")
+    if tool in {"ui_clipboard_read", "ui_clipboard_write"}:
+        return (*requirements, "isolated-windows-clipboard")
+    if tool in {"ui_bring_to_front", "ui_send_system_event"}:
+        return (*requirements, "owned-ui-window", "isolated-windows-desktop")
+    if tool == "ui_file_dialog":
+        return (*requirements, "owned-file-dialog")
+    return requirements or ("owned-ui-window",)
+
+
 def headless_receiver_probe(profile: Profile) -> bool:
     if profile.tool in HEADLESS_RECEIVER_PROBES:
         return True
     if profile.tool in {"ui_send_keys", "ui_send_keys_batch"}:
         return bool({"automation_id", "name", "xpath"} & profile.arguments.keys())
     return profile.tool == "ui_grid" and requires_input_receiver(profile)
+
+
+def headless_mutation_probe(profile: Profile) -> bool:
+    return (headless_receiver_probe(profile)
+            or profile.tool in WINDOW_TOOLS | PATTERN_TOOLS | {"ui_realize_virtualized_item", "ui_switch_window"}
+            or profile.tool in {"ui_grid", "ui_text"} and bool(profile.arguments.get("automation_id")))
 
 
 def platform_refusal(profile: Profile, exchange: dict, side: str, outcome: str) -> str | None:
@@ -518,8 +583,10 @@ def platform_refusal(profile: Profile, exchange: dict, side: str, outcome: str) 
     state = envelope.get("state")
     if isinstance(state, dict):
         state = state.get("event")
-    if state not in ("running", "launch", "continued"):
+    if state not in ACTIVE_STATES:
         return None
+    if outcome == "CANDIDATE_WINDOWS_BACKEND_UNAVAILABLE":
+        return "windows-desktop-unavailable"
     tool, args = profile.tool, profile.arguments
     error = envelope.get("error")
     bare_error = envelope.keys() <= REFUSAL_ENVELOPE_FIELDS
@@ -534,7 +601,7 @@ def platform_refusal(profile: Profile, exchange: dict, side: str, outcome: str) 
         return None
     if not bare_error:
         if (tool == "ui_file_dialog" and error == "The packaged provider is required for an owned file dialog."
-                and data == {"input_status": "not_dispatched", "application_outcome": "not_attempted"}
+                and data == FILE_DIALOG_NOT_DISPATCHED
                 and envelope.keys() <= REFUSAL_ENVELOPE_FIELDS | {"data"}):
             return "windows-file-dialog"
         if tool == "ui_hover" and not error and data.get("status") == "BLOCKED" and (
@@ -612,6 +679,9 @@ class ActiveHistory:
         if PHYSICAL_PREREQUISITES.intersection(profile.prerequisites) or (
                 requires_input_receiver(profile) and cache_refusal is None and receiver_source is None):
             missing.append("isolated-display-and-owned-input-receiver")
+        if not missing and self.headless and mutation(profile) and (
+                self.headless_tree_refusal is None or not headless_mutation_probe(profile)):
+            missing.append("scoped-windows-backend-refusal-probe")
         if missing:
             return {"status": "UNMET_PREREQUISITES", "missing": missing}
         sources = {need: self.facts[need] for need in profile.prerequisites}
@@ -694,6 +764,7 @@ class ActiveHistory:
             if self.headless:
                 continued = outcome in ACTIVE_GUARDS | {
                     "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT", "CANDIDATE_INVOKE_CACHE_PRECONDITION",
+                    FILE_DIALOG_PATH_REFUSAL,
                 } or platform_refusal(profile, exchange, self.side, outcome) is not None
             else:
                 continued = not self.action_uncertain(profile, outcome, exchange)
@@ -706,7 +777,7 @@ class ActiveHistory:
         if outcome == "CANDIDATE_HELPER_UNAVAILABLE_CAUSE_UNPROVEN":
             return profile.tool != "ui_switch_window"
         if outcome in ACTIVE_GUARDS | BACKEND_OBSERVATIONS | {
-                "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT", "CANDIDATE_INVOKE_CACHE_PRECONDITION",
+                "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT", "CANDIDATE_INVOKE_CACHE_PRECONDITION", FILE_DIALOG_PATH_REFUSAL,
         }:
             return False
         if outcome != "APPLICATION_FAILURE_UNCLASSIFIED":

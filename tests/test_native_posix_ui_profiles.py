@@ -346,6 +346,8 @@ def test_delivered_pattern_predispatch_refusal_does_not_stop_the_headless_pair()
     action = inputs("ui_toggle", "root-name-type")
     history = ActiveHistory("candidate", 812, headless=True)
     error = "The local UI helper is unavailable before dispatch."
+    remember(history, inputs("ui_get_window_tree"), 105,
+             {"error": "The local discovery helper is unavailable.", "state": "running"})
     remember(history, toggle, 106, {"error": error, "state": "running"})
     assert history.decision(action, {action.tool}) == {"arguments": action.arguments, "sources": []}
 
@@ -355,6 +357,8 @@ def test_delivered_pattern_predispatch_refusal_does_not_stop_the_headless_pair()
 def test_same_predispatch_text_from_an_unrelated_tool_does_not_clear_uncertainty(error):
     action = inputs("ui_maximize_window")
     history = ActiveHistory("candidate", 812, headless=True)
+    remember(history, inputs("ui_get_window_tree"), 105,
+             {"error": "The local discovery helper is unavailable.", "state": "running"})
     remember(history, action, 106, {"error": error, "state": "running"})
     assert history.decision(action, {action.tool}) == {
         "status": "NOT_SENT_AFTER_UNCERTAIN_ACTION", "requestId": 106,
@@ -391,3 +395,80 @@ def test_file_dialog_requires_original_explicit_no_dispatch_receipt():
     payload["data"] = {"status": "BLOCKED", "effect_state": "unknown"}
     wire = exchange(profile, payload)
     assert platform_refusal(profile, wire, "candidate", observe(profile, wire, side="candidate")) is None
+
+
+@pytest.mark.parametrize(("diagnostic", "receipt", "expected"), [
+    ("path must be a full Windows file path, not a device or directory",
+     {"input_status": "not_dispatched", "application_outcome": "not_attempted"},
+     "CANDIDATE_FILE_DIALOG_PATH_VALIDATION_REFUSAL"),
+    ("path must be a full Windows file path, not a device or directory",
+     {"input_status": "unknown", "application_outcome": "unconfirmed"},
+     "APPLICATION_FAILURE_UNCLASSIFIED"),
+    ("A different failure", {"input_status": "not_dispatched", "application_outcome": "not_attempted"},
+     "APPLICATION_FAILURE_UNCLASSIFIED"),
+])
+def test_owned_dialog_path_refusal_only_clears_an_observed_predispatch_guard(diagnostic, receipt, expected):
+    history = ActiveHistory("candidate", 812, headless=True)
+    remember(history, inputs("ui_get_window_tree"), 23,
+             {"state": "running", "error": "The local discovery helper is unavailable."})
+    dialog = inputs("ui_file_dialog", "default-accept")
+    dialog = replace(dialog, arguments={"path": "/private/ncd047/open.txt"})
+    result = remember(history, dialog, 24, {"state": "running", "error": diagnostic, "data": receipt})
+    assert result == expected
+    assert history.stop_after == (None if expected.endswith("VALIDATION_REFUSAL") else 24)
+    later = inputs("ui_file_dialog", "save-accept")
+    assert ("arguments" in history.decision(later, {later.tool})) is (history.stop_after is None)
+
+
+@pytest.mark.parametrize(("path", "state"), [("C:/owned/input.txt", "running"),
+                                             ("//server/share/file.txt", "running"),
+                                             ("/owned/input.txt", "unknown")])
+def test_dialog_guard_cannot_be_inferred_on_other_paths_or_lifetimes(path, state):
+    dialog = replace(inputs("ui_file_dialog", "default-accept"), arguments={"path": path})
+    payload = {"state": state, "error": "path must be a full Windows file path, not a device or directory",
+               "data": {"input_status": "not_dispatched", "application_outcome": "not_attempted"}}
+    assert observe(dialog, exchange(dialog, payload), side="candidate") == "APPLICATION_FAILURE_UNCLASSIFIED"
+
+
+def test_headless_mutation_requires_a_correlated_backend_denial_even_without_physical_input():
+    history = ActiveHistory("candidate", 812, headless=True)
+    toggle = inputs("ui_toggle", "id")
+    tree = inputs("ui_get_window_tree")
+    remember(history, tree, 32, {"state": "running", "error": "The app has no window."})
+    assert "arguments" not in history.decision(toggle, {toggle.tool})
+    remember(history, tree, 33, {"state": "running", "error": "The local discovery helper is unavailable."})
+    assert "arguments" in history.decision(toggle, {toggle.tool})
+
+
+@pytest.mark.parametrize(("tool", "key", "data", "expected"), [
+    ("ui_get_held_modifiers", "default", None, "CANDIDATE_WINDOWS_BACKEND_UNAVAILABLE"),
+    ("ui_invoke", "xpath", None, "CANDIDATE_WINDOWS_BACKEND_UNAVAILABLE"),
+    ("ui_file_dialog", "default-accept", {"input_status": "not_dispatched", "application_outcome": "not_attempted"},
+     "CANDIDATE_WINDOWS_BACKEND_UNAVAILABLE"),
+    ("ui_file_dialog", "default-accept", None, "APPLICATION_FAILURE_UNCLASSIFIED"),
+    ("ui_file_dialog", "default-accept", {"input_status": "unknown", "application_outcome": "unconfirmed"},
+     "APPLICATION_FAILURE_UNCLASSIFIED"),
+    ("ui_monitor_wait", "missing", None, "APPLICATION_FAILURE_UNCLASSIFIED"),
+])
+def test_stable_backend_refusal_requires_the_right_profile_and_receipt(tool, key, data, expected):
+    profile = inputs(tool, key)
+    payload = {"error": "The desktop UI backend is available only on Windows.", "state": "running"}
+    if data is not None:
+        payload["data"] = data
+    assert observe(profile, exchange(profile, payload), side="candidate") == "APPLICATION_FAILURE_UNCLASSIFIED"
+    payload["code"] = "UI_DESKTOP_BACKEND_UNAVAILABLE"
+    assert observe(profile, exchange(profile, payload), side="candidate") == expected
+
+
+def test_provider_value_refusal_cannot_override_replacement_mode_validation():
+    profile = inputs("ui_text", "set")
+    explicit = replace(profile, arguments=profile.arguments | {"replacement_mode": "provider_value"})
+    payload = {"error": "The desktop UI backend is available only on Windows.", "state": "running",
+               "code": "UI_DESKTOP_BACKEND_UNAVAILABLE", "data": {
+                   "status": "BLOCKED", "effect_state": "not_started", "verified": False,
+                   "reason": "desktop_ui_backend_unavailable",
+               }}
+    assert observe(profile, exchange(profile, payload), side="candidate") == "APPLICATION_FAILURE_UNCLASSIFIED"
+    assert observe(explicit, exchange(explicit, payload), side="candidate") == "CANDIDATE_WINDOWS_BACKEND_UNAVAILABLE"
+    payload["data"]["verified"] = True
+    assert observe(explicit, exchange(explicit, payload), side="candidate") == "APPLICATION_FAILURE_UNCLASSIFIED"

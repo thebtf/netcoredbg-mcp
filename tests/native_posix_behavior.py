@@ -585,9 +585,10 @@ def ui_exchanges(folder, record):
     install.require(sorted(advertised) == record["advertisedUiTools"], "original UI catalog differs")
     history = ui_profiles.ActiveHistory(record["side"], target["pid"], headless=headless)
     exchanges, request_ids = {}, set()
+    last_path_refusal = archived_path_stop = None
     for phase, (first, last) in phases.items():
-        if phase == "afterStop" and history.stop_after is not None:
-            install.require(phase not in record["uiCalls"], "observation continued after uncertain action")
+        if phase == "afterStop" and (history.stop_after is not None or archived_path_stop is not None):
+            install.require(phase not in record["uiCalls"], "observation continued after its recorded halt")
             break
         captures = record["uiCalls"][phase]
         expected = ui_profiles.phase_profiles(profiles, phase, headless=headless)
@@ -597,6 +598,17 @@ def ui_exchanges(folder, record):
         for profile in expected:
             key = ui_profiles.identity(profile)
             submitted = captures[key]
+            if phase == "active" and version == 2 and (last_path_refusal or archived_path_stop):
+                # Older collectors stopped on this verified refusal. The recorded suffix
+                # must still contain only omissions, and raw calls must all be attributed.
+                stop = archived_path_stop or last_path_refusal
+                recorded_omission = {"status": "NOT_SENT_AFTER_UNCERTAIN_ACTION", "requestId": stop}
+                last_path_refusal = None
+                if archived_path_stop is not None or submitted == recorded_omission:
+                    install.require(submitted == recorded_omission, f"{key}: UI request or its recorded halt differs")
+                    archived_path_stop = stop
+                    rows[key] = {"status": "NOT_SENT_AFTER_PRE_DISPATCH_REFUSAL", "requestId": stop}
+                    continue
             decision = ui_decision(profile, advertised, history if phase == "active" else None)
             if "arguments" not in decision:
                 install.require(submitted == decision, f"{key}: UI prerequisite decision differs")
@@ -609,12 +621,21 @@ def ui_exchanges(folder, record):
             request_ids.add(ident)
             exchange = correlate(calls, ident, profile.tool, decision["arguments"])
             if phase == "active":
+                prerequisite_evidence = {need: history.facts[need]["requestIds"] for need in profile.prerequisites}
+                backend_witness = (history.headless_tree_refusal if headless and (
+                    ui_profiles.mutation(profile) or ui_profiles.requires_input_receiver(profile)) else None)
                 outcome = remember_ui(history, profile, decision, exchange)
+                if outcome == ui_profiles.FILE_DIALOG_PATH_REFUSAL:
+                    last_path_refusal = ident
             else:
                 outcome = ui_profiles.classify(profile, exchange, bindings={}, side=history.side,
                                                phase=phase, target_pid=None)
             rows[key] = {**submitted, "status": outcome, "wireOutcome": wire_outcome(exchange)}
             if phase == "active":
+                if prerequisite_evidence:
+                    rows[key]["prerequisiteEvidence"] = prerequisite_evidence
+                if backend_witness is not None:
+                    rows[key]["backendAdmissionRequestId"] = backend_witness
                 platform_route = ui_profiles.platform_refusal(profile, exchange, history.side, outcome)
                 if platform_route is not None:
                     rows[key]["platformRefusal"] = platform_route
@@ -623,8 +644,11 @@ def ui_exchanges(folder, record):
     install.require(request_ids == {ident for ident, call in calls.items()
                     if call["request"]["params"]["name"].startswith("ui_")}, "unattributed original UI request")
     install.require(record["uiPrerequisites"] == history.facts, "replayed live prerequisite values differ")
+    stop_reason = ("PRE_DISPATCH_REFUSAL" if archived_path_stop is not None else
+                   "UNCERTAIN_ACTION" if history.stop_after is not None else None)
     return {"platform": platform, "captureVersion": version, "phases": exchanges,
-            "prerequisites": history.facts, "stoppedAfterRequestId": history.stop_after}
+            "prerequisites": history.facts, "stoppedAfterRequestId": archived_path_stop or history.stop_after,
+            "stopReason": stop_reason}
 
 
 def output_replay(folder, record):
@@ -798,6 +822,9 @@ def ui_workbook(catalog, captures):
             status = "PAIRED_REQUESTS_UI_DELTA_OBSERVED"
         elif key in active_pairs and all(row.get("platformRefusal") for row in active_rows.values()):
             status = "PAIRED_PLATFORM_REFUSALS_OBSERVED"
+        elif (key in active_pairs and ui_profiles.FILE_DIALOG_PATH_REFUSAL in sides
+              and active_rows["reference"].get("platformRefusal")):
+            status = "PAIRED_DIFFERENT_PRE_DISPATCH_REFUSALS_OBSERVED"
         elif key in active_pairs and "PROTOCOL_OR_TOOL_ERROR" in sides:
             status = "PAIRED_REQUESTS_PROTOCOL_OR_TOOL_FAILURE"
         elif key in active_pairs:
@@ -812,7 +839,14 @@ def ui_workbook(catalog, captures):
             guards = {side: originals.get(side, {}).get("phases", {}).get(phase, {}).get("status") for side in SIDES}
             if any(value is not None for value in guards.values()):
                 phase_guards[phase] = guards
-        rows[key] = {"tool": profile.tool, "route": profile.route,
+        requirements = {}
+        for need in ui_profiles.windows_requirements(profile):
+            requirements[need] = {}
+            for side in SIDES:
+                witness = active_rows.get(side, {}).get("prerequisiteEvidence", {}).get(need)
+                requirements[need][side] = ({"status": "OBSERVED", "requestIds": witness} if witness
+                                            else {"status": "UNVERIFIED"})
+        rows[key] = {"tool": profile.tool, "route": profile.route, "windowsPrerequisites": requirements,
                      "operands": sorted(profile.arguments.keys() | set(profile.bound_fields)),
                      "preconditions": list(profile.prerequisites), "status": status,
                      "activeStatus": active_status, "lifetimeGuards": phase_guards, "originals": originals}
@@ -829,17 +863,20 @@ def ui_workbook(catalog, captures):
             "pairedActiveRequests": len(active_pairs), "pairedActiveGuardObservations": len(guarded),
             "activeMembership": {status: sorted(keys) for status, keys in active_membership.items()},
             "pairedPlatformRefusals": len(active_membership.get("PAIRED_PLATFORM_REFUSALS_OBSERVED", ())),
+            "pairedDifferentPreDispatchRefusals": len(active_membership.get(
+                "PAIRED_DIFFERENT_PRE_DISPATCH_REFUSALS_OBSERVED", ())),
             "captureVersions": {side: cell["calls"].get("captureVersion") for side, cell in captures.items()},
             "verifiedUiEffects": 0,
         },
         "unresolvedUiProfiles": sorted(key for key, row in rows.items() if row["status"] not in resolved),
         "untestedUiTools": sorted(tools),
         "uiLivePrerequisites": {side: {"wire": row["wire"], "observations": row["calls"]["prerequisites"],
-                                       "stoppedAfterRequestId": row["calls"]["stoppedAfterRequestId"]}
+                                       "stoppedAfterRequestId": row["calls"]["stoppedAfterRequestId"],
+                                       "stopReason": row["calls"].get("stopReason")}
                                 for side, row in captures.items()},
-        "remainingUiScope": ("The paired guards and platform refusals prove those contracts only. An unsent request, "
-                             "unclassified failure, or successful reply does not prove a UI effect. Global, focused, "
-                             "coordinate and generated input need an independently verified display and receiver."),
+        "remainingUiScope": ("The console receipts prove only the observed guards, refusals and reply differences. "
+                             "Windows effects need independent positive evidence from the owned Windows fixture. "
+                             "Unsent requests and unverified prerequisites do not contribute effect evidence."),
     }
 
 
