@@ -25,16 +25,21 @@ JOBS = {
     "install": "Installed client",
     "linux": "Installed Linux guest",
     "guest": "Installed Windows guest",
+    "macos": "Installed macOS guest",
+}
+
+
+GUEST_ROLE = {
+    "windows-x64": "guest",
+    "linux-x64": "linux",
+    "linux-arm64": "linux",
+    "macos-x64": "macos",
+    "macos-arm64": "macos",
 }
 
 
 def selected_families(platform):
-    selected = set(contract.FAMILIES[platform]) | {"install"}
-    if platform == "windows-x64":
-        selected.add("guest")
-    elif platform.startswith("linux-"):
-        selected.add("linux")
-    return selected
+    return set(contract.FAMILIES[platform]) | {"install", GUEST_ROLE[platform]}
 
 
 def observation_name(origin, family):
@@ -124,9 +129,17 @@ def collect(origin, root, observer):
     sources = source_records(registration, uploads)
     install = setup.verify(registration, unpack_original(uploads["install"], root))
     families = [uploads[family] for family in sorted(contract.FAMILIES[origin.platform])]
-    documents = asyncio.run(contract.require_current_profiles(registration, families, current=origin.stamp()))
-    guest_role = "guest" if origin.platform == "windows-x64" else "linux"
-    require(guest_role in uploads, f"No clean, interpreter-free guest observation for {origin.platform}")
+    windows_ui = None
+    if origin.platform != 'windows-x64':
+        # A Windows-only effect is admissible only from this run's independent Windows observer.
+        windows = candidate.Origin('windows-x64', origin.source, origin.run, origin.attempt)
+        relay = root / 'windows-ui'
+        relay.mkdir()
+        installed = candidate.download_registered(relay, windows)
+        windows_ui = ({key: installed[key] for key in profiles.REGISTRATION}, fetch(windows, 'ui', relay))
+    documents = asyncio.run(contract.require_current_profiles(
+        registration, families, current=origin.stamp(), windows_ui=windows_ui))
+    guest_role = GUEST_ROLE[origin.platform]
     clean = guests.verify(registration, unpack_original(uploads[guest_role], root))
     require(install and clean, "missing observed installation or guest effects")
     candidate.verify_install(product)

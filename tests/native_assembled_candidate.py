@@ -258,12 +258,14 @@ def receive(root, current):
     inputs = download_registered(root, origin)
     job_name = {'candidate-install': 'Installed client', 'smoke-installed-windows': 'Installed smoke',
                 'candidate-linux': 'Installed Linux guest', 'candidate-debugger': 'Installed debugger',
+                'candidate-macos': 'Installed macOS guest',
                 'parity': 'Installed UI', 'candidate-behavior': 'Installed behavior',
                 'clean-windows-interactive': 'Installed Windows guest'}[os.environ['GITHUB_JOB']]
     consumer = hosted_job(current, f'{job_name} / {current.platform}')
     require(consumer['status'] == 'in_progress', 'consumer is not running')
     inputs.update(observer=current.stamp(), jobId=consumer['id'], buildSdk=shutil.which('dotnet'),
-                  runnerImage=f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}")
+                  runnerImage='disposable-mac-controller' if os.environ['GITHUB_JOB'] == 'candidate-macos'
+                  else f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}")
     if origin.platform in posix.PLATFORMS and os.environ['GITHUB_JOB'] == 'candidate-install' and (
             os.environ['CANDIDATE_SCOPE'] in ('candidate-install', ASSEMBLED)):
         latest = subprocess.check_output(['gh', 'api', 'repos/samsung/netcoredbg/releases/latest'])
@@ -331,6 +333,10 @@ def observe_posix_families(root, inputs):
 def observe(root, origin):
     inputs = json.loads((root / 'received.json').read_bytes())
     require_consumer(inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE'])
+    if os.environ['GITHUB_JOB'] == 'candidate-macos':
+        from .native_macos_guest_root import capture
+
+        return capture(root, inputs)
     if os.environ['GITHUB_JOB'] == 'candidate-behavior':
         require(origin.platform in posix.PLATFORMS and os.environ['CANDIDATE_SCOPE'] == ASSEMBLED,
                 'wrong platform or scope for assembled behavior')
@@ -358,10 +364,7 @@ def observe(root, origin):
         save(root / 'evidence/candidate.json', inputs)
         return
     verify_install(inputs)
-    if os.environ['CANDIDATE_SCOPE'] == 'candidate-mac-root':
-        from .native_macos_guest_root import probe
 
-        return probe(root, inputs)
     if os.environ['CANDIDATE_SCOPE'] in ('candidate-darwin', 'candidate-posix', 'candidate-controls', 'candidate-ui-refusals', 'candidate-wrappers'):
         require(origin.platform in posix.PLATFORMS, 'a POSIX candidate is required')
         observe_posix_families(root, installer.prepare_observers(root, inputs))
@@ -401,6 +404,18 @@ def observe(root, origin):
     save(evidence / 'candidate.json', inputs)
 
 
+def candidate_controller(env, platform):
+    """External client only. The clean VM does not run the workflow or the Python SDK."""
+    require_assembly_dispatch(env)
+    require(platform in ('macos-x64', 'macos-arm64') and env['INSTALL_PLATFORM'] == platform
+            and env.get('GITHUB_JOB') == 'candidate-macos' and env.get('RUNNER_ENVIRONMENT') == 'self-hosted'
+            and env.get('RUNNER_OS') == 'macOS' and env.get('GITHUB_ACTIONS') == 'true'
+            and env.get('MAC_CONTROLLER_SHA') == env['GITHUB_SHA']
+            and env.get('RUNNER_ARCH') == {'macos-x64': 'X64', 'macos-arm64': 'ARM64'}[platform],
+            'missing authorized disposable controller for this native Mac')
+    return Path(env['RUNNER_TEMP']).resolve(strict=True) / f"install-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=['build', 'register', 'receive', 'observe'])
@@ -413,7 +428,11 @@ def main():
     if guest:
         require(args.platform == 'windows-x64' and args.operation == 'receive'
                 and env['CANDIDATE_SCOPE'] in ('candidate-windows', ASSEMBLED), 'invalid Windows guest route')
-    root = installer.admit('linux-x64' if guest else args.platform)
+    if env['GITHUB_JOB'] == 'candidate-macos':
+        require(args.operation in ('receive', 'observe'), 'the controller cannot publish its own candidate')
+        root = candidate_controller(env, args.platform)
+    else:
+        root = installer.admit('linux-x64' if guest else args.platform)
     require(env['GITHUB_EVENT_NAME'] == 'workflow_dispatch', 'explicit hosted reservation required')
     origin = Origin(args.platform, env['GITHUB_SHA'], int(env['GITHUB_RUN_ID']), int(env['GITHUB_RUN_ATTEMPT']))
     platform = args.platform

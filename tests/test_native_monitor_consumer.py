@@ -124,6 +124,42 @@ async def test_recovery_never_depends_on_when_or_whether_a_cancel_reply_arrives(
     assert json.loads(writer.getvalue().splitlines()[3])["params"]["requestId"] == 1
 
 
+@pytest.mark.asyncio
+async def test_retained_defaults_send_only_the_monitor_id_on_the_wire():
+    from .native_replacement_probe import RecordingWire
+
+    class Writer(io.BytesIO):
+        async def drain(self):
+            pass
+
+    reader = asyncio.StreamReader()
+    writer = Writer()
+    wire = RecordingWire(SimpleNamespace(stdin=writer, stdout=reader))
+    tools = ("ui_monitor_poll", "ui_monitor_events", "ui_monitor_wait")
+    replies = [
+        {"jsonrpc": "2.0", "id": request_id, "result": {"structuredContent": {"data": monitor()}}}
+        for request_id in range(1, len(tools) + 1)
+    ]
+    reader.feed_data(b"".join(json.dumps(reply).encode() + b"\n" for reply in replies))
+    reader.feed_eof()
+
+    calls = await observer.read_retained_defaults(wire)
+
+    assert [
+        {"request": json.loads(line), "response": call.response}
+        for line, call in zip(writer.getvalue().splitlines(), calls, strict=True)
+    ] == [
+        {
+            "request": {
+                "jsonrpc": "2.0", "id": reply["id"], "method": "tools/call",
+                "params": {"name": tool, "arguments": {"monitor_id": "monitor"}},
+            },
+            "response": reply,
+        }
+        for tool, reply in zip(tools, replies, strict=True)
+    ]
+
+
 def test_shutdown_retains_only_one_late_response_to_the_abandoned_request():
     from .native_replacement_probe import RecordingWire
     wire = RecordingWire(None)

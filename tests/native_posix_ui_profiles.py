@@ -699,6 +699,46 @@ EXACT_WINDOWS_REFUSALS = {
     "candidate": frozenset(("windows-desktop-unavailable",)),
 }
 
+# The wheel connects before these operations, and the native POSIX dispatch refuses
+# before provider acquisition. Keys are literal text, never an input command sequence.
+# Coordinates are deliberately absent: no console lookup owns a pointer destination.
+HEADLESS_RECEIVER_ARGUMENTS = {
+    "ui_clipboard_read/default": {},
+    "ui_clipboard_write/unicode": {"text": "NCD-047 Ω"},
+    "ui_hold_modifiers/shift": {"modifiers": ["shift"]},
+    "ui_release_modifiers/all": {"modifiers": "all"},
+    "ui_release_modifiers/explicit": {"modifiers": ["shift"]},
+    "ui_send_keys/focused-default": {"keys": "N47"},
+    "ui_send_keys_batch/focused-defaults": {"keys": ["N", "47"]},
+    "ui_send_keys_focused/keys": {"keys": "N47"},
+    "ui_send_system_event/theme-default": {"event": "theme_change"},
+    "ui_send_system_event/theme-light": {"event": "theme_change", "mode": "light"},
+    "ui_send_system_event/theme-dark": {"event": "theme_change", "mode": "dark"},
+}
+HEADLESS_TREE = "ui_get_window_tree/bounded"
+
+
+def exact_headless_refusal(profile, exchange, side, outcome):
+    expected = "windows-backend" if side == "reference" else "windows-desktop-unavailable"
+    if platform_refusal(profile, exchange, side, outcome) != expected:
+        return False
+    result = exchange["response"]["result"]
+    # Neither a second success/image nor an inconsistent duplicate representation is a refusal.
+    if result.keys() - {"content", "isError", "structuredContent"}:
+        return False
+    if "content" not in result:
+        return isinstance(result.get("structuredContent"), dict)
+    content = result["content"]
+    if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+            or content[0].keys() != {"type", "text"} or content[0]["type"] != "text"
+            or not isinstance(content[0]["text"], str)):
+        return False
+    try:
+        payload = json.loads(content[0]["text"])
+    except ValueError:
+        return False
+    return "structuredContent" not in result or _same_json(payload, result["structuredContent"])
+
 
 def active_state(state):
     return (state.get("event") if isinstance(state, dict) else state) in ACTIVE_STATES
@@ -725,10 +765,11 @@ def console_resource_probes(profile, need):
 
 
 class ActiveHistory:
-    def __init__(self, side: str, pid: int, *, headless: bool = False):
+    def __init__(self, side: str, pid: int, *, headless: bool = False, receiver_refusals: bool = False):
         self.side = side
         self.pid = pid
         self.headless = headless
+        self.receiver_refusals = receiver_refusals
         self.headless_tree_refusal = None
         self.facts = {}
         self.snapshots = {}
@@ -741,6 +782,11 @@ class ActiveHistory:
             return {"status": "NOT_SENT_AFTER_UNCERTAIN_ACTION", "requestId": self.stop_after}
         if profile.tool not in advertised:
             return {"status": "NOT_ADVERTISED"}
+        if self.receiver_refusals and identity(profile) in HEADLESS_RECEIVER_ARGUMENTS:
+            if (self.headless_tree_refusal is None or profile.prerequisites or profile.bound_fields
+                    or not _same_json(profile.arguments, HEADLESS_RECEIVER_ARGUMENTS[identity(profile)])):
+                return {"status": "UNMET_PREREQUISITES", "missing": ["exact-headless-receiver-admission"]}
+            return {"arguments": profile.request({}), "sources": [self.headless_tree_refusal]}
         missing = [need for need in profile.prerequisites if need not in self.facts]
         # A failed find invalidates the candidate's invocation cache. The reference
         # has no corresponding cache precondition and must get its own request.
@@ -806,6 +852,12 @@ class ActiveHistory:
         tool = profile.tool
         data = positive_application(exchange) if outcome == "APPLICATION_REPLY_EFFECT_UNVERIFIED" else {}
         key = identity(profile)
+        if self.receiver_refusals and (key in HEADLESS_RECEIVER_ARGUMENTS or tool == "ui_get_window_tree"):
+            if not exact_headless_refusal(profile, exchange, self.side, outcome):
+                self.stop_after = ident
+                return "UNEXPECTED_HEADLESS_RECEIVER_REPLY"
+            if key == HEADLESS_TREE:
+                self.headless_tree_refusal = ident
         if self.headless and key in CONSOLE_PRODUCERS:
             refusal = platform_refusal(profile, exchange, self.side, outcome)
             if refusal in EXACT_WINDOWS_REFUSALS[self.side]:
@@ -827,7 +879,7 @@ class ActiveHistory:
             self.facts[name] = {"values": values, "requestIds": list(ids or (ident,))}
 
         if tool == "ui_get_window_tree":
-            if self.headless:
+            if self.headless and not self.receiver_refusals:
                 self.headless_tree_refusal = (ident if platform_refusal(profile, exchange, self.side, outcome) else None)
             self.facts.pop("verified-tree-cache", None)
             windows = data.get("windows")
@@ -873,7 +925,14 @@ class ActiveHistory:
                           "expected_physical_height": capture.get("physical_height")}
                 if all(type(value) is int and value > 0 for value in values.values()):
                     retain("owned-physical-window", values)
-        if mutation(profile) or requires_input_receiver(profile):
+        if self.receiver_refusals:
+            route = platform_refusal(profile, exchange, self.side, outcome)
+            if not (outcome in ACTIVE_GUARDS | {FILE_DIALOG_PATH_REFUSAL}
+                    or route in EXACT_WINDOWS_REFUSALS[self.side]
+                    or (key == TEXT_SET and outcome == "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT"
+                        and exact_provider_mode_refusal(exchange))):
+                self.stop_after = ident
+        elif mutation(profile) or requires_input_receiver(profile):
             if self.headless:
                 continued = outcome in ACTIVE_GUARDS | {
                     "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT", "CANDIDATE_INVOKE_CACHE_PRECONDITION",

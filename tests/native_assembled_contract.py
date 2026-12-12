@@ -416,7 +416,58 @@ def _posix_cell(archive, report, inputs, scenario, side):
     return ZipPath(archive.zip, prefix), record, {prefix + name for name in hashes}
 
 
-def _ui_claims(catalog, expected, ui_cases, originals):
+RESOURCE_LOOKUP_PRODUCERS = {
+    "two-snapshots": ("ui_snapshot/id", "ui_snapshot/limited"),
+    "started-buffer": ("ui_events/start-bounded",),
+    "started-monitor": ("ui_monitor_start/bounded",),
+}
+
+
+def _resource_routes(ui_cases):
+    from . import native_posix_behavior as behavior
+    from . import native_posix_ui_profiles as profiles
+
+    routes = {}
+    for profile in profiles.build_profiles(PurePosixPath(behavior.UI_FILE)):
+        resource = profiles.console_resource(profile)
+        if resource is None:
+            continue
+        key = profiles.identity(profile)
+        case = ui_cases[key]
+        if case["status"] != "NO_PAIRED_ACTIVE_REQUEST":
+            continue
+        disposition = case.get("consoleDisposition", {})
+        if disposition.get("resource") != resource:
+            continue
+        sides = disposition["sides"]
+        producers, guard = profiles.console_resource_probes(profile, resource)
+        lookup_producers = RESOURCE_LOOKUP_PRODUCERS.get(resource)
+        for side in behavior.SIDES:
+            witness = sides[side]
+            original = case["originals"].get(side, {}).get("phases", {}).get("active", {})
+            ids = witness["producerRefusalRequestIds"]
+            # ui_exchanges re-correlates each packet against one original fixture lifetime.
+            if (witness["status"] != "WINDOWS_PRODUCER_REFUSAL_OBSERVED"
+                or original.get("status") != "UNMET_PREREQUISITES"
+                or resource not in original["missing"]
+                or {"requestId", "arguments"} & original.keys()
+                or ids.keys() != set(producers)):
+                break
+            if guard and "emptyGuardRequestId" not in witness:
+                break
+            if lookup_producers:
+                lookup = original.get("consoleControl", {})
+                if (not behavior.console_observed(lookup, profiles.CONSOLE_GUARD_OUTCOMES[resource])
+                    or witness.get("failedProducerLookupRequestId") != lookup["requestId"]
+                    or lookup["requestId"] <= max(ids.values())
+                    or lookup["sources"] != [ids[name] for name in lookup_producers]):
+                    break
+        else:
+            routes[key] = {**disposition, "dependentOperationSent": False}
+    return routes
+
+
+def _ui_claims(catalog, expected, ui_cases, originals, windows_positive):
     scopes = defaultdict(dict)
     for key, route in ui_cases.items():
         properties = catalog["tools"][route["tool"]]["inputSchema"]["properties"]
@@ -425,14 +476,24 @@ def _ui_claims(catalog, expected, ui_cases, originals):
             ident = f"tool:{route['tool']}" + (f"/{field}" if field else "")
             indexed.need(ident in expected, f"unassigned POSIX UI operand: {ident}")
             scopes[ident][key] = route
+    resources = _resource_routes(ui_cases)
     observations, gaps = {}, {}
     for ident, routes in scopes.items():
-        unresolved = {
-            key: row["status"] for key, row in routes.items() if row["status"] not in RESTRICTIONS
-        }
-        if unresolved or not any(
+        unresolved, dependent = {}, {}
+        for key, row in routes.items():
+            if row["status"] in RESTRICTIONS:
+                continue
+            console = resources.get(key)
+            windows = windows_positive.get(ident, {}).get("routes", {}).get(key)
+            if console is not None and windows is not None:
+                dependent[key] = {"console": console, "windows": windows}
+            elif console is not None:
+                unresolved[key] = {"status": "CURRENT_WINDOWS_POSITIVE_UNVERIFIED", "console": console}
+            else:
+                unresolved[key] = row["status"]
+        if unresolved or not (dependent or any(
             row["status"] == "PAIRED_PLATFORM_REFUSALS_OBSERVED" for row in routes.values()
-        ):
+        )):
             gaps[ident] = unresolved or {
                 key: "guard does not establish a platform restriction" for key in routes
             }
@@ -445,6 +506,14 @@ def _ui_claims(catalog, expected, ui_cases, originals):
             "actual": {key: row["originals"]["candidate"] for key, row in routes.items()},
             "sourceEvidence": originals,
         }
+        if dependent:
+            observations[ident].update(
+                observed=("The installed console pair exercised the recorded platform refusals, prerequisite producers and applicable "
+                          "guards or failed-producer lookups. The dependent routes were not sent on the console. "
+                          "The same-run Windows pair performed the positive routes in windowsOnly."),
+                windowsOnly=dependent,
+                windowsProfileEvidence=windows_positive[ident]["sourceEvidence"],
+            )
     return observations, gaps
 
 
@@ -461,6 +530,9 @@ def _same_ui_originals(saved, replayed):
             return False
         if any(row[field] != current[field] for field in ("tool", "route", "operands", "preconditions")):
             return False
+        saved_disposition = row.get("consoleDisposition", {})
+        if "resource" in saved_disposition and saved_disposition != current.get("consoleDisposition"):
+            return False
         if row["originals"].keys() != current["originals"].keys():
             return False
         for side, original in row["originals"].items():
@@ -469,13 +541,13 @@ def _same_ui_originals(saved, replayed):
                 return False
             for phase, packet in original["phases"].items():
                 other = live["phases"][phase]
-                for field in ("requestId", "arguments", "wireOutcome", "sources"):
+                for field in ("requestId", "arguments", "wireOutcome", "sources", "consoleControl"):
                     if (field in packet) != (field in other) or packet.get(field) != other.get(field):
                         return False
     return True
 
 
-async def _posix(archive, upload, registration, observer, catalog, expected, diagnostic):
+async def _posix(archive, upload, registration, observer, catalog, expected, diagnostic, windows_positive):
     from . import native_posix_active_smoke as active
     from . import native_posix_behavior as behavior
     from . import native_posix_smoke_controls as controls
@@ -540,6 +612,7 @@ async def _posix(archive, upload, registration, observer, catalog, expected, dia
             expected["ui"],
             workbook["uiCases"],
             _pointer(upload, archive, context | sources[behavior.UI]),
+            windows_positive,
         )
     for ident, row in workbook["smokeProfiles"].items():
         indexed.need(
@@ -562,11 +635,161 @@ async def _posix(archive, upload, registration, observer, catalog, expected, dia
     return observations, gaps
 
 
-async def _join(registration, uploads, current, *, diagnostic):
+def _windows_drag_attempts(archive, prepared):
+    from .native_pointer_qualification_replay import prepared_records
+
+    root = "pointer/pointer/raw"
+    stamp = archive.json(f"{root}/drag/identity.json")
+    wheel, bridge = prepared["wheel"], prepared["referenceBridge"]
+    indexed.check_header(stamp, {
+        **{key: prepared[key] for key in (*indexed.STAMP, "jobId")},
+        "packageSha256": prepared["package"]["sha256"],
+        "packageMembers": prepared["package"]["members"],
+        "profiles": {key: {"entry": row["host"], "bridge": row["bridge"]}
+                     for key, row in prepared["profiles"].items()},
+        "released": {"entry": wheel["entry"], "entrySha256": wheel["entrySha256"],
+                     "bridge": bridge["path"], "bridgeSha256": bridge["sha256"],
+                     "wheelSha256": indexed.WHEEL_SHA, "sourceSha": indexed.RELEASE},
+    }, "cached drag origin")
+    folder = ZipPath(archive.zip, "pointer/")
+    outcomes = {"candidate": "signed-drag-with-drop", "reference": "released-observed-drag-with-drop"}
+    by_side, sources = {}, set()
+    for side, cell in (("candidate", "drag"), ("reference", "released-drag")):
+        prefix = f"{root}/{cell}/"
+        names = {prefix + f"wpf-{side}-{name}" for name in (
+            "wire.json", "fixture-witnesses.jsonl", "decoy-witnesses.jsonl", "processes.json",
+        )} | {prefix + "identity.json"}
+        if side == "candidate":
+            names.add(prefix + "wpf-candidate-setup.json")
+        for name in names:
+            if name not in archive.digests:
+                archive.read(name)
+        sources.update(names)
+        rows = prepared_records(folder, stamp, cell, "drag", side, "primary")
+        by_side[side] = {
+            f"drag/{row['scenario']}": (row["call"]["request"], prefix + f"wpf-{side}-wire.json")
+            for row in rows if row["outcome"] == outcomes[side]
+        }
+    return by_side, {name: archive.digests[name] for name in sorted(sources)}
+
+
+def _windows_route_attempts(row, profile, monitor_wires, drag):
+    from .native_expression_consumer import tool_envelope
+
+    attempts = {}
+    required = profile.arguments.keys() | set(profile.bound_fields)
+    for side, field in (("reference", "reference"), ("candidate", "actual")):
+        if row["evidenceRoot"] == "monitor":
+            primary = row[field]["cells"]["primary"]
+            member = "monitor/" + primary["receiver"]["wire"]
+            requests = (
+                (str(req["id"]), req, member)
+                for wire, req, reply in monitor_wires[side][profile.tool]
+                if wire == member and req["id"] in primary["calls"]
+                and tool_envelope(reply["result"])[0].get("status") == "PASS"
+            )
+        elif row["evidenceRoot"] == "raster":
+            stage = {"strict-target": "matched-geometry", "current": "click-published-mark",
+                     "generation": "click-explicit-generation"}[profile.key]
+            proof = row[field].get(stage)
+            if proof is None:
+                return None
+            requests = ((stage, proof["request"], f"raster/{proof['directory']}/frames.json"),)
+        else:
+            requests = ((scenario, req, wire) for scenario, (req, wire) in drag[side].items()
+                        if scenario in row[field] and row[field][scenario]["requestId"] == req["id"])
+        selected = {}
+        for label, req, member in requests:
+            if not indexed.proves_request(req, row["id"]):
+                continue
+            args = req["params"]["arguments"]
+            if (not required <= args.keys()
+                or ("action" in profile.arguments and args["action"] != profile.arguments["action"])
+                or (profile.key == "retained-defaults" and args.keys() != required)):
+                continue
+            selected[label] = {"requestId": req["id"], "arguments": args, "wire": member}
+        if not selected:
+            return None
+        attempts[side] = selected
+    if row["evidenceRoot"] == "pointer":
+        paired = attempts["reference"].keys() & attempts["candidate"].keys()
+        if not paired:
+            return None
+        attempts = {side: {key: records[key] for key in sorted(paired)} for side, records in attempts.items()}
+    return attempts
+
+
+def _windows_ui_relay(registration, uploads, windows_ui, catalog, expected):
+    from .native_posix_behavior import UI_FILE
+    from . import native_posix_ui_profiles as profiles
+
+    windows, upload = windows_ui
+    indexed.need(windows.get("platform") == "windows-x64" and upload.family == "ui",
+                 "Windows relay must be the Windows x64 UI family")
+    indexed.check_registration(windows)
+    indexed.check_header(windows, {key: registration[key] for key in ("sourceSha", "runId", "attempt")},
+                         "Windows relay reservation")
+    jobs = {registration["producerJobId"], *(u.job.get("id") for u in uploads)}
+    artifacts = {registration["packageArtifactId"], *(u.artifact_id for u in uploads)}
+    indexed.need(not jobs & {windows["producerJobId"], upload.job.get("id")}
+                 and not artifacts & {windows["packageArtifactId"], upload.artifact_id},
+                 "reused Windows relay job or artifact on the console")
+    observer = _observer(upload, windows, diagnostic=False)
+    plans = defaultdict(list)
+    for profile in profiles.build_profiles(PurePosixPath(UI_FILE)):
+        if profiles.console_resource(profile) is not None:
+            plans[profile.tool].append(profile)
+    positive = {}
+    with indexed.verified_archive(upload) as archive:
+        rows = _indexed(archive, upload, windows, observer, catalog, expected, diagnostic=False)
+        monitor_wires = _ui_wires(archive, "monitor")
+        drag, drag_sources = {}, {}
+        if "tool:ui_drag" in rows:
+            drag, drag_sources = _windows_drag_attempts(archive, archive.json("prepared-pair.json"))
+        base_routes = {}
+        for tool, tool_plans in plans.items():
+            base = rows.get(f"tool:{tool}")
+            if base is not None:
+                base_routes[tool] = {
+                    profiles.identity(profile): _windows_route_attempts(base, profile, monitor_wires, drag)
+                    for profile in tool_plans
+                }
+        for ident, row in rows.items():
+            tool, _, field = ident.removeprefix("tool:").partition("/")
+            if tool not in base_routes:
+                continue
+            attempts = {}
+            for profile in plans[tool]:
+                key = profiles.identity(profile)
+                if not field or field not in profile.arguments.keys() | set(profile.bound_fields):
+                    # A defaulted operand can be absent on the route. Keep its exact frozen
+                    # receipt and use the tool receipt only to prove that route's omission.
+                    proof = base_routes[tool][key]
+                else:
+                    proof = _windows_route_attempts(row, profile, monitor_wires, drag)
+                if proof is not None:
+                    attempts[key] = proof
+            if attempts:
+                pointer = row["sourceEvidence"]
+                base_pointer = rows[f"tool:{tool}"]["sourceEvidence"]
+                sources = {**base_pointer["members"], **pointer["members"]}
+                if tool == "ui_drag":
+                    sources.update(drag_sources)
+                positive[ident] = {"routes": attempts, "sourceEvidence": {
+                    **pointer, "members": sources, "toolTraceMember": base_pointer["traceMember"],
+                }}
+    return positive
+
+
+async def _join(registration, uploads, current, *, diagnostic, windows_ui=None):
     _context(registration, uploads, current, diagnostic)
     catalog, expected = indexed.frozen_catalog(indexed.CATALOG)
     platform = registration["platform"]
     windows = platform == "windows-x64"
+    windows_positive = {}
+    if windows_ui is not None:
+        indexed.need(not windows and not diagnostic, "Windows relay requires current console qualification")
+        windows_positive = _windows_ui_relay(registration, uploads, windows_ui, catalog, expected["ui"])
     family_for = {ident: family for family, ids in expected.items() for ident in ids}
     claims = {
         ident: {
@@ -582,7 +805,7 @@ async def _join(registration, uploads, current, *, diagnostic):
         with indexed.verified_archive(upload) as archive:
             if upload.family == "posix":
                 rows, gaps = await _posix(
-                    archive, upload, registration, observer, catalog, expected, diagnostic
+                    archive, upload, registration, observer, catalog, expected, diagnostic, windows_positive
                 )
                 for ident, reasons in gaps.items():
                     claims[ident].update(state="UNRESOLVED", reason=reasons)
@@ -635,13 +858,16 @@ async def require_current_profiles(
     uploads: Sequence[FamilyUpload],
     *,
     current: Mapping,
+    windows_ui: tuple[Mapping, FamilyUpload] | None = None,
 ) -> dict:
     """Return verifier-ready profile documents or raise, with no case receipt or disk writes.
 
     Pass the verified producer registration, the selected current Origin.stamp(),
-    and one independently identified upload per applicable observer family.
+    and one independently identified upload per applicable observer family. For console
+    qualification, pass the independently verified Windows registration and authenticated
+    current Windows UI family upload as windows_ui=(registration, upload).
     """
-    claims, evidence = await _join(registration, uploads, current, diagnostic=False)
+    claims, evidence = await _join(registration, uploads, current, diagnostic=False, windows_ui=windows_ui)
     gaps = {ident: claim for ident, claim in claims.items() if claim["state"] != "OBSERVED"}
     if gaps:
         raise IncompleteCoverageError(gaps)
@@ -696,10 +922,14 @@ async def require_current_matrix(
         )
         jobs.update(job_ids)
         artifacts.update(artifact_ids)
+    windows = registrations["windows-x64"]
+    ui = [upload for upload in uploads["windows-x64"] if upload.family == "ui"]
+    indexed.need(len(ui) == 1, "missing or duplicate Windows UI original")
     for platform, registration in registrations.items():
         matrix[platform] = await require_current_profiles(
             registration,
             uploads[platform],
             current=registration,
+            windows_ui=None if platform == "windows-x64" else (windows, ui[0]),
         )
     return matrix

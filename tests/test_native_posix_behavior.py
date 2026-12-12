@@ -1,5 +1,6 @@
 """Controls for crediting only correlated, explicit POSIX backend refusals."""
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -334,4 +335,182 @@ def test_console_replay_correlates_failed_snapshot_lookup(tmp_path, monkeypatch,
         mismatch = "console control admission differs|its provenance differs|foreign or incomplete"
         with pytest.raises(ValueError, match=mismatch):
             behavior.ui_exchanges(folder, record)
+
+
+
+RECEIVER_TOOLS = {
+    "ui_clipboard_read", "ui_clipboard_write", "ui_hold_modifiers", "ui_release_modifiers",
+    "ui_send_keys", "ui_send_keys_focused", "ui_send_keys_batch", "ui_send_system_event",
+}
+
+
+def append_frame(frames, direction, **message):
+    frames.append({"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **message})})
+
+
+class ReceiverPeer:
+    response_timeout = 30
+
+    def __init__(self, tools, side, failure):
+        self.side = side
+        self.failure = failure
+        self.running = False
+        self.late_replies = []
+        self.frames = []
+        self.requests = []
+        append_frame(self.frames, "sent", id=1, method="initialize", params={})
+        append_frame(self.frames, "received", id=1, result={})
+        append_frame(self.frames, "sent", method="notifications/initialized")
+        append_frame(self.frames, "sent", id=2, method="tools/list")
+        append_frame(self.frames, "received", id=2, result={"tools": [{"name": name} for name in sorted(tools)]})
+
+    async def begin(self, method, params):
+        self.requests.append(params)
+        ident = len(self.requests) + 2
+        append_frame(self.frames, "sent", id=ident, method=method, params=params)
+        return ident
+
+    async def response(self, ident):
+        request = self.requests[ident - 3]
+        tool = request["name"]
+        if tool in ("start_debug", "stop_debug"):
+            self.running = tool == "start_debug"
+            if self.running:
+                self.token = request["arguments"]["env"][behavior.ENTRY_RECEIPT]
+            body = {"data": {"success": True}}
+        elif tool == behavior.STATE:
+            body = {"state": "running" if self.running else "idle"}
+            if self.running:
+                body["data"] = {"state": "running", "debuggeePid": 812, "debuggeeAlive": True}
+        elif tool == "get_output_tail":
+            body = {"data": {"output": "NATIVE_PAUSE_READY\n" + behavior.FACTS_PREFIX + json.dumps({
+                "pid": 812, "generation": self.token,
+            })}}
+        elif not self.running:
+            body = {"error": behavior.ui_profiles.IDLE_ERROR, "state": "idle"}
+        elif self.failure == "wrong-pid" and tool == "ui_get_window_tree":
+            body = {"error": "Cannot connect to process 813: No module named 'pywinauto'", "state": "running"}
+        elif self.failure == "effect" and tool == "ui_clipboard_write":
+            body = {"data": {"success": True, "length": 9}, "state": "running"}
+        else:
+            body = {"state": "running"}
+            if self.side == "reference":
+                body["error"] = "Cannot connect to process 812: No module named 'pywinauto'"
+            else:
+                body.update(code=behavior.ui_profiles.DESKTOP_UNAVAILABLE_CODE,
+                            error=behavior.ui_profiles.DESKTOP_UNAVAILABLE_ERROR)
+        content = [{"type": "text", "text": json.dumps(body)}]
+        if self.failure == "ambiguous" and self.running and tool == "ui_clipboard_write":
+            content.append({"type": "text", "text": '{"success":true}'})
+        result = {"content": content, "isError": False}
+        append_frame(self.frames, "received", id=ident, result=result)
+        return {"id": ident, "result": result}
+
+    async def call_raw(self, name, args):
+        params = {"name": name, "arguments": args}
+        ident = await self.begin("tools/call", params)
+        return {"request": {"id": ident, "method": "tools/call", "params": params},
+                "response": await self.response(ident)}
+
+
+@pytest.mark.parametrize(("side", "failure"), [
+    ("reference", None), ("candidate", None), ("reference", "wrong-pid"),
+    ("candidate", "effect"), ("candidate", "ambiguous"),
+    ("candidate", "cross-job"), ("candidate", "stale-source"), ("candidate", "post-halt-call"),
+    ("candidate", "late-reply"),
+])
+def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path, monkeypatch, side, failure):
+    project = tmp_path / "project"
+    project.mkdir()
+    folder = tmp_path / behavior.UI / side
+    folder.mkdir(parents=True)
+    ui = behavior.ui_profiles
+    shapes = ui.build_profiles(project / behavior.UI_FILE)
+    profiles = tuple(p for p in shapes if (
+        ui.identity(p) in ("ui_get_window_tree/bounded", "ui_click_at/owned-point", "ui_drag/owned-points",
+                           "ui_drag/paced-points", "ui_get_window_tree/default")
+        or p.tool in RECEIVER_TOOLS and ui.requires_input_receiver(p) and not ui.headless_receiver_probe(p)))
+    monkeypatch.setattr(ui, "build_profiles", lambda _: profiles)
+    monkeypatch.setattr(behavior.Owned, "live", lambda identity: identity == (812, 20))
+    inputs = {"platform": "linux-x64", "packageMembers": {}, "wheelSha256": behavior.DIGEST,
+              "jobId": 301, "observer": {"platform": "linux-x64", "card": "NCD-047", "runId": 601}}
+    observer = {"role": "server", "pid": 810, "create_time": 10}
+    target = {"role": "debuggee", "pid": 812, "create_time": 20}
+    record = {"uiCaptureVersion": behavior.HEADLESS_VERSION, "side": side, "cwd": str(tmp_path),
+              "project": str(project), "installedProcess": {**observer, "parentPid": 809, "cwd": str(tmp_path)},
+              "observerPid": 809, "targetPath": "/usr/bin", "cleanup": {"observed": [observer, target]},
+              "advertisedUiTools": sorted({p.tool for p in profiles})}
+    record["headlessReceiver"] = behavior.receiver_binding(inputs, record, "candidate-install", "candidate-ui-refusals")
+    behavior.install.save(tmp_path / "inputs.json", inputs)
+    peer = ReceiverPeer(record["advertisedUiTools"], side, "effect" if failure == "post-halt-call" else failure)
+
+    async def active_fixture(peer, owned, program, project, evidence, token, record):
+        state_id, _, _ = await behavior.application_call(peer, behavior.STATE, {})
+        output_id, _, _ = await behavior.application_call(peer, "get_output_tail", {"lines": 30})
+        receipt = f"ncd-entry-{token}.json"
+        behavior.install.save(evidence / receipt, {"token": token, "pid": 812, "writerStartUnixTicks": 200_000_000,
+                                                    "utcUnixMs": record["launchEpochMs"]})
+        record["target"] = {**target, "program": str(program), "receipt": receipt,
+                            "stateRequestId": state_id, "outputRequestId": output_id}
+
+    monkeypatch.setattr(behavior, "active_fixture", active_fixture)
+    asyncio.run(behavior.observe_fixture(peer, None, project, folder, record, tmp_path / "fixture.dll", "/usr/bin", behavior.UI))
+    if failure == "cross-job":
+        record["headlessReceiver"]["observer"] = inputs["observer"] | {"runId": 599}
+    elif failure == "stale-source":
+        row = record["uiCalls"]["active"]["ui_clipboard_read/default"]
+        row["sources"] = [record["uiCalls"]["idle"]["ui_get_window_tree/bounded"]["requestId"]]
+    elif failure == "post-halt-call":
+        asyncio.run(peer.call_raw("stop_debug", {}))
+    if failure == "late-reply":
+        source = record["uiCalls"]["active"]["ui_get_window_tree/bounded"]["requestId"]
+        duplicate, = (frame for frame in peer.frames if frame["direction"] == "received"
+                      and json.loads(frame["text"]).get("id") == source)
+        peer.frames.insert(peer.frames.index(duplicate) + 1, duplicate)
+    behavior.install.save(folder / "frames.json", peer.frames)
+    if failure in {"cross-job", "stale-source", "post-halt-call", "late-reply"}:
+        with pytest.raises(ValueError, match="proof does not identify|provenance differs|followed the recorded receiver halt|late receiver reply"):
+            behavior.ui_exchanges(folder, record)
+        return
+    replayed = behavior.ui_exchanges(folder, record)
+    rows = replayed["phases"]["active"]
+    if failure:
+        last, = (r for r in rows.values() if r["status"] == "UNEXPECTED_HEADLESS_RECEIVER_REPLY")
+        assert replayed["stoppedAfterRequestId"] == last["requestId"]
+        assert "stopRequestId" not in record and "afterStop" not in replayed["phases"]
+        assert peer.requests[-1]["name"] == ("ui_get_window_tree" if failure == "wrong-pid" else "ui_clipboard_write")
+        assert "platformRefusal" not in last
+        assert rows["ui_send_system_event/theme-default"]["status"] == "NOT_SENT_AFTER_UNCERTAIN_ACTION"
+    else:
+        probes = {key: row for key, row in rows.items() if key.split("/")[0] in RECEIVER_TOOLS}
+        assert len(probes) == 11
+        tree_id = rows["ui_get_window_tree/bounded"]["requestId"]
+        for row in probes.values():
+            assert row["sources"] == [tree_id] and row["requestId"] > tree_id
+            assert row["platformRefusal"] == ("windows-backend" if side == "reference" else "windows-desktop-unavailable")
+        assert not any("requestId" in rows[key] for key in (
+            "ui_click_at/owned-point", "ui_drag/owned-points", "ui_drag/paced-points",
+        ))
+
+
+def test_headless_receiver_never_substitutes_a_hotkey_for_the_literal_payload():
+    from dataclasses import replace
+
+    ui = behavior.ui_profiles
+    profiles = ui.build_profiles(Path("/owned/open.txt"))
+    focused, = (p for p in profiles if p.tool == "ui_send_keys_focused")
+    history = ui.ActiveHistory("candidate", 812, headless=True, receiver_refusals=True)
+    history.headless_tree_refusal = 33
+    assert "arguments" not in history.decision(replace(focused, arguments={"keys": "^%{TAB}"}), {focused.tool})
+    assert "arguments" in history.decision(focused, {focused.tool})
+
+
+
+@pytest.mark.parametrize("ambient", ["DISPLAY", "WAYLAND_DISPLAY", "FLAUI_BRIDGE_PATH"])
+def test_headless_receiver_refuses_even_an_empty_inherited_endpoint(tmp_path, monkeypatch, ambient):
+    monkeypatch.setattr(behavior.install, "admit", lambda platform: tmp_path)
+    env = {"GITHUB_JOB": "candidate-install", "CANDIDATE_SCOPE": "candidate-ui-refusals",
+           "GITHUB_EVENT_NAME": "workflow_dispatch", ambient: ""}
+    with pytest.raises(ValueError, match="without an inherited desktop or bridge"):
+        behavior.receiver_reservation(tmp_path, {"platform": "linux-x64"}, env)
 

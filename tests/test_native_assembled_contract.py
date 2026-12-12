@@ -287,7 +287,7 @@ def test_full_retained_debugger_family_uses_the_same_claim_table():
     assert sum(row["state"] == "OBSERVED" for row in claims.values()) == 212
 
 
-def test_original_windows_monitor_needs_reference_and_candidate_wires():
+def windows_monitor_original():
     root = os.environ.get("NCD047_ARCHIVE_ROOT")
     if not root:
         pytest.skip("NCD047_ARCHIVE_ROOT is required for retained archive controls")
@@ -312,6 +312,11 @@ def test_original_windows_monitor_needs_reference_and_candidate_wires():
             "conclusion": "success",
         },
     )
+    return registration, upload
+
+
+def test_original_windows_monitor_needs_reference_and_candidate_wires():
+    registration, upload = windows_monitor_original()
     ident = "tool:ui_diff/fields"
     assert asyncio.run(grade_platform(registration, upload))["claims"][ident]["state"] == "OBSERVED"
     missing = mutate(
@@ -348,3 +353,228 @@ def test_same_run_diagnostic_remains_nonqualifying_even_under_current_name():
     )
     with pytest.raises(ValueError, match="foreign POSIX comparison identity"):
         asyncio.run(require_current_profiles(registration, [upload], current=registration))
+
+RESOURCE_ORIGINALS = (
+    ("linux-arm64", 16637024866, 150793392603,
+     "97dbc0aa738912b2c79e5888ba0ed45a9928130c30f0304f940414550d409038"),
+    ("linux-x64", 16638123237, 150793392596,
+     "3d57b280424759f773c2762ffbd4bf6ea49cd813b08378c77a0b8acaecb25f13"),
+    ("macos-arm64", 16637742853, 150793392615,
+     "519e4d6311b6973acb77b55928e65864d4d133b040724fb8eef6bc31e48cb71c"),
+    ("macos-x64", 16638501164, 150793392571,
+     "1b79cd9f342bd4851f1d8d19dfd858f0acdeaf9db2001f31b2e40bdee43dfb2c"),
+)
+RESOURCE_ROUTES = {
+    "tool:ui_diff": {"ui_diff/captured"},
+    "tool:ui_events": {"ui_events/read", "ui_events/stop"},
+    "tool:ui_monitor_events": {"ui_monitor_events/retained-defaults", "ui_monitor_events/retained-options"},
+    "tool:ui_monitor_poll": {"ui_monitor_poll/retained-defaults", "ui_monitor_poll/retained-options"},
+    "tool:ui_monitor_wait": {"ui_monitor_wait/retained-defaults", "ui_monitor_wait/retained-options"},
+    "tool:ui_drag": {"ui_drag/cached-ids"},
+    "tool:ui_take_screenshot": {"ui_take_screenshot/strict-target"},
+    "tool:ui_click_annotated": {"ui_click_annotated/current", "ui_click_annotated/generation"},
+}
+
+
+def resource_original(platform, artifact, observer_job, digest):
+    root = os.environ.get("NCD047_ARCHIVE_ROOT")
+    if not root:
+        pytest.skip("NCD047_ARCHIVE_ROOT is required for retained archive controls")
+    path = Path(root) / "49024395842" / f"{artifact}.zip"
+    with ZipFile(path) as archive:
+        inputs = json.loads(archive.read("behavior/inputs.json"))
+    assert (inputs["runId"], inputs["sourceSha"]) == (
+        49021304368, "2f85d5ec2b12e382ec3b5dc90dbd507336b545be",
+    )
+    registration = {key: inputs[key] for key in indexed.REGISTRATION}
+    upload = FamilyUpload(
+        "posix", path, artifact, f"diagnostic-install-NCD-047-{platform}-49024395842-1", digest,
+        {"id": observer_job, "name": f"Installed client / {platform}", "status": "completed",
+         "conclusion": "success", "run_id": 49024395842, "run_attempt": 1,
+         "head_sha": "10fc6cee9dc4a576cad6cf1fbd9f640f9568ce03"},
+    )
+    return registration, upload
+
+
+@pytest.mark.parametrize(("platform", "artifact", "job", "digest"), RESOURCE_ORIGINALS)
+def test_dependent_console_routes_keep_real_controls_without_windows_receipt(platform, artifact, job, digest):
+    registration, upload = resource_original(platform, artifact, job, digest)
+    claims = asyncio.run(grade_platform(registration, upload))["claims"]
+    assert claims["tool:ui_get_window_tree"]["state"] == "OBSERVED"
+    guarded = {"two-snapshots", "started-buffer", "started-monitor", "current-annotation", "verified-tree-cache"}
+    for ident, routes in RESOURCE_ROUTES.items():
+        claim = claims[ident]
+        assert claim["state"] == "UNRESOLVED"
+        for key in routes:
+            gap = claim["reason"][key]
+            assert gap["status"] == "CURRENT_WINDOWS_POSITIVE_UNVERIFIED"
+            proof = gap["console"]
+            assert proof["dependentOperationSent"] is False
+            for side in ("reference", "candidate"):
+                observed = proof["sides"][side]
+                producers = observed["producerRefusalRequestIds"].values()
+                assert producers and all(type(request_id) is int for request_id in producers)
+                if proof["resource"] in guarded:
+                    assert observed["emptyGuardRequestId"] < min(producers)
+                if proof["resource"] in {"two-snapshots", "started-buffer", "started-monitor"}:
+                    assert observed["failedProducerLookupRequestId"] > max(producers)
+                else:
+                    assert "failedProducerLookupRequestId" not in observed
+    assert claims["tool:ui_clipboard_read"]["reason"]["ui_clipboard_read/default"] == "NO_PAIRED_ACTIVE_REQUEST"
+
+
+@pytest.mark.parametrize("substitution", ["producer", "guard", "failed-lookup", "omitted-operation"])
+def test_retained_console_disposition_cannot_substitute_report_metadata_for_raw_calls(substitution):
+    registration, upload = resource_original(*RESOURCE_ORIGINALS[1])
+
+    def substitute(report):
+        row = report["uiCases"]["ui_diff/captured"]
+        candidate = row["consoleDisposition"]["sides"]["candidate"]
+        if substitution == "producer":
+            candidate["producerRefusalRequestIds"]["ui_snapshot/id"] = 1
+        elif substitution == "guard":
+            del candidate["emptyGuardRequestId"]
+        elif substitution == "failed-lookup":
+            del row["originals"]["reference"]["phases"]["active"]["consoleControl"]
+        else:
+            row["originals"]["candidate"]["phases"]["active"]["requestId"] = candidate["failedProducerLookupRequestId"]
+
+    with pytest.raises(ValueError, match="workbook differs from replayed originals"):
+        asyncio.run(grade_platform(registration, mutate(upload, "behavior/comparison.json", substitute)))
+
+
+@pytest.mark.parametrize("changed", ["sourceSha", "runId", "attempt", "job", "mode", "digest"])
+def test_current_windows_relay_refuses_wrong_reservation_or_archive(registered_linux, changed):
+    registration = {
+        **registered_linux, "platform": "windows-x64", "producerJobId": 22, "packageArtifactId": 32,
+        "packageArtifact": "package-NCD-047-windows-x64-10-1", "packageFile": "candidate.zip",
+        "packageMembers": {member: "5" * 64 for member in indexed.PLATFORMS["windows-x64"]},
+    }
+    upload = FamilyUpload(
+        "ui", b"not an archive", 33, "profiles-ui-NCD-047-windows-x64-10-1", "a" * 64,
+        {"id": 23, "name": "Installed UI / windows-x64", "head_sha": registration["sourceSha"],
+         "run_id": 10, "run_attempt": 1, "status": "completed", "conclusion": "success"},
+    )
+    if changed == "sourceSha":
+        registration["sourceSha"] = "8" * 40
+    elif changed == "runId":
+        registration.update(runId=11, packageArtifact="package-NCD-047-windows-x64-11-1")
+    elif changed == "attempt":
+        registration.update(attempt=2, packageArtifact="package-NCD-047-windows-x64-10-2")
+    elif changed == "job":
+        upload = replace(upload, job={**upload.job, "id": registered_linux["producerJobId"]})
+    elif changed == "mode":
+        upload = replace(upload, artifact_name="diagnostic-ui-NCD-047-windows-x64-10-1")
+    expected = {"job": "reused Windows relay", "mode": "wrong family upload name",
+                "digest": "ZIP digest differs"}.get(changed, "foreign Windows relay reservation")
+    with pytest.raises(ValueError, match=expected):
+        asyncio.run(require_current_profiles(
+            registered_linux, [], current=registered_linux, windows_ui=(registration, upload),
+        ))
+
+
+@pytest.mark.parametrize(("route", "action"), [("read", "read"), ("stop", "stop")])
+def test_original_windows_monitor_positive_is_the_called_action(route, action):
+    from . import native_assembled_contract as assembly
+    from . import native_posix_ui_profiles as profiles
+
+    registration, upload = windows_monitor_original()
+    plan, = (profile for profile in profiles.build_profiles(Path("unused"))
+             if profiles.identity(profile) == f"ui_events/{route}")
+    catalog, expected = indexed.frozen_catalog(indexed.CATALOG)
+    observer = assembly._observer(upload, registration, diagnostic=True)
+    with indexed.verified_archive(upload) as archive:
+        rows = assembly._indexed(archive, upload, registration, observer, catalog,
+                                 expected["ui"], diagnostic=True)
+        wires = assembly._ui_wires(archive, "monitor")
+        proof = assembly._windows_route_attempts(rows["tool:ui_events/buffer_id"], plan, wires, {})
+        assert proof.keys() == {"reference", "candidate"}
+        for side, attempts in proof.items():
+            assert all(call["arguments"]["action"] == action for call in attempts.values())
+            assert all(call["wire"] == f"monitor/wpf-{side}-wire.json" for call in attempts.values())
+        # A current row for another operand or a successful start is not a consumer receipt.
+        assert assembly._windows_route_attempts(rows["tool:ui_events/max_events"], plan, wires, {}) is None
+
+
+@pytest.mark.parametrize("tool", ["ui_monitor_events", "ui_monitor_poll", "ui_monitor_wait"])
+def test_successful_windows_options_do_not_establish_omitted_options(tool):
+    from . import native_assembled_contract as assembly
+    from . import native_posix_ui_profiles as profiles
+
+    registration, upload = windows_monitor_original()
+    plans = {p.key: p for p in profiles.build_profiles(Path("unused")) if p.tool == tool}
+    catalog, expected = indexed.frozen_catalog(indexed.CATALOG)
+    observer = assembly._observer(upload, registration, diagnostic=True)
+    with indexed.verified_archive(upload) as archive:
+        rows = assembly._indexed(archive, upload, registration, observer, catalog,
+                                 expected["ui"], diagnostic=True)
+        wires = assembly._ui_wires(archive, "monitor")
+        base = rows[f"tool:{tool}"]
+        assert assembly._windows_route_attempts(base, plans["retained-options"], wires, {}) is not None
+        assert assembly._windows_route_attempts(base, plans["retained-defaults"], wires, {}) is None
+
+
+def test_original_console_failed_producer_lookup_cannot_be_replaced_by_a_hash():
+    registration, upload = resource_original(*RESOURCE_ORIGINALS[1])
+    comparison, frames = "behavior/comparison.json", "behavior/ui-discovery/candidate/frames.json"
+    with ZipFile(upload.archive) as source:
+        report = json.loads(source.read(comparison))
+        original = json.loads(source.read(frames))
+    lookup = report["uiCases"]["ui_diff/captured"]["consoleDisposition"]["sides"]["candidate"]
+    trimmed = [frame for frame in original
+               if json.loads(frame["text"]).get("id") != lookup["failedProducerLookupRequestId"]]
+    assert len(original) - len(trimmed) == 2
+    replacement_hash = hashlib.sha256(json.dumps(trimmed).encode()).hexdigest()
+
+    def substitute(document):
+        if isinstance(document, list):
+            document[:] = trimmed
+        else:
+            document["replayedCells"]["ui-discovery/candidate"]["frames.json"] = replacement_hash
+
+    forged = mutate(upload, (comparison, frames), substitute)
+    with pytest.raises(ValueError, match="missing ui_diff request ID"):
+        asyncio.run(grade_platform(registration, forged))
+
+
+def test_original_windows_pointer_and_raster_contain_the_dependent_positive_routes():
+    from zipfile import Path as ZipPath
+
+    from . import native_assembled_contract as assembly
+    from . import native_posix_ui_profiles as profiles
+    from .native_raster_receipt import replay_prepared_raster
+
+    root = os.environ.get("NCD047_ARCHIVE_ROOT")
+    if not root:
+        pytest.skip("NCD047_ARCHIVE_ROOT is required for retained archive controls")
+    path = Path(root) / "49010627330/16631639924.zip"
+    with path.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == (
+            "12049f626a39103a6865640d448fc2497f87a1ff4e3fbbf27823a3d9dd287978"
+        )
+    with ZipFile(path) as source:
+        archive = indexed.Archive(source)
+        drag, _ = assembly._windows_drag_attempts(archive, archive.json("prepared-pair.json"))
+        assert all(
+            {"from_automation_id", "to_automation_id"} <= routes["drag/cache-copy"][0]["params"]["arguments"].keys()
+            for routes in (drag["reference"], drag["candidate"])
+        )
+        raster = replay_prepared_raster(
+            ZipPath(source, "raster/"), archive.json("raster/raw/identity.json"),
+            archive.json("raster/raw/displays.json"),
+        )
+        cases = {
+            "ui_take_screenshot/strict-target": ("raster", raster, "matched-geometry"),
+            "ui_click_annotated/current": ("raster", raster, "click-published-mark"),
+            "ui_click_annotated/generation": ("raster", raster, "click-explicit-generation"),
+        }
+        for profile in profiles.build_profiles(Path("unused")):
+            if profiles.identity(profile) not in cases:
+                continue
+            family, groups, route = cases[profiles.identity(profile)]
+            base, = (row for row in groups[profile.tool] if row["id"] == f"tool:{profile.tool}")
+            attempts = assembly._windows_route_attempts({**base, "evidenceRoot": family}, profile, {}, drag)
+            assert {side: set(proofs) for side, proofs in attempts.items()} == {
+                "reference": {route}, "candidate": {route},
+            }
+

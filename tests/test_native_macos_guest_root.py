@@ -1,49 +1,61 @@
+"""No Linux archive and no summary alone can stand in for Darwin process evidence."""
+import json
+
 import pytest
 
-from .native_macos_guest_root import copy_system, guest_command, inventory
+from . import native_macos_guest_root as guest
+from .native_macos_guest_session import _launch_witness
 
 
-def test_guest_system_image_has_independent_regular_files(tmp_path):
-    source = tmp_path / 'system' / 'dyld'
-    source.parent.mkdir()
-    source.write_bytes(b'original')
-    guest = tmp_path / 'guest'
-    guest.mkdir()
-    target = copy_system(guest, source)
-    assert guest in target.parents and not target.is_symlink() and not target.samefile(source)
-    source.write_bytes(b'different')
-    assert target.read_bytes() == b'original'
-
-
-def test_external_client_never_inherits_a_privileged_identity(tmp_path):
-    command = guest_command(tmp_path, 501, 20, '/app/server', '--legacy-compat')
-    assert command[command.index('-u')+1] == '501'
-    assert command[command.index('-g')+1] == '20'
-    assert command[command.index('-G')+1] == '20'
-    assert command[-3:] == [str(tmp_path), '/app/server', '--legacy-compat']
-    for owner in ((0, 20), (501, 0)):
+@pytest.mark.parametrize('platform', ['macos-arm64', 'macos-x64'])
+@pytest.mark.parametrize('change', [None, 'foreign', 'dropped', 'missing-control', 'missing-end', 'python', 'forced', 'child', 'missing-clr', 'reused'])
+def test_guest_audit_binds_every_native_lifetime_and_failed_attempt(tmp_path, platform, change):
+    inputs = dict(platform=platform, sourceSha='a'*40, runId=1, attempt=1, jobId=2,
+                  packageArtifactId=3, packageSha256='c'*64, hostSha256='b'*64)
+    controls = dict(before='/private/tmp/ncd-mac.aaaaaaaaaa/python3', after='/private/tmp/ncd-mac.bbbbbbbbbb/python3',
+                    positiveBefore='/usr/bin/true', positiveAfter='/usr/bin/true')
+    header = dict(schema='mac-guest-executions-v1', binding=guest.reservation(inputs), controls=controls, dropped=0)
+    rows = [dict(event='control', name=name, pid=50+i, path=path, errno=2 if path.endswith('python3') else 0)
+            for i, (name, path) in enumerate(controls.items())]
+    rows[2:2] = [dict(event='exec', pid=11, parent=1, path='/installed/host', sha256='b'*64, errno=0),
+                 dict(event='module', pid=11, path='/installed/libcoreclr.dylib'),
+                 dict(event='exec', pid=12, parent=1, path='/runtime/dotnet', errno=0),
+                 dict(event='exec', pid=13, parent=11, path='/stock/netcoredbg', errno=0),
+                 dict(event='exec', pid=14, parent=13, path='/runtime/dotnet', errno=0),
+                 *(dict(event='exit', pid=pid, code=0, forced=False) for pid in (14, 13, 12, 11))]
+    rows.append(dict(event='end', dropped=0))
+    if change == 'foreign':
+        header['binding']['jobId'] += 1
+    elif change == 'dropped':
+        rows[-1]['dropped'] = 1
+    elif change == 'missing-control':
+        rows.pop(0)
+    elif change == 'missing-end':
+        rows.pop()
+    elif change == 'python':
+        rows.insert(5, dict(event='exec', pid=17, parent=11, path='/other/python3', errno=2))
+    elif change == 'forced':
+        rows[7]['forced'] = True
+    elif change == 'child':
+        rows[6]['parent'] = 88
+    elif change == 'missing-clr':
+        rows[3]['path'] = '/somewhere/other.dylib'
+    elif change == 'reused':
+        rows.insert(9, dict(rows[6]))
+    record = tmp_path / 'events.jsonl'
+    record.write_text('\n'.join([json.dumps(header), *(json.dumps(dict(row, sequence=n)) for n, row in enumerate(rows, 1))]))
+    session = {'launchPid': 14, 'originalPid': 12}
+    if change is None:
+        assert guest.verify_audit(record, inputs, session, 11, controls)['naturalExits'] == [11, 12, 13, 14]
+    else:
         with pytest.raises(ValueError):
-            guest_command(tmp_path, *owner, '/app/server')
+            guest.verify_audit(record, inputs, session, 11, controls)
 
 
-@pytest.mark.parametrize('name', ['python3.12', 'PyPy', 'libpython3.dylib', 'python3', 'Python.framework/Python'])
-def test_guest_inventory_inspects_locations_outside_search_path(tmp_path, name):
-    private = tmp_path / 'unlisted' / name
-    private.parent.mkdir(parents=True, exist_ok=True)
-    private.write_bytes(b'test')
-    with pytest.raises(ValueError, match='interpreter'):
-        inventory(tmp_path)
-
-
-def test_external_link_cannot_hide_an_interpreter(tmp_path):
-    private = tmp_path / 'outside'
-    private.mkdir()
-    (private / 'python3').touch()
-    root = tmp_path / 'root'
-    root.mkdir()
-    try:
-        (root / 'visible').symlink_to(private, target_is_directory=True)
-    except OSError as exc:
-        pytest.skip(f'Directory symlinks not available: {exc}')
-    with pytest.raises(ValueError, match='unexpected link'):
-        inventory(root)
+def test_independent_second_clock_rejects_another_birth_or_unknown_resolution():
+    row = dict(pid=8, startedUnixMs=12000, birthResolutionMs=1000, adapterPid=7,
+               adapterStartedUnixMs=11000, alive=True, adapterAlive=True)
+    assert _launch_witness(json.dumps(row), 8, 12345, True) == (7, 11000)
+    for birth, resolution in [(13000, 1000), (12345, 2000), (12345, 1)]:
+        with pytest.raises(ValueError):
+            _launch_witness(json.dumps(dict(row, birthResolutionMs=resolution)), 8, birth, True)

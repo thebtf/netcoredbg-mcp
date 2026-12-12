@@ -858,14 +858,18 @@ def verify_linux(registration, evidence):
 def verify(registration: dict, evidence: Path) -> dict:
     """Replay one authenticated original guest archive extracted at its original root."""
     platform = registration["platform"]
-    if platform.startswith("macos-"):
-        raise ValueError(f"{platform} has no clean installed guest capture")
     require(
-        platform == "windows-x64" or platform in linux.MACHINES,
+        platform in {"windows-x64", "macos-x64", "macos-arm64"} or platform in linux.MACHINES,
         f"Unsupported clean guest: {platform}",
     )
     require(registration["card"] == "NCD-047", "Invalid clean guest candidate registration")
     try:
+        if platform in {"macos-x64", "macos-arm64"}:
+            from .native_macos_guest_root import verify as verify_mac
+
+            inputs = load(evidence / "candidate.json")
+            received(registration, inputs)
+            return verify_mac(inputs, evidence)
         if platform == "windows-x64":
             return verify_windows(registration, evidence)
         return verify_linux(registration, evidence)

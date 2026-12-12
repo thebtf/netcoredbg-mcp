@@ -13,8 +13,8 @@ def save(path, data):
 
 
 @pytest.mark.parametrize("platform", ["macos-x64", "macos-arm64"])
-def test_mac_cannot_supply_a_clean_guest_receipt(platform, tmp_path):
-    with pytest.raises(ValueError, match="no clean installed guest capture"):
+def test_mac_requires_the_native_guest_original(platform, tmp_path):
+    with pytest.raises(ValueError, match="missing or malformed"):
         guests.verify({"platform": platform, "card": "NCD-047"}, tmp_path)
 
 

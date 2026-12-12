@@ -51,6 +51,10 @@ BRIDGE_SOURCE = "netcoredbg_mcp/bridge/"
 REFERENCE_UI_TIMEOUT = 300
 REFERENCE_FIRST_UI_REPLY = 145
 ACTIVE = {"running", "launch", "continued"}
+HEADLESS_VERSION = 4
+HEADLESS_JOBS = {("candidate-install", "candidate-ui-refusals"), ("candidate-behavior", "candidate-assembled")}
+DISPLAY_ENV = {"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "MIR_SOCKET",
+               "DBUS_SESSION_BUS_ADDRESS", "FLAUI_BRIDGE_PATH", "PYTHONPATH", "PYTHONHOME"}
 BINDING = ("card", "platform", "sourceSha", "runId", "attempt", "producerJobId", "packageArtifactId",
            "packageArchiveSha256", "packageSha256", "hostSha256", "payloadSha256", "packageMembers",
            "observer", "jobId")
@@ -58,6 +62,66 @@ BINDING = ("card", "platform", "sourceSha", "runId", "attempt", "producerJobId",
 
 def load(path):
     return json.loads(path.read_bytes())
+
+
+def receiver_reservation(root, inputs, env):
+    from .native_assembled_candidate import Origin
+
+    job, scope = env.get("GITHUB_JOB"), env.get("CANDIDATE_SCOPE")
+    if (job, scope) not in HEADLESS_JOBS:
+        return None
+    platform = inputs["platform"]
+    install.require(platform in PLATFORMS and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                    and install.admit(platform) == root and not DISPLAY_ENV.intersection(env),
+                    "receiver requires a fresh hosted POSIX job without an inherited desktop or bridge")
+    observer = Origin(platform, env["GITHUB_SHA"], int(env["GITHUB_RUN_ID"]),
+                      int(env["GITHUB_RUN_ATTEMPT"])).stamp()
+    install.require(inputs["observer"] == observer and type(inputs["jobId"]) is int and inputs["jobId"] > 0,
+                    "foreign receiver observer reservation")
+    return {"observer": observer, "jobId": inputs["jobId"], "job": job, "scope": scope}
+
+
+def receiver_binding(inputs, record, job, scope):
+    server = record["installedProcess"]
+    return {"observer": inputs["observer"], "jobId": inputs["jobId"], "job": job, "scope": scope,
+            "side": record["side"], "observerPid": record["observerPid"], "serverPid": server["pid"],
+            "serverStart": server["create_time"], "home": str(PurePosixPath(record["cwd"]) / "home")}
+
+
+def validate_receiver_binding(inputs, record):
+    binding = record.get("headlessReceiver", {})
+    observer = inputs["observer"]
+    job_scope = (binding.get("job"), binding.get("scope"))
+    install.require(job_scope in HEADLESS_JOBS
+                    and observer["platform"] == inputs["platform"] and observer["card"] == "NCD-047"
+                    and inputs["wheelSha256"] == DIGEST
+                    and binding == receiver_binding(inputs, record, *job_scope),
+                    "headless receiver proof does not identify this hosted job and installed peer")
+    server = record["installedProcess"]
+    pinned = {"role": "server", "pid": server["pid"], "create_time": server["create_time"]}
+    target = record["target"]
+    install.require(server["parentPid"] == record["observerPid"] and server["cwd"] == record["cwd"]
+                    and type(server["pid"]) is int and type(target["pid"]) is int
+                    and server["pid"] != target["pid"]
+                    and server["create_time"] <= target["create_time"]
+                    and sum(all(row.get(k) == v for k, v in pinned.items())
+                            for row in record["cleanup"]["observed"]) == 1,
+                    "headless receiver proof does not identify the fresh owned process group")
+
+
+def validate_receiver_wire(frames):
+    last_id, awaiting = 0, None
+    for frame in frames:
+        message = json.loads(frame["text"])
+        ident = message.get("id")
+        if frame["direction"] == "sent" and "method" in message and "id" in message:
+            install.require(awaiting is None and type(ident) is int and ident > last_id,
+                            "overlapping or replayed receiver request")
+            last_id = awaiting = ident
+        if frame["direction"] == "received" and "method" not in message and "id" in message:
+            install.require(type(ident) is int and ident == awaiting, "unexpected late receiver reply")
+            awaiting = None
+    install.require(awaiting is None, "receiver reply is absent")
 
 
 def scenarios(platform, scope=None):
@@ -181,10 +245,12 @@ async def send_ui_request(peer, record, profile, decision, *, require_live):
     ident = await peer.begin("tools/call", params)
     decision["requestId"] = ident
     response = await peer.response(ident)
-    record.pop("uiTransportInterrupted")
+    if record["uiCaptureVersion"] == HEADLESS_VERSION:
+        install.require(not peer.late_replies, "unexpected late receiver reply")
     if profile.tool == "ui_file_dialog":
         install.require(not path.is_symlink() and path.read_bytes() == UI_FILE_CONTENT,
                         "dialog changed its owned input file")
+    record.pop("uiTransportInterrupted")
     return {"request": {"id": ident, "method": "tools/call", "params": params}, "response": response}
 
 
@@ -192,10 +258,12 @@ async def ui_read_calls(peer, record, profiles, phase, history=None):
     if phase == "idle":
         # capture_cell admits a disposable POSIX worker and strips the desktop
         # and external bridge environment before starting the installed peer.
-        record["uiCaptureVersion"] = 3
-    headless = record["uiCaptureVersion"] in (2, 3)
+        record.setdefault("uiCaptureVersion", 3)
+    version = record["uiCaptureVersion"]
+    headless = version in (2, 3, HEADLESS_VERSION)
     if history is not None:
         history.headless = headless
+        history.receiver_refusals = version == HEADLESS_VERSION
     rows = record["uiCalls"][phase] = {}
     advertised = set(record["advertisedUiTools"])
     original_timeout = peer.response_timeout
@@ -213,10 +281,11 @@ async def ui_read_calls(peer, record, profiles, phase, history=None):
                     peer.response_timeout = 30
                 action = ui_profiles.mutation(profile) or ui_profiles.requires_input_receiver(profile)
                 exchange = await send_ui_request(peer, record, profile, decision,
-                                                 require_live=history is not None and action)
+                                                 require_live=history is not None and (
+                                                     action or version == HEADLESS_VERSION))
                 if history is not None:
                     outcome = remember_ui(history, profile, decision, exchange)
-            if history is None or record["uiCaptureVersion"] != 3:
+            if history is None or version not in (3, HEADLESS_VERSION):
                 continue
             control = history.console_control(profile, decision, exchange, outcome)
             if control is not None:
@@ -225,7 +294,7 @@ async def ui_read_calls(peer, record, profiles, phase, history=None):
                 decision["consoleControl"] = control_row
                 peer.response_timeout = 30
                 reply = await send_ui_request(peer, record, selected, control_row, require_live=True)
-                if ui_profiles.identity(profile) == ui_profiles.TEXT_SET:
+                if version == HEADLESS_VERSION or ui_profiles.identity(profile) == ui_profiles.TEXT_SET:
                     remember_ui(history, selected, control_row, reply)
     finally:
         peer.response_timeout = original_timeout
@@ -316,6 +385,9 @@ async def observe_fixture(peer, owned, project, evidence, record, program, targe
             history = ui_profiles.ActiveHistory(record["side"], record["target"]["pid"])
             record["uiPrerequisites"] = history.facts
             await ui_read_calls(peer, record, profiles, "active", history)
+            if record["uiCaptureVersion"] == HEADLESS_VERSION and history.stop_after is not None:
+                record["uiRefusalHaltRequestId"] = history.stop_after
+                return
         else:
             args = output_request(token)
             validation, _, _ = await application_call(peer, probes.VALIDATE_PROBE, args)
@@ -333,7 +405,7 @@ async def observe_fixture(peer, owned, project, evidence, record, program, targe
         target["lastStateRequestId"] = ident
     finally:
         # An unanswered action may still have executed. Do not send further commands on that wire.
-        if not record.get("uiTransportInterrupted"):
+        if not record.get("uiTransportInterrupted") and "uiRefusalHaltRequestId" not in record:
             stop, reply, _ = await application_call(peer, "stop_debug", {})
             record["stopRequestId"] = stop
             install.require(reply.get("success") is True, f"fixture stop refused: {reply}")
@@ -362,7 +434,7 @@ async def smoke(peer, owned, work, project, evidence, record, scenario):
     install.require(all(record[key]["state"] == "idle" for key in ("before", "after")), "smoke changed debug state")
 
 
-async def capture_cell(root, evidence, inputs, scenario, side, family):
+async def capture_cell(root, evidence, inputs, scenario, side, family, *, reservation=None):
     from . import native_posix_active_smoke as active_smoke
 
     native = side == "candidate"
@@ -382,6 +454,14 @@ async def capture_cell(root, evidence, inputs, scenario, side, family):
     sdk = Path(inputs["buildSdk"])
     env = private_env(work, label, sdk, entry, native)
     env["NETCOREDBG_PATH"] = str(adapter)
+    if reservation is not None:
+        home = work / "home"
+        install.require(env["HOME"] == str(home) and home.resolve(strict=True) == home
+                        and not (home / ".netcoredbg-mcp").exists()
+                        and not DISPLAY_ENV.intersection(env)
+                        and not shutil.which("FlaUIBridge.exe", path=env["PATH"])
+                        and not any("flaui" in member.lower() for member in inputs["packageMembers"]),
+                        "headless receiver has an ambient bridge, desktop, or nonprivate home")
     timeout = REFERENCE_UI_TIMEOUT if scenario == UI and not native else 110
     if not native:
         env["PATH"] = os.pathsep.join(dict.fromkeys([*env["PATH"].split(os.pathsep), "/usr/bin", "/bin"]))
@@ -428,6 +508,9 @@ async def capture_cell(root, evidence, inputs, scenario, side, family):
                                     "stdio transport did not run the exact installed entry")
                     record["installedProcess"] = {**server, "parentPid": actual.ppid(), "cwd": actual.cwd(),
                                                   "argv": command, "imageSha256": install.sha256(Path(actual.exe()))}
+                    if reservation is not None:
+                        record["uiCaptureVersion"] = HEADLESS_VERSION
+                        record["headlessReceiver"] = receiver_binding(inputs, record, reservation["job"], reservation["scope"])
                     tools = set(await peer.load_tools())
                     required = {STATE}
                     if scenario == DIAGNOSTICS:
@@ -523,29 +606,50 @@ def retained_fixture_receipt(folder, name, token):
 
 
 def replay_fixture(folder, record):
-    calls = {call["request"]["id"]: call for call in transactions(load(folder / "frames.json"), single_session=True)}
+    frames = load(folder / "frames.json")
+    original = transactions(frames, single_session=True)
+    calls = {call["request"]["id"]: call for call in original}
+    if record.get("uiCaptureVersion") == HEADLESS_VERSION:
+        validate_receiver_wire(frames)
     target = record["target"]
-    start, stop = record["launchRequestId"], record["stopRequestId"]
+    start = record["launchRequestId"]
+    halt = record.get("uiRefusalHaltRequestId")
+    if halt is not None:
+        requests = [message for frame in frames if frame["direction"] == "sent"
+                    and "method" in (message := json.loads(frame["text"]))]
+        install.require(record.get("uiCaptureVersion") == HEADLESS_VERSION and type(halt) is int
+                        and requests[-1].get("method") == "tools/call" and requests[-1].get("id") == halt
+                        and halt in calls and calls[halt]["response"] is not None
+                        and "stopRequestId" not in record and "after" not in record
+                        and "lastStateRequestId" not in target,
+                        "MCP request followed the recorded receiver halt")
     install.require(type(start) is int and start in calls, "missing start_debug request ID")
     token = calls[start]["request"]["params"]["arguments"]["env"][ENTRY_RECEIPT]
     receipt = retained_fixture_receipt(folder, target["receipt"], token)
     start_args = fixture_launch(target["program"], record["project"], token, record["targetPath"])
     install.require(application(correlate(calls, start, "start_debug", start_args))[0].get("success") is True
-                    and application(correlate(calls, stop, "stop_debug", {}))[0].get("success") is True
                     and receipt["pid"] == target["pid"] and receipt["utcUnixMs"] >= record["launchEpochMs"]
                     and abs(receipt["writerStartUnixTicks"] / 10_000_000 - target["create_time"]) < 1,
                     "original fixture lifetime witness differs")
     target_rows = [row for row in record["cleanup"]["observed"] if row["role"] == "debuggee"]
     install.require(len(target_rows) == 1 and target_rows[0]["pid"] == target["pid"]
                     and target_rows[0]["create_time"] == target["create_time"], "target not bound to retained process tree")
-    before, after = target["stateRequestId"], target["lastStateRequestId"]
-    for ident in (before, after):
+    before = target["stateRequestId"]
+    after = target.get("lastStateRequestId")
+    for ident in (before,) if halt is not None else (before, after):
         snapshot, _ = application(correlate(calls, ident, STATE, {}))
         install.require(snapshot.get("debuggeePid") == target["pid"] and snapshot.get("debuggeeAlive") is True
                         and snapshot.get("state") in ACTIVE, "raw state does not identify a live owned fixture")
     output, _ = application(correlate(calls, target["outputRequestId"], "get_output_tail", {"lines": 30}))
-    install.require(start < before < target["outputRequestId"] < after < stop
+    install.require(start < before < target["outputRequestId"]
                     and "NATIVE_PAUSE_READY" in output.get("output", "").splitlines(), "raw fixture window differs")
+    if halt is not None:
+        install.require(target["outputRequestId"] < halt, "receiver halt precedes its live fixture")
+        return calls, output, receipt
+    stop = record["stopRequestId"]
+    install.require(target["outputRequestId"] < after < stop
+                    and application(correlate(calls, stop, "stop_debug", {}))[0].get("success") is True,
+                    "raw fixture window differs")
     _, final = application(correlate(calls, record["after"]["requestId"], STATE, {}))
     final_state = final.get("state")
     if isinstance(final_state, dict):
@@ -577,8 +681,15 @@ def ui_exchanges(folder, record):
                     and not any("flaui" in member.lower() for member in inputs["packageMembers"]),
                     "UI profiles require a POSIX package without a Windows bridge")
     version = record.get("uiCaptureVersion", 1)
-    install.require(type(version) is int and version in (1, 2, 3), "unrecognized POSIX UI capture version")
-    headless = version in (2, 3)
+    install.require(type(version) is int and version in (1, 2, 3, HEADLESS_VERSION),
+                    "unrecognized POSIX UI capture version")
+    receiver = version == HEADLESS_VERSION
+    headless = version in (2, 3, HEADLESS_VERSION)
+    if receiver:
+        validate_receiver_binding(inputs, record)
+    else:
+        install.require("headlessReceiver" not in record and "uiRefusalHaltRequestId" not in record,
+                        "receiver proof belongs to a different capture version")
     calls, output, receipt = replay_fixture(folder, record)
     target = record["target"]
     facts = [json.loads(line.removeprefix(FACTS_PREFIX)) for line in output["output"].splitlines()
@@ -594,13 +705,17 @@ def ui_exchanges(folder, record):
     if isinstance(state_value, dict):
         state_value = state_value.get("event")
     install.require(state_value == "idle", "original UI history did not start idle")
+    halt = record.get("uiRefusalHaltRequestId")
     phases = {"idle": (before, record["launchRequestId"]),
-              "active": (target["outputRequestId"], target["lastStateRequestId"]),
-              "afterStop": (record["after"]["requestId"], sys.maxsize)}
+              "active": (target["outputRequestId"], halt + 1 if halt is not None else target["lastStateRequestId"])}
+    if halt is None:
+        phases["afterStop"] = (record["after"]["requestId"], sys.maxsize)
+    else:
+        install.require("afterStop" not in record["uiCalls"], "observation continued after its receiver halt")
     profiles = ui_profiles.build_profiles(PurePosixPath(record["project"]) / UI_FILE)
     advertised = advertised_ui(load(folder / "frames.json"))
     install.require(sorted(advertised) == record["advertisedUiTools"], "original UI catalog differs")
-    history = ui_profiles.ActiveHistory(record["side"], target["pid"], headless=headless)
+    history = ui_profiles.ActiveHistory(record["side"], target["pid"], headless=headless, receiver_refusals=receiver)
     exchanges, request_ids = {}, set()
     last_path_refusal = archived_path_stop = None
     for phase, (first, last) in phases.items():
@@ -667,7 +782,7 @@ def ui_exchanges(folder, record):
                 if outcome == "CANDIDATE_INVOKE_CACHE_PRECONDITION":
                     row["failedFindRequestId"] = history.failed_find_request_id
             control = (history.console_control(profile, decision, exchange, outcome)
-                       if version == 3 and phase == "active" else None)
+                       if version in (3, HEADLESS_VERSION) and phase == "active" else None)
             install.require(("consoleControl" in submitted) == (control is not None),
                             f"{key}: console control admission differs")
             if control is not None:
@@ -676,17 +791,19 @@ def ui_exchanges(folder, record):
                 original = take(selected, control_row, {"arguments": selected.request({}), "sources": sources})
                 control_outcome = ui_profiles.classify(selected, original, bindings={}, side=history.side,
                                                        phase=phase, target_pid=history.pid)
+                if receiver or key == ui_profiles.TEXT_SET:
+                    control_outcome = history.remember(selected, control_row, original, control_outcome)
                 row = rows[key]["consoleControl"] = {
                     **control_row, "status": control_outcome, "wireOutcome": wire_outcome(original),
                 }
                 if key == ui_profiles.TEXT_SET:
-                    history.remember(selected, control_row, original, control_outcome)
                     route = ui_profiles.platform_refusal(selected, original, history.side, control_outcome)
                     if route is not None:
                         row["platformRefusal"] = route
     install.require(request_ids == {ident for ident, call in calls.items()
                     if call["request"]["params"]["name"].startswith("ui_")}, "unattributed original UI request")
     install.require(record["uiPrerequisites"] == history.facts, "replayed live prerequisite values differ")
+    install.require(not receiver or halt == history.stop_after, "receiver halt does not match the original wire")
     stop_reason = ("PRE_DISPATCH_REFUSAL" if archived_path_stop is not None else
                    "UNCERTAIN_ACTION" if history.stop_after is not None else None)
     return {"platform": platform, "captureVersion": version, "phases": exchanges,
@@ -1064,8 +1181,9 @@ def worker(root, evidence, scenario, side):
     inputs = load(evidence / "inputs.json")
     install.require(install.admit(inputs["platform"]) == root and evidence.resolve().is_relative_to(root)
                     and scenario in scenarios(inputs["platform"]) and side in SIDES, "foreign POSIX worker reservation")
+    reservation = receiver_reservation(root, inputs, os.environ) if scenario == UI else None
     with (consumer_family() if sys.platform == "linux" else nullcontext(None)) as observe:
-        asyncio.run(capture_cell(root, evidence, inputs, scenario, side, observe))
+        asyncio.run(capture_cell(root, evidence, inputs, scenario, side, observe, reservation=reservation))
 
 
 async def capture_installed(root: Path, inputs: dict, evidence: Path) -> dict:

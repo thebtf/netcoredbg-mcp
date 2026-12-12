@@ -1,126 +1,177 @@
-"""Test native loader and ordinary MCP availability in a fresh Darwin filesystem root."""
+"""Admit a separate, reserved native Mac. The controller, never the guest, runs this client."""
 from __future__ import annotations
 
 import asyncio
+import json
 import os
-import platform
 import re
 import shutil
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from .native_install_runner import require, save, sha256
-
-
-SYSTEM = ('/usr/lib/dyld', '/usr/bin/id', '/bin/echo', '/System/Library/CoreServices/SystemVersion.plist')
-CACHE = ('/System/Library/dyld', '/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld')
-
-
-def guest_command(root, uid, gid, *args):
-    require(uid > 0 and gid > 0 and root.is_absolute() and args[0].startswith('/'),
-            'expected an absolute guest executable and nonprivileged identity')
-    return ['/usr/bin/sudo', '-n', '/usr/bin/env', '-i', 'HOME=/home', 'PATH=/usr/bin:/bin',
-            'TMPDIR=/tmp', 'LANG=en_US.UTF-8', '/usr/sbin/chroot', '-u', str(uid), '-g', str(gid),
-            '-G', str(gid), str(root), *args]
+from .native_install_runner import require, save
+from . import native_macos_guest_inventory as inventory
+from . import native_macos_guest_adapter as adapter
+from .native_macos_guest_session import GuestProject, replay_session
 
 
-def inventory(root):
-    files = {}
-    for path in root.rglob('*'):
-        name = path.relative_to(root).as_posix()
-        require(not path.is_symlink(), f'unexpected link: {name}')
-        require(not re.search(r'^(?:lib)?(?:python|pypy|uvx?$)', path.name, re.I),
-                f'interpreter or runtime inside guest: {name}')
-        if path.is_file():
-            files[name] = path.stat().st_size
-    return files
+PLATFORMS = {'macos-x64', 'macos-arm64'}
 
 
-def copy_system(root, source):
-    target = root / source.relative_to(source.anchor)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # The sealed system, cryptex and writable runner root can be on different volumes.
-    return shutil.copy(source.resolve(strict=True), target)
+def reservation(inputs):
+    return {k: inputs[k] for k in ('platform', 'sourceSha', 'runId', 'attempt', 'jobId',
+                                   'packageArtifactId', 'packageSha256', 'hostSha256')}
 
 
-def prepare(root, evidence):
-    guest = root / 'mac-root'
-    guest.mkdir(mode=0o755)
-    for folder in ('home', 'project', 'dev', 'private/tmp', 'tmp'):
-        (guest / folder).mkdir(parents=True)
-    for name in SYSTEM:
-        copy_system(guest, Path(name))
-    identity = os.getuid(), os.getgid()
-    args = guest_command(guest, *identity, '/usr/bin/id', '-u')
-    result = subprocess.run(args, capture_output=True, timeout=15)
-    evidence['loader'] = [{'code': result.returncode, 'error': result.stderr.decode(errors='replace')[:1800]}]
-    if result.returncode:
-        # A changed root can require the signed cache at its system pathname.
-        arch = platform.machine()
-        caches = []
-        for folder in CACHE:
-            caches = [f for f in Path(folder).glob('dyld_shared_cache_' + arch + '*')
-                      if f.is_file() and not f.name.endswith(('.map', '.symbols'))]
-            if caches:
-                break
-        evidence['cache'] = {str(f): f.stat().st_size for f in caches}
-        require(caches, 'no native shared cache files are accessible on the runner')
-        for path in caches:
-            copy_system(guest, path)
-        result = subprocess.run(args, capture_output=True, timeout=30)
-        evidence['loader'].append({'code': result.returncode, 'error': result.stderr.decode(errors='replace')[:1800]})
-    require(result.returncode == 0 and result.stdout.strip() == str(identity[0]).encode(),
-            'the macOS loader or nonprivileged root admission is not supported')
-    evidence['uid'], evidence['gid'] = identity
-    return guest
+def verify_audit(path, inputs, session, server_pid, controls):
+    """Join the controller's independent ordered event export to observed lifetimes, not just the PID list."""
+    require(set(controls) == {'before', 'after', 'positiveBefore', 'positiveAfter'}
+            and controls['positiveBefore'] == controls['positiveAfter'] == '/usr/bin/true'
+            and controls['before'] != controls['after']
+            and all(re.fullmatch(r'/private/tmp/ncd-mac\.[a-zA-Z0-9]{10}/python3', controls[k])
+                    for k in ('before', 'after')), 'unbound audit controls')
+    require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 4 * 1024**2,
+            'missing independent clean Mac execution-attempt record')
+    with path.open('rb') as stream:
+        header = json.loads(next(stream, b'{}'))
+        require(header.get('schema') == 'mac-guest-executions-v1' and header.get('binding') == reservation(inputs)
+                and header.get('controls') == controls and header.get('dropped') == 0,
+                'wrong or incomplete clean Mac audit reservation')
+        pending, observed, retired = set(), set(), set()
+        modules, failures, positives = set(), set(), set()
+        sealed = False
+        for index, raw in enumerate(stream, 1):
+            row = json.loads(raw)
+            require(not sealed and row['sequence'] == index, 'unattributed or incomplete Mac audit chronology')
+            kind = row['event']
+            if kind == 'end':
+                require(not pending and row['dropped'] == 0, 'dropped observations or guest processes still live')
+                sealed = True
+                continue
+            pid = row['pid']
+            require(type(pid) is int and pid > 0, 'invalid execution identity')
+            if kind == 'control':
+                name = row['name']
+                require(name in controls and row['path'] == controls[name], 'unrelated process control')
+                if row['errno'] == 2 and PurePosixPath(row['path']).name == 'python3':
+                    failures.add(name)
+                elif row['errno'] == 0 and row['path'] == '/usr/bin/true':
+                    positives.add(name)
+                else:
+                    raise ValueError('incorrect process control result')
+                continue
+            if kind == 'exit':
+                require(pid in pending and row['forced'] is False and row['code'] == 0, 'missing or forced process exit')
+                pending.remove(pid)
+                retired.add(pid)
+                continue
+            name = PurePosixPath(row['path']).name
+            require(not re.search(r'^(?:lib)?(?:python|pypy|uvx?$)', name, re.I), 'interpreter attempt or module')
+            if kind == 'module':
+                require(pid in pending, 'module outside its process lifetime')
+                if pid == server_pid:
+                    modules.add(name)
+                continue
+            require(kind == 'exec' and pid not in retired, 'unknown or reused execution identity')
+            if row['errno']:
+                require(row['parent'] in pending or pid in pending, 'unowned failed execution')
+                continue
+            if pid in (server_pid, session['originalPid']):
+                require(pid not in observed, 'duplicate original execution')
+            else:
+                require(pid in pending or row['parent'] in pending, 'unowned guest execution')
+            if pid == server_pid:
+                require(row['sha256'] == inputs['hostSha256'], 'substituted installed executable')
+            pending.add(pid)
+            observed.add(pid)
+    require(sealed and {server_pid, session['launchPid'], session['originalPid']} <= retired
+            and len(controls) == 4 and failures == {'before', 'after'} and positives == {'positiveBefore', 'positiveAfter'}
+            and 'libcoreclr.dylib' in modules, 'no continuous process, control and CLR evidence for this session')
+    return {'naturalExits': sorted(retired), 'audit': 'execution-events.jsonl'}
 
 
-async def exchange(guest, entry, evidence, folder):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    args = guest_command(guest, os.getuid(), os.getgid(), entry, '--legacy-compat', '--project', '/project')
-    with (folder / 'mac-peer.stderr').open('x') as stderr:
-        async with stdio_client(StdioServerParameters(command=args[0], args=args[1:]), errlog=stderr) as streams:
-            async with ClientSession(*streams) as session:
-                async with asyncio.timeout(25):
-                    info = await session.initialize()
-                    evidence['server'] = info.serverInfo.model_dump(mode='json')
-                    reply = await session.list_tools()
-                    evidence['tools'] = sorted(tool.name for tool in reply.tools)
-                    require('start_debug' in evidence['tools'] and 'attach_debug' in evidence['tools'],
-                            'the installed client did not receive debugger tools')
+def inventory_sample(alias, platform):
+    command = [*adapter.SSH, '--', alias, inventory.inventory_command()]
+    result = subprocess.run(command, capture_output=True, timeout=inventory.COLLECTION_TIMEOUT, check=False)
+    require(result.returncode == 0 and not result.stderr and len(result.stdout) <= inventory.INVENTORY_LIMIT,
+            'could not collect a complete inventory from the isolated guest')
+    report = inventory.check_inventory(result.stdout, platform=platform)
+    missing, = re.findall(rb'/private/tmp/ncd-mac\.[a-zA-Z0-9]{10}/python3', result.stdout)
+    return report, missing.decode('ascii')
 
 
-def probe(root, inputs):
+def load_lease(inputs):
+    path = Path(os.environ['NCD047_MAC_LEASE'])
+    require(path.is_absolute() and not path.is_symlink(), 'controller requires its provisioned guest lease')
+    lease = json.loads(path.read_bytes())
+    require(lease['platform'] == inputs['platform'] in PLATFORMS and lease['sourceSha'] == inputs['sourceSha']
+            and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,62}', lease['sshAlias']), 'wrong native guest lease')
+    shared = Path(lease['controllerRoot'])
+    inside = PurePosixPath(lease['guestRoot'])
+    require(shared.is_absolute() and shared.resolve(strict=True) == shared and shared.is_dir()
+            and inside.is_absolute() and inside.parent != PurePosixPath('/') and '..' not in inside.parts,
+            'not a dedicated guest share')
+    return lease, shared, inside
+
+
+def capture(root, inputs):
     from .native_assembled_candidate import verify_install
-    from .native_install_runner import admit
 
-    require(inputs['platform'] in ('macos-x64', 'macos-arm64') and admit(inputs['platform']) == root
-            and os.environ['CANDIDATE_MODE'] == 'diagnostic' and os.environ['CANDIDATE_SCOPE'] == 'candidate-mac-root'
-            and os.environ['GITHUB_REF'] == 'refs/heads/task/NCD-047' and os.environ['GITHUB_RUN_ATTEMPT'] == '1'
-            and os.getuid() > 0, 'only a disposable native Mac can test this root')
+    lease, shared, inside = load_lease(inputs)
+    alias = lease['sshAlias']
     verify_install(inputs)
-    folder = root / 'evidence'
-    folder.mkdir(exist_ok=True)
-    record = {'qualification': False, 'platform': inputs['platform'], 'packageSha256': inputs['packageSha256'],
-              'os': platform.mac_ver()[0], 'architecture': platform.machine(), 'complete': False}
-    save(folder / 'candidate.json', inputs)
     try:
-        guest = prepare(root, record)
-        source = Path(inputs['host'])
-        product = shutil.copytree(source.parent, guest / 'app', symlinks=True)
-        record['inventory'] = inventory(guest)
-        require(sha256(product / source.name) == inputs['hostSha256'], 'guest executable changed')
-        missing = subprocess.run(guest_command(guest, os.getuid(), os.getgid(), '/usr/bin/python3', '-V'),
-                                 capture_output=True, timeout=15)
-        record['negative'] = {'code': missing.returncode, 'error': missing.stderr.decode(errors='replace')[:600]}
-        require(missing.returncode != 0 and b'No such file' in missing.stderr and b'python3' in missing.stderr,
-                'absolute interpreter control did not demonstrate absence')
-        asyncio.run(exchange(guest, '/app/' + source.name, record, folder))
-        record['complete'] = True
-    except BaseException as error:
-        record['error'] = str(error)[:1200]
-        raise
-    finally:
-        save(folder / 'mac-root.json', record)
+        verify_install({**inputs, 'packageSha256': '0' * 64})
+    except ValueError as error:
+        require('candidate package changed' in str(error), 'wrong failure for substituted package digest')
+    else:
+        raise ValueError('guest admission allowed a substituted digest')
+    before, miss_before = inventory_sample(alias, inputs['platform'])
+    folder = root / 'evidence'
+    folder.mkdir()
+    save(folder / 'candidate.json', inputs)
+    # Exclusive reservation. Never reuse another guest project or overwrite an earlier install.
+    project = shared / 'project'
+    project.mkdir(mode=0o700)
+    target = shared / 'installed'
+    shutil.copytree(Path(inputs['host']).parent, target, symlinks=True)
+    staged = {**inputs, 'host': str(target / Path(inputs['host']).name), 'server': str(target / Path(inputs['server']).name)}
+    verify_install(staged)
+    guest = adapter.MacGuest(ssh_alias=alias, architecture=inputs['platform'],
+                             project=GuestProject(project, inside / 'project'), candidate=inside / 'installed' / Path(inputs['host']).name,
+                             debugger=PurePosixPath(lease['debugger']), dotnet=PurePosixPath(lease['dotnet']),
+                             program=PurePosixPath(lease['program']))
+    raw = root / 'mac-journey'
+    asyncio.run(adapter.run_guest(guest=guest, evidence=raw, expected_host_sha256=inputs['hostSha256']))
+    after, miss_after = inventory_sample(alias, inputs['platform'])
+    require(before == after and miss_before != miss_after, 'guest changed identity or reused its interpreter control')
+    verify_install(staged)
+    verify_install(inputs)
+    # Preserve raw machine-wide names only on the dedicated controller. The SDK channel is fixture-scoped.
+    (raw / 'session').rename(folder / 'session')
+    peer = int((raw / 'observer/peer.pid').read_text().split()[0])
+    observations = {'binding': reservation(inputs), 'before': before, 'after': after, 'serverPid': peer,
+                    'controls': {'before': miss_before, 'after': miss_after,
+                                 'positiveBefore': '/usr/bin/true', 'positiveAfter': '/usr/bin/true'}}
+    save(folder / 'guest.json', observations)
+    # The independent monitor, outside the guest's writable share, owns this one completed capture.
+    audit = Path(lease['executionEvents'])
+    require(audit.is_absolute() and audit.resolve(strict=True) == audit and not audit.is_relative_to(shared)
+            and audit.is_file() and audit.stat().st_size <= 4 * 1024**2, 'missing independent guest audit')
+    verify_audit(audit, inputs, replay_session(folder / 'session'), peer, observations['controls'])
+    shutil.copyfile(audit, folder / 'execution-events.jsonl')
+    return verify(inputs, folder)
+
+
+def verify(inputs, evidence):
+    record = json.loads((evidence / 'guest.json').read_bytes())
+    require(record['binding'] == reservation(inputs) and inputs['platform'] in PLATFORMS,
+            'guest observations belong to another registration')
+    before = record['before']
+    require(before == record['after'] and before['platform'] == inputs['platform']
+            and before['controls'] == {'stockInvocation': 'exit-0', 'missingInterpreter': 'exec-enoent'}
+            and before['scannedScopes'] >= 5 and before['systemPython3'] in ('absent', 'apple-signed-unexecuted'),
+            'wrong Mac inventory or negative control')
+    session = replay_session(evidence / 'session')
+    events = verify_audit(evidence / 'execution-events.jsonl', inputs, session, record['serverPid'], record['controls'])
+    return {'session': session, 'inventory': 'guest.json', **events}

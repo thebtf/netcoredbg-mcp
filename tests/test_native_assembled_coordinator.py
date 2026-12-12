@@ -89,6 +89,15 @@ def test_no_cross_credit_for_installer_and_clean_guest(platform):
     registration = {**origin.stamp(), 'producerJobId': 100, 'packageArtifactId': 99}
     uploads = {role: join.authenticate(origin, role, *upload(origin, role, i))
                for i, role in enumerate(sorted(join.selected_families(platform)), 1)}
+    guest = {'windows-x64': 'guest', 'linux-x64': 'linux', 'linux-arm64': 'linux',
+             'macos-x64': 'macos', 'macos-arm64': 'macos'}[platform]
+    assert uploads[guest].artifact_name == f'profiles-{guest}-NCD-047-{platform}-91-1'
+    if platform.startswith('macos-'):
+        assert uploads[guest].job['name'] == f'Installed macOS guest / {platform}'
+        foreign = dict(uploads)
+        foreign['linux'] = foreign.pop('macos')
+        with pytest.raises(ValueError, match='missing'):
+            join.source_records(registration, foreign)
     rows = join.source_records(registration, uploads)
     assert rows['install']['artifactId'] == uploads['install'].artifact_id
     with pytest.raises(ValueError, match='missing'):
