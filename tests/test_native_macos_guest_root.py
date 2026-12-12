@@ -1,6 +1,18 @@
 import pytest
 
-from .native_macos_guest_root import guest_command, inventory
+from .native_macos_guest_root import copy_system, guest_command, inventory
+
+
+def test_guest_system_image_has_independent_regular_files(tmp_path):
+    source = tmp_path / 'system' / 'dyld'
+    source.parent.mkdir()
+    source.write_bytes(b'original')
+    guest = tmp_path / 'guest'
+    guest.mkdir()
+    target = copy_system(guest, source)
+    assert guest in target.parents and not target.is_symlink() and not target.samefile(source)
+    source.write_bytes(b'different')
+    assert target.read_bytes() == b'original'
 
 
 def test_external_client_never_inherits_a_privileged_identity(tmp_path):

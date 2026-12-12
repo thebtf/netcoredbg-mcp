@@ -37,10 +37,10 @@ def inventory(root):
 
 
 def copy_system(root, source):
-    target = root / str(source).lstrip('/')
+    target = root / source.relative_to(source.anchor)
     target.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['/bin/cp', '-c', str(source.resolve(strict=True)), str(target)], check=True, timeout=90)
-    return target
+    # The sealed system, cryptex and writable runner root can be on different volumes.
+    return shutil.copy(source.resolve(strict=True), target)
 
 
 def prepare(root, evidence):
@@ -57,8 +57,12 @@ def prepare(root, evidence):
     if result.returncode:
         # A changed root can require the signed cache at its system pathname.
         arch = platform.machine()
-        caches = [f for folder in CACHE for f in Path(folder).glob('dyld_shared_cache_' + arch + '*')
-                  if f.is_file() and not f.name.endswith(('.map', '.symbols'))]
+        caches = []
+        for folder in CACHE:
+            caches = [f for f in Path(folder).glob('dyld_shared_cache_' + arch + '*')
+                      if f.is_file() and not f.name.endswith(('.map', '.symbols'))]
+            if caches:
+                break
         evidence['cache'] = {str(f): f.stat().st_size for f in caches}
         require(caches, 'no native shared cache files are accessible on the runner')
         for path in caches:
