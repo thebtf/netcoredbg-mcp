@@ -97,6 +97,40 @@ def test_ambiguous_request_lifetime_cannot_borrow_a_completion(overlap):
         validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
 
 
+@pytest.mark.parametrize("defect", [None, "foreign", "unmarked", "orphan", "moved", "failed", "intervening", "wrong-class"])
+def test_cache_writeback_requires_the_original_publication_and_both_completions(defect):
+    witness, snapshots = packet()
+    events = witness["events"]
+    for event in events:
+        event["qpc"] *= 10
+    for sample in witness["files"].values():
+        sample["before"] *= 10
+        sample["after"] *= 10
+    witness["stop"] *= 10
+    page = dict(row("write", 351, 101, 7, 71, pid=4, tid=88, size=4096), flags=2)
+    change = row("change", 354, 101, 7, 71, pid=4, tid=88, info=39)
+    events.extend([page, row("end", 352, irp=71, pid=4), change, row("end", 355, irp=71, pid=4)])
+    if defect is None:
+        validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
+        return
+    if defect == "foreign":
+        page["pid"] = change["pid"] = PID + 11
+    elif defect == "unmarked":
+        del page["flags"]
+    elif defect == "orphan":
+        events.remove(page)
+    elif defect == "moved":
+        change["fileObject"] += 1
+    elif defect == "failed":
+        events[-1]["info"] = 5
+    elif defect == "wrong-class":
+        change["info"] = 10
+    else:
+        events.append(row("end", 353, irp=71))
+    with pytest.raises(ValueError):
+        validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
+
+
 def test_original_writer_and_same_archived_file_are_admitted():
     witness, snapshots = packet()
     validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)

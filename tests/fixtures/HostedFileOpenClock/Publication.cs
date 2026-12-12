@@ -122,15 +122,21 @@ internal static partial class OpenClock
         var qpc = data.TimeStampQPC;
 #pragma warning restore CS0618
         if (kind == "end")
-            return new(kind, qpc, data.ProcessID, 0, 0, 0, Number(data, "Irp"), null, 0, 0, Number(data, "Status"));
-        var info = kind == "open" ? Number(data, "CreateOptions") >> 24 : 0;
+            return new(kind, qpc, data.ProcessID, 0, 0, 0, Number(data, "Irp"), null, 0, 0, Number(data, "Status"), 0);
+        var info = kind switch
+        {
+            "open" => Number(data, "CreateOptions") >> 24,
+            "change" => Number(data, "InfoClass"),
+            _ => 0UL,
+        };
         var path = kind == "open" ? (string)data.PayloadByName("FileName")! :
             (int)data.ID is 26 or 27 or 28 ? (string)data.PayloadByName("FilePath")! : null;
         var io = kind is "read" or "write";
         return new(kind, qpc, data.ProcessID,
             Number(data, data.Version == 0 ? "ThreadId" : "IssuingThreadId"), Number(data, "FileObject"),
             kind == "open" ? 0 : Number(data, "FileKey"), Number(data, "Irp"), path,
-            io ? Number(data, "IOSize") : 0, io ? Number(data, "ByteOffset") : 0, info);
+            io ? Number(data, "IOSize") : 0, io ? Number(data, "ByteOffset") : 0, info,
+            io ? Number(data, "IOFlags") : 0);
     }
 
     private static ulong Number(TraceEvent data, string name) => data.PayloadByName(name) switch
@@ -194,7 +200,7 @@ internal static partial class OpenClock
 
     private static void EmitPublication<T>(T row) => Console.WriteLine(JsonSerializer.Serialize(row, PublicationJson));
     private sealed record FileEvent(string Kind, long Qpc, int Pid, ulong Tid, ulong FileObject, ulong Key,
-        ulong Irp, string? Path, ulong Size, ulong Offset, ulong Info);
+        ulong Irp, string? Path, ulong Size, ulong Offset, ulong Info, ulong Flags);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FileInformation

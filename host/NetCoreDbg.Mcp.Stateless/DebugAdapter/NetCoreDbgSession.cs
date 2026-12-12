@@ -91,7 +91,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private readonly ConcurrentDictionary<int, PendingRequest> _pending = new();
     private readonly TaskCompletionSource<bool> _initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _stateGate = new();
-    private TaskCompletionSource<(int ThreadId, string Context)?>? _quickPauseStop;
+    private readonly record struct QuickPauseStop(int ThreadId, string Context, LegacyTraceExecution? Execution);
+    private TaskCompletionSource<QuickPauseStop?>? _quickPauseStop;
     private PauseRecord? _quickPauseRecord;
     private readonly Dictionary<string, (DapLoadedSource Source, int Bytes)> _loadedSources = new(StringComparer.Ordinal);
     private int _loadedSourceBytes;
@@ -1709,7 +1710,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private async Task<DapQuickEvaluationResult> QuickEvaluateCoreAsync(string expression, int? frameId, int? threadId, string? frameName,
         CancellationToken cancellationToken, Action? onEvaluationWriteStarted)
     {
-        var observed = new TaskCompletionSource<(int ThreadId, string Context)?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observed = new TaskCompletionSource<QuickPauseStop?>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_stateGate)
         {
             if (_quickPauseStop is not null || _inspectionClosed || IsRetirementRequested || LegacyStateUnderLock().Event != "continued")
@@ -1724,7 +1725,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (pause.Outcome != DapPauseOutcome.Acknowledged)
                 return new(null, "Pause was not confirmed; do not retry automatically.", pause.RequiresDrain,
                     pause.Outcome is DapPauseOutcome.TimedOut or DapPauseOutcome.ProtocolError);
-            (int ThreadId, string Context)? stopped;
+            QuickPauseStop? stopped;
             try { stopped = await observed.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false); }
             catch (TimeoutException) { return new(null, "No pause stop was observed; do not retry automatically.", Uncertain: true); }
             if (stopped is not { } target || target.ThreadId != pause.ThreadId || !IsStoppedContextCurrent(target.ThreadId, target.Context))
@@ -1768,7 +1769,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 return new(null, "The stop was not owned by this pause or has changed.");
 
             cancellationToken.ThrowIfCancellationRequested();
-            var continued = await ContinueCoreAsync(target.ThreadId, cancellationToken, target.Context, null, null, acknowledgementOnly: true).ConfigureAwait(false);
+            var continued = await ContinueCoreAsync(target.ThreadId, cancellationToken, target.Context, null, null,
+                acknowledgementOnly: true, legacyExecution: target.Execution).ConfigureAwait(false);
             if (!continued.Acknowledged || continued.Outcome != DapContinueOutcome.TimedOut)
                 return new(null, "Resume was not confirmed or execution stopped again; do not retry automatically.", continued.RequiresDrain, true);
             if (value is null || value.Outcome == DapEvaluateOutcome.Failed)
@@ -5060,7 +5062,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     var owned = _quickPauseRecord?.Request is { Command: "pause", WriteStarted: true }
                         && reason == "pause" && threadId is { } quickThread
                         && _quickPauseRecord.ThreadId == quickThread && HasStepOverAuthority(quickThread);
-                    quick.TrySetResult(owned ? (threadId!.Value, GetOrCreateInspectionContext()) : null);
+                    quick.TrySetResult(owned ? new QuickPauseStop(threadId!.Value, GetOrCreateInspectionContext(), traceExecution) : null);
                 }
                 _activeStepOver?.ObserveStopped(message, reason, threadId, _activityStopped);
             }

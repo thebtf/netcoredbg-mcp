@@ -2687,13 +2687,13 @@ jobs:
         shell: pwsh
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter
-          'FullyQualifiedName~LegacySmokeMediaCorrelationTests|FullyQualifiedName~LegacySmokeMediaDiagnosticsTests|FullyQualifiedName~LegacySmokeUiBindingTests|FullyQualifiedName~LegacySmokeDragPlanTests|FullyQualifiedName~NativePhysicalDragContractTests|FullyQualifiedName~LegacySmokeV1UiTests'
+          'FullyQualifiedName~LegacySmokeMediaCorrelationTests|FullyQualifiedName~LegacySmokeMediaDiagnosticsTests|FullyQualifiedName~LegacySmokeUiBindingTests|FullyQualifiedName~LegacySmokeDragPlanTests|FullyQualifiedName~NativePhysicalDragContractTests|FullyQualifiedName~LegacySmokeV1UiTests|(FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceKeepsOriginalHitCustody&DisplayName~owned-stop-after-quick-evaluation)'
       - name: Check the declared media publication boundary
         if: inputs.scope == 'smoke-installed-media'
         shell: pwsh
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter
-          'FullyQualifiedName~LegacySmokeMediaDiagnosticsTests|FullyQualifiedName~LegacySmokeMediaCorrelationTests'
+          'FullyQualifiedName~LegacySmokeMediaDiagnosticsTests|FullyQualifiedName~LegacySmokeMediaCorrelationTests|(FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceKeepsOriginalHitCustody&DisplayName~owned-stop-after-quick-evaluation)'
       - name: Install only the external MCP observer dependencies
         run: python -m pip install mcp==1.25.0 psutil==7.2.2 uv==0.13.5
       - name: Bind the exact hosted job identity

@@ -78,13 +78,14 @@ def validate_publication(witness, pid, birth, phase, paths, snapshots):
         key = read["key"]
         mutations = [row for row in events if row["key"] == key
                      and row["kind"] in {"write", "rename", "rename-path", "change", "delete", "link-path"}]
-        require(all(original(row) and row["qpc"] < sample["before"] for row in mutations)
-                and not any(row["kind"] in {"delete", "link-path"} for row in mutations),
-                "foreign or intervening file mutation")
+
+        require(all(row["qpc"] < sample["before"] and row["kind"] not in {"delete", "link-path"}
+                    for row in mutations), "intervening file mutation")
         require(all(row["key"] == key for row in events
                     if row["kind"] in {"rename-path", "delete", "link-path"}
                     and (named(row, dest) or named(row, temp))), "unexpected named publication")
-        write = one([row for row in mutations if row["kind"] == "write"], "missing or ambiguous original write")
+        write = one([row for row in mutations if row["kind"] == "write" and original(row)],
+                    "missing or ambiguous original write")
         rename = one([row for row in mutations if row["kind"] == "rename"], "missing or ambiguous original rename")
         rename_path = one([row for row in mutations if row["kind"] == "rename-path"], "missing rename destination")
         require(named(rename_path, dest) and rename_path["irp"] == rename["irp"]
@@ -97,6 +98,25 @@ def validate_publication(witness, pid, birth, phase, paths, snapshots):
             completed(opening, operation["qpc"])
         require(completed(write, rename["qpc"]) < rename["qpc"]
                 and rename_path["qpc"] <= completed(rename, sample["before"]), "file operations were out of order")
+        # IRP_PAGING_IO marks cache write-back, not a second application write. The
+        # following metadata update is a separate request, even when Windows reuses its IRP.
+        other = [row for row in mutations if not original(row)]
+        pages = [row for row in other if row["kind"] == "write"]
+        require(len(pages) <= 1, "multiple foreign writes")
+        if other:
+            page = one(pages, "foreign or unproven intervening file mutation")
+            require(page["pid"] == 4 and page["tid"] > 0 and page.get("flags", 0) & 2
+                    and page["fileObject"] not in {0, write["fileObject"], rename["fileObject"], observer["fileObject"]}
+                    and page["offset"] == 0 and page["size"] == (sample["length"] + 4095) // 4096 * 4096
+                    and rename_path["qpc"] < page["qpc"], "unproven cache write-back")
+            end = completed(page, sample["before"])
+            if len(other) > 1:
+                change = one([row for row in other if row["kind"] != "write"], "ambiguous cache bookkeeping")
+                require(change["kind"] == "change" and change["qpc"] > end and change["path"] is None
+                        and change["info"] in {20, 39} and all(change[k] == page[k] for k in ("pid", "tid", "fileObject", "irp"))
+                        and not any(row["irp"] == page["irp"] and end < row["qpc"] < change["qpc"] for row in events),
+                        "unproven cache bookkeeping")
+                completed(change, sample["before"])
 
 
 @asynccontextmanager

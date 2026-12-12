@@ -123,6 +123,50 @@ def test_breakpoint_cleanup_requires_the_exact_empty_source(reply):
         require_retired_trace("fixture.cs", reply)
 
 
+def test_debug_stop_retires_only_the_pinned_adapter_tree(tmp_path, monkeypatch):
+    from .native_smoke_media_pair import MediaOwned
+
+    server, console, adapter, window, child, helper = [(n, float(n)) for n in range(10, 16)]
+    stock = tmp_path / "netcoredbg.exe"
+    stock.write_bytes(b"stock")
+    owned = MediaOwned(tmp_path / "host.exe", stock, tmp_path / "app.dll")
+    owned.rows = {
+        server: {"role": "server", "parent": owned.client, "executable": str(owned.executable)},
+        console: {"role": "descendant", "parent": server, "executable": "conhost.exe"},
+        adapter: {"role": "debugger", "parent": server, "executable": str(stock)},
+        window: {"role": "debuggee", "parent": adapter, "executable": "dotnet.exe"},
+        child: {"role": "descendant", "parent": window, "executable": "app-child.exe"},
+        helper: {"role": "descendant", "parent": adapter, "executable": "conhost.exe"},
+    }
+    monkeypatch.setattr(owned, "live", lambda key: key)
+    assert set(owned.debugger_resources(window)) == {adapter, window, child, helper}
+    assert console in owned.rows
+    owned.rows[window]["parent"] = (adapter[0], adapter[1] + 1)
+    with pytest.raises(EvidenceError, match="adapter"):
+        owned.debugger_resources(window)
+    owned.rows[window]["parent"] = adapter
+    owned.rows[(100, 20.0)] = dict(owned.rows[adapter])
+    with pytest.raises(EvidenceError, match="adapter"):
+        owned.debugger_resources(window)
+
+
+def test_observation_defects_survive_a_later_success_without_hiding_cleanup_failure(tmp_path):
+    capture = Capture(None, tmp_path, tmp_path)
+    capture.case = "stale"
+    with capture.proof("publication"):
+        raise ValueError("private path")
+    with capture.proof("trace"):
+        raise EvidenceError("missing handler hit")
+    capture.case = "fresh"
+    with capture.proof("publication"):
+        assert capture.active is None
+    assert capture.gaps == ["stale/publication: ValueError", "stale/trace: missing handler hit"]
+    assert "private path" in (tmp_path / "stale-publication-error.json").read_text()
+    with pytest.raises(TimeoutError):
+        with capture.proof("trace"):
+            raise TimeoutError("transport")
+
+
 def fixture_digests(identity):
     return dict(
         zip(
@@ -209,6 +253,16 @@ def test_comparison_distinguishes_public_verdicts_from_missing_or_foreign_eviden
     probes[0]["correlation"]["provenance"]["run"]["id"] = "old-run"
     with pytest.raises(EvidenceError, match="foreign run"):
         assert_comparison(body, case)
+
+
+def test_stale_diagnostic_does_not_explain_losing_the_second_handler_after_quick_evaluation():
+    case, result = emitted_comparison("stale")
+    transition = result["cases"][0]["transitions"][0]
+    handler = next(row for row in transition["probes"]["after"] if row["correlation_source"] == "play-handler")
+    handler.update(status="BLOCKED", value={"hit_count": 0, "logs": []})
+    handler["correlation"].update(status="NOT_COMPARABLE", media_identity=None)
+    with pytest.raises(EvidenceError, match="play-handler"):
+        assert_comparison(result, case)
 
 
 def test_agreement_needs_every_observation_and_the_independent_digest():

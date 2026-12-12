@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -296,6 +297,25 @@ class MediaPeer(Peer):
             self.response_timeout = transport
 
 
+class MediaOwned(Owned):
+    MAX = 512
+
+    def debugger_resources(self, target):
+        live = {key for key in self.rows if self.live(key) is not None}
+        adapters = [
+            key for key in live
+            if (image := Path(self.rows[key]["executable"])).name.lower() == self.debugger.name.lower()
+            and (same_path(image, self.debugger) or pair.sha256(image) == pair.sha256(self.debugger))
+        ]
+        require(len(adapters) == 1, "one live stock adapter was not observed")
+        tree = set(adapters)
+        for key, row in self.rows.items():
+            if row["parent"] in tree:
+                tree.add(key)
+        require(target in live and target in tree, "original WPF is not owned by the live adapter")
+        return sorted(tree & live)
+
+
 class Capture:
     def __init__(self, peer: MediaPeer, project: Path, private: Path):
         self.peer, self.project, self.private = peer, project, private
@@ -304,6 +324,16 @@ class Capture:
         self.case_runs: dict[str, str] = {}
         self.case = "setup"
         self.active: str | None = None
+        self.gaps: list[str] = []
+
+    @contextmanager
+    def proof(self, phase):
+        try:
+            yield
+        except (AssertionError, KeyError, TypeError, ValueError) as error:
+            problem = str(error) if isinstance(error, EvidenceError) else type(error).__name__
+            self.gaps.append(f"{self.case}/{phase}: {problem}")
+            pair.save(self.private / f"{self.case}-{phase}-error.json", {"error": str(error)})
 
     async def call(self, tool: str, phase: str, *, refused=False, run=None, **arguments):
         request = self.peer.next_id
@@ -415,7 +445,7 @@ class Capture:
 @dataclass
 class Fixture:
     capture: Capture
-    owned: Owned
+    owned: MediaOwned
     source: Path
     process: tuple[int, float]
     hwnd: int
@@ -802,7 +832,7 @@ async def measure(fixture, name, record):
         run = await capture.start(args, source)
         result = await capture.final(run)
         after, files = await check_effect(fixture, before, original)
-        fixture.retain_publication(await finish_publication(), files, record)
+        witness = await finish_publication()
     record.update(
         runId=run,
         process=fixture.process,
@@ -821,54 +851,56 @@ async def measure(fixture, name, record):
         confirmed == identity,
         "fresh independent runtime diagnostic belonged to a different fixture",
     )
+    with capture.proof("publication"):
+        fixture.retain_publication(witness, files, record)
     if name == "plain":
-        require(
-            (await capture.call("get_trace_delta", "plain-no-lingering-trace", cursor=trace))[
-                "entries"
-            ]
-            == [],
-            "ordinary invoke unexpectedly evaluated a tracepoint",
-        )
         require(result["cleanup"]["status"] == "PASS", "ordinary cleanup did not pass")
-        assert_comparison(result, MediaCase(name, run, fixture.process[0], identity, 0, ""))
+        with capture.proof("ordinary"):
+            require(
+                (await capture.call("get_trace_delta", "plain-no-lingering-trace", cursor=trace))["entries"] == [],
+                "ordinary invoke unexpectedly evaluated a tracepoint",
+            )
+            assert_comparison(result, MediaCase(name, run, fixture.process[0], identity, 0, ""))
         return
-    hit = await trace_effect(fixture, trace, identity)
-    probes = media._transition(result)["probes"]
-    (armed,) = [probe for probe in probes["before"] if probe.get("name") == "play-handler"]
-    (observed,) = [probe for probe in probes["after"] if probe.get("name") == "play-handler"]
-    require(
-        armed.get("status") == "PASS"
-        and armed["value"]["hit_count"] == 0
-        and observed["value"]["hit_count"] == 1
-        and armed.get("evidence_ref")
-        == observed.get("evidence_ref")
-        == f"tracepoint:{hit['tracepoint_id']}",
-        "case did not arm the same handler point before the observed hit",
-    )
-    record["tracepointId"] = hit["tracepoint_id"]
     trace_cleanup(result, name)
     await check_trace_retired(fixture)
+    probes = media._transition(result)["probes"]
+    with capture.proof("trace"):
+        hit = await trace_effect(fixture, trace, identity)
+        (armed,) = [probe for probe in probes["before"] if probe.get("name") == "play-handler"]
+        (observed,) = [probe for probe in probes["after"] if probe.get("name") == "play-handler"]
+        require(
+            armed.get("status") == "PASS"
+            and armed["value"]["hit_count"] == 0
+            and observed["value"]["hit_count"] == 1
+            and armed.get("evidence_ref")
+            == observed.get("evidence_ref")
+            == f"tracepoint:{hit['tracepoint_id']}",
+            "case did not arm the same handler point before the observed hit",
+        )
+        record["tracepointId"] = hit["tracepoint_id"]
     cursor = await capture.mark(run, "mark-retained")
     session = cursor["sources"]["trace_source"]["session"]["session_id"]
-    slot = after_diagnostic_slot(plan, name, "play", "app-state")
-    (app_state,) = [probe for probe in probes["after"] if probe.get("name") == "app-state"]
-    while True:
-        delta = await capture.read(DELTA, run, "retained-sources", cursor=cursor, event_limit=4)
-        diagnostic = delta["source_deltas"]["app_diagnostics"]
-        rows = diagnostic["entries"]
-        require(
-            diagnostic.get("stale_cursor") is False and 0 < len(rows) <= 4,
-            "retained public diagnostic completion row was missing",
-        )
-        if any(diagnostic_at(row, slot, app_state["status"]) for row in rows):
-            break
-        next_cursor = delta["cursor"]
-        require(
-            next_cursor["sources"]["app_diagnostics"]["after_index"]
-            > cursor["sources"]["app_diagnostics"]["after_index"],
-            "diagnostic page did not advance",
-        )
-        cursor = next_cursor
+    with capture.proof("retained-diagnostic"):
+        slot = after_diagnostic_slot(plan, name, "play", "app-state")
+        (app_state,) = [probe for probe in probes["after"] if probe.get("name") == "app-state"]
+        while True:
+            delta = await capture.read(DELTA, run, "retained-sources", cursor=cursor, event_limit=4)
+            diagnostic = delta["source_deltas"]["app_diagnostics"]
+            rows = diagnostic["entries"]
+            require(
+                diagnostic.get("stale_cursor") is False and 0 < len(rows) <= 4,
+                "retained public diagnostic completion row was missing",
+            )
+            if any(diagnostic_at(row, slot, app_state["status"]) for row in rows):
+                break
+            next_cursor = delta["cursor"]
+            require(
+                next_cursor["sources"]["app_diagnostics"]["after_index"]
+                > cursor["sources"]["app_diagnostics"]["after_index"],
+                "diagnostic page did not advance",
+            )
+            cursor = next_cursor
     conflict = None
     if name == "conflict":
         conflict = media_identity(
@@ -878,10 +910,11 @@ async def measure(fixture, name, record):
             conflict[0] == identity[0] and conflict[1] != identity[1],
             "conflict producer was not contradictory",
         )
-    assert_comparison(
-        result,
-        MediaCase(name, run, fixture.process[0], identity, fixture.thread, session, conflict),
-    )
+    with capture.proof("comparison"):
+        assert_comparison(
+            result,
+            MediaCase(name, run, fixture.process[0], identity, fixture.thread, session, conflict),
+        )
 
 
 async def stop_held(fixture, record):
@@ -953,7 +986,9 @@ async def stop_held(fixture, record):
                 )
                 break
         after, files = await check_effect(fixture, before, original)
-        fixture.retain_publication(await finish_publication(), files, record)
+        witness = await finish_publication()
+    with capture.proof("publication"):
+        fixture.retain_publication(witness, files, record)
     await capture.call(DELTA, "foreign-live-cursor", refused=True, run=run, cursor=cursor)
     timed = await capture.read(WAIT, run, "zero-time-live-wait", timeout_ms=0)
     require(
@@ -995,23 +1030,7 @@ async def stop_held(fixture, record):
 async def retire(fixture, record, *, cleanup_plan=False):
     capture = fixture.capture
     fixture.owned.capture()
-    resources = [
-        identity
-        for identity, row in fixture.owned.rows.items()
-        if row["role"] != "server" and Owned.live(identity) is not None
-    ]
-    stock = fixture.owned.debugger
-    adapters = [
-        identity
-        for identity in resources
-        if (image := Path(fixture.owned.rows[identity]["executable"])).name.lower()
-        == stock.name.lower()
-        and (same_path(image, stock) or pair.sha256(image) == pair.sha256(stock))
-    ]
-    require(
-        fixture.process in resources and len(adapters) == 1,
-        "stock adapter and original WPF were not observed",
-    )
+    resources = fixture.owned.debugger_resources(fixture.process)
     if cleanup_plan:
         capture.case = "teardown"
         plan = {
@@ -1219,7 +1238,7 @@ async def observe_media(
         },
     }
     bridge = (candidate.parent / "bridge" / "FlaUIBridge.exe").resolve(strict=True)
-    owned = Owned(candidate, stock, program)
+    owned = MediaOwned(candidate, stock, program)
     capture = None
     fixture = None
     try:
@@ -1309,6 +1328,7 @@ async def observe_media(
         pair.save(private / "failure.json", {"error": str(exc), "notes": getattr(exc, "__notes__", [])})
     finally:
         if capture is not None:
+            record["issues"].extend(capture.gaps)
             pair.save(private / "frames.json", capture.peer.frames)
             pair.save(private / "requests.json", capture.calls)
             try:
@@ -1317,6 +1337,8 @@ async def observe_media(
             except (KeyError, TypeError, ValueError) as exc:
                 record["issues"].append(f"public wire rejected: {exc}")
         cleanup = record["cleanup"]
+        if len(owned.rows) >= owned.MAX:
+            record["issues"].append("process inventory reached its bound")
         if (
             cleanup.get("exitCode") != 0
             or cleanup.get("stdoutTail") != ""
