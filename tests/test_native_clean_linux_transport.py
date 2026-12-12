@@ -19,7 +19,10 @@ from tests.native_clean_linux_transport import (
     guest_admission,
     install,
     inventory_archive,
+    kernel_exec_events,
     registered_receipt,
+    require_kernel_controls,
+    require_no_interpreters,
     verify_exec,
 )
 
@@ -189,3 +192,46 @@ class RegisteredLinuxAdmissionTests(TestCase):
             inputs['observer'] = {**inputs['observer'], 'platform': 'linux-arm64'}
             with self.assertRaisesRegex(ValueError, 'different platforms'):
                 registered_receipt(inputs)
+
+
+class KernelExecTraceTests(TestCase):
+    def test_failed_interpreter_and_descriptor_control_are_observable(self):
+        trace = (
+            'READY\nenter\t10\t1\texecve\tp\t/usr/bin/python3\nreturn\t10\t1\t-2\n'
+            'enter\t11\t2\texecveat\tf\ttrue\nreturn\t11\t2\t0\n'
+            '@entries: 2\n@returns: 2\n'
+        )
+        events = kernel_exec_events(trace)
+        require_kernel_controls(events, '/usr/bin/python3')
+        with self.assertRaisesRegex(InterpreterAttemptError, '/usr/bin/python3'):
+            require_no_interpreters(events)
+
+    def test_descriptor_exec_cannot_hide_a_failed_interpreter(self):
+        trace = (
+            'READY\nenter\t6\t12\texecveat\tf\tpython3.12\nreturn\t6\t12\t-13\n'
+            '@entries: 1\n@returns: 1\n'
+        )
+        with self.assertRaisesRegex(InterpreterAttemptError, 'python3.12'):
+            require_no_interpreters(kernel_exec_events(trace))
+
+    def test_incomplete_or_unattributed_kernel_events_are_refused(self):
+        for entry, result, totals in (
+            ('f\ttrue', '', '@entries: 1\n@returns: 1\n'),
+            ('f\t', 'return\t6\t12\t0\n', '@entries: 1\n@returns: 1\n'),
+            ('p\t' + 'x' * 191, 'return\t6\t12\t0\n', '@entries: 1\n@returns: 1\n'),
+            ('f\ttrue', 'return\t6\t12\t0\n', '@entries: 2\n@returns: 1\n'),
+        ):
+            with self.subTest(entry=entry[:12], result=result, totals=totals):
+                trace = 'READY\nenter\t6\t12\texecveat\t' + entry + '\n' + result + totals
+                with self.assertRaises(ValueError):
+                    kernel_exec_events(trace)
+
+    def test_control_selector_requires_a_missing_interpreter_and_real_fd_exec(self):
+        trace = (
+            'READY\nenter\t10\t1\texecve\tp\t/usr/bin/python3\nreturn\t10\t1\t-13\n'
+            'enter\t11\t2\texecveat\tf\ttrue\nreturn\t11\t2\t0\n'
+            '@entries: 2\n@returns: 2\n'
+        )
+        with self.assertRaisesRegex(ValueError, 'ENOENT'):
+            require_kernel_controls(kernel_exec_events(trace), '/usr/bin/python3')
+

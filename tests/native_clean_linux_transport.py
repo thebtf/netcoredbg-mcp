@@ -10,10 +10,13 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
+import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
@@ -297,6 +300,541 @@ def inventory_filesystem(container, output):
         raise ValueError("The guest root filesystem contains a Python candidate")
 
 
+GUEST_RUNTIME = '/opt/debug-runtime'
+GUEST_FIXTURE = '/opt/debug-fixture/NativePauseApp.dll'
+GUEST_OWNER = '/opt/debug-control/guest-owner'
+GUEST_ORACLE = '/tmp/attach-oracle'
+DEBUG_STATE = '/tmp/debug-state'
+RUNTIME_VERSION = '8.0.34'
+
+# Opt in only this original fixture to its own session supervisor and that supervisor's descendants.
+# Neither Yama nor the guest's capability and seccomp configuration is changed.
+GUEST_OWNER_SOURCE = r'''
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+
+int main(int argc, char **argv)
+{
+    if (argc == 2) {
+        int fd = open(argv[1], O_PATH | O_CLOEXEC);
+        if (fd >= 0)
+            execveat(fd, "", argv + 1, environ, AT_EMPTY_PATH);
+        perror("descriptor control");
+        return 126;
+    }
+    char *end;
+    long owner = argc > 2 ? strtol(argv[1], &end, 10) : 0;
+    if (owner <= 1 || *end != '\0')
+        return 125;
+    if (prctl(PR_SET_PTRACER, (unsigned long)owner, 0UL, 0UL, 0UL) != 0) {
+        perror("PR_SET_PTRACER");
+        return 125;
+    }
+    execv(argv[2], argv + 2);
+    perror("original fixture exec");
+    return errno == ENOENT ? 127 : 126;
+}
+'''
+
+DEBUG_PEER = r'''
+mkdir -m 700 /tmp/debug-state /tmp/attach-oracle || exit 125
+export TMPDIR=/tmp/debug-state TMP=/tmp/debug-state TEMP=/tmp/debug-state
+export DOTNET_ROOT=/opt/debug-runtime PATH=/opt/debug-runtime:/usr/bin:/bin
+export NETCOREDBG_PATH="$1"
+supervisor=$$
+(
+    NCD037_ATTACH_ORACLE_DIR=/tmp/attach-oracle /opt/debug-control/guest-owner "$supervisor" \
+        /opt/debug-runtime/dotnet exec --fx-version 8.0.34 /opt/debug-fixture/NativePauseApp.dll \
+        </dev/null >/tmp/original.stdout 2>/tmp/original.stderr
+    printf '%s\n' "$?" >/tmp/original.exit
+) &
+original=$!
+/opt/installed/NetCoreDbg.Mcp.Stateless --legacy-compat --project /opt/project
+peer=$?
+printf '%s\n' "$peer" >/tmp/debug-peer.exit
+: >/tmp/attach-oracle/finish
+wait "$original"
+exit "$peer"
+'''
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
+
+
+def prepared_debug(inputs, scratch, output):
+    from .native_posix_provision_choice import HOSTS, recorded_release
+
+    label = inputs['platform']
+    _, tag, archive_name, _ = HOSTS[label]
+    release = recorded_release(tag)
+    asset, = (row for row in release['assets'] if row['name'] == archive_name)
+    archive, runtime, fixture = (Path(os.environ[name]).resolve(strict=True) for name in (
+        'NCD047_LINUX_STOCK', 'NCD047_LINUX_RUNTIME', 'NCD047_LINUX_FIXTURE',
+    ))
+    if archive.stat().st_size != asset['size'] or not asset['digest'].startswith('sha256:'):
+        raise ValueError('The prepared Samsung archive differs from the recorded asset')
+    verify_digest(archive, asset['digest'].removeprefix('sha256:'))
+    stock = scratch / 'stock'
+    with tarfile.open(archive, 'r:gz') as package:
+        package.extractall(stock, filter='data')
+    adapter, = (path for path in stock.rglob('netcoredbg') if path.is_file() and not path.is_symlink())
+    shared = runtime / 'shared/Microsoft.NETCore.App'
+    if sorted(path.name for path in shared.iterdir()) != [RUNTIME_VERSION] or not all(
+        (shared / RUNTIME_VERSION / name).is_file()
+        for name in ('libcoreclr.so', 'libmscordbi.so', 'libmscordaccore.so')
+    ):
+        raise ValueError('The prepared CLR must be the one pinned for the POSIX stock attach')
+    for suffix in ('dll', 'deps.json', 'runtimeconfig.json', 'pdb'):
+        if not (fixture / f'NativePauseApp.{suffix}').is_file():
+            raise ValueError(f'The prepared NativePauseApp fixture is missing {suffix}')
+    control = scratch / 'control'
+    control.mkdir()
+    launcher = control / 'guest-owner'
+    (output / 'guest-owner.c').write_text(GUEST_OWNER_SOURCE, encoding='utf-8')
+    compiled = subprocess.run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', str(launcher)],
+                              input=GUEST_OWNER_SOURCE, capture_output=True, text=True, timeout=30)
+    (output / 'guest-owner-build.stderr').write_text(compiled.stderr, encoding='utf-8')
+    compiled.check_returncode()
+    for image in (runtime / 'dotnet', adapter, launcher):
+        if ELF_MACHINES.get(apphost_machine(image)) != MACHINES[label] or not os.access(image, os.X_OK):
+            raise ValueError(f'Prepared input is not a native executable: {image}')
+    mounts = {stock: '/opt/debug-stock', runtime: GUEST_RUNTIME, fixture: '/opt/debug-fixture',
+              control: '/opt/debug-control'}
+    return {'mounts': mounts, 'adapter': f"/opt/debug-stock/{adapter.relative_to(stock).as_posix()}",
+            'stock': {'releaseId': release['id'], 'tag': tag, 'asset': asset, 'adapterSha256': digest(adapter)}}
+
+
+def debug_mount_hashes(container, debug, output):
+    files = {}
+    for directory, guest in debug['mounts'].items():
+        for file in sorted(directory.rglob('*')):
+            if file.is_symlink() or not (file.is_dir() or file.is_file()):
+                raise ValueError(f'Unstable debug mount input: {file}')
+            if file.is_file():
+                relative = file.relative_to(directory)
+                if any(INTERPRETER.fullmatch(part) or re.fullmatch(r'libpython.*\.so(?:\..*)?', part, re.I)
+                       for part in relative.parts):
+                    raise ValueError(f'Interpreter candidate in prepared input: {file}')
+                remote = f'{guest}/{relative.as_posix()}'
+                files[remote] = digest(file)
+    write_json(output / 'prepared.json', {'files': files, 'stock': debug['stock']})
+    seen = {}
+    raw = output / 'mounted.sha256'
+    with raw.open('x', encoding='utf-8') as stream:
+        names = list(files)
+        for first in range(0, len(names), 100):
+            observed = docker('exec', container, 'sha256sum', *names[first:first + 100]).stdout
+            stream.write(observed)
+            for line in observed.splitlines():
+                sha, _, path = line.partition('  ')
+                if path in seen:
+                    raise ValueError(f'Duplicate guest member hash: {path}')
+                seen[path] = sha
+    if seen != files or files[debug['adapter']] != debug['stock']['adapterSha256']:
+        raise ValueError('The mounted debug inputs do not match the prepared files')
+    return files
+
+KERNEL_EXEC = r'''
+BEGIN { printf("READY\n"); }
+tracepoint:syscalls:sys_enter_execve /cgroup == CGROUP/ {
+    @entries = count();
+    @stamp[tid] = nsecs;
+    printf("enter\t%d\t%llu\texecve\tp\t%s\n", tid, @stamp[tid], str(uptr(args.filename)));
+}
+tracepoint:syscalls:sys_enter_execveat /cgroup == CGROUP/ {
+    @entries = count();
+    @stamp[tid] = nsecs;
+    $name = str(uptr(args.filename));
+    if ($name != "") {
+        printf("enter\t%d\t%llu\texecveat\tp\t%s\n", tid, @stamp[tid], $name);
+    } else {
+        $fdtable = ((struct task_struct *)curtask)->files->fdt;
+        $fd = args.fd;
+        $resolved = 0;
+        if ($fd >= 0 && $fd < $fdtable->max_fds) {
+            $file = $fdtable->fd[$fd];
+            if ($file != 0) {
+                printf("enter\t%d\t%llu\texecveat\tf\t%s\n", tid, @stamp[tid],
+                       str($file->f_path.dentry->d_name.name));
+                $resolved = 1;
+            }
+        }
+        if (!$resolved) {
+            printf("enter\t%d\t%llu\texecveat\tf\t\n", tid, @stamp[tid]);
+        }
+    }
+}
+tracepoint:syscalls:sys_exit_execve,tracepoint:syscalls:sys_exit_execveat /cgroup == CGROUP/ {
+    @returns = count();
+    printf("return\t%d\t%llu\t%ld\n", tid, @stamp[tid], args.ret);
+    delete(@stamp[tid]);
+}
+'''
+
+
+def kernel_exec_events(trace):
+    """Pair every kernel event and reconcile both in-kernel counts after the observer drains."""
+    enters, returns, totals = {}, {}, {}
+    ready = 0
+    for line in trace.splitlines():
+        if line == 'READY':
+            ready += 1
+        elif match := re.fullmatch(r'@(entries|returns): (\d+)', line):
+            name, number = match.groups()
+            if name in totals:
+                raise ValueError(f'Duplicate kernel count: {line}')
+            totals[name] = int(number)
+        elif match := re.fullmatch(r'enter\t([1-9]\d*)\t([1-9]\d*)\t(execve(?:at)?)\t([pf])\t([^\t]+)', line):
+            tid, stamp, syscall, kind, path = match.groups()
+            key = (tid, stamp)
+            if key in enters or len(path.encode('utf-8')) >= 191 or (
+                    kind == 'f' and (syscall != 'execveat' or '/' in path)):
+                raise ValueError(f'Cannot attribute kernel exec: {line}')
+            enters[key] = (syscall, kind, path)
+        elif match := re.fullmatch(r'return\t([1-9]\d*)\t([1-9]\d*)\t(0|-\d+)', line):
+            tid, stamp, code = match.groups()
+            key = (tid, stamp)
+            if key in returns:
+                raise ValueError(f'Duplicate kernel exec return: {line}')
+            returns[key] = int(code)
+        elif line and not re.fullmatch(r'Attaching \d+ probes?\.\.\.', line):
+            raise ValueError(f'Unexpected kernel observer output: {line}')
+    if ready != 1 or not enters or enters.keys() != returns.keys() or totals != {
+        'entries': len(enters), 'returns': len(returns),
+    }:
+        raise ValueError('The kernel observer did not account for every exec entry and return')
+    return [(*entry, returns[key]) for key, entry in enters.items()]
+
+
+def require_kernel_controls(events, missing):
+    control = ('execve', 'p', missing, -2)
+    if [event for event in events if event[2] == missing] != [control]:
+        raise ValueError('Failed interpreter control did not record exactly one ENOENT attempt')
+    if events.count(('execveat', 'f', 'true', 0)) != 1:
+        raise ValueError('Descriptor control did not execute the real non-interpreter image')
+
+
+def require_no_interpreters(events):
+    for event in events:
+        if INTERPRETER.fullmatch(PurePosixPath(event[2]).name):
+            raise InterpreterAttemptError(repr(event))
+
+
+def guest_cgroup(container):
+    host_pid = int(docker('inspect', '--format', '{{.State.Pid}}', container).stdout)
+    paths = Path(f'/proc/{host_pid}/cgroup').read_text(encoding='utf-8').splitlines()
+    prefix = '0::/'
+    if len(paths) != 1 or not paths[0].startswith(prefix):
+        raise ValueError('The kernel observer needs a unified cgroup v2 guest')
+    relative = PurePosixPath(paths[0][len(prefix):])
+    if relative.name not in (container, f'docker-{container}.scope'):
+        raise ValueError(f'Cannot bind kernel observations to the exact guest: {paths}')
+    inode = Path('/sys/fs/cgroup', *relative.parts).stat().st_ino
+    return {'container': container, 'hostPid': host_pid, 'cgroup': '/' + str(relative), 'cgroupId': inode}
+
+
+@contextmanager
+def observe_guest_exec(container, output):
+    cgroup = guest_cgroup(container)
+    script = KERNEL_EXEC.replace('CGROUP', str(cgroup['cgroupId']))
+    write_json(output / 'cgroup.json', cgroup)
+    (output / 'observer.bt').write_text(script, encoding='utf-8')
+    trace = output / 'kernel.exec'
+    diagnostics = output / 'kernel.stderr'
+    with trace.open('xb') as stdout, diagnostics.open('xb') as stderr:
+        command = ['sudo', '-n', 'env', 'BPFTRACE_MAX_STRLEN=192', 'bpftrace', '-B', 'line', '-kk', '-e', script]
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr) as observer:
+            try:
+                deadline = time.monotonic() + 15
+                while b'READY' not in trace.read_bytes().splitlines():
+                    if observer.poll() is not None or time.monotonic() >= deadline:
+                        raise ValueError('The outside-guest exec observer did not become ready; see kernel.stderr')
+                    time.sleep(0.05)
+                yield trace
+            finally:
+                if observer.poll() is None:
+                    observer.send_signal(signal.SIGINT)
+                try:
+                    code = observer.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    observer.terminate()
+                    try:
+                        observer.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        observer.kill()
+                        observer.wait(timeout=5)
+                    raise ValueError('The kernel exec observer did not drain')
+    if code != 0 or diagnostics.stat().st_size != 0:
+        raise ValueError('The kernel exec observer reported failure or lost evidence; see kernel.stderr')
+
+
+def guest_process(container, pid):
+    if type(pid) is not int or pid <= 1:
+        raise ValueError(f'Invalid guest process identity: {pid!r}')
+    root = f'/proc/{pid}'
+    result = docker('exec', container, 'cat', root + '/stat', check=False)
+    if result.returncode != 0:
+        if 'No such file or directory' in result.stderr:
+            return None
+        result.check_returncode()
+    name, separator, state = result.stdout.rpartition(') ')
+    fields = state.split()
+    if not separator or not name.startswith(f'{pid} (') or len(fields) < 20:
+        raise ValueError(f'Cannot bind guest process {pid}: {result.stdout}')
+    return {'pid': pid, 'startTicks': int(fields[19]), 'ppid': int(fields[1]), 'state': fields[0]}
+
+
+def assert_live_fixture(container, pid):
+    before = guest_process(container, pid)
+    if before is None or before['state'] == 'Z':
+        raise ValueError(f'The witnessed guest fixture is not live: {pid}')
+    root = f'/proc/{pid}'
+    exe = docker('exec', container, 'readlink', root + '/exe').stdout.strip()
+    maps = docker('exec', container, 'cat', root + '/maps').stdout
+    clr = sorted({line.split()[-1] for line in maps.splitlines() if line.endswith('/libcoreclr.so')})
+    cmdline = docker('exec', container, 'cat', root + '/cmdline').stdout.split('\0')[:-1]
+    after = guest_process(container, pid)
+    if exe != GUEST_RUNTIME + '/dotnet' or GUEST_FIXTURE not in cmdline or clr != [
+        f'{GUEST_RUNTIME}/shared/Microsoft.NETCore.App/{RUNTIME_VERSION}/libcoreclr.so',
+    ] or after is None or after['startTicks'] != before['startTicks'] or after['state'] == 'Z':
+        raise ValueError(f'The original fixture/runtime identity changed: {exe}, {cmdline}, {clr}')
+    return {**after, 'exe': exe, 'argv': cmdline, 'coreclr': clr[0]}
+
+
+def stock_process(container, path, digest, *, staged):
+    listing = docker('exec', container, '/bin/sh', '-c', r'''
+        for p in /proc/[0-9]*/exe; do
+            image=$(readlink "$p") || continue
+            case "$image" in
+                "$1"|/tmp/.native-passive-stage-*/netcoredbg)
+                    pid=$(basename "$(dirname "$p")")
+                    printf '%s\t%s\n' "$pid" "$image" ;;
+            esac
+        done
+    ''', 'stock-process', path).stdout.splitlines()
+    if len(listing) != 1:
+        raise ValueError(f'Expected exactly one live stock adapter: {listing}')
+    raw_pid, image = listing[0].split('\t')
+    if (re.fullmatch(r'/tmp/\.native-passive-stage-[0-9a-f]{32}/netcoredbg', image) is None
+            if staged else image != path):
+        raise ValueError(f'The stock adapter used an unexpected executable: {image}')
+    pid = int(raw_pid)
+    before = guest_process(container, pid)
+    active = docker('exec', container, 'sha256sum', f'/proc/{pid}/exe').stdout.split()[0]
+    after = guest_process(container, pid)
+    if active != digest or before is None or after is None or after['startTicks'] != before['startTicks']:
+        raise ValueError('The running stock adapter differs from the prepared executable')
+    return {**after, 'image': image, 'sha256': active}
+
+
+def attach_stage(container, adapter, original, files):
+    stock = PurePosixPath(original).parent
+    stage = str(PurePosixPath(adapter['image']).parent)
+    members = (
+        'netcoredbg', 'libdbgshim.so', 'ManagedPart.dll', 'Microsoft.CodeAnalysis.dll',
+        'Microsoft.CodeAnalysis.CSharp.dll', 'Microsoft.CodeAnalysis.Scripting.dll',
+        'Microsoft.CodeAnalysis.CSharp.Scripting.dll',
+    )
+    listing = docker('exec', container, 'ls', '-1A', stage).stdout.splitlines()
+    if sorted(listing) != sorted(members):
+        raise ValueError(f'The passive stage did not carry the full stock component set: {listing}')
+    mounted = docker('exec', container, 'sha256sum', *(f'{stage}/{name}' for name in members)).stdout
+    expected = ''.join(f'{files[str(stock / name)]}  {stage}/{name}\n' for name in members)
+    if mounted != expected:
+        raise ValueError(f'The passive stage does not match the mounted stock package: {mounted}')
+    return {'directory': stage, 'sha256': mounted}
+
+
+async def await_guest(test, what, timeout=12):
+    deadline = time.monotonic() + timeout
+    while True:
+        result = test()
+        if result is not None:
+            return result
+        if time.monotonic() >= deadline:
+            raise ValueError(f'The guest did not reach {what}')
+        await asyncio.sleep(0.1)
+
+
+def guest_quiet(container, output):
+    result = docker('top', container, '-eo', 'pid,ppid,args', check=False)
+    (output / 'guest-processes.final').write_text(result.stdout + result.stderr, encoding='utf-8')
+    result.check_returncode()
+    rows = result.stdout.splitlines()
+    if len(rows) == 2 and rows[1].split(maxsplit=2)[-1] == '/bin/sleep infinity':
+        return True
+    return None
+
+
+def guest_file(container, path):
+    result = docker('exec', container, '/bin/sh', '-c', 'test -f "$1" && cat "$1"', 'guest-file', path,
+                    check=False)
+    if result.returncode == 1 and not result.stderr:
+        return None
+    result.check_returncode()
+    return result.stdout
+
+
+async def owned_original(container, number, attached, record):
+    name = f'{GUEST_ORACLE}/sample-{number}'
+    docker('exec', container, 'touch', name + '.request')
+    raw = await await_guest(lambda: guest_file(container, name + '.json'), f'original CLR sample {number}')
+    sample = json.loads(raw)
+    record['originalSamples'].append(sample)
+    if sample['sequence'] != number or sample['debuggerAttached'] is not attached or (
+            type(sample['startedUnixMs']) is not int or sample['startedUnixMs'] <= 0):
+        raise ValueError(f'Original CLR did not report the expected managed state: {sample}')
+    live = assert_live_fixture(container, sample['pid'])
+    if 'original' in record and (any(live[key] != record['original'][key] for key in ('pid', 'startTicks')) or
+                                  sample['startedUnixMs'] != record['originalSamples'][0]['startedUnixMs']):
+        raise ValueError('Managed attach samples came from different original fixture lifetimes')
+    return live
+
+
+async def require_retired(container, *owned):
+    def exited():
+        return True if all(guest_process(container, row['pid']) is None for row in owned) else None
+
+    await await_guest(exited, f'process retirement {[row["pid"] for row in owned]}')
+
+
+async def debug_session(container, output, debug, files, record):
+    from .native_install_journey import payload
+
+    adapter = debug['adapter']
+    stock_hash = debug['stock']['adapterSha256']
+    (output / 'peer.sh').write_text(DEBUG_PEER, encoding='utf-8')
+    cmd = StdioServerParameters(command='docker', args=[
+        'exec', '-i', container, '/bin/sh', '-c', DEBUG_PEER, 'debug-peer', adapter,
+    ])
+    with ((output / 'stdio.jsonl').open('x', encoding='utf-8') as wire,
+          (output / 'stdio.stderr').open('x', encoding='utf-8') as err):
+        async with stdio_client(cmd, errlog=err) as (rx, tx):
+            async with ClientSession(ObservedStream(rx, 'server', wire),
+                                     ObservedStream(tx, 'client', wire)) as peer:
+                await asyncio.wait_for(peer.initialize(), 10)
+
+                async def call(tool, **args):
+                    result = await asyncio.wait_for(peer.call_tool(tool, args), 50)
+                    return payload(result, tool)
+
+                record['phase'] = 'original-unattached'
+                record['originalSamples'] = []
+                record['original'] = await owned_original(container, 1, False, record)
+                record['phase'] = 'stock-launch'
+                nonce = uuid.uuid4().hex
+                record['launchNonce'] = nonce
+                started = await call('start_debug', program=GUEST_FIXTURE, cwd='/tmp',
+                                     stop_at_entry=False, pre_build=False, env={'NCD037_FACTS': nonce})
+                if started.get('success') is not True:
+                    raise ValueError(f'The installed host did not start a launch: {started}')
+                deadline = time.monotonic() + 15
+                while True:
+                    lines = (await call('get_output_tail', lines=30)).get('output', '').splitlines()
+                    facts = [json.loads(line.removeprefix('NCD037_FACTS ')) for line in lines
+                             if line.startswith('NCD037_FACTS ')]
+                    if 'NATIVE_PAUSE_READY' in lines and len(facts) == 1 and facts[0]['generation'] == nonce:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise ValueError('The installed launch did not return the fresh fixture output')
+                    await asyncio.sleep(0.2)
+                record['launchFacts'] = facts[0]
+                record['launchTarget'] = assert_live_fixture(container, facts[0]['pid'])
+                if record['launchTarget']['pid'] == record['original']['pid'] or facts[0]['startedUnixMs'] <= 0:
+                    raise ValueError('Launch output was not generated by a distinct owned fixture')
+                record['launchAdapter'] = stock_process(container, adapter, stock_hash, staged=False)
+                if (await call('stop_debug')).get('success') is not True:
+                    raise ValueError('The installed host did not stop the owned launch')
+                await require_retired(container, record['launchTarget'], record['launchAdapter'])
+                record['launchRetired'] = True
+
+                record['phase'] = 'stock-attach'
+                original = record['original']
+                current = assert_live_fixture(container, original['pid'])
+                if current['startTicks'] != original['startTicks']:
+                    raise ValueError('The independently launched target changed before attach')
+                attached = await call('attach_debug', process_id=original['pid'])
+                if attached != {'success': True, 'processId': original['pid']}:
+                    raise ValueError(f'The public attach did not identify the original fixture: {attached}')
+                await owned_original(container, 2, True, record)
+                record['attachAdapter'] = stock_process(container, adapter, stock_hash, staged=True)
+                record['staged'] = attach_stage(container, record['attachAdapter'], adapter, files)
+                record['phase'] = 'passive-detach'
+                if (await call('stop_debug')).get('success') is not True:
+                    raise ValueError('The installed host did not complete passive stop')
+                await require_retired(container, record['attachAdapter'])
+                docker('exec', container, 'test', '!', '-e', record['staged']['directory'])
+                await owned_original(container, 3, False, record)
+                record['adapterExitedBeforeTarget'] = True
+                docker('exec', container, 'touch', GUEST_ORACLE + '/finish')
+                code = await await_guest(lambda: guest_file(container, '/tmp/original.exit'), 'natural original exit')
+                if code.strip() != '0':
+                    raise ValueError(f'The original fixture did not exit naturally: {code}')
+                await require_retired(container, original)
+                record['targetExit'] = {'code': 0, 'forcedByObserver': False}
+    record['phase'] = 'client-eof'
+    code = await await_guest(lambda: guest_file(container, '/tmp/debug-peer.exit'), 'natural peer exit after EOF')
+    if code.strip() != '0':
+        raise ValueError(f'The installed peer did not exit cleanly after EOF: {code}')
+    record['peerExit'] = 0
+
+
+def observe_debug(container, debug, output):
+    info = json.loads(docker('inspect', container).stdout)[0]
+    host = info['HostConfig']
+    mounts = {mount['Destination']: mount for mount in info['Mounts']}
+    write_json(output / 'isolation.json', {
+        'privileged': host['Privileged'], 'readonlyRootfs': host['ReadonlyRootfs'],
+        'capDrop': host['CapDrop'], 'capAdd': host['CapAdd'], 'securityOpt': host['SecurityOpt'],
+        'pidMode': host['PidMode'], 'network': host['NetworkMode'], 'user': info['Config']['User'],
+        'mounts': {path: mount['RW'] for path, mount in mounts.items()},
+    })
+    expected_ro = {*debug['mounts'].values(), '/opt/project', '/opt/installed'}
+    if (host['Privileged'] or not host['ReadonlyRootfs'] or host['CapAdd'] or host['CapDrop'] != ['ALL']
+            or set(host['SecurityOpt']) != {'no-new-privileges'} or host['PidMode'] or host['NetworkMode'] != 'none'
+            or info['Config']['User'] != '65532:65532' or not expected_ro <= mounts.keys()
+            or any(mounts[path]['RW'] for path in expected_ro)):
+        raise ValueError('The clean debugger guest did not retain its non-privileged isolation')
+    files = debug_mount_hashes(container, debug, output)
+    controls = output / 'controls'
+    controls.mkdir()
+    with observe_guest_exec(container, controls) as trace:
+        missing = docker('exec', container, '/bin/sh', '-c', 'exec "$1" --version', 'control',
+                         PYTHON_CONTROL, check=False)
+        (controls / 'python.stderr').write_text(missing.stderr, encoding='utf-8')
+        descriptor = docker('exec', container, GUEST_OWNER, '/bin/true', check=False)
+        (controls / 'descriptor.stderr').write_text(descriptor.stderr, encoding='utf-8')
+        write_json(controls / 'exit.json', {'python': missing.returncode, 'descriptor': descriptor.returncode})
+        if missing.returncode != 127 or descriptor.returncode != 0:
+            raise ValueError('The outside-guest exec observation controls did not behave as expected')
+    require_kernel_controls(kernel_exec_events(trace.read_text(encoding='utf-8')), PYTHON_CONTROL)
+    record = {'qualification': False, 'phase': 'observer'}
+    try:
+        with observe_guest_exec(container, output) as trace:
+            try:
+                asyncio.run(debug_session(container, output, debug, files, record))
+            finally:
+                for name in ('original.stdout', 'original.stderr', 'original.exit', 'debug-peer.exit'):
+                    result = docker('exec', container, 'cat', '/tmp/' + name, check=False)
+                    (output / name).write_text(result.stdout + result.stderr, encoding='utf-8')
+                guest_quiet(container, output)
+            asyncio.run(await_guest(lambda: guest_quiet(container, output), 'complete guest process cleanup'))
+        events = kernel_exec_events(trace.read_text(encoding='utf-8'))
+        require_no_interpreters(events)
+        for path in (GUEST_HOST, record['launchAdapter']['image'], record['attachAdapter']['image']):
+            if sum(event[1:] == ('p', path, 0) for event in events) != 1:
+                raise ValueError(f'Kernel trace did not record one successful exec of {path}')
+        record['phase'] = 'observed'
+    finally:
+        write_json(output / 'observation.json', record)
+
+
 def run_installed(inputs, image, base_image, output):
     if base_image != BASE_IMAGE or not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
         raise ValueError('Expected the pinned Linux base and an exact local image')
@@ -321,6 +859,11 @@ def run(archive, image, base_image, output, *, registered=None):
         if registered:
             project = transport_project(Path(folder))
             extra = ['--mount', f'type=bind,source={project},target=/opt/project,readonly']
+            debug_output = output / 'debug'
+            debug_output.mkdir()
+            debug = prepared_debug(registered, Path(folder), debug_output)
+            for source, guest in debug['mounts'].items():
+                extra.extend(('--mount', f'type=bind,source={source},target={guest},readonly'))
         container = docker(
             "create", "--label", label, "--network", "none", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", "65532:65532", "--env", "HOME=/tmp",
@@ -379,8 +922,15 @@ def run(archive, image, base_image, output, *, registered=None):
             verify_exec(trace, GUEST_HOST)
             if registered:
                 require_guest_cleanup(container)
+                observe_debug(container, debug, debug_output)
         finally:
-            docker("rm", "-f", container)
+            removed = docker("rm", "-f", container, check=False)
+            if registered:
+                write_json(output / 'guest-removal.json', {
+                    'container': container, 'code': removed.returncode,
+                    'stdout': removed.stdout, 'stderr': removed.stderr,
+                })
+            removed.check_returncode()
     print("CLEAN_LINUX_TRANSPORT_OK: external MCP session, native EOF, and both controls")
 
 

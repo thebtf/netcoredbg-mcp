@@ -2473,6 +2473,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -B -m tests.native_assembled_candidate receive "$INSTALL_PLATFORM"
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.428
+      - name: Prepare the external launch observer and verified guest inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends bpftrace
+          stage="$RUNNER_TEMP/native-debug-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir "$stage" "$stage/runtime"
+          case "$INSTALL_PLATFORM" in
+            linux-arm64) hash=55a87aaf098481bc73082422a6bbbea0f796347076cfb74c8992685cb75d9a1d334313c9b013d726886086c22be11a234596edc43ecbb5057f585042acbc621d ;;
+            linux-x64) hash=3949c533b04b0f2b8ed7f6a595409806857891de07eca5ff2795c3ffecc5c373c8977ce296ea1124cef0890f8afeb3365a3bb8514d11a91ba79adb5c47c27ddb ;;
+            *) exit 1 ;;
+          esac
+          curl -fsSL --max-time 120 "https://builds.dotnet.microsoft.com/dotnet/Runtime/8.0.34/dotnet-runtime-8.0.34-$INSTALL_PLATFORM.tar.gz" -o "$stage/runtime.tar.gz"
+          echo "$hash  $stage/runtime.tar.gz" | sha512sum -c -
+          tar -xzf "$stage/runtime.tar.gz" -C "$stage/runtime"
+          dotnet build tests/fixtures/NativePauseApp/NativePauseApp.csproj --disable-build-servers -c Debug -o "$stage/fixture"
+          python -B - "$stage" <<'PY'
+          import os, sys
+          from pathlib import Path
+          from tests.native_posix_provision_choice import HOSTS, asset_archive, recorded_release
+
+          folder = Path(sys.argv[1])
+          _, tag, name, _ = HOSTS[os.environ['INSTALL_PLATFORM']]
+          asset, = (item for item in recorded_release(tag)['assets'] if item['name'] == name)
+          stock = asset_archive(folder, tag, asset)
+          with Path(os.environ['GITHUB_ENV']).open('a', encoding='utf-8') as env:
+              print(f'NCD047_LINUX_STOCK={stock}', file=env)
+              print(f'NCD047_LINUX_RUNTIME={folder / "runtime"}', file=env)
+              print(f'NCD047_LINUX_FIXTURE={folder / "fixture"}', file=env)
+          PY
       - name: Exercise the mounted host in a clean guest
         shell: bash
         run: |
