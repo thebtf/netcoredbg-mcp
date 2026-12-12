@@ -14,26 +14,24 @@ from typing import cast
 NS_PER_SECOND = 1_000_000_000
 
 
-def creation_filetime(pid):
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    open_process = kernel.OpenProcess
-    open_process.argtypes, open_process.restype = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32), ctypes.c_void_p
-    close_handle = kernel.CloseHandle
-    close_handle.argtypes, close_handle.restype = (ctypes.c_void_p,), ctypes.c_int
-    read = kernel.GetProcessTimes
+def process_filetimes(handle):
+    read = ctypes.WinDLL('kernel32', use_last_error=True).GetProcessTimes
     read.argtypes = (ctypes.c_void_p, *(ctypes.POINTER(ctypes.c_uint64),) * 4)
     read.restype = ctypes.c_int
-    handle = open_process(0x1000, False, pid)
-    if not handle:
+    times = [ctypes.c_uint64() for _ in range(4)]
+    if not read(handle, *(ctypes.byref(value) for value in times)):
         raise ctypes.WinError(ctypes.get_last_error())
+    return times[0].value, times[1].value
+
+
+def creation_filetime(pid):
+    import _winapi
+
+    handle = _winapi.OpenProcess(0x1000, False, pid)
     try:
-        times = [ctypes.c_uint64() for _ in range(4)]
-        if not read(handle, *(ctypes.byref(value) for value in times)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return times[0].value
+        return process_filetimes(handle)[0]
     finally:
-        if not close_handle(handle):
-            raise ctypes.WinError(ctypes.get_last_error())
+        _winapi.CloseHandle(handle)
 
 
 def calibrate_record(row, pid, birth, intervals):

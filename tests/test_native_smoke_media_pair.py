@@ -170,6 +170,45 @@ def test_failed_handler_cannot_qualify_from_an_observed_correlation():
         assert_comparison(body, case)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows process handles")
+@pytest.mark.parametrize("failed", [None, "adapter", "receiver"])
+def test_publication_retains_original_process_exit_before_cleanup(tmp_path, failed):
+    import subprocess
+    import sys
+    import psutil
+    from .native_smoke_media_pair import publication_lifetimes
+
+    def child():
+        return subprocess.Popen(
+            [sys.executable, "-B", "-c", "import sys; sys.stdin.buffer.read(1); sys.exit(259)"],
+            stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    processes = {}
+    try:
+        for role in ("receiver", "adapter"):
+            processes[role] = child()
+        original = {key: (p.pid, psutil.Process(p.pid).create_time()) for key, p in processes.items()}
+        path = tmp_path / "lifetime.json"
+        with pytest.raises(ValueError, match="original observation"):
+            with publication_lifetimes(original, path):
+                if failed:
+                    processes[failed].communicate(b"x", timeout=10)
+                raise ValueError("original observation")
+        observed = json.loads(path.read_bytes())
+        for key, process in processes.items():
+            row = observed[key]
+            assert row["pid"] == process.pid and row["birthFileTime"] > 0
+            if key == failed:
+                assert row["exitCode"] == 259 and row["exitFileTime"] >= row["birthFileTime"]
+            else:
+                assert row["exitCode"] is None and row["exitFileTime"] == 0
+    finally:
+        for process in processes.values():
+            if process.poll() is None:
+                process.communicate(b"x", timeout=10)
+
+
 def test_debug_stop_retires_only_the_pinned_adapter_tree(tmp_path, monkeypatch):
     from .native_smoke_media_pair import MediaOwned
 
@@ -186,6 +225,7 @@ def test_debug_stop_retires_only_the_pinned_adapter_tree(tmp_path, monkeypatch):
         helper: {"role": "descendant", "parent": adapter, "executable": "conhost.exe"},
     }
     monkeypatch.setattr(owned, "live", lambda key: key)
+    assert owned.debugger_tree(window)[0] == adapter
     assert set(owned.debugger_resources(window)) == {adapter, window, child, helper}
     assert console in owned.rows
     owned.rows[window]["parent"] = (adapter[0], adapter[1] + 1)

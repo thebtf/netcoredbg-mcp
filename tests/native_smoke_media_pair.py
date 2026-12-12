@@ -13,7 +13,7 @@ import json
 import os
 import re
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,7 +23,7 @@ from . import native_installed_pair as pair
 from . import native_smoke_plan_files as plans
 from . import wpf_media_consumer as media
 from .native_expression_consumer import Owned, Peer, same_path, spawn_options
-from .native_file_open_clock import creation_filetime
+from .native_file_open_clock import creation_filetime, process_filetimes
 from .native_inspection_runner import tool_body
 from .native_media_publication import LABELS, validate_publication, watch_publications
 from .native_smoke_qualification_capture import wire_message
@@ -315,6 +315,9 @@ class MediaOwned(Owned):
     MAX = 512
 
     def debugger_resources(self, target):
+        return self.debugger_tree(target)[1]
+
+    def debugger_tree(self, target):
         live = {key for key in self.rows if self.live(key) is not None}
         adapters = [
             key for key in live
@@ -327,7 +330,39 @@ class MediaOwned(Owned):
             if row["parent"] in tree:
                 tree.add(key)
         require(target in live and target in tree, "original WPF is not owned by the live adapter")
-        return sorted(tree & live)
+        return adapters[0], sorted(tree & live)
+
+
+@contextmanager
+def publication_lifetimes(identities, path):
+    import _winapi
+
+    handles = {}
+    with ExitStack() as stack:
+        for role, identity in identities.items():
+            handle = _winapi.OpenProcess(0x00100000 | 0x1000, False, identity[0])
+            stack.callback(_winapi.CloseHandle, handle)
+            require(Owned.live(identity) is not None and _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT,
+                    "publication owner changed before observation")
+            handles[role] = handle
+        try:
+            yield
+        finally:
+            with plans.cleanup_step("retain publication lifetimes"):
+                observed = {}
+                for role, handle in handles.items():
+                    status = _winapi.WaitForSingleObject(handle, 0)
+                    require(status in (_winapi.WAIT_OBJECT_0, _winapi.WAIT_TIMEOUT), "unknown publication owner state")
+                    birth, exit_time = process_filetimes(handle)
+                    exited = status == _winapi.WAIT_OBJECT_0
+                    observed[role] = {
+                        "pid": identities[role][0], "birthFileTime": birth,
+                        "exitFileTime": exit_time if exited else 0,
+                        "exitCode": _winapi.GetExitCodeProcess(handle) if exited else None,
+                    }
+                pair.save(path, observed)
+                require(all(item["exitCode"] is None for item in observed.values()),
+                        "a publication owner exited before authorized teardown")
 
 
 class Capture:
@@ -559,13 +594,19 @@ class Fixture:
             }
         return result
 
-    def publication(self):
+    @asynccontextmanager
+    async def publication(self):
         phase = self.capture.case
-        return watch_publications(
-            self.publisher, self.process[0], self.publisher_birth, self.hwnd, phase,
-            {label: self.files[label] for label in LABELS},
-            self.capture.private / f"{phase}-publication.stderr",
-        )
+        self.owned.capture()
+        adapter, _ = self.owned.debugger_tree(self.process)
+        identities = {"adapter": adapter, "receiver": self.process}
+        with publication_lifetimes(identities, self.capture.private / f"{phase}-lifetimes.json"):
+            async with watch_publications(
+                self.publisher, self.process[0], self.publisher_birth, self.hwnd, phase,
+                {label: self.files[label] for label in LABELS},
+                self.capture.private / f"{phase}-publication.stderr",
+            ) as finish:
+                yield finish
 
     async def finish_publication(self, finish, snapshots, record):
         with self.capture.proof("publication"):
