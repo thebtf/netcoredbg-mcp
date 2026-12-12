@@ -311,6 +311,7 @@ on:
             posix-native-path,
             posix-qualification,
             candidate-install,
+            candidate-attach,
             candidate-smoke,
             intel-startup-phase,
           ]
@@ -2339,6 +2340,7 @@ jobs:
       matrix:
         platform: ${{ fromJSON((!inputs.install_platform || inputs.install_platform == 'all') && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || format('[{0}]', toJSON(inputs.install_platform))) }}
     env: &candidate-environment
+      CANDIDATE_SCOPE: ${{ inputs.scope }}
       CANDIDATE_MODE: ${{ inputs.mode }}
       CANDIDATE_RUN: ${{ inputs.candidate_run }}
       INSTALL_PLATFORM: ${{ matrix.platform }}

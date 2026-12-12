@@ -218,7 +218,7 @@ def receive(root, current):
     require(consumer['status'] == 'in_progress', 'consumer is not running')
     inputs.update(observer=current.stamp(), jobId=consumer['id'], buildSdk=shutil.which('dotnet'),
                   runnerImage=f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}")
-    if origin.platform in posix.PLATFORMS:
+    if origin.platform in posix.PLATFORMS and os.environ['CANDIDATE_SCOPE'] != 'candidate-attach':
         latest = subprocess.check_output(['gh', 'api', 'repos/samsung/netcoredbg/releases/latest'])
         (root / 'latest.json').write_bytes(latest)
     save(root / 'received.json', inputs)
@@ -235,11 +235,30 @@ def require_consumer(inputs, observation, mode):
         require(all(inputs[k] == v for k, v in inputs['observer'].items()), 'foreign received installation')
 
 
+def observe_attach(root, inputs):
+    from .native_posix_provision_choice import stock_adapter
+
+    label = inputs['platform']
+    require(label in posix.PLATFORMS and os.environ['CANDIDATE_MODE'] == 'diagnostic',
+            'an attach replay cannot supply a qualification')
+    evidence = root / 'evidence'
+    stock = {}
+    adapter = stock_adapter(label, root, evidence, stock)
+    result = posix.attach_evidence(label, inputs, adapter, evidence)
+    require(result['managedTransition'] == 'observed-detached' and result['adapterExitedBeforeTarget'] is True
+            and result['targetExit'] == {'code': 0, 'forcedByObserver': False}
+            and result['eof'] == {'exit_code': 0, 'remaining': 0}, 'incomplete passive detach or cleanup')
+    verify_install(inputs)
+    save(evidence / 'attachment.json', {'candidate': inputs, 'stock': stock, 'attach': result})
+
+
 def observe(root, origin):
     inputs = json.loads((root / 'received.json').read_bytes())
     require_consumer(inputs, {**inputs, **origin.stamp()}, os.environ['CANDIDATE_MODE'])
     verify_install(inputs)
     inputs = installer.prepare_observers(root, inputs)
+    if os.environ['CANDIDATE_SCOPE'] == 'candidate-attach':
+        return observe_attach(root, inputs)
     evidence = root / 'evidence'
     asyncio.run(installer.capture_installed(root, inputs))
     for case in installer.CASES:

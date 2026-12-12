@@ -23,7 +23,6 @@ import asyncio
 import json
 import os
 import platform
-import shutil
 import tempfile
 from pathlib import Path
 
@@ -83,25 +82,13 @@ def trace_identity(inputs: dict) -> dict:
 
 
 def attach_evidence(label: str, inputs: dict, debugger: Path, evidence: Path) -> dict:
-    """Drive the accepted observer's attach journey against the installed host.
-
-    The observer's own root is a short private directory: a CLR diagnostic endpoint or
-    adapter lease name must not be truncated by a deep retained-evidence path. Its raw
-    output is copied into the archive afterwards, so the retained evidence stays
-    self-contained without lengthening the names the run uses.
-    """
-    with tempfile.TemporaryDirectory(prefix="n10-", dir="/tmp") as temp:
-        work = Path(temp).resolve()
-        root, output = work / "r", work / "o"
-        root.mkdir()
-        output.mkdir()
-        entry = Path(inputs["host"])
-        args = Inputs("native", label, entry, ["--legacy-compat"], debugger, fixture_program(inputs),
-                      root, output, inputs["sourceSha"], "attach")
-        try:
-            outcome = asyncio.run(observe(args))
-        finally:
-            shutil.copytree(output, evidence / "attach")
+    """Keep the private CLR endpoints under /tmp, independent of the retained output path."""
+    output = evidence / "attach"
+    output.mkdir()
+    with tempfile.TemporaryDirectory(prefix="", dir="/tmp") as temp:
+        args = Inputs("native", label, Path(inputs["host"]), ["--legacy-compat"], debugger, fixture_program(inputs),
+                      Path(temp).resolve(), output, inputs["sourceSha"], "attach")
+        outcome = asyncio.run(observe(args))
     provenance = outcome["provenance"]
     require(provenance["entrySha256"] == inputs["hostSha256"] and provenance["debuggerSha256"] == sha256(debugger),
             "the attach witness used different installed bytes")

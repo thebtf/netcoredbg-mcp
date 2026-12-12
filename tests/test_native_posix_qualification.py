@@ -14,6 +14,38 @@ ARCHIVE_SHA = "sha256:" + "d" * 64
 UPLOAD_SHA = "e" * 64
 
 
+@pytest.mark.parametrize(('pid', 'ticks'), [(4647, 103278), (4194304, 99999999)])
+def test_attach_retains_a_complete_linux_adapter_socket_name(tmp_path, monkeypatch, pid, ticks):
+    from tests.native_lifecycle_launch import child_environment
+
+    project = tmp_path / 'project'
+    program = project / 'bin/Debug/net8.0/NativePauseApp.dll'
+    program.parent.mkdir(parents=True)
+    program.touch()
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    temporary = qualification.tempfile.TemporaryDirectory
+
+    def private_dir(*, prefix, dir):
+        assert dir == '/tmp'
+        return temporary(prefix=prefix, dir=tmp_path)
+
+    async def receiver(inputs):
+        env = child_environment(inputs.root, inputs.entry, inputs.debugger, None)
+        scratch = Path(env['TMPDIR']).relative_to(tmp_path)
+        path = f'/tmp/{scratch.as_posix()}/netcoredbg-clr-{"a" * 32}/dotnet-diagnostic-{pid}-{ticks}-socket'
+        assert len(path.encode()) <= 107, path
+        (inputs.output / 'receiver.json').write_text(json.dumps(path), encoding='utf-8')
+        return {'provenance': {'entrySha256': SHA, 'debuggerSha256': qualification.sha256(program)},
+                'attach': {'route': 'attached'}, 'eof': {'exit_code': 0}}
+
+    monkeypatch.setattr(qualification.tempfile, 'TemporaryDirectory', private_dir)
+    monkeypatch.setattr(qualification, 'observe', receiver)
+    receipt = {'host': str(program), 'hostSha256': SHA, 'sourceSha': SHA, 'project': str(project / 'App.csproj')}
+    qualification.attach_evidence('linux-arm64', receipt, program, evidence)
+    assert json.loads((evidence / 'attach/receiver.json').read_bytes()).endswith(f'-{pid}-{ticks}-socket')
+
+
 def test_latest_metadata_uses_the_retained_api_response_without_a_second_request(tmp_path, monkeypatch):
     source = tmp_path / "api.json"
     original = b'{"tag_name":"3.2.0-1092","id":1,"draft":false,"prerelease":false,"assets":[]}\n'
