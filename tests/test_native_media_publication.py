@@ -24,7 +24,7 @@ def row(kind, qpc, obj=0, key=0, irp=0, *, pid=PID, tid=TID, path=None, size=0, 
 
 
 def packet():
-    witness = dict(kind="publication", phase="positive", pid=PID, birth=BIRTH, hwnd=HWND, tid=TID,
+    witness: dict = dict(kind="publication", phase="positive", pid=PID, birth=BIRTH, hwnd=HWND, tid=TID,
                    observerPid=OBSERVER, start=10, stop=90, nativeRoot=NT_ROOT, rootId=123, volume=8,
                    eventsLost=0, logBuffersLost=0, realTimeBuffersLost=0, sourceEventsLost=0, stopped=True,
                    files={}, events=[])
@@ -69,6 +69,32 @@ def test_observer_exit_timeout_does_not_replace_the_original_mcp_failure(tmp_pat
         asyncio.run(observe())
     assert failure.value.__notes__ == ["The publication observer did not exit after EOF."]
     child.stdin.close.assert_called_once()
+
+
+def test_completion_is_bound_to_one_operation_even_when_the_kernel_reuses_the_irp():
+    witness, snapshots = packet()
+    events = witness["events"]
+    write, finished = events[2:4]
+    rename = events[6]
+    events.extend([row("end", rename["qpc"] - 1, irp=write["irp"], info=0xC0000022)])
+    validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
+    finished["info"] = 0xC0000022
+    events[-1]["info"] = 0
+    with pytest.raises(ValueError, match="operation did not succeed"):
+        validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
+
+
+@pytest.mark.parametrize("overlap", ["start", "completion"])
+def test_ambiguous_request_lifetime_cannot_borrow_a_completion(overlap):
+    witness, snapshots = packet()
+    write, finished = witness["events"][2:4]
+    if overlap == "start":
+        witness["events"].append(row("open", write["qpc"] + 1, irp=write["irp"]))
+        finished["qpc"] += 1
+    else:
+        witness["events"].append(dict(finished))
+    with pytest.raises(ValueError, match="ambiguous operation"):
+        validate_publication(witness, PID, BIRTH, "positive", PATHS, snapshots)
 
 
 def test_original_writer_and_same_archived_file_are_admitted():

@@ -34,9 +34,14 @@ def validate_publication(witness, pid, birth, phase, paths, snapshots):
         return rows[0]
 
     def completed(row, limit):
-        end = one([event for event in events if event["kind"] == "end" and event["irp"] == row["irp"]
-                   and row["qpc"] < event["qpc"] <= limit], "missing or ambiguous operation completion")
-        require(row["irp"] != 0 and end["info"] == 0, "file operation did not succeed")
+        # The kernel can reuse an IRP as soon as its OperationEnd is emitted.
+        following = [event for event in events if event["irp"] == row["irp"]
+                     and row["qpc"] < event["qpc"] <= limit and event["kind"] != "rename-path"]
+        require(row["irp"] != 0 and following, "missing operation completion")
+        first = min(event["qpc"] for event in following)
+        end = one([event for event in following if event["qpc"] == first], "ambiguous operation completion")
+        require(end["kind"] == "end", "ambiguous operation lifetime")
+        require(end["info"] == 0, "file operation did not succeed")
         return end["qpc"]
 
     def original(row):
