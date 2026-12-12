@@ -350,7 +350,7 @@ as the only release-note source for a milestone release.
    on this workstation, then verify `netcoredbg-mcp --version` reports `X.Y.Z`
    and a package import smoke.
 8. After actual publication, run or schedule the exact-SHA Sonar audit above when the scanner and safe credentials are available. Retain red, failed, or unavailable-input evidence independently of release completion; do not rerun publication because of an audit outcome.
-9. Update `.agent/CONTINUITY.md` and the live dashboard with the final release verdict and the separate Sonar audit status.
+
 
 ## Recovery After Tag Push
 

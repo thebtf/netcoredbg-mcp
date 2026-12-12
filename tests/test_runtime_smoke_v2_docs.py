@@ -728,15 +728,14 @@ def test_release_policy_uses_one_consumer_first_autonomy_contract() -> None:
     protocol = RELEASE_PROTOCOL_PATH.read_text(encoding="utf-8")
     canonical_gate = "primary UXDD consumer-mode release gate"
 
-    assert canonical_gate.lower() in agents.lower()
-    assert protocol.lower().count(canonical_gate.lower()) >= 5
+    assert f"({RELEASE_PROTOCOL_PATH.as_posix()})" in agents
+    assert canonical_gate.lower() in protocol.lower()
     assert "Missing release intent, MAJOR/breaking change" not in protocol
 
     dependent_slice_gate = "no dependent slice in the same integration wave remains active"
-    assert dependent_slice_gate in agents
     assert dependent_slice_gate in protocol
 
-    release_steps = _collapsed(agents).lower()
+    release_steps = _collapsed(protocol).lower()
     assert release_steps.index(
         "run the primary uxdd consumer-mode release gate"
     ) < release_steps.index("run the remaining local pre-pr protocol gates")
