@@ -356,6 +356,10 @@ def observe(root, origin):
         save(root / 'evidence/candidate.json', inputs)
         return
     verify_install(inputs)
+    if os.environ['CANDIDATE_SCOPE'] == 'candidate-mac-root':
+        from .native_macos_guest_root import probe
+
+        return probe(root, inputs)
     if os.environ['CANDIDATE_SCOPE'] in ('candidate-darwin', 'candidate-posix', 'candidate-controls', 'candidate-ui-refusals', 'candidate-wrappers'):
         require(origin.platform in posix.PLATFORMS, 'a POSIX candidate is required')
         observe_posix_families(root, installer.prepare_observers(root, inputs))
