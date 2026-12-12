@@ -163,6 +163,34 @@ def test_grid_replay_rejects_stale_visible_cells_despite_pass_and_new_dap_value(
         check_terminal(plan, stale, pairs, PROJECT / JOURNAL, reference=False)
 
 
+def test_generated_reference_timeout_requires_the_original_action_and_both_observations():
+    plan = generated_plan(TEMPLATES[1], PROJECT / JOURNAL)
+    record = plan["generate"]["matrix"][0]
+    toggled = {**READY, "cause": "toggle", "toggle": 1, "consumer": "1"}
+    pairs = [(READY, toggled)]
+    action = dict(route="key_sequence", keys="{SPACE}", selector={"automation_id": "GeneratedToggle"}, status="PASS")
+    reason = "Program did not pause within 5 seconds"
+    phases = {phase: [dict(kind="debug.evaluate", name="setting", status="BLOCKED", value=None, reason=reason),
+                      dict(kind="ui.property", name="consumer", status="PASS", value=value)]
+              for phase, value in (("before", "0"), ("after", "1"))}
+    transition = dict(status="BLOCKED", reason=reason, probes=phases, actions=[action])
+    case = dict(id="setting.1", status="BLOCKED", reason=reason, rendered_from=record,
+                transitions=[transition], actions=[action])
+    result = dict(status="BLOCKED", reason=reason, generated_case_count=2, action_count=1, cases=[case],
+                  cleanup=dict(status="PASS", attempted=["ui.disconnect"], failures=[]))
+    assert check_terminal(plan, result, pairs, PROJECT / JOURNAL, reference=True) == "HISTORICAL_RUNNING_EVALUATE_TIMEOUT"
+    with pytest.raises(ValueError):
+        check_terminal(plan, result, pairs, PROJECT / JOURNAL, reference=False)
+    for probe, drift in ((0, {"value": "1"}), (0, {"reason": "timeout"}), (1, {"value": "0"})):
+        changed = deepcopy(result)
+        changed["cases"][0]["transitions"][0]["probes"]["after"][probe].update(drift)
+        with pytest.raises(ValueError):
+            check_terminal(plan, changed, pairs, PROJECT / JOURNAL, reference=True)
+    for drift in (dict(action_count=2), dict(reason="other"), dict(cases=[case, case]), dict(status="IMPASSE")):
+        with pytest.raises(ValueError):
+            check_terminal(plan, {**result, **drift}, pairs, PROJECT / JOURNAL, reference=True)
+
+
 def test_state_only_uses_the_existing_replay():
     assert "state-only-file-json" not in TEMPLATES
     with pytest.raises(ValueError, match="foreign generated template"):

@@ -15,6 +15,7 @@ from . import native_smoke_frozen_windows as frozen
 from . import native_smoke_plan_files as smoke
 from .installed_python_reference import DIGEST, RELEASE
 from .native_expression_consumer import Owned, Peer, spawn_options
+from .native_smoke_frozen_comparison import Disposition
 from .native_smoke_framework_pair import idle_from, tick_seconds
 from .native_window_discovery_consumer import DecoyOracle, decoy_observation
 from .native_window_discovery_runner import exited_cleanly, managed, wait_windows_processes
@@ -452,21 +453,27 @@ def check_terminal(plan, result, pairs, journal, *, reference):
     matrix = plan["generate"]["matrix"]
     count = len(matrix)
     cleanup = result["cleanup"]
+    timeout = "Program did not pause within 5 seconds"
+    historical = reference and template in TEMPLATES[:3] and result["status"] == "BLOCKED" and result.get("reason") == timeout
+    completed = 1 if historical else count
+    expected = "BLOCKED" if historical else "PASS"
     require(
-        result["status"] == "PASS"
-        and result["generated_case_count"] == result["action_count"] == count
-        and len(result["cases"]) == count
+        result["status"] == expected
+        and result["generated_case_count"] == count
+        and result["action_count"] == len(result["cases"]) == len(pairs) == completed
         and cleanup["status"] == "PASS"
         and cleanup["attempted"] == ["ui.disconnect"]
         and cleanup["failures"] == [],
         f"{template}: generation, action count or cleanup failed: {result.get('reason')}",
     )
-    for case, record, (prior, actual) in zip(result["cases"], matrix, pairs, strict=True):
+    for case, record, (prior, actual) in zip(result["cases"], matrix[:completed], pairs, strict=True):
         (transition,) = case["transitions"]
         (action,) = transition["actions"]
         before, after = (transition["probes"][phase] for phase in ("before", "after"))
         require(
-            case["status"] == transition["status"] == action["status"] == "PASS"
+            case["status"] == transition["status"] == expected
+            and (not historical or case.get("reason") == transition.get("reason") == timeout)
+            and action["status"] == "PASS"
             and frozen.same_json(case["rendered_from"], record)
             and case["actions"] == [action]
             and action.get("outcome_unknown") is not True,
@@ -521,8 +528,9 @@ def check_terminal(plan, result, pairs, journal, *, reference):
             require(
                 dap["kind"] == "debug.evaluate"
                 and dap["name"] == dap_name
-                and dap["status"] == "PASS"
-                and dap["value"] == str(independent[field]),
+                and dap["status"] == expected
+                and (dap["value"] is None and dap.get("reason") == timeout if historical
+                     else dap["value"] == str(independent[field])),
                 f"{template}: generated DAP value differs from the original application state",
             )
             require(
@@ -551,6 +559,7 @@ def check_terminal(plan, result, pairs, journal, *, reference):
                 require(
                     ui["value"] is True, "radio result did not find the original target selector"
                 )
+    return Disposition.RUNNING_EVALUATE_TIMEOUT.value if historical else "PASS"
 
 
 def replay_row(root, side, template, wire, report, project, identity):
@@ -638,11 +647,15 @@ def replay_row(root, side, template, wire, report, project, identity):
         ),
         "wrong generated decoy owner or retirement",
     )
-    pairs = check_journal(template, plan["generate"]["matrix"], before, after)
-    check_terminal(plan, result, pairs, journal, reference=side == "reference")
+    matrix = plan["generate"]["matrix"]
+    pairs = check_journal(template, matrix[:len(result["cases"])], before, after)
+    disposition = check_terminal(plan, result, pairs, journal, reference=side == "reference")
     return (
         {
             "plan": f"{side}/{template}/{path}",
+            "disposition": disposition,
+            "observedCases": [case["id"] for case in result["cases"]],
+            "generatedCases": len(matrix),
             "wire": f"{side}/{template}/wire.json",
             "runId": run,
             "validationRequest": ids[0],
@@ -763,7 +776,8 @@ def compare_generated(evidence):
                 errors[f"{side}/{template}"] = str(error)
         if len(pair) != 2:
             continue
-        if not frozen.same_json(pair["candidate"][1], pair["reference"][1]):
+        released = pair["reference"][1]
+        if not frozen.same_json(pair["candidate"][1][:len(released)], released):
             errors[template] = "installed peers observed different original effects"
             continue
         rows[template] = {side: pair[side][0] for side in SIDES}
