@@ -1,0 +1,258 @@
+"""Offline controls for the POSIX UI request inventory and replay boundary."""
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from jsonschema import Draft202012Validator
+
+from .native_posix_ui_profiles import ActiveHistory, build_profiles, classify, inventory, phase_profiles
+
+CATALOG = Path(__file__).parent / "fixtures" / "installed_python_0.23.17" / "catalog.json"
+BOUND_EXAMPLES = {
+    "x": 12, "y": 24, "from_x": 12, "from_y": 24, "to_x": 40, "to_y": 48,
+    "from_automation_id": "Ncd047Source", "to_automation_id": "Ncd047Destination",
+    "before": "capture-before", "after": "capture-after", "element_id": 1, "generation": 2,
+    "monitor_id": "live-monitor", "buffer_id": "live-buffer", "after_cursor": 1,
+    "expected_hwnd": 2048, "expected_physical_width": 640, "expected_physical_height": 480,
+}
+
+
+def inputs(tool, key="default"):
+    profile, = (profile for profile in build_profiles(Path("/private/ncd047/open.txt"))
+                if profile.tool == tool and profile.key == key)
+    return profile
+
+
+def exchange(profile, payload, *, bindings=None, text=False):
+    content = {"content": [{"type": "text", "text": json.dumps(payload)}]} if text else (
+        {"structuredContent": payload})
+    return {
+        "request": {"id": 7, "method": "tools/call",
+                    "params": {"name": profile.tool, "arguments": profile.request(bindings or {})}},
+        "response": {"id": 7, "result": content},
+    }
+
+
+def observe(profile, wire, *, phase="active", side="reference", pid=812):
+    return classify(profile, wire, bindings={}, side=side, phase=phase, target_pid=pid)
+
+
+def test_frozen_names_operands_types_and_omitted_defaults_are_addressed():
+    tools = json.loads(CATALOG.read_text(encoding="utf-8"))["catalog"]["tools"]
+    profiles = build_profiles(Path("/private/ncd047/open.txt"))
+    assert inventory(profiles, tools) == {
+        "missingTools": [], "missingOperands": [], "defaultsWithoutOmission": [],
+    }
+    for profile in profiles:
+        bindings = {key: BOUND_EXAMPLES[key] for key in profile.bound_fields}
+        validator = Draft202012Validator(tools[profile.tool]["inputSchema"])
+        assert not list(validator.iter_errors(profile.request(bindings))), (profile.tool, profile.key)
+
+
+def test_inventory_exposes_lost_option_and_omission_cases():
+    tools = json.loads(CATALOG.read_text(encoding="utf-8"))["catalog"]["tools"]
+    bounded = inputs("ui_get_window_tree", "bounded")
+    assert inventory((bounded,), tools)["defaultsWithoutOmission"].count("ui_get_window_tree/max_depth") == 1
+    assert "ui_get_window_tree/max_depth" in inventory((replace(bounded, arguments={}),), tools)["missingOperands"]
+    assert "ui_query" in inventory((bounded,), tools)["missingTools"]
+
+
+@pytest.mark.parametrize("text", [False, True])
+def test_only_the_owned_pid_and_reference_phase_credit_missing_backend(text):
+    profile = inputs("ui_get_window_tree")
+    wire = exchange(profile, {"error": "Cannot connect to process 812: No module named 'pywinauto'"}, text=text)
+    assert observe(profile, wire) == "REFERENCE_WINDOWS_BACKEND_MISSING"
+    assert observe(profile, wire, pid=813) == "APPLICATION_FAILURE_UNCLASSIFIED"
+    assert observe(profile, wire, phase="idle") == "APPLICATION_FAILURE_UNCLASSIFIED"
+    assert observe(profile, wire, side="candidate") == "APPLICATION_FAILURE_UNCLASSIFIED"
+
+
+def test_foreign_arguments_and_mcp_errors_never_establish_a_backend_refusal():
+    profile = inputs("ui_get_window_tree")
+    foreign = exchange(inputs("ui_get_window_tree", "bounded"),
+                       {"error": "Cannot connect to process 812: No module named 'pywinauto'"})
+    assert observe(profile, foreign) == "UNCORRELATED"
+    foreign["request"]["params"]["arguments"] = {}
+    foreign["response"]["result"]["isError"] = True
+    assert observe(profile, foreign) == "PROTOCOL_OR_TOOL_ERROR"
+    foreign["response"]["id"] = 8
+    assert observe(profile, foreign) == "UNCORRELATED"
+
+
+def test_generic_failures_and_unverified_returns_do_not_establish_platform_parity():
+    profile = inputs("ui_get_window_tree")
+    for error in ("Unsupported or invalid argument.", "The app has no window.", "dotnet CLI not found"):
+        assert observe(profile, exchange(profile, {"error": error})) == "APPLICATION_FAILURE_UNCLASSIFIED"
+    helper = exchange(profile, {"error": "The local discovery helper is unavailable."})
+    assert observe(profile, helper, side="candidate") == "CANDIDATE_HELPER_UNAVAILABLE_CAUSE_UNPROVEN"
+    data = exchange(profile, {"data": {"windows": [], "count": 0}})
+    assert observe(profile, data) == "APPLICATION_REPLY_EFFECT_UNVERIFIED"
+
+
+def test_win32_capture_and_annotation_are_different_routes():
+    screenshot = inputs("ui_take_screenshot")
+    annotated = inputs("ui_take_annotated_screenshot")
+    missing_api = {"error": "module 'ctypes' has no attribute 'windll'"}
+    assert observe(screenshot, exchange(screenshot, missing_api)) == "REFERENCE_WIN32_API_MISSING"
+    assert observe(annotated, exchange(annotated, missing_api)) == "APPLICATION_FAILURE_UNCLASSIFIED"
+    control = exchange(annotated, {"error": "No debug process."})
+    assert observe(annotated, control, phase="afterStop", pid=None) == "NO_ACTIVE_TARGET_OBSERVED"
+    click = inputs("ui_click_annotated", "no-capture")
+    guard = exchange(click, {"error": "No annotation data. Call ui_take_annotated_screenshot first."})
+    assert observe(click, guard) == "ANNOTATION_PREREQUISITE_OBSERVED"
+
+
+def test_fresh_stores_require_actual_named_results_instead_of_generic_failure():
+    diff = inputs("ui_diff", "missing")
+    payload = {"status": "FAIL", "reason": "snapshot not found", "before": "ncd047-absent-before",
+               "after": "ncd047-absent-after", "available_snapshots": []}
+    assert observe(diff, exchange(diff, {"data": payload}), pid=None) == "EMPTY_SNAPSHOT_STORE_OBSERVED"
+    payload["before"] = "another capture"
+    assert observe(diff, exchange(diff, {"data": payload})) == "APPLICATION_FAILURE_UNCLASSIFIED"
+    monitor = inputs("ui_monitor_wait", "missing")
+    payload = {"status": "FAIL", "reason": "event buffer not found", "buffer_id": "ncd047-absent-monitor",
+               "monitor_id": "ncd047-absent-monitor", "available_buffers": []}
+    assert observe(monitor, exchange(monitor, {"data": payload}), pid=None) == "EMPTY_EVENT_STORE_OBSERVED"
+    payload["available_buffers"] = ["some retained capture"]
+    assert observe(monitor, exchange(monitor, {"data": payload})) == "APPLICATION_FAILURE_UNCLASSIFIED"
+
+
+def test_prerequisite_dependent_case_cannot_materialize_with_a_guessed_default():
+    drag = inputs("ui_drag", "owned-points")
+    with pytest.raises(ValueError, match="incomplete or foreign fixture bindings"):
+        drag.request({"from_x": 12})
+
+
+def test_text_write_compatibility_delta_is_not_a_posix_refusal():
+    profile = inputs("ui_text", "set")
+    blocked = {"status": "BLOCKED", "reason": "replacement_mode_required", "effect_state": "not_started",
+               "verified": False}
+    assert observe(profile, exchange(profile, {"data": blocked}), side="candidate") == (
+        "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT"
+    )
+    blocked["effect_state"] = "unknown"
+    assert observe(profile, exchange(profile, {"data": blocked}), side="candidate") == (
+        "APPLICATION_FAILURE_UNCLASSIFIED"
+    )
+
+
+def test_matching_profile_rejects_an_invalid_fixture_handle_or_identical_drag_points():
+    strict = inputs("ui_take_screenshot", "strict-target")
+    with pytest.raises(ValueError, match="invalid fixture binding expected_hwnd"):
+        strict.request({"expected_hwnd": 0, "expected_physical_width": 640, "expected_physical_height": 480})
+    drag = inputs("ui_drag", "owned-points")
+    with pytest.raises(ValueError, match="fixture drag endpoints coincide"):
+        drag.request({"from_x": 12, "from_y": 24, "to_x": 12, "to_y": 24})
+
+
+def test_viewport_requires_the_released_backend_connect_envelope():
+    viewport = inputs("ui_grid", "viewport")
+    reason = "Cannot connect to process 812: No module named 'pywinauto'"
+    blocked = {"status": "BLOCKED", "reason": reason, "operation": "ui backend connect"}
+    assert observe(viewport, exchange(viewport, {"data": blocked})) == "REFERENCE_WINDOWS_BACKEND_MISSING"
+    assert observe(viewport, exchange(viewport, {"error": reason})) == "APPLICATION_FAILURE_UNCLASSIFIED"
+    blocked["operation"] = "read grid"
+    assert observe(viewport, exchange(viewport, {"data": blocked})) == "APPLICATION_FAILURE_UNCLASSIFIED"
+
+
+def remember(history, profile, ident, payload):
+    decision = history.decision(profile, {profile.tool})
+    wire = exchange(profile, payload)
+    wire["request"]["id"] = wire["response"]["id"] = ident
+    status = observe(profile, wire, side=history.side, pid=history.pid)
+    history.remember(profile, decision, wire, status)
+
+
+def test_retained_profiles_use_exact_names_and_real_cursor_in_same_history():
+    history = ActiveHistory("reference", 812)
+    diff = inputs("ui_diff", "captured")
+    monitor = inputs("ui_monitor_wait", "retained-options")
+    for key, ident in (("id", 11), ("limited", 12)):
+        snapshot = inputs("ui_snapshot", key)
+        remember(history, snapshot, ident, {"data": {"status": "PASS", "fields": ["focus"],
+                                                      "snapshot": snapshot.arguments["snapshot"]}})
+    assert history.decision(diff, {diff.tool}) == {
+        "arguments": {"before": "ncd047-snapshot-id", "after": "ncd047-limited", "fields": ["focus"]},
+        "sources": [11, 12],
+    }
+    start = inputs("ui_monitor_start", "defaults")
+    name = start.arguments["monitor_id"]
+    remember(history, start, 13, {"data": {"status": "PASS", "buffer_id": name, "monitor_id": name,
+                                            "next_cursor": 4}})
+    assert history.decision(monitor, {monitor.tool}) == {
+        "arguments": {"monitor_id": name, "after_cursor": 4, "timeout_ms": 600, "poll_interval_ms": 50},
+        "sources": [13],
+    }
+    other = ActiveHistory("candidate", 813)
+    assert other.decision(diff, {diff.tool})["status"] == "UNMET_PREREQUISITES"
+
+
+def test_failed_and_idle_replies_cannot_materialize_live_bindings():
+    history = ActiveHistory("reference", 812)
+    snapshot = inputs("ui_snapshot", "id")
+    for status, state in (("BLOCKED", "running"), ("PASS", "idle")):
+        remember(history, snapshot, 11, {"state": state, "data": {"status": status, "fields": ["focus"],
+                                                                   "snapshot": snapshot.arguments["snapshot"]}})
+    assert not history.snapshots
+    guard = inputs("ui_query", "missing-name-field")
+    payload = {"state": "idle", "data": {"status": "FAIL", "reason": "unknown UI fields",
+                                          "invalid_fields": ["name"], "allowed_fields": [
+                                              "focus", "selection", "value", "text", "enabled", "visible", "window"]}}
+    assert observe(guard, exchange(guard, payload)) == "UNEXPECTED_TARGET_STATE"
+    assert observe(guard, exchange(guard, payload), phase="idle") == "FIELD_VALIDATION_REFUSAL"
+
+
+def test_live_tree_and_annotation_are_retained_without_dispatching_physical_input():
+    history = ActiveHistory("candidate", 812)
+    tree = inputs("ui_get_window_tree")
+    def element(name, left):
+        return {"automationId": name, "rect": {"left": left, "top": 0, "right": left + 10, "bottom": 10}}
+    remember(history, tree, 15, {"data": {"windows": [{"children": [
+        element("Ncd047DragSource", 0), element("Ncd047DragDestination", 20),
+    ]}]}})
+    assert history.facts["verified-tree-cache"]["requestIds"] == [15]
+    drag = inputs("ui_drag", "cached-ids")
+    assert history.decision(drag, {drag.tool}) == {
+        "status": "UNMET_PREREQUISITES", "missing": ["isolated-display-and-owned-input-receiver"],
+    }
+    capture = inputs("ui_take_annotated_screenshot", "expanded-jpeg")
+    wire = exchange(capture, {})
+    wire["response"]["result"] = {"content": [
+        {"type": "image", "data": "c2FtcGxl"},
+        {"type": "text", "text": json.dumps({"generation": 3, "process_id": 812,
+                                             "elements": [{"id": 7, "automationId": "Ncd047Control"}]})},
+    ]}
+    decision = history.decision(capture, {capture.tool})
+    history.remember(capture, decision, wire, observe(capture, wire, side=history.side, pid=history.pid))
+    assert history.facts["current-annotation"] == {"requestIds": [7], "values": {"element_id": 7, "generation": 3}}
+    click = inputs("ui_click_annotated", "current")
+    assert history.decision(click, {click.tool})["missing"] == ["isolated-display-and-owned-input-receiver"]
+    remember(history, capture, 17, {"error": "capture unavailable"})
+    assert history.decision(click, {click.tool})["missing"][0] == "current-annotation"
+
+
+def test_uncertain_mutation_stops_shared_history_without_a_retry():
+    history = ActiveHistory("candidate", 812)
+    action = inputs("ui_click", "id")
+    remember(history, action, 23, {"error": "The click outcome could not be confirmed; do not automatically retry."})
+    assert history.decision(action, {action.tool}) == {
+        "status": "NOT_SENT_AFTER_UNCERTAIN_ACTION", "requestId": 23,
+    }
+
+
+def test_idle_controls_do_not_repeat_the_whole_active_input_inventory():
+    profiles = build_profiles(Path("/private/ncd047/open.txt"))
+    idle = phase_profiles(profiles, "idle")
+    assert inputs("ui_diff", "missing") in idle
+    assert inputs("ui_get_window_tree") in idle
+    assert inputs("ui_events", "read") not in idle
+    assert inputs("ui_click", "id") not in idle
+
+
+def test_a_proven_pre_dispatch_refusal_does_not_poison_later_profiles():
+    history = ActiveHistory("candidate", 812)
+    action = inputs("ui_double_click", "id")
+    remember(history, action, 23, {"error": "The bound debuggee window is unavailable."})
+    assert history.decision(action, {action.tool}) == {"arguments": action.arguments, "sources": []}
