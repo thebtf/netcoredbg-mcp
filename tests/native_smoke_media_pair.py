@@ -505,6 +505,7 @@ class Fixture:
     async def rendezvous(self):
         captured = self.capture
         line = media.rendezvous_line_for(self.source)
+        before = await self.receipt("worker-before")
         point = await captured.call(
             "add_breakpoint", "worker-arm", file=str(self.source), line=line
         )
@@ -531,12 +532,6 @@ class Fixture:
                 frame_id=frame["id"],
                 expression=media.COMPOSITE_EXPRESSION,
             )
-            expected = media_identity(await self.receipt("worker-receipt"))
-            require(
-                media._decode_string_scalar(str(media._result_value(evaluated)))
-                == "|".join(expected),
-                "the stopped worker did not evaluate the fixture's pair in one frame",
-            )
         finally:
             with plans.cleanup_step("remove worker breakpoint"):
                 await captured.call(
@@ -546,6 +541,13 @@ class Fixture:
         async with asyncio.timeout(media.RENDEZVOUS_TIMEOUT_SECONDS):
             while (await captured.call(plans.STATE, "worker-resumed")).get("state") != "running":
                 await asyncio.sleep(media.RENDEZVOUS_POLL_SECONDS)
+        after = await self.receipt("worker-after")
+        require(before == after and media_identity(after) == self.seed,
+                "worker observation changed the original receiver receipt")
+        require(
+            media._decode_string_scalar(str(media._result_value(evaluated))) == "|".join(self.seed),
+            "the stopped worker did not evaluate the original receiver pair in one frame",
+        )
 
 
 async def launch(capture, owned, program, source, publisher):

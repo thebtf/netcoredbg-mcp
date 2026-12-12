@@ -29,6 +29,64 @@ CONFLICT = ("candidate-engine", "previous-receiver")
 LABELS = ["play-action", "engine-state", "play-handler", "app-state"]
 
 
+@pytest.mark.parametrize("drift", [None, "receiver", "worker"])
+def test_worker_pair_is_read_inside_two_running_receiver_observations(tmp_path, drift):
+    from unittest.mock import Mock
+
+    from . import native_smoke_media_pair as observer
+
+    source = tmp_path / "App.cs"
+    source.write_text(observer.media.RENDEZVOUS_STATEMENT + "\n", encoding="utf-8")
+    line = observer.media.rendezvous_line_for(source)
+    observed = []
+    phases = []
+
+    class CaptureWindow(Capture):
+        stopped = False
+
+        async def call(self, tool, phase, **args):
+            phases.append(phase)
+            if tool == "add_breakpoint":
+                self.stopped = True
+                return {"line": line}
+            if tool == observer.plans.STATE:
+                return {"state": "stopped" if self.stopped else "running", "currentThreadId": 23}
+            if tool == "get_call_stack":
+                return {"frames": [{"name": observer.media.WORKER_FRAME_NAME, "id": 71,
+                                    "line": line, "source": str(source)}]}
+            if tool == "evaluate_expression":
+                assert self.stopped and args["frame_id"] == 71
+                observed.append("worker")
+                return {"result": "|".join(CONFLICT if drift == "worker" else IDENTITY)}
+            if tool == "remove_breakpoint":
+                return {"success": True}
+            if tool == "continue_execution":
+                assert self.stopped and args["thread_id"] == 23
+                self.stopped = False
+                return {"success": True}
+            raise AssertionError(tool)
+
+    channel = CaptureWindow(Mock(), tmp_path, tmp_path)
+
+    class Window(observer.Fixture):
+        async def receipt(self, phase):
+            phases.append(phase)
+            assert not channel.stopped, "a suspended UI thread cannot answer an automation request"
+            observed.append("receiver")
+            return {"schema": SCHEMA, "media_engine_id": IDENTITY[0], "media_instance_id": IDENTITY[1],
+                    "sequence": 2 if drift == "receiver" and len(observed) > 1 else 1, "state": "Playing"}
+
+    window = Window(channel, Mock(), source, (5, 1.0), 42, {}, source, 1, seed=IDENTITY)
+    if drift:
+        with pytest.raises(EvidenceError, match="worker|receipt"):
+            asyncio.run(window.rendezvous())
+    else:
+        asyncio.run(window.rendezvous())
+    assert observed == ["receiver", "worker", "receiver"]
+    assert phases.index("worker-before") < phases.index("worker-arm")
+    assert phases.index("worker-resumed") < phases.index("worker-after")
+
+
 def fixture_digests(identity):
     return dict(
         zip(

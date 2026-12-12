@@ -461,6 +461,37 @@ def action_originals(evidence, candidate, reservation):
                    "wire": source_member(evidence, root / "actions-frames.json"), "cases": records}
 
 
+def worker_observation(matched, label, expected):
+    (before,) = matched(label, "worker-before", "ui_text")
+    (arm,) = matched(label, "worker-arm", "add_breakpoint")
+    paused = matched(label, "worker-poll", capture.plans.STATE)[-1]
+    (stack,) = matched(label, "worker-stack", "get_call_stack")
+    (worker,) = matched(label, "worker-private-pair", "evaluate_expression")
+    (disarm,) = matched(label, "worker-disarm", "remove_breakpoint")
+    (resume,) = matched(label, "worker-resume", "continue_execution")
+    running = matched(label, "worker-resumed", capture.plans.STATE)[-1]
+    (after,) = matched(label, "worker-after", "ui_text")
+    window = (before, arm, paused, stack, worker, disarm, resume, running, after)
+    require(all(a[3]["received"] < b[3]["sent"] for a, b in zip(window, window[1:])),
+            "worker samples did not enclose one stopped interval")
+    thread = paused[1]["currentThreadId"]
+    require(paused[1]["state"] == "stopped" and running[1]["state"] == "running"
+            and type(thread) is int and thread > 0 and resume[0] == {"thread_id": thread}
+            and arm[0] == disarm[0] and arm[1]["line"] == arm[0]["line"],
+            "worker thread or breakpoint changed before resumption")
+    (frame,) = (item for item in stack[1]["frames"] if item.get("name") == media.media.WORKER_FRAME_NAME)
+    require(frame["line"] == arm[0]["line"] and Path(frame["source"]) == Path(arm[0]["file"])
+            and worker[0] == {"frame_id": frame["id"], "expression": media.media.COMPOSITE_EXPRESSION},
+            "worker sample did not read the stopped frame")
+    first, last = (json.loads(item[1]["text"]) for item in (before, after))
+    require(before[0] == after[0] == {"action": "read", "automation_id": "mediaReceipt"}
+            and first == last and media.media_identity(first) == expected
+            and media.media._decode_string_scalar(str(media.media._result_value(worker[1]))) == "|".join(expected),
+            "worker and running receiver did not observe one identity")
+    return {"call": worker[3], "frameId": frame["id"], "threadId": thread,
+            "before": before[3], "resume": resume[3], "after": after[3]}
+
+
 def media_originals(evidence, private, candidate, reservation):
     from .native_media_publication import validate_publication
 
@@ -531,7 +562,8 @@ def media_originals(evidence, private, candidate, reservation):
             media.check_public_text(frames[index]["text"], tokens)
             requests.append({"frameIndex": index, "requestId": ident, **frames[index]})
     def matched(case, phase, tool):
-        return [wire.take(key, tool) for key, row in calls.items() if row["case"] == case and row["phase"] == phase]
+        exchanges = [wire.take(key, tool) for key, row in calls.items() if row["case"] == case and row["phase"] == phase]
+        return sorted(exchanges, key=lambda exchange: exchange[3]["sent"])
 
     def foreign_refusal(case, phase, tool, run):
         (reply,) = [row for row in replies if row["case"] == case and row["phase"] == phase]
@@ -604,19 +636,16 @@ def media_originals(evidence, private, candidate, reservation):
                 _, marked, _, _ = wire.take(mark, media.MARK, {"run_id": run, "agent_mode": True})
                 session = marked["cursor"]["sources"]["trace_source"]["session"]["session_id"]
                 label = "replacement-worker" if name == "fresh" else "worker"
-                (sample,) = (key for key, row in calls.items() if row["case"] == label and row["phase"] == "worker-resume")
-                arguments, _, _, _ = wire.take(sample, "continue_execution")
-                thread = arguments["thread_id"]
-                (worker,) = matched(label, "worker-private-pair", "evaluate_expression")
+                worker = worker_observation(matched, label, identities[name]["live"])
+                thread = worker["threadId"]
                 (trace_hit,) = matched(name, "private-handler-trace", "get_trace_delta")
                 (original_hit,) = trace_hit[1]["entries"]
                 independent = "|".join(identities[name]["live"])
-                require(media.media._decode_string_scalar(str(media.media._result_value(worker[1]))) == independent
-                        and media.media._decode_string_scalar(original_hit["value"]) == independent
+                require(media.media._decode_string_scalar(original_hit["value"]) == independent
                         and original_hit["tracepoint_id"] == record["tracepointId"],
                         f"{name}: private stopped-frame or handler hit differs from the original receiver")
                 independent_proof.update(
-                    dap={"call": worker[3], "frameId": worker[0]["frame_id"], "threadId": thread},
+                    dap=worker,
                     trace={"call": trace_hit[3], "file": original_hit["file"], "line": original_hit["line"],
                            "tracepointId": original_hit["tracepoint_id"]},
                 )

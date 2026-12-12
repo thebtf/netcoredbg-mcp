@@ -100,6 +100,37 @@ def test_assembly_needs_the_plan_that_was_replayed(tmp_path, substitution):
         receipt.verify_profile_inputs(tmp_path)
 
 
+def test_worker_observation_binds_the_original_running_window_across_the_stop():
+    owner = receipt.media
+    identity = ("engine", "instance")
+    observed = json.dumps({"schema": owner.media.CORRELATION_SCHEMA, "media_engine_id": identity[0],
+                           "media_instance_id": identity[1], "sequence": 2, "state": "Playing"})
+    target = {"action": "read", "automation_id": "mediaReceipt"}
+    source = {"file": "App.cs", "line": 27}
+    events = [
+        ("worker-before", "ui_text", target, {"text": observed}),
+        ("worker-arm", "add_breakpoint", source, {"line": 27}),
+        ("worker-poll", receipt.capture.plans.STATE, {}, {"state": "stopped", "currentThreadId": 12}),
+        ("worker-stack", "get_call_stack", {"levels": 32}, {"frames": [{"id": 71, "source": "App.cs", "line": 27,
+                                                                     "name": owner.media.WORKER_FRAME_NAME}]}),
+        ("worker-private-pair", "evaluate_expression", {"expression": owner.media.COMPOSITE_EXPRESSION, "frame_id": 71},
+         {"result": "|".join(identity)}),
+        ("worker-disarm", "remove_breakpoint", source, {"removed": True}),
+        ("worker-resume", "continue_execution", {"thread_id": 12}, {"success": True}),
+        ("worker-resumed", receipt.capture.plans.STATE, {}, {"state": "running"}),
+        ("worker-after", "ui_text", target, {"text": observed}),
+    ]
+
+    def matched(label, phase, tool):
+        return [(args, result, {}, {"sent": 2 * i, "received": 2 * i + 1})
+                for i, (name, method, args, result) in enumerate(events) if (name, method) == (phase, tool)]
+
+    assert receipt.worker_observation(matched, "worker", identity)["threadId"] == 12
+    events[-1], events[-2] = events[-2], events[-1]
+    with pytest.raises(ValueError, match="stopped interval"):
+        receipt.worker_observation(matched, "worker", identity)
+
+
 def frames(request_id, tool, arguments, reply_id):
     messages = (
         ("sent", {"id": request_id, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}),
