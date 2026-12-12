@@ -134,6 +134,14 @@ def capture_rows(result: Call, name: str, expected: dict, arguments: dict | None
     require(observed == expected, f"capture disagrees with effective WPF values: {observed}")
 
 
+def check_duplicate(duplicate: Call, prior: list[Call]) -> None:
+    refusal = checked(duplicate, "FAIL")
+    names = sorted(item.arguments["snapshot"] for item in prior if item.name == "ui_snapshot")
+    require(refusal.get("reason") == "snapshot name already exists"
+            and refusal.get("available_snapshots") == names,
+            "duplicate capture did not preserve the names")
+
+
 def unchanged_focus(first: Call, second: Call, diff: Call) -> None:
     def sample(capture, name):
         data = checked(capture, "PASS")
@@ -315,14 +323,8 @@ class Session:
             f"max_results=1 did not bound the page to the root: {paged_data}",
         )
         duplicate = await self.capture("initial")
+        check_duplicate(duplicate, calls)
         calls.append(duplicate)
-        refusal = checked(duplicate, "FAIL")
-        require(
-            refusal.get("reason") == "snapshot name already exists"
-            and refusal.get("available_snapshots")
-            == sorted(["initial", "later", "same", "paged", *[name for name, _ in SNAPSHOT_SELECTORS]]),
-            "duplicate capture did not preserve the names",
-        )
 
         # The one restore, then the reverse half of every buffer and the retained history.
         restored_fixture, after = await self.oracle.observe("snapshot-restore", self.wire.next_id)

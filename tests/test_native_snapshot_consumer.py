@@ -98,6 +98,17 @@ def test_a_capture_must_match_the_fixtures_own_fields_and_count():
         observer.capture_rows(answer("ui_snapshot", {**data, "element_count": 3}), "s", values)
 
 
+def test_duplicate_refusal_preserves_all_and_only_stored_names():
+    calls = [Call("ui_snapshot", {"snapshot": name}, {}, {}) for name in ("initial", "added-by-client")]
+    calls.append(Call("ui_diff", {}, {}, {}))
+    data = {"status": "FAIL", "reason": "snapshot name already exists",
+            "available_snapshots": ["added-by-client", "initial"]}
+    observer.check_duplicate(answer("ui_snapshot", data), calls)
+    for names in (["initial"], ["added-by-client", "initial", "stale"]):
+        with pytest.raises(ObservationError, match="preserve"):
+            observer.check_duplicate(answer("ui_snapshot", {**data, "available_snapshots": names}), calls)
+
+
 def test_retained_focus_diff_must_use_two_captures_of_the_same_focus():
     def sample(name, focus):
         return answer("ui_snapshot", {
