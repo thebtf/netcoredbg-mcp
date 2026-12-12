@@ -90,7 +90,7 @@ def test_recovery_diagnostics_do_not_replace_full_installed_coverage(platform):
     assert set(focus) == {smoke.controls.DURABLE, smoke.SCENARIO}
     assert set(focus) < set(full)
     assert smoke.behavior.UI in full and smoke.behavior.UI not in focus
-    assert (smoke.behavior.WRAPPERS in full) == platform.startswith("linux-")
+    assert smoke.behavior.WRAPPERS in full and smoke.behavior.WRAPPERS not in focus
 
 
 def test_active_console_line_anchors_match_the_fixture_program():

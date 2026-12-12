@@ -283,6 +283,10 @@ def observe_posix_families(root, inputs):
     prepared = dict(inputs, stockAdapter=str(adapter), stockAdapterSha256=stock['asset']['memberSha256'])
     result = asyncio.run(capture_installed(root, prepared, evidence / 'behavior'))
     verify_install(inputs)
+    if os.environ['CANDIDATE_SCOPE'] == 'candidate-wrappers':
+        from .native_posix_behavior import WRAPPERS
+        require(not result['issues'] and result['smokePairs'][WRAPPERS]['status'] == 'BOTH_REPLAYED',
+                f'Unconfirmed installed wrappers: {result["issues"]}')
     if os.environ['CANDIDATE_SCOPE'] == 'candidate-darwin':
         for side in ('reference', 'candidate'):
             selected = f'darwin-diagnostics/{side}'
@@ -321,7 +325,7 @@ def observe(root, origin):
         save(root / 'evidence/candidate.json', inputs)
         return
     verify_install(inputs)
-    if os.environ['CANDIDATE_SCOPE'] in ('candidate-darwin', 'candidate-posix', 'candidate-controls', 'candidate-ui-refusals'):
+    if os.environ['CANDIDATE_SCOPE'] in ('candidate-darwin', 'candidate-posix', 'candidate-controls', 'candidate-ui-refusals', 'candidate-wrappers'):
         require(origin.platform in posix.PLATFORMS, 'a POSIX candidate is required')
         observe_posix_families(root, installer.prepare_observers(root, inputs))
         return

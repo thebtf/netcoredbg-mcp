@@ -248,12 +248,85 @@ def replay_evidence_followup(wire, calls, label, run_id, admission, start, termi
     return {"evidence": evidence, "delta": followup}
 
 
+def witness_interval(interval):
+    start, end = interval
+    require(type(start) is type(end) is int and 0 < start < end, "invalid marker clock interval")
+    return start, end
+
+
+def darwin_wait_elapsed(row, label):
+    proof = row["darwinFileWitness"]
+    timings = proof["timings"]
+    sent, admitted = witness_interval(timings[label])
+    sampled, active = witness_interval(timings[f"{label}-active"])
+    observed_before, observed_after = witness_interval(proof["absences"][label])
+    written, ready = witness_interval(proof["publications"][label])
+    wait_sent, finished = witness_interval(timings[f"{label}-wait"])
+    retained, received = witness_interval(timings[f"{label}-result"])
+    floor = (probe.DARWIN_WAIT_MS - probe.WAIT_CLOCK_TOLERANCE_MS) * probe.NS_PER_MS
+    require(observed_before <= sent < admitted <= sampled < active <= observed_after
+            <= written < ready <= wait_sent < finished <= retained < received
+            and ready < sent + floor <= finished,
+            f"{label}: marker was not published while the original wait was held")
+    return finished - sent
+
+
+def replay_darwin_stopped_marker(folder, project, row, wire):
+    from .native_posix_smoke_controls import require_stopped
+
+    label = "plan-stop"
+    plan, marker = probe.wrapper_plan(
+        PurePosixPath(project), label, wait_ms=probe.DARWIN_STOP_WAIT_MS
+    )
+    run_id = row["runIds"][label]
+    require(isinstance(run_id, str) and run_id and list(row["runIds"].values()).count(run_id) == 1,
+            "stopped marker reused another run identity")
+    calls = row["calls"]
+    _, started, _, admission = wire.take(calls[label], capture.plans.RUN, {"plan": plan})
+    require(capture.plans.run_id_of(started) == run_id
+            and not probe.admission_error(started, run_id, agent_mode=False),
+            "stopped marker did not start its original wait")
+    args = {"run_id": run_id}
+    _, active, _, sampled = wire.take(calls[f"{label}-active"], capture.plans.RESULT, args)
+    _, stopped, _, stop = wire.take(calls[f"{label}-stop"], probe.STOP, args)
+    _, retained, _, result = wire.take(calls[f"{label}-result"], capture.plans.RESULT, args)
+    require(capture.state.active_result(active, run_id) and admission["received"] < sampled["sent"]
+            and sampled["received"] < stop["sent"] and stop["received"] < result["sent"],
+            "stopped marker is missing the original ordered active, stop and retained exchanges")
+    require_stopped(stopped, retained, run_id)
+    require(retained["cleanup"]["attempted"] == [], "stopped wait performed unrelated cleanup")
+    proof = row["darwinFileWitness"]
+    timings = proof["timings"]
+    sent, admitted = witness_interval(timings[label])
+    sampled, active_reply = witness_interval(timings[f"{label}-active"])
+    stop_sent, stopped_at = witness_interval(timings[f"{label}-stop"])
+    retained_sent, _ = witness_interval(timings[f"{label}-result"])
+    absent_before, absent_after = witness_interval(proof["absences"][label])
+    written, ready = witness_interval(proof["publications"][label])
+    floor = (probe.DARWIN_STOP_WAIT_MS - probe.WAIT_CLOCK_TOLERANCE_MS) * probe.NS_PER_MS
+    require(absent_before <= sent < admitted <= sampled < active_reply <= stop_sent < stopped_at
+            <= absent_after <= written < ready <= retained_sent
+            and stopped_at < sent + floor,
+            "stopped marker was not kept absent until the original stop completed")
+    return darwin_marker_value(folder / capture.state.PROBE_PROFILES / marker.name)
+
+
+def darwin_marker_value(path):
+    seed = capture.load(path)
+    value = seed.get("run_id")
+    require(seed.keys() == {"run_id"} and isinstance(value, str)
+            and re.fullmatch(r"[0-9a-f]{32}", value),
+            "invalid original Darwin marker nonce")
+    return value
+
+
 def probe_profile(folder, observation, label, tool, platform, *, historical=False):
     row = observation["rows"][capture.state.PROBE_PROFILES]
     wire = Connection(capture.load(folder / "frames.json"))
     args, body, envelope, locator = wire.take(row["calls"][label], tool)
     omitted = label.startswith("default-") or label == "plan-run-omitted"
     wrapped = tool in (probe.VALIDATE_PROBE, probe.RUN_PROBE)
+    darwin = platform.startswith("macos-") and not historical
     if wrapped:
         keys = {"probe"} if omitted else {"probe", "name", "phase", "budgets", "agent_mode"}
         require(args.keys() == keys, f"{label}: optional argument substitution")
@@ -267,7 +340,8 @@ def probe_profile(folder, observation, label, tool, platform, *, historical=Fals
         require(spec["path"] == marker["path"] and capture.load(original) == {"run_id": original_value},
                 f"{label}: original file value or path differs")
         if tool == probe.VALIDATE_PROBE:
-            require(marker["opened"] == [], f"{label}: validate-only probe opened the original file")
+            if not darwin:
+                require(marker["opened"] == [], f"{label}: validate-only opened the original file")
     else:
         require(args.keys() == ({"plan"} if omitted else {"plan", "agent_mode"})
                 and (omitted or args["agent_mode"] is True), "incorrect direct plan agent profile")
@@ -281,6 +355,9 @@ def probe_profile(folder, observation, label, tool, platform, *, historical=Fals
         require(seed.keys() == {"run_id"} and isinstance(seed["run_id"], str) and seed["run_id"],
                 f"{label}: invalid original plan marker")
         original_value = seed["run_id"]
+        if darwin:
+            plan, marker = probe.wrapper_plan(path.parent, label, wait_ms=probe.DARWIN_WAIT_MS)
+            require(path == marker and args["plan"] == plan, f"{label}: Darwin wait plan differs")
     result = None
     followups = {}
     if tool == probe.VALIDATE_PROBE:
@@ -298,9 +375,31 @@ def probe_profile(folder, observation, label, tool, platform, *, historical=Fals
         if wrapped:
             require(body.get("run_created") is True and not probe.wrapper_error(body, args),
                     f"{label}: wrong generated wrapper")
+        elapsed = wait_ms = None
+        if darwin:
+            from .native_posix_smoke_controls import require_clean_terminal
+
+            _, waited, _, wait = wire.take(row["calls"][f"{label}-wait"], probe.WAIT,
+                                          {"run_id": run_id, "timeout_ms": 8000})
+            require_clean_terminal(terminal)
+            require(waited.get("run_id") == run_id and waited.get("status") == "PASS"
+                    and waited.get("final") is True and waited.get("cleanup") == terminal["cleanup"]
+                    and terminal["cleanup"]["attempted"] == []
+                    and locator["received"] < wait["sent"] < wait["received"] < result["sent"],
+                    f"{label}: wait and retained completion did not confirm the same cleanup")
+            if not wrapped:
+                _, active, _, sample = wire.take(
+                    row["calls"][f"{label}-active"], capture.plans.RESULT, {"run_id": run_id}
+                )
+                require(capture.state.active_result(active, run_id)
+                        and locator["received"] < sample["sent"]
+                        and sample["received"] < wait["sent"],
+                        f"{label}: missing same-run active result before the original wait")
+                wait_ms, elapsed = probe.DARWIN_WAIT_MS, darwin_wait_elapsed(row, label)
         phase = args.get("phase", "after")
         effect = probe.terminal_probe(terminal, run_id, "run_probe" if wrapped else "observe-file",
-                                      "probe" if wrapped else "observe", phase)
+                                      "probe" if wrapped else "observe", phase,
+                                      wait_ms=wait_ms, elapsed_ns=elapsed)
         require(effect["status"] == "PASS" and effect["kind"] == "file.json"
                 and effect["name"] == spec["name"]
                 and effect["resolved_path"] == spec["path"] and effect["jsonpath"] == capture.plans.EXPRESSION
@@ -1573,6 +1672,63 @@ def replay_current_wrapper(evidence, original, folder, observation, identity, sc
     return replay_wrapper(folder, observation, scenario, identity["platform"], side=side)
 
 
+def replay_darwin_marker_witness(folder, observation, row, wire):
+    proof = row["darwinFileWitness"]
+    project = PurePosixPath(observation["project"])
+    require(project.is_absolute(), "Darwin markers are not in the original project")
+    validation_paths = {
+        "probe-validate": project / "wrapper-probe-marker.json",
+        "default-validate": project / "wrapper-default-marker.json",
+        "malformed-validate": project / "wrapper-malformed-budget-marker.json",
+        "malformed-run": project / "wrapper-malformed-budget-marker.json",
+    }
+    direct = {"plan-run-agent", "plan-run-omitted", "plan-stop"}
+    require(proof["absences"].keys() == validation_paths.keys() | direct
+            and proof["publications"].keys() == {"probe-run", "default-run", *direct}
+            and proof["timings"].keys() == row["calls"].keys(), "incomplete Darwin marker witness")
+    calls = {ident: label for label, ident in row["calls"].items()}
+    require(len(calls) == len(row["calls"]), "Darwin marker witness reused an original request ID")
+    end_time, end_frame = 0, -1
+    seen = set()
+    for index, request in wire.tool_requests():
+        label = calls.get(request["id"])
+        if label is None:
+            continue
+        _, _, _, loc = wire.take(request["id"], request["params"]["name"])
+        start, end = witness_interval(proof["timings"][label])
+        require(end_frame < index and end_time <= start, "marker clocks disagree with wire order")
+        end_time, end_frame = end, loc["received"]
+        seen.add(label)
+    require(seen == row["calls"].keys(), "Darwin marker witness contains an unobserved request")
+    last_validation = 0
+    for label, path in validation_paths.items():
+        tool = probe.RUN_PROBE if label == "malformed-run" else probe.VALIDATE_PROBE
+        args, _, _, _ = wire.take(row["calls"][label], tool)
+        start, end = witness_interval(proof["timings"][label])
+        before, after = witness_interval(proof["absences"][label])
+        require(row["markers"][label]["path"] == args["probe"]["path"] == str(path)
+                and before <= start < end <= after, f"{label}: missing absent-file bracket")
+        last_validation = max(last_validation, after)
+    markers = folder / capture.state.PROBE_PROFILES
+    values = [replay_darwin_stopped_marker(folder, str(project), row, wire)]
+    for label in direct - {"plan-stop"}:
+        _, path = probe.wrapper_plan(project, label, wait_ms=probe.DARWIN_WAIT_MS)
+        values.append(darwin_marker_value(markers / path.name))
+    for label, validation in (("probe-run", "probe-validate"), ("default-run", "default-validate")):
+        marker = row["markers"][validation]
+        start, _ = witness_interval(proof["timings"][label])
+        written, ready = witness_interval(proof["publications"][label])
+        name = validation_paths[validation].name
+        require(last_validation <= written < ready <= start and marker["artifact"] == name,
+                f"{label}: wrapper marker was not published between validation and execution")
+        values.append(darwin_marker_value(markers / name))
+    require(not (markers / validation_paths["malformed-run"].name).exists()
+            and len(set(values)) == len(values)
+            and not any(value in json.dumps(message) for direction, message in wire.frames
+                        if direction == "sent" for value in values),
+            "Darwin marker value was reused or disclosed to the installed peer outside its file")
+
+
 def _replay_wrapper(folder, observation, scenario, platform, *, side, historical):
     row = observation["rows"][scenario]
     wire = Connection(capture.load(folder / "frames.json"))
@@ -1611,23 +1767,35 @@ def _replay_wrapper(folder, observation, scenario, platform, *, side, historical
               "probe-run": probe.RUN_PROBE, "default-run": probe.RUN_PROBE,
               "plan-run-agent": capture.plans.RUN, "plan-run-omitted": capture.plans.RUN}
     malformed = {"malformed-validate": probe.VALIDATE_PROBE, "malformed-run": probe.RUN_PROBE}
+    darwin = platform.startswith("macos-") and not historical
+    expected_runs = {"probe-run", "default-run", "plan-run-agent", "plan-run-omitted"}
+    expected_ids = expected_runs | {"plan-stop"} if darwin else expected_runs
     require(row["markers"].keys() == {"probe-validate", "default-validate", *malformed}
-            and row["runIds"].keys() == {"probe-run", "default-run", "plan-run-agent", "plan-run-omitted"},
+            and row["runIds"].keys() == expected_ids,
             "wrapper omitted an explicit, malformed or default observation")
     for label, tool in malformed.items():
         args, result, envelope, _ = wire.take(row["calls"][label], tool)
         marker = row["markers"][label]
         require(args["budgets"]["max_actions"] == "not-an-integer" and args["probe"]["path"] == marker["path"]
-                and marker["opened"] == [] and capture.load(folder / scenario / marker["artifact"]) == {"run_id": marker["value"]}
+                and not capture.plans.run_id_of(result)
                 and not probe.validation_error(result, args, malformed=True) and not probe.admission_hints_error(envelope, running=False),
-                "malformed wrapper budget did not refuse before opening the marker")
-    watchers = row["validationFileObservations"]
-    require(not watchers if platform == "windows-x64" else watchers.keys() == {"valid", "invalid", "default"}
-            and not any(capture.state.receiver_events(sample) for sample in watchers.values()),
-            "wrapper validation opened an independently seeded file")
+                "malformed wrapper budget did not refuse before running the probe")
+        if not darwin:
+            original = capture.load(folder / scenario / marker["artifact"])
+            require(marker["opened"] == [] and original == {"run_id": marker["value"]},
+                    "malformed wrapper budget did not refuse before opening the marker")
+    if darwin:
+        replay_darwin_marker_witness(folder, observation, row, wire)
+    else:
+        watchers = row["validationFileObservations"]
+        linux_watches = watchers.keys() == {"valid", "invalid", "default"}
+        require(not watchers if platform == "windows-x64" else linux_watches
+                and not any(capture.state.receiver_events(sample) for sample in watchers.values()),
+                "wrapper validation opened an independently seeded file")
     result = {label: probe_profile(folder, observation, label, tool, platform, historical=historical)
               for label, tool in labels.items()}
-    for label, run_id in row["runIds"].items():
+    for label in expected_runs:
+        run_id = row["runIds"][label]
         _, waited, _, _ = wire.take(row["calls"][f"{label}-wait"], probe.WAIT, {"run_id": run_id, "timeout_ms": 8000})
         require(waited["run_id"] == run_id and waited["final"] is True, "wrapper wait did not settle the admitted run")
     return result

@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 import shutil
+import sys
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -21,10 +22,15 @@ RUN_PROBE = "runtime_smoke_run_probe"
 EVIDENCE_BUNDLE = "runtime_smoke_evidence_bundle"
 EVENT_DELTA = "runtime_smoke_get_event_delta"
 WAIT = "runtime_smoke_wait_for_result"
+STOP = "runtime_smoke_stop"
 REMOVE = "debug.tracepoint.remove"
 SCHEMA = "netcoredbg.runtime_smoke.v2"
 BUDGETS = {"max_actions": 1, "max_elapsed_seconds": 8}
 INVALID_BUDGET = "budgets.max_actions must be an integer"
+DARWIN_WAIT_MS = 1500
+DARWIN_STOP_WAIT_MS = 6000
+WAIT_CLOCK_TOLERANCE_MS = 30
+NS_PER_MS = 1_000_000
 
 
 _ADMISSION_ACTIONS = (EVIDENCE_BUNDLE, WAIT, "runtime_smoke_tail_events", smoke.RESULT, "runtime_smoke_stop")
@@ -46,8 +52,8 @@ def admission_hints_error(envelope: dict, *, running: bool) -> str | None:
 
 
 class ProfileWire:
-    def __init__(self, peer: smoke.Peer, calls: dict[str, int]):
-        self.peer, self.calls = peer, calls
+    def __init__(self, peer: smoke.Peer, calls: dict[str, int], *, timings=None):
+        self.peer, self.calls, self.timings = peer, calls, timings
 
     async def payload(self, label: str, name: str, /, **arguments) -> dict:
         return application_data(await self.tool(label, name, **arguments))
@@ -60,9 +66,12 @@ class ProfileWire:
             while f"{label}-{occurrence}" in self.calls:
                 occurrence += 1
             label = f"{label}-{occurrence}"
+        sent = time.monotonic_ns() if self.timings is not None else None
         key = await self.peer.begin("tools/call", {"name": name, "arguments": arguments})
         self.calls[label] = key
         response = await self.peer.response(key)
+        if self.timings is not None:
+            self.timings[label] = [sent, time.monotonic_ns()]
         if "error" in response:
             return {"protocolError": response["error"]}
         result = response["result"]
@@ -164,7 +173,7 @@ _EMPTY_APP_DIAGNOSTICS_CURSOR = {"app_diagnostics": {"after_index": 0, "entry_co
 
 
 def bundle_followup(packet: dict, run_id: str, *, expected_action_count: int = 1) -> dict:
-    """Follow bounded evidence for the issued plan; wrapper profiles run one generated no-op."""
+    """Follow bounded evidence for the issued plan and its expected action count."""
     events = lifecycle_events(packet, run_id, 0)
     final = packet.get("final")
     result = packet.get("result")
@@ -232,7 +241,8 @@ def verify_evidence_delta(packet: dict, bundle: dict, run_id: str) -> None:
     verify_delta_guidance(packet, continuation)
 
 
-def terminal_probe(result: dict, run_id: str, case_id: str, transition_id: str, phase: str) -> dict:
+def terminal_probe(result: dict, run_id: str, case_id: str, transition_id: str, phase: str, *,
+                   wait_ms: int | None = None, elapsed_ns: int | None = None) -> dict:
     smoke.require(result.get("run_id") == run_id and result.get("status") == "PASS"
                   and result.get("final") is True and type(result.get("action_count")) is int
                   and result["action_count"] == 1, "the admitted run did not finish one action successfully")
@@ -240,8 +250,19 @@ def terminal_probe(result: dict, run_id: str, case_id: str, transition_id: str, 
     (transition,) = case["transitions"]
     probes = transition["probes"]
     (action,) = transition["actions"]
-    smoke.require(action.get("route") == "noop" and action.get("status") == "PASS"
-                  and case["actions"] == [action], "the generated no-op was not the only completed action")
+    smoke.require(action.get("status") == "PASS" and case["actions"] == [action],
+                  "the result did not retain the only completed action")
+    if wait_ms is None:
+        smoke.require(action.get("route") == "noop", "the generated no-op did not complete")
+    else:
+        normalized, duration = action.get("idle_ms"), action.get("duration_ms")
+        floor = wait_ms - WAIT_CLOCK_TOLERANCE_MS
+        smoke.require(action.get("route") == "wait"
+                      and type(normalized) is int and normalized == wait_ms
+                      and type(duration) is int and duration >= floor and type(elapsed_ns) is int
+                      and elapsed_ns >= (duration - WAIT_CLOCK_TOLERANCE_MS) * NS_PER_MS
+                      and elapsed_ns >= floor * NS_PER_MS,
+                      "the result did not prove the awaited wait action")
     (probe,) = probes[phase]
     smoke.require(case["id"] == case_id and case["status"] == "PASS"
                   and transition["id"] == transition_id and transition["status"] == "PASS"
@@ -251,8 +272,10 @@ def terminal_probe(result: dict, run_id: str, case_id: str, transition_id: str, 
 
 
 def verify_file_effect(result: dict, run_id: str, original: Path, archived: Path, value: str,
-                       probe_name: str, phase: str, *, case_id: str, transition_id: str) -> None:
-    observed = terminal_probe(result, run_id, case_id, transition_id, phase)
+                       probe_name: str, phase: str, *, case_id: str, transition_id: str,
+                       wait_ms: int | None = None, elapsed_ns: int | None = None) -> None:
+    observed = terminal_probe(result, run_id, case_id, transition_id, phase,
+                              wait_ms=wait_ms, elapsed_ns=elapsed_ns)
     actual = archived.read_bytes()
     smoke.require(original.read_bytes() == actual and json.loads(actual) == {"run_id": value},
                   "the original marker changed or was replaced in the archived witness")
@@ -295,11 +318,40 @@ def stage_marker(marker: Path, evidence: Path) -> tuple[Path, str]:
     return archived, value
 
 
+def wrapper_plan(project, label: str, *, wait_ms: int | None = None) -> tuple[dict, Path]:
+    filename = f"wrapper-plan-{label.removeprefix('plan-').removeprefix('run-')}-marker.json"
+    path = project / filename
+    action = {"kind": "ui.noop"} if wait_ms is None else {"kind": "wait", "idle_ms": wait_ms}
+    plan = {"schema": SCHEMA, "name": "wrapper-direct-plan", "budgets": BUDGETS,
+            "cases": [{"id": "observe-file", "transitions": [{"id": "observe", "action": action,
+                "settle": {"idle_ms": 0}, "probes": [{"kind": "file.json", "name": "plan-file",
+                    "path": str(path), "jsonpath": smoke.EXPRESSION, "phase": "after"}]}]}]}
+    return plan, path
+
+
+def marker_absent_at(path: Path) -> int:
+    smoke.require(not os.path.lexists(path), f"marker already exists: {path.name}")
+    return time.monotonic_ns()
+
+
+def publish_marker(path: Path, evidence: Path, publications: dict, label: str) -> tuple[Path, str]:
+    before = marker_absent_at(path)
+    archived, value = stage_marker(path, evidence)
+    publications[label] = [before, time.monotonic_ns()]
+    return archived, value
+
+
 async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: Path,
                                  evidence: Path, record: dict) -> None:
     evidence.mkdir(exist_ok=True)
     record.update(calls={}, markers={}, checkpoints={}, runIds={}, errors=[], differences=[])
-    wire = ProfileWire(peer, record["calls"])
+    darwin = timings = None
+    if sys.platform == "darwin":
+        timings = {}
+        darwin = record["darwinFileWitness"] = {
+            "timings": timings, "absences": {}, "publications": {},
+        }
+    wire = ProfileWire(peer, record["calls"], timings=timings)
     errors = record["errors"]
 
     async def checkpoint(label: str) -> None:
@@ -320,46 +372,61 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
                  "budgets": BUDGETS, "agent_mode": True}
     invalid = {**arguments, "probe": {**probe, "path": str(malformed_marker)},
                "budgets": {**BUDGETS, "max_actions": "not-an-integer"}}
-    from .native_smoke_state_matrix import watch_relative_payloads
+    from . import native_smoke_state_matrix as state
 
     default_marker = project / "wrapper-default-marker.json"
     defaults = {"probe": {**probe, "path": str(default_marker)}}
     paths = {"valid": marker, "invalid": malformed_marker, "default": default_marker}
-    originals = {name: stage_marker(path, evidence) for name, path in paths.items()}
-    observations = record["validationFileObservations"] = {}
-    with watch_relative_payloads(paths, observations) as poll:
-        async def monitor() -> None:
-            while True:
-                poll()
-                await asyncio.sleep(0.02)
+    validations = (
+        ("probe-validate", VALIDATE_PROBE, arguments, "valid", False),
+        ("default-validate", VALIDATE_PROBE, defaults, "default", False),
+        ("malformed-validate", VALIDATE_PROBE, invalid, "invalid", True),
+        ("malformed-run", RUN_PROBE, invalid, "invalid", True),
+    )
 
-        watcher = asyncio.create_task(monitor())
-        try:
-            for label, tool, supplied, key, malformed in (
-                ("probe-validate", VALIDATE_PROBE, arguments, "valid", False),
-                ("default-validate", VALIDATE_PROBE, defaults, "default", False),
-                ("malformed-validate", VALIDATE_PROBE, invalid, "invalid", True),
-                ("malformed-run", RUN_PROBE, invalid, "invalid", True),
-            ):
-                envelope = await wire.tool(label, tool, **supplied)
-                reply = application_data(envelope)
-                archived, value = originals[key]
-                record["markers"][label] = {"path": str(paths[key]), "artifact": archived.name,
-                                            "value": value, "opened": poll()}
-                error = validation_error(reply, supplied, malformed=malformed) or admission_hints_error(envelope, running=False)
-                if error:
-                    errors.append(f"{label}: {error}")
-                unexpected_id = smoke.run_id_of(reply)
-                if unexpected_id:
-                    record["runIds"][label] = unexpected_id
-                    await collect_result(wire, label, unexpected_id, errors)
-            if poll():
-                errors.append("validation or refusal opened an independently seeded probe payload")
-        finally:
-            watcher.cancel()
-            (outcome,) = await asyncio.gather(watcher, return_exceptions=True)
-            if isinstance(outcome, Exception):
-                raise outcome
+    async def validate(label, tool, supplied, malformed) -> None:
+        envelope = await wire.tool(label, tool, **supplied)
+        reply = application_data(envelope)
+        error = (validation_error(reply, supplied, malformed=malformed)
+                 or admission_hints_error(envelope, running=False))
+        if error:
+            errors.append(f"{label}: {error}")
+        unexpected_id = smoke.run_id_of(reply)
+        if unexpected_id:
+            record["runIds"][label] = unexpected_id
+            await collect_result(wire, label, unexpected_id, errors)
+
+    if darwin is not None:
+        for label, tool, supplied, key, malformed in validations:
+            path = paths[key]
+            before = marker_absent_at(path)
+            await validate(label, tool, supplied, malformed)
+            darwin["absences"][label] = [before, marker_absent_at(path)]
+            record["markers"][label] = {"path": str(path)}
+        originals = {}
+    else:
+        originals = {name: stage_marker(path, evidence) for name, path in paths.items()}
+        observations = record["validationFileObservations"] = {}
+        with state.watch_relative_payloads(paths, observations) as poll:
+            async def monitor() -> None:
+                while True:
+                    poll()
+                    await asyncio.sleep(0.02)
+
+            watcher = asyncio.create_task(monitor())
+            try:
+                for label, tool, supplied, key, malformed in validations:
+                    await validate(label, tool, supplied, malformed)
+                    archived, value = originals[key]
+                    record["markers"][label] = {"path": str(paths[key]), "artifact": archived.name,
+                                                "value": value, "opened": poll()}
+                if poll():
+                    errors.append("validation or refusal opened a seeded probe payload")
+            finally:
+                watcher.cancel()
+                (outcome,) = await asyncio.gather(watcher, return_exceptions=True)
+                if isinstance(outcome, Exception):
+                    raise outcome
     if any(paths[key].read_bytes() != archived.read_bytes() for key, (archived, _) in originals.items()):
         errors.append("validation or refusal changed an independently seeded probe payload")
     await checkpoint("data-after-validation")
@@ -370,10 +437,16 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
         ("plan-run-agent", project / "wrapper-plan-agent-marker.json", True),
         ("plan-run-omitted", project / "wrapper-plan-omitted-marker.json", False),
     ):
+        wait_ms = None
         if label in ("probe-run", "default-run"):
             explicit = label == "probe-run"
             supplied = arguments if explicit else defaults
-            archived, value = originals["valid" if explicit else "default"]
+            if darwin is None:
+                archived, value = originals["valid" if explicit else "default"]
+            else:
+                archived, value = publish_marker(path, evidence, darwin["publications"], label)
+                marker_label = "probe-validate" if explicit else "default-validate"
+                record["markers"][marker_label].update(artifact=archived.name, value=value)
             case_id, transition_id = "run_probe", "probe"
             phase, name = supplied.get("phase", "after"), supplied["probe"]["name"]
             envelope = await wire.tool(label, RUN_PROBE, **supplied)
@@ -382,12 +455,13 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
             if error or started.get("run_created") is not True:
                 errors.append(f"{label}: {error or 'probe did not report run creation'}")
         else:
-            archived, value = stage_marker(path, evidence)
+            wait_ms = DARWIN_WAIT_MS if darwin is not None else None
+            plan, path = wrapper_plan(project, label, wait_ms=wait_ms)
+            if darwin is None:
+                archived, value = stage_marker(path, evidence)
+            else:
+                absent_before = marker_absent_at(path)
             case_id, transition_id, phase, name = "observe-file", "observe", "after", "plan-file"
-            plan = {"schema": SCHEMA, "name": "wrapper-direct-plan", "budgets": BUDGETS,
-                    "cases": [{"id": case_id, "transitions": [{"id": transition_id,
-                        "action": {"kind": "ui.noop"}, "settle": {"idle_ms": 0},
-                        "probes": [{**probe, "path": str(path), "name": name, "phase": phase}]}]}]}
             args = {"plan": plan, "agent_mode": True} if agent_mode else {"plan": plan}
             envelope = await wire.tool(label, smoke.RUN, **args)
             started = application_data(envelope)
@@ -401,15 +475,44 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
         error = admission_error(started, run_id, agent_mode=agent_mode) or admission_hints_error(envelope, running=True)
         if error:
             errors.append(f"{label}: {error}")
+        if wait_ms is not None:
+            active = await wire.payload(f"{label}-active", smoke.RESULT, run_id=run_id)
+            smoke.require(state.active_result(active, run_id), "direct marker plan was not active")
+            darwin["absences"][label] = [absent_before, marker_absent_at(path)]
+            archived, value = publish_marker(path, evidence, darwin["publications"], label)
         result = await collect_result(wire, label, run_id, errors, admission=started if agent_mode and not error else None)
         try:
+            elapsed = (darwin["timings"][f"{label}-result"][1] - darwin["timings"][label][0]
+                       if wait_ms is not None else None)
             verify_file_effect(result, run_id, path, archived, value, name, phase,
-                               case_id=case_id, transition_id=transition_id)
+                               case_id=case_id, transition_id=transition_id,
+                               wait_ms=wait_ms, elapsed_ns=elapsed)
             if label == "default-run":
                 smoke.require(not result.get("baseline") and not result["cleanup"].get("attempted"),
                               "omitted preflight or guard performed work")
         except (ValueError, KeyError, TypeError) as exc:
             errors.append(f"{label}: {exc}")
+    if darwin is not None:
+        label = "plan-stop"
+        plan, path = wrapper_plan(project, label, wait_ms=DARWIN_STOP_WAIT_MS)
+        absent_before = marker_absent_at(path)
+        started = await wire.payload(label, smoke.RUN, plan=plan)
+        run_id = smoke.run_id_of(started)
+        smoke.require(run_id and run_id not in record["runIds"].values()
+                      and not admission_error(started, run_id, agent_mode=False),
+                      "invalid stopped control admission")
+        record["runIds"][label] = run_id
+        active = await wire.payload(f"{label}-active", smoke.RESULT, run_id=run_id)
+        smoke.require(state.active_result(active, run_id), "stopped control did not stay active")
+        stopped = await wire.payload(f"{label}-stop", STOP, run_id=run_id)
+        smoke.require(state.stopped_result(stopped, run_id), "stop lost the original run")
+        darwin["absences"][label] = [absent_before, marker_absent_at(path)]
+        archived, _ = publish_marker(path, evidence, darwin["publications"], label)
+        retained = await wire.payload(f"{label}-result", smoke.RESULT, run_id=run_id)
+        smoke.require(state.stopped_result(retained, run_id)
+                      and stopped["cleanup"] == retained["cleanup"],
+                      "publication after stop changed the stopped result or cleanup")
+        smoke.require(path.read_bytes() == archived.read_bytes(), "stopped marker contents changed")
     await checkpoint("data-after-runs")
 
 

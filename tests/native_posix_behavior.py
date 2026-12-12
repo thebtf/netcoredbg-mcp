@@ -67,7 +67,9 @@ def scenarios(platform, scope=None):
         return controls.DURABLE, ACTIVE_SMOKE
     if scope == "candidate-darwin":
         return FILES, DIRECT, controls.DURABLE, ACTIVE_SMOKE, DIAGNOSTICS
-    base = (FILES, DIRECT, WRAPPERS) if platform.startswith("linux-") else (FILES, DIRECT)
+    if scope == "candidate-wrappers":
+        return (WRAPPERS,)
+    base = (FILES, DIRECT, WRAPPERS)
     if platform.startswith("macos-"):
         base = (*base, DIAGNOSTICS)
     return (*base, *FIXTURE_SCENARIOS, *controls.TOOLS)
@@ -430,6 +432,8 @@ async def capture_cell(root, evidence, inputs, scenario, side, family):
                             required.add(state.DIRECT)
                         elif scenario == WRAPPERS:
                             required.update((probes.VALIDATE_PROBE, probes.RUN_PROBE))
+                            if label.startswith("macos-"):
+                                required.add(probes.STOP)
                     install.require(required <= tools, f"missing public routes: {sorted(required - tools)}")
                     if scenario == DIAGNOSTICS:
                         await diagnostics.capture(peer, project, folder, record, side=side)
@@ -745,7 +749,7 @@ def workbook(evidence, captures):
     return {**ui, "smokeProfiles": rows, "smokeScenarios": originals,
             "unresolvedSmokeProfiles": sorted(expected - rows.keys()),
             "remainingSmokeScope": ("Unselected grammar, cancellation, ownership, debugger, generated UI and media effects "
-                                    "are unverified. The wrapper witness uses Linux inotify and has no macOS observer.")}
+                                    "are unverified.")}
 
 
 def ui_workbook(catalog, captures):

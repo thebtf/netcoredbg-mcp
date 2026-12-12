@@ -315,6 +315,7 @@ on:
             candidate-posix,
             candidate-controls,
             candidate-ui-refusals,
+            candidate-wrappers,
             candidate-recovery,
             candidate-portability,
             candidate-attach,
@@ -2388,7 +2389,7 @@ jobs:
     strategy: &candidate-strategy
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.scope == 'candidate-darwin' && inputs.install_platform == 'all' && '["macos-x64","macos-arm64"]' || (inputs.scope == 'candidate-posix' || inputs.scope == 'candidate-controls' || inputs.scope == 'candidate-ui-refusals') && inputs.install_platform == 'all' && '["linux-x64","linux-arm64","macos-x64","macos-arm64"]' || (!inputs.install_platform || inputs.install_platform == 'all') && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || format('[{0}]', toJSON(inputs.install_platform))) }}
+        platform: ${{ fromJSON((inputs.scope == 'candidate-darwin' || inputs.scope == 'candidate-wrappers') && inputs.install_platform == 'all' && '["macos-x64","macos-arm64"]' || (inputs.scope == 'candidate-posix' || inputs.scope == 'candidate-controls' || inputs.scope == 'candidate-ui-refusals') && inputs.install_platform == 'all' && '["linux-x64","linux-arm64","macos-x64","macos-arm64"]' || (!inputs.install_platform || inputs.install_platform == 'all') && '["windows-x64","linux-x64","linux-arm64","macos-x64","macos-arm64"]' || format('[{0}]', toJSON(inputs.install_platform))) }}
     env: &candidate-environment
       CANDIDATE_SCOPE: ${{ inputs.scope }}
       CANDIDATE_MODE: ${{ inputs.mode }}
@@ -2441,6 +2442,7 @@ jobs:
       inputs.card == 'NCD-047' && inputs.mode == 'diagnostic' &&
       ((inputs.scope == 'candidate-darwin' && !inputs.candidate_run && needs.candidate-package.result == 'success') ||
        ((inputs.scope == 'candidate-posix' || inputs.scope == 'candidate-controls' || inputs.scope == 'candidate-ui-refusals') && inputs.candidate_run != '' && inputs.install_platform != 'windows-x64') ||
+       (inputs.scope == 'candidate-wrappers' && inputs.candidate_run != '' && contains(fromJSON('["all","macos-x64","macos-arm64"]'), inputs.install_platform)) ||
        inputs.scope == 'candidate-install' || ((inputs.scope == 'candidate-recovery' || inputs.scope == 'candidate-portability') && inputs.candidate_run != '') ||
        (inputs.scope == 'candidate-attach' && inputs.candidate_run != '' &&
        contains(fromJSON('["linux-x64","linux-arm64","macos-x64","macos-arm64"]'), inputs.install_platform)))
