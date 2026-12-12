@@ -839,78 +839,101 @@ def compare_row(name, candidate, released, root_candidates, root_reference):
     return "MATCH", {**status, "effect": cell.effect, "probeObservations": observed_probes(observed)}
 
 
-def compare_ordinary(candidate_evidence: Path, reference_evidence: Path) -> dict:
-    """Rebuild each disposition from the exact two installed wire and fixture originals."""
-    result = {"status": "UNPROVEN", "rows": {}, "issues": []}
-    peers = []
-    try:
-        for root, prefix in ((candidate_evidence, "actions"), (reference_evidence, "reference")):
-            reference = prefix == "reference"
-            report = load(root / f"{prefix}-observations.json")
-            pid, birth, project = original_peer(root, report, reference=reference)
-            wire = Wire(root / f"{prefix}-frames.json")
-            spec = plans_for(project)
-            require(set(report["rows"]) <= set(spec) | {key for key, _ in actions.CLEANUP_PROFILE_ROWS}, "foreign scenario rows")
-            result["issues"].extend(f"{prefix}: {issue}" for issue in report["issues"])
-            peers.append((root, reference, report, wire, project, spec, (pid, birth)))
-        require(peers[0][-1] != peers[1][-1] and peers[0][4] != peers[1][4], "both halves reused one installed MCP peer or project")
-    except (OSError, ValueError, TypeError, KeyError) as error:
-        result["issues"].append(str(error))
-        return result
-    consumed = [set(), set()]
-    profiles = [set(), set()]
-    cleanup_runs = []
-    for name in peers[0][5]:
-        comparison = result["rows"][name] = {"status": "UNPROVEN"}
-        observed = []
+def _replay_peer(root, label, rows):
+    reference = label == "reference"
+    prefix = "reference" if reference else "actions"
+    report = load(root / f"{prefix}-observations.json")
+    pid, birth, project = original_peer(root, report, reference=reference)
+    wire = Wire(root / f"{prefix}-frames.json")
+    spec = plans_for(project)
+    require(set(report["rows"]) <= set(spec) | {key for key, _ in actions.CLEANUP_PROFILE_ROWS}, "foreign scenario rows")
+    consumed = set()
+    observed = {}
+    cleanup = None
+    for name, (group, plan, route, cell) in spec.items():
+        row = rows.setdefault(name, {"status": "UNPROVEN"})
+        phase = "plan"
         try:
-            for i, (root, reference, report, wire, project, spec, _) in enumerate(peers):
-                group, plan, route, cell = spec[name]
-                local = report["rows"][name]
-                if plan is None:
-                    plan, route, cell = dynamic_plan(root, name, project, report, wire)
-                require(local["observed"] is True and same_json(load(root / f"{name}.json"), plan),
-                        f"{name}: scenario plan or observation is not the independent original")
-                validation, terminal, locators = replay(wire, local, plan, project, route)
-                comparison["reference" if reference else "candidate"] = locators
-                ids = {locators["validationRequest"], locators["runRequest"], *locators["resultRequestIds"]}
-                require(not consumed[i].intersection(ids), f"{name}: request reused outside its original case")
-                consumed[i].update(ids)
-                side = {"group": group, "cell": cell, "validation": validation, "result": terminal, "locators": locators}
-                if group not in {"headless", "cleanup"}:
-                    if group != "baseline" and group not in profiles[i]:
-                        fixture_launch(wire, report, project, group, locators["validationRequest"])
-                        profiles[i].add(group)
-                    before, after, identity = ui_bracket(root, name, locators, report, group=group)
-                    side.update(bracket=(before, after), fixture=identity)
-                observed.append(side)
-            comparison["candidateStatus"] = observed[0]["result"]["status"]
-            comparison["referenceStatus"] = observed[1]["result"]["status"]
-            if "fixture" in observed[0]:
-                require(observed[0]["fixture"] != observed[1]["fixture"], f"{name}: the original fixture was reused across peers")
-            if name == actions.CLEANUP_CONTROL:
-                require(len(cleanup_runs) == 2, "following noop lacks both previous cleanup refusals")
-                for side, (run_id, last_id), (_, _, _, wire, _, _, _) in zip(observed, cleanup_runs, peers, strict=True):
-                    attempt = side["locators"]["runRequest"]
-                    refused = side["result"]
-                    intervening = [frame["params"]["name"] for key, (_, frame) in wire.sent.items() if last_id < key < attempt]
-                    require(last_id < side["locators"]["validationRequest"] < attempt and
-                            set(intervening) <= {smoke.STATE, smoke.VALIDATE} and
-                            refused.get("cleanup_contract", {}).get("run_id", run_id) == run_id,
-                            "following noop is not bound to the retained cleanup failure without recovery or retry")
-            comparison["status"], details = compare_row(name, *observed, candidate_evidence, reference_evidence)
-            comparison.update(details)
+            local = report["rows"][name]
+            if plan is None:
+                plan, route, cell = dynamic_plan(root, name, project, report, wire)
+            require(same_json(load(root / f"{name}.json"), plan), "scenario plan differs from its original")
+            phase = "wire"
+            validation, terminal, locators = replay(wire, local, plan, project, route)
+            ids = {locators["validationRequest"], locators["runRequest"], *locators["resultRequestIds"]}
+            require(consumed.isdisjoint(ids), "request reused outside its original case")
+            consumed.update(ids)
+            row[label] = locators
+            row[f"{label}Status"] = terminal["status"]
+            side = {"group": group, "cell": cell, "validation": validation, "result": terminal, "locators": locators}
+            if group not in {"headless", "cleanup"}:
+                phase = "receiver"
+                if group != "baseline":
+                    fixture_launch(wire, report, project, group, locators["validationRequest"])
+                before, after, identity = ui_bracket(root, name, locators, report, group=group)
+                side.update(bracket=(before, after), fixture=identity)
+            phase = "capture"
+            require(local.get("observed") is True, "observer did not finish this case")
             if name == actions.CLEANUP_PROFILE_CASE:
-                cleanup_runs = [(side["result"]["run_id"], side["locators"]["resultRequestIds"][-1]) for side in observed]
+                phase = "cleanup"
                 for index, (subrow, profile) in enumerate(actions.CLEANUP_PROFILE_ROWS):
-                    for (_, _, report, _, _, _, _), (run_id, _) in zip(peers, cleanup_runs, strict=True):
-                        require(report["rows"][subrow] == {"observed": True, "status": "BLOCKED", "parent": name,
-                                "runId": run_id, "profile": profile, "attemptIndex": index}, f"{subrow}: foreign teardown attempt")
-                    result["rows"][subrow] = {**comparison, "profile": profile, "attemptIndex": index}
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            comparison.update(status="DIVERGENT" if len(observed) == 2 else "UNPROVEN", reason=str(error))
-    if not result["issues"] and all(row["status"] in {"MATCH", "REFERENCE_LIMIT"} for row in result["rows"].values()):
+                    require(report["rows"][subrow] == {"observed": True, "status": "BLOCKED", "parent": name,
+                            "runId": terminal["run_id"], "profile": profile, "attemptIndex": index},
+                            f"{subrow}: foreign teardown attempt")
+                cleanup = terminal["run_id"], locators["resultRequestIds"][-1]
+            if name == actions.CLEANUP_CONTROL:
+                phase = "cleanup"
+                require(cleanup is not None, "no preceding cleanup refusal")
+                run_id, last_id = cleanup
+                attempt = locators["runRequest"]
+                intervening = [frame["params"]["name"] for key, (_, frame) in wire.sent.items() if last_id < key < attempt]
+                require(last_id < locators["validationRequest"] < attempt and
+                        set(intervening) <= {smoke.STATE, smoke.VALIDATE} and
+                        terminal.get("cleanup_contract", {}).get("run_id", run_id) == run_id,
+                        "following noop is not bound to the retained cleanup failure without recovery or retry")
+            observed[name] = side
+        except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+            row.setdefault("gaps", {})[label] = {"phase": phase, "reason": str(error)}
+    return (pid, birth), project, observed, report["issues"]
+
+
+def compare_ordinary(candidate_evidence: Path, reference_evidence: Path) -> dict:
+    """Reconstruct both recordings before asking whether their outcomes agree."""
+    rows, issues = {}, []
+    result = {"status": "UNPROVEN", "rows": rows, "issues": issues}
+    peers, missing = [], {}
+    for label, root in (("candidate", candidate_evidence), ("reference", reference_evidence)):
+        try:
+            host, project, observed, failures = _replay_peer(root, label, rows)
+            peers.append((host, project, observed))
+            issues.extend(f"{label}: {issue}" for issue in failures)
+        except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+            missing[label] = {"phase": "peer", "reason": str(error)}
+            issues.append(f"{label}: {error}")
+    if missing:
+        for row in rows.values():
+            row.setdefault("gaps", {}).update(missing)
+        return result
+    (candidate_host, candidate_project, candidate), (reference_host, reference_project, reference) = peers
+    if candidate_host == reference_host or candidate_project == reference_project:
+        issues.append("both halves reused one installed MCP peer or project")
+        return result
+    for name, left in candidate.items():
+        if name not in reference:
+            continue
+        right, row = reference[name], rows[name]
+        try:
+            if "fixture" in left:
+                require(left["fixture"] != right["fixture"], f"{name}: the original fixture was reused across peers")
+            row["status"], details = compare_row(name, left, right, candidate_evidence, reference_evidence)
+            row.update(details)
+            if name == actions.CLEANUP_PROFILE_CASE:
+                for index, (subrow, profile) in enumerate(actions.CLEANUP_PROFILE_ROWS):
+                    rows[subrow] = {**row, "profile": profile, "attemptIndex": index}
+        except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+            row.update(status="DIVERGENT", reason=str(error))
+    if not issues and rows and all(row["status"] in {"MATCH", "REFERENCE_LIMIT"} for row in rows.values()):
         result["status"] = "COMPARED"
-    elif any(row["status"] == "DIVERGENT" for row in result["rows"].values()):
+    elif any(row["status"] == "DIVERGENT" for row in rows.values()):
         result["status"] = "DIVERGENT"
     return result

@@ -99,3 +99,55 @@ def test_following_noop_must_be_refused_for_the_same_kind_of_cleanup_barrier(tmp
     released["result"]["reason"] = "runtime smoke run is still active"
     with pytest.raises(ValueError, match="was not refused for retained unconfirmed cleanup"):
         frozen.compare_row(name, actual, released, tmp_path, tmp_path)
+
+
+@pytest.mark.parametrize("missing", ["candidate", "reference"])
+def test_partial_recording_keeps_the_other_peers_terminal_without_matching(tmp_path, missing):
+    root = tmp_path / "kept"
+    root.mkdir()
+    reference = missing == "candidate"
+    prefix = "reference" if reference else "actions"
+    label = "reference" if reference else "candidate"
+    project = PureWindowsPath(r"C:\recording\project")
+    entry = r"C:\recording\peer.exe"
+    host = {"role": "server", "pid": 2, "create_time": 123, "executable": entry}
+    cleanup = {"observed": [host], "exitCode": 0, "stdoutTail": "", "lookalike_scan": {"performed": True},
+               "remaining": 0, "forced_terminations": 0, "unowned_suspects": 0}
+    command = [entry, "--project", str(project)]
+    report = {"command": command, "cleanup": cleanup, "host": host, "issues": [], "rows": {}}
+    if reference:
+        report["referenceBridge"] = "released.exe"
+        identity = {"referenceReleaseCommit": frozen.RELEASE, "referenceVersion": "0.23.17",
+                    "wheel": {"sha256": frozen.DIGEST}, "installation": {"version": "0.23.17", "sha256": frozen.DIGEST},
+                    "catalogSha256": frozen.install.sha256(frozen.REFERENCE / "catalog.json"),
+                    "entry": {"path": entry}, "bridge": {"path": report["referenceBridge"]}}
+        (root / "reference-identity.json").write_text(json.dumps(identity))
+    else:
+        command.insert(1, "--legacy-compat")
+    name = "ui-noop-literal"
+    _, plan, _, _ = frozen.plans_for(project)[name]
+    (root / f"{name}.json").write_text(json.dumps(plan))
+    admitted = {"case_count": 1, "can_run": True, "status": "PASS", "validation_errors": []}
+    terminal = {"run_id": "bound", "status": "FAIL", "cleanup": {"status": "PASS"}}
+    original(root, [*call(2, frozen.smoke.VALIDATE, {"plan": plan}, admitted),
+                    *call(3, frozen.actions.DIRECT, {"plan": plan}, terminal)])
+    if not reference:
+        (root / "reference-frames.json").rename(root / "actions-frames.json")
+    row = {"observed": True, "validationRequest": 2, "runRequest": 3, "runId": "bound", "status": "FAIL"}
+    report["rows"][name] = row
+    paths = (tmp_path / "absent", root) if reference else (root, tmp_path / "absent")
+    for observed in (True, False):
+        row["observed"] = observed
+        (root / f"{prefix}-observations.json").write_text(json.dumps(report))
+        result = frozen.compare_ordinary(*paths)
+        case = result["rows"][name]
+        assert result["status"] == case["status"] == "UNPROVEN"
+        assert case[f"{label}Status"] == "FAIL"
+        assert case[label]["runRequest"] == 3
+        assert case["gaps"][missing]["phase"] == "peer"
+        assert (label not in case["gaps"]) is observed
+    row.update(status="PASS", observed=True)
+    (root / f"{prefix}-observations.json").write_text(json.dumps(report))
+    case = frozen.compare_ordinary(*paths)["rows"][name]
+    assert case["gaps"][label]["phase"] == "wire"
+    assert f"{label}Status" not in case
