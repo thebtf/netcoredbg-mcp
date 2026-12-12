@@ -292,6 +292,40 @@ public sealed class NativePhysicalDragContractTests
     }
 
     [Theory]
+    [InlineData(true, true, "complete", "down,escape-down,escape-up,up")]
+    [InlineData(false, true, "unknown", "down,escape-down,escape-up,up")]
+    [InlineData(true, false, "unknown", "down,escape-down,escape-up")]
+    public void CancelOwnsTheTerminalEvenWhenTheMotionFails(bool reachedEnd, bool loopExited, string status, string expected)
+    {
+        var edgeType = Drag.GetNestedType("DragEdges", BindingFlags.NonPublic)!;
+        var packets = new List<string>();
+        bool escape = false;
+        Func<ushort, bool, bool> key = (code, up) =>
+        {
+            Assert.Equal(0x1b, code);
+            packets.Add(up ? "escape-up" : "escape-down");
+            escape = !up;
+            return true;
+        };
+        Func<bool, bool> button = up => { packets.Add(up ? "up" : "down"); return true; };
+        var edges = Activator.CreateInstance(edgeType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            null, [key, button], null)!;
+        Func<bool> owns = () => true;
+        Func<bool> motion = () =>
+        {
+            edgeType.GetMethod("PressButton", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(edges, null);
+            if (!reachedEnd) throw new InvalidOperationException("lost provider");
+            return true;
+        };
+        Func<bool> cancel = () => (bool)Invoke("CancelBeforeRelease", edges, owns,
+            (Func<bool>)(() => escape), (Func<bool>)(() => loopExited && escape))!;
+        object?[] args = [edges, motion, cancel, owns, owns, null];
+        Assert.Equal(status, Invoke("FinishDrag", args));
+        Assert.Equal(expected, string.Join(",", packets));
+        Assert.Equal(loopExited, args[^1]);
+    }
+
+    [Theory]
     [InlineData("owned-abort", "complete", true)]
     [InlineData("cancelled", "unknown", true)]
     [InlineData("takeover-on-escape", "unknown", false)]
@@ -324,7 +358,7 @@ public sealed class NativePhysicalDragContractTests
             Edge("PressKey", (ushort)0xa4);
             Edge("PressKey", (ushort)0x5b);
             Edge("PressButton");
-            return scenario != "cancelled" && (bool)Invoke("DispatchEscape", edges, owns, (Func<bool>)(() => escapeDown))!;
+            return scenario != "cancelled" && (bool)Invoke("CancelBeforeRelease", edges, owns, (Func<bool>)(() => escapeDown), owns)!;
         };
         object?[] args = [edges, dispatch, owns, owns, owns, null];
         Assert.Equal(status, Invoke("FinishDrag", args));

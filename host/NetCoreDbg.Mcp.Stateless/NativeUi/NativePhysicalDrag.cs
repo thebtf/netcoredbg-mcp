@@ -420,11 +420,12 @@ internal static partial class NativePhysicalClick
         private Phase _phase;
         private bool _cancelAttempted;
 
-        internal bool Cancel(Func<bool> owns, Func<bool> down)
+        internal bool Cancel(Func<bool> owns, Func<bool> down, Func<bool> acknowledged)
         {
             if (_cancelAttempted || !ButtonOwed || _phase is Phase.Released or Phase.Unconfirmed) return false;
             _cancelAttempted = true;
-            return DispatchEscape(this, owns, down);
+            return owns() && !down() && PressKey(EscapeKey) && AwaitState(down, owns) &&
+                acknowledged() && ReleaseEscape(owns) && AwaitState(() => !down(), owns);
         }
 
         internal bool Release(Func<bool> ownsMouse, Func<bool> ownsKeys)
@@ -455,9 +456,15 @@ internal static partial class NativePhysicalClick
         return complete && released ? "complete" : edges.Sent ? "unknown" : "failed";
     }
 
-    private static bool DispatchEscape(DragEdges edges, Func<bool> owns, Func<bool> down) =>
-        owns() && !down() && edges.PressKey(EscapeKey) && AwaitState(down, owns) && edges.ReleaseEscape(owns) &&
-        AwaitState(() => !down(), owns) && owns();
+    private static bool CancelBeforeRelease(DragEdges edges, Func<bool> owns, Func<bool> escapeDown,
+        Func<bool> acknowledged)
+    {
+        try
+        {
+            return edges.Cancel(owns, escapeDown, acknowledged) && owns() && !escapeDown();
+        }
+        finally { _ = edges.ReleaseEscape(owns); }
+    }
 
     private static bool PermitHeldButtonRelease(DragEdges edges, Func<bool> canDrop, Func<bool> ownsAbort, Func<bool> escapeDown,
         out bool dropped)
@@ -465,13 +472,9 @@ internal static partial class NativePhysicalClick
         try { dropped = canDrop(); }
         catch (Exception error) when (error is COMException or InvalidOperationException or Win32Exception) { dropped = false; }
         if (dropped) return true;
-        try { return edges.Cancel(ownsAbort, escapeDown) && ownsAbort() && !escapeDown(); }
+        try { return CancelBeforeRelease(edges, ownsAbort, escapeDown, ownsAbort); }
         catch (Exception error) when (error is COMException or InvalidOperationException or Win32Exception) { return false; }
-        finally
-        {
-            try { _ = edges.ReleaseEscape(ownsAbort); }
-            catch (Exception error) when (error is COMException or InvalidOperationException or Win32Exception) { }
-        }
+
     }
 
     private static bool AwaitState(Func<bool> observed, Func<bool> safe)
@@ -608,7 +611,21 @@ internal static partial class NativePhysicalClick
         var requireDpi = shape is not null || grid is not null;
         uint windowDpi = requireDpi ? GetDpiForWindow(hwnd) : 0;
         uint receiverDpi = requireDpi ? GetDpiForWindow(receiver) : 0;
-        bool SameWindow() => holds() && GetWindowRect(hwnd, out var live) && live == bounds && Desktop.Read() == desktop &&
+        var size = Marshal.SizeOf<DragInput>();
+        using var ownerProcess = Process.GetProcessById(pid);
+        _ = ownerProcess.SafeHandle;
+        var ownerThread = GetWindowThreadProcessId(hwnd, out var ownerPid);
+        var receiverThread = GetWindowThreadProcessId(receiver, out var receiverPid);
+        if (ownerThread == 0 || receiverThread == 0 || ownerPid != (uint)pid || receiverPid != ownerPid || !holds()) return Fail();
+        bool Emit(DragInput input) => SendDragInput(1, in input, size) == 1;
+        var edges = new DragEdges((key, up) => Guard(Emit(Key(key, up)), DragVeto.KeyUp),
+            up => Guard(Emit(Mouse(up ? LeftUp : LeftDown)), DragVeto.ButtonUp));
+        bool PinnedOwner() => !ownerProcess.HasExited && ownerThread != 0 &&
+            GetWindowThreadProcessId(hwnd, out var liveOwner) == ownerThread && liveOwner == (uint)pid &&
+            GetWindowThreadProcessId(receiver, out var liveReceiver) == receiverThread && liveReceiver == liveOwner &&
+            GetAncestor(receiver, 2) == hwnd && IsWindowVisible(hwnd);
+        bool ActiveRecipient() => edges.ButtonOwed ? PinnedOwner() : holds();
+        bool SameWindow() => ActiveRecipient() && GetWindowRect(hwnd, out var live) && live == bounds && Desktop.Read() == desktop &&
             GetClientRect(receiver, out var area) && area == client && GetClipCursor(out var restriction) && restriction == clip &&
             (!requireDpi || windowDpi != 0 && receiverDpi != 0 && GetDpiForWindow(hwnd) == windowDpi && GetDpiForWindow(receiver) == receiverDpi);
         bool EndpointsHold() => from?.StillReceives() != false && to?.StillReceives() != false;
@@ -646,15 +663,7 @@ internal static partial class NativePhysicalClick
 
         bool OtherButtonsFree() => GetAsyncKeyState(2) >= 0 && GetAsyncKeyState(4) >= 0 &&
             GetAsyncKeyState(5) >= 0 && GetAsyncKeyState(6) >= 0;
-        var size = Marshal.SizeOf<DragInput>();
-        using var ownerProcess = Process.GetProcessById(pid);
-        _ = ownerProcess.SafeHandle;
-        var ownerThread = GetWindowThreadProcessId(hwnd, out var ownerPid);
-        var receiverThread = GetWindowThreadProcessId(receiver, out var receiverPid);
-        if (ownerThread == 0 || receiverThread == 0 || ownerPid != (uint)pid || receiverPid != ownerPid || !holds()) return Fail();
-        bool Emit(DragInput input) => SendDragInput(1, in input, size) == 1;
-        var edges = new DragEdges((key, up) => Guard(Emit(Key(key, up)), DragVeto.KeyUp),
-            up => Guard(Emit(Mouse(up ? LeftUp : LeftDown)), DragVeto.ButtonUp));
+
         bool ModifiersMatch(Modifier? arriving = null)
         {
             foreach (var modifier in PhysicalModifiers)
@@ -731,7 +740,18 @@ internal static partial class NativePhysicalClick
             (!last || to?.StillReceives() != false) && Live() && Gui(out var info) && MouseOwned(info) && HeldInputsMatch() && Move(next);
         bool OwnedHold() => Live() && Gui(out var info) && MouseOwned(info) && HeldInputsMatch() &&
             (drag.Modifiers.Length == 0 && shape?.Escape != true && grid is null || KeysOwned(info));
-        bool OwnsEscape() => OwnedHold() && connected();
+        bool OwnsCancellation() => PinnedOwner() && Gui(out var info) && MouseOwned(info) && KeysOwned(info) && HeldInputsMatch();
+        bool CancelAndRelease()
+        {
+            releasing = true;
+            bool LoopExited() => Gui(out var info) && info.Capture == 0;
+            bool ReceiverCancelled() => dragLoop == 0 || AwaitState(LoopExited, OwnsCancellation);
+            var start = clock.ElapsedMilliseconds;
+            if (!CancelBeforeRelease(edges, OwnsCancellation, EscapeDown, ReceiverCancelled)) return false;
+            if (!PauseUntil(start + shape!.SettleMs, OwnsCancellation)) return false;
+            timing!.Settle = clock.ElapsedMilliseconds - start;
+            return !EscapeDown() && (dragLoop == 0 || LoopExited()) && ReleaseOwned(mouse: true);
+        }
         bool WaitHeldPoint(int holdMs)
         {
             var end = clock.ElapsedMilliseconds + holdMs;
@@ -837,13 +857,10 @@ internal static partial class NativePhysicalClick
             var final = clock.ElapsedMilliseconds;
             if (!PauseUntil(final + gesture.FinalDelayMs, OwnedHold)) return false;
             measured.FinalDelay = clock.ElapsedMilliseconds - final;
-            if (gesture.Escape)
-            {
-                if (!edges.Cancel(OwnsEscape, () => GetAsyncKeyState(EscapeKey) < 0)) return false;
-            }
-            else if (!Guard(to?.StillReceives() != false, DragVeto.Endpoint)) return false;
+            if (gesture.Escape) return true;
+            if (!Guard(to?.StillReceives() != false, DragVeto.Endpoint)) return false;
             var settle = clock.ElapsedMilliseconds;
-            if (!PauseUntil(settle + gesture.SettleMs, OwnedHold) || gesture.Escape && GetAsyncKeyState(EscapeKey) < 0) return false;
+            if (!PauseUntil(settle + gesture.SettleMs, OwnedHold)) return false;
             measured.Settle = clock.ElapsedMilliseconds - settle;
             return true;
         }
@@ -874,10 +891,7 @@ internal static partial class NativePhysicalClick
         bool ReleaseOwned(bool mouse)
         {
             releasing = true;
-            if (!Guard(!ownerProcess.HasExited && ownerThread != 0 &&
-                    GetWindowThreadProcessId(hwnd, out var liveOwner) == ownerThread && liveOwner == (uint)pid &&
-                    GetWindowThreadProcessId(receiver, out var liveReceiver) == receiverThread && liveReceiver == liveOwner &&
-                    GetAncestor(receiver, 2) == hwnd && IsWindowVisible(hwnd), DragVeto.Session) || !Gui(out var info)) return false;
+            if (!Guard(PinnedOwner(), DragVeto.Session) || !Gui(out var info)) return false;
             if (!mouse) return Guard(KeysOwned(info), DragVeto.Focus);
             if (info.Capture == receiver) return true;
             if (info.Capture != 0) return MouseOwned(info);
@@ -901,7 +915,9 @@ internal static partial class NativePhysicalClick
                 (shape?.Escape != true && grid is null || !EscapeDown()), () => !ownerProcess.HasExited && InFront()),
                 DragVeto.Readback);
         }
-        var status = FinishDrag(edges, DispatchDrag, grid is null ? () => ReleaseOwned(mouse: true) : ReleaseHeldButton,
+        bool ReleaseButton() => grid is not null ? ReleaseHeldButton() :
+            shape?.Escape == true ? CancelAndRelease() : ReleaseOwned(mouse: true);
+        var status = FinishDrag(edges, DispatchDrag, ReleaseButton,
             () => ReleaseOwned(mouse: false), ReleaseReadback, out var released);
         if (!connected()) return 0;
         if (status == "failed") return Fail();
