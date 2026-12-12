@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from collections import Counter
 from contextlib import nullcontext
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -19,6 +20,7 @@ import psutil
 
 from . import native_install_runner as install
 from . import native_posix_ui_profiles as ui_profiles
+from . import native_posix_smoke_controls as controls
 from . import native_smoke_plan_files as plans
 from . import native_smoke_probe_profiles as probes
 from . import native_smoke_qualification_receipt as replay
@@ -57,7 +59,8 @@ def load(path):
 
 
 def scenarios(platform):
-    return (FILES, DIRECT, WRAPPERS, OUTPUT, UI) if platform.startswith("linux-") else (FILES, DIRECT, OUTPUT, UI)
+    base = (FILES, DIRECT, WRAPPERS, OUTPUT, UI) if platform.startswith("linux-") else (FILES, DIRECT, OUTPUT, UI)
+    return (*base, *controls.TOOLS)
 
 
 def application(exchange):
@@ -168,7 +171,7 @@ async def ui_read_calls(peer, record, profiles, phase, history=None):
                 first_backend = False
             else:
                 peer.response_timeout = 30
-            if history is not None and (ui_profiles.mutation(profile) or profile.tool in ui_profiles.DISPLAY_ACTIONS):
+            if history is not None and (ui_profiles.mutation(profile) or ui_profiles.requires_input_receiver(profile)):
                 live = record["target"]
                 install.require(Owned.live((live["pid"], live["create_time"])) is not None,
                                 "owned UI target disappeared before action")
@@ -197,8 +200,7 @@ def remember_ui(history, profile, decision, exchange):
     outcome = ui_profiles.classify(profile, exchange, bindings={key: decision["arguments"][key]
                                    for key in profile.bound_fields}, side=history.side,
                                    phase="active", target_pid=history.pid)
-    history.remember(profile, decision, exchange, outcome)
-    return outcome
+    return history.remember(profile, decision, exchange, outcome)
 
 
 async def active_fixture(peer, owned, program, project, evidence, token, record):
@@ -224,9 +226,10 @@ async def active_fixture(peer, owned, program, project, evidence, token, record)
                             and proof["utcUnixMs"] >= record["launchEpochMs"]
                             and abs(proof["writerStartUnixTicks"] / 10_000_000 - row["create_time"]) < 1,
                             "entry witness did not come from the owned fixture lifetime")
-            shutil.copyfile(receipt, evidence / receipt.name)
+            retained_name = f"ncd-entry-{token}.json"
+            shutil.copyfile(receipt, evidence / retained_name)
             record["target"] = {**row, "stateRequestId": state_id, "outputRequestId": output_id,
-                                "receipt": receipt.name, "program": str(program)}
+                                "receipt": retained_name, "program": str(program)}
             return
         await asyncio.sleep(.2)
     raise ValueError("could not establish an active, owned console fixture")
@@ -382,7 +385,9 @@ async def capture_cell(root, evidence, inputs, scenario, side, family):
                                                   "argv": command, "imageSha256": install.sha256(Path(actual.exe()))}
                     tools = set(await peer.load_tools())
                     required = {STATE}
-                    if scenario in FIXTURE_SCENARIOS:
+                    if scenario in controls.TOOLS:
+                        required.update(controls.TOOLS[scenario])
+                    elif scenario in FIXTURE_SCENARIOS:
                         required.update(("start_debug", "stop_debug", "get_output_tail"))
                         if scenario == UI:
                             record["advertisedUiTools"] = sorted(name for name in tools if name.startswith("ui_"))
@@ -395,7 +400,9 @@ async def capture_cell(root, evidence, inputs, scenario, side, family):
                         elif scenario == WRAPPERS:
                             required.update((probes.VALIDATE_PROBE, probes.RUN_PROBE))
                     install.require(required <= tools, f"missing public routes: {sorted(required - tools)}")
-                    if scenario in FIXTURE_SCENARIOS:
+                    if scenario in controls.TOOLS:
+                        await controls.capture(peer, project, folder, record, scenario)
+                    elif scenario in FIXTURE_SCENARIOS:
                         await observe_fixture(peer, owned, project, folder, record, program, target_path, scenario)
                     else:
                         await smoke(peer, owned, work, project, folder, record, scenario)
@@ -446,12 +453,26 @@ def correlate(calls, ident, tool, args):
     return exchange
 
 
+def retained_fixture_receipt(folder, name, token):
+    install.require(isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token) is not None,
+                    "original fixture launch nonce is invalid")
+    install.require(name == f"ncd-entry-{token}.json", "original fixture entry witness name differs")
+    path = folder / name
+    install.require(path.is_file() and not path.is_symlink(), "original fixture entry witness is missing or not owned")
+    proof = load(path)
+    install.require(isinstance(proof, dict) and proof.get("token") == token,
+                    "original fixture entry witness token differs")
+    return proof
+
+
 def replay_fixture(folder, record):
     calls = {call["request"]["id"]: call for call in transactions(load(folder / "frames.json"), single_session=True)}
     target = record["target"]
-    receipt = load(folder / target["receipt"])
     start, stop = record["launchRequestId"], record["stopRequestId"]
-    start_args = fixture_launch(target["program"], record["project"], receipt["token"], record["targetPath"])
+    install.require(type(start) is int and start in calls, "missing start_debug request ID")
+    token = calls[start]["request"]["params"]["arguments"]["env"][ENTRY_RECEIPT]
+    receipt = retained_fixture_receipt(folder, target["receipt"], token)
+    start_args = fixture_launch(target["program"], record["project"], token, record["targetPath"])
     install.require(application(correlate(calls, start, "start_debug", start_args))[0].get("success") is True
                     and application(correlate(calls, stop, "stop_debug", {}))[0].get("success") is True
                     and receipt["pid"] == target["pid"] and receipt["utcUnixMs"] >= record["launchEpochMs"]
@@ -509,7 +530,7 @@ def ui_exchanges(folder, record):
     phases = {"idle": (before, record["launchRequestId"]),
               "active": (target["outputRequestId"], target["lastStateRequestId"]),
               "afterStop": (record["after"]["requestId"], sys.maxsize)}
-    profiles = ui_profiles.build_profiles(Path(record["project"]) / UI_FILE)
+    profiles = ui_profiles.build_profiles(PurePosixPath(record["project"]) / UI_FILE)
     advertised = advertised_ui(load(folder / "frames.json"))
     install.require(sorted(advertised) == record["advertisedUiTools"], "original UI catalog differs")
     history = ui_profiles.ActiveHistory(record["side"], target["pid"])
@@ -543,6 +564,8 @@ def ui_exchanges(folder, record):
                 outcome = ui_profiles.classify(profile, exchange, bindings={}, side=history.side,
                                                phase=phase, target_pid=None)
             rows[key] = {**submitted, "status": outcome, "wireOutcome": wire_outcome(exchange)}
+            if outcome == "CANDIDATE_INVOKE_CACHE_PRECONDITION":
+                rows[key]["failedFindRequestId"] = history.failed_find_request_id
     install.require(request_ids == {ident for ident, call in calls.items()
                     if call["request"]["params"]["name"].startswith("ui_")}, "unattributed original UI request")
     install.require(record["uiPrerequisites"] == history.facts, "replayed live prerequisite values differ")
@@ -599,7 +622,7 @@ def wire_outcome(exchange):
         return {"kind": kind}
     return {"kind": "APPLICATION", "error": refusal(exchange),
             **{key: data[key] for key in (
-                "success", "status", "reason", "run_id", "final", "invalid_fields", "allowed_fields",
+                "success", "status", "reason", "run_id", "final", "invalid_fields", "allowed_fields", "modifiers",
             ) if key in data},
             **({"state": envelope["state"]} if "state" in envelope else {})}
 
@@ -659,6 +682,9 @@ def workbook(evidence, captures):
             install.require(not operand or operand in args, f"{ident}: original request omitted its literal operand")
             locations[side] = {"wire": original["wire"], "requestId": loc["id"], "arguments": args}
         rows[ident] = locations
+    extra = controls.profile_rows(captures)
+    install.require(not rows.keys() & extra.keys() and extra.keys() <= expected, "conflicting smoke observations")
+    rows.update(extra)
     ui = ui_workbook(catalog, captures[UI])
     originals = {scenario: {side: {key: capture[key] for key in ("calls", "wire")}
                             for side, capture in sides.items()}
@@ -679,6 +705,7 @@ def ui_workbook(catalog, captures):
     active_pairs = set()
     guarded = set()
     correlated = Counter()
+    active_membership = {}
     for profile in profiles:
         key = ui_profiles.identity(profile)
         originals, active_status = {}, {}
@@ -704,6 +731,10 @@ def ui_workbook(catalog, captures):
         if key in active_pairs and len(sides) == 1 and sides <= ui_profiles.ACTIVE_GUARDS:
             status = "PAIRED_ACTIVE_GUARD_OBSERVED"
             guarded.add(key)
+        elif key in active_pairs and "REFERENCE_WINDOWS_BACKEND_MISSING" in sides and sides & {
+                "CANDIDATE_EMPTY_MODIFIER_LEDGER", "CANDIDATE_INVOKE_CACHE_PRECONDITION",
+        }:
+            status = "PAIRED_REQUESTS_UI_DELTA_OBSERVED"
         elif key in active_pairs and sides <= ui_profiles.BACKEND_OBSERVATIONS:
             status = "DISTINCT_ACTIVE_BACKEND_REFUSALS_OBSERVED"
         elif key in active_pairs and "PROTOCOL_OR_TOOL_ERROR" in sides:
@@ -712,6 +743,7 @@ def ui_workbook(catalog, captures):
             status = "PAIRED_REQUESTS_EFFECT_UNVERIFIED"
         else:
             status = "NO_PAIRED_ACTIVE_REQUEST"
+        active_membership.setdefault(status, []).append(key)
         rows[key] = {"tool": profile.tool, "route": profile.route,
                      "operands": sorted(profile.arguments.keys() | set(profile.bound_fields)),
                      "preconditions": list(profile.prerequisites), "status": status,
@@ -727,6 +759,7 @@ def ui_workbook(catalog, captures):
             "activeBySide": {side: dict(counts) for side, counts in tallies.items()},
             "correlatedActiveRequestsBySide": {side: correlated[side] for side in SIDES},
             "pairedActiveRequests": len(active_pairs), "pairedActiveGuardObservations": len(guarded),
+            "activeMembership": {status: sorted(keys) for status, keys in active_membership.items()},
             "verifiedUiEffects": 0,
         },
         "untestedUiTools": sorted(tools),
@@ -827,6 +860,8 @@ async def capture_installed(root: Path, inputs: dict, evidence: Path) -> dict:
                                         and record["adapterSha256"] == install.sha256(observed_adapter),
                                         f"{selected}: UI target or adapter evidence differs")
                         calls = ui_exchanges(folder, record)
+                    elif scenario in controls.TOOLS:
+                        calls = await controls.replay_cell(folder, record, platform)
                     else:
                         calls = smoke_replay(folder, record, platform, scenario, side)
                     captures[scenario][side] = {

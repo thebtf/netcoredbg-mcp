@@ -1,0 +1,444 @@
+"""Exercise durable smoke controls through a disposable installed POSIX stdio peer."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from os.path import lexists
+from pathlib import PurePosixPath
+from time import monotonic_ns
+from uuid import uuid4
+
+from . import native_smoke_plan_files as plans
+from . import native_smoke_probe_profiles as probes
+from . import native_smoke_state_matrix as state
+from .native_expression_consumer import tool_envelope
+from .native_expression_receipt import transactions
+from .native_install_runner import require
+from .native_smoke_app_diagnostics import SCHEMA as DIAGNOSTIC_SCHEMA
+from .native_smoke_qualification_receipt import Connection
+
+DURABLE = "smoke-durable-control"
+MISSING = "smoke-missing-run"
+PREFLIGHT = "smoke-wrapper-preflight"
+GUARD = "smoke-wrapper-guard"
+START = "runtime_smoke_start"
+STOP = state.STOP
+MARK = "runtime_smoke_mark_event_cursor"
+DELTA = probes.EVENT_DELTA
+TAIL = "runtime_smoke_tail_events"
+WAIT = probes.WAIT
+RESULT = plans.RESULT
+BUNDLE = probes.EVIDENCE_BUNDLE
+CLEAN = "runtime_smoke_cleanup_contract"
+STOP_SEQUENCE = (("started", "RUNNING"), ("stop_requested", "STOPPING"), ("stopped", "STOPPED"))
+TOOLS = {
+    DURABLE: {START, STOP, MARK, DELTA, TAIL, WAIT, RESULT, BUNDLE, CLEAN, plans.RUN},
+    MISSING: {RESULT, STOP, MARK, DELTA, TAIL, WAIT, BUNDLE},
+    PREFLIGHT: {probes.VALIDATE_PROBE, probes.RUN_PROBE, WAIT, RESULT},
+    GUARD: {probes.VALIDATE_PROBE, probes.RUN_PROBE},
+}
+PROFILES = {
+    DURABLE: {
+        START: ("start", "plan"), STOP: ("stop", "run_id"),
+        MARK: ("mark", "run_id", "agent_mode", "include_app_diagnostics"),
+        DELTA: ("page-1", "cursor", "event_limit", "agent_mode"),
+        TAIL: ("bounded-tail", "after_cursor", "limit", "run_id"),
+        WAIT: ("zero-wait", "after_cursor", "event_limit", "agent_mode", "run_id", "timeout_ms", "poll_interval_ms"),
+        RESULT: ("stopped-result", "run_id"),
+        BUNDLE: ("bounded-bundle", "after_cursor", "event_limit", "agent_mode", "run_id"),
+        CLEAN: ("clean",),
+    },
+    PREFLIGHT: {probes.VALIDATE_PROBE: ("validate", "debug_preflight"),
+                probes.RUN_PROBE: ("run", "debug_preflight")},
+    GUARD: {probes.VALIDATE_PROBE: ("validate", "tracepoint_guard")},
+}
+WAIT_MS = 80
+WAIT_BUDGET_NS = 900_000_000
+PENDING = "control-unwritten.json"
+MARKER = "control-recovery.json"
+GUARD_SOURCE = "ControlGuard.cs"
+GUARD_BYTES = b"internal class ControlGuard { internal const int Value = 1; }\n"
+
+
+def same(left, right):
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+class Live:
+    def __init__(self, peer, record):
+        self.peer = peer
+        self.calls = record["controlCalls"] = {}
+        self.timings = record["controlTimingsNs"] = {}
+        self.absences = record["controlAbsent"] = {}
+
+    async def call(self, label, name, /, **arguments):
+        sent = monotonic_ns()
+        ident = await self.peer.begin("tools/call", {"name": name, "arguments": arguments})
+        self.calls[label] = ident
+        reply = await self.peer.response(ident)
+        self.timings[label] = [sent, monotonic_ns()]
+        result = reply.get("result")
+        require(isinstance(result, dict) and "error" not in reply and result.get("isError", False) is False,
+                f"{label}: MCP call did not return an application envelope: {reply}")
+        data, envelope = tool_envelope(result)
+        require(data and not envelope.get("error"), f"{label}: missing application data: {reply}")
+        return data
+
+    def absent(self, label, path):
+        self.absences[label] = not lexists(path)
+        require(self.absences[label], f"{label}: the held file was present")
+
+    async def poll(self):
+        await asyncio.sleep(.04)
+
+
+class Replay:
+    def __init__(self, frames, calls, *, timings=None, absences=None):
+        self.wire = Connection(frames)
+        self.calls, self.used, self.timings, self.absences = calls, {}, timings, absences
+
+    async def call(self, label, name, /, **arguments):
+        ident = self.calls[label]
+        sent, data, _, location = self.wire.take(ident, name, arguments)
+        reply = self.wire.frames[location["received"]][1]
+        require("error" not in reply and reply["result"].get("isError", False) is False,
+                f"{label}: unusable original application reply")
+        require(same(sent, arguments), f"{label}: wrong original argument types")
+        require(not self.used or location["sent"] > next(reversed(self.used.values()))["received"],
+                f"{label}: wrong original exchange order")
+        self.used[label] = {**location, "tool": name, "arguments": sent}
+        return data
+
+    def absent(self, label, path):
+        require(self.absences[label] is True, f"{label}: no independent held-file absence")
+
+    async def poll(self):
+        # Replay reads the recorded polls without waiting on the old clock.
+        pass
+
+
+def elapsed(wire, label):
+    start, end = wire.timings[label]
+    require(type(start) is type(end) is int and 0 < start < end, f"{label}: missing original clock interval")
+    return end - start
+
+
+def lifecycle_token(run_id, position):
+    return {"run_id": run_id, "after_cursor": position, "next_cursor": position,
+            "oldest_cursor": 1, "dropped_count": 0, "stale_cursor": False}
+
+
+def require_window(window, after, end, limit):
+    expected = {"after_cursor": after, "next_cursor": end, "limit": limit,
+                "oldest_cursor": 1, "dropped_count": 0, "stale_cursor": False}
+    require(same({key: window.get(key) for key in expected}, expected), "wrong lifecycle evidence window")
+
+
+def require_delta(packet, run_id, events, after, *, compact):
+    page = events[after:after + 1]
+    require(packet["run_id"] == run_id and packet["status"] == "PASS" and packet["final"] is True
+            and same(packet["events"], page) and not packet.get("source_deltas"), "wrong lifecycle delta page")
+    require_window(packet["event_cursor"], after, len(events), 1)
+    cursor = lifecycle_token(run_id, after + len(page))
+    require(same(packet["cursor"], cursor), "lifecycle continuation skipped or duplicated an event")
+    if compact:
+        probes.verify_delta_guidance(packet, cursor)
+
+
+def require_stop_events(events, run_id):
+    actual = [(row["cursor"], row["run_id"], row["kind"], row["status"]) for row in events]
+    expected = [(i, run_id, *event) for i, event in enumerate(STOP_SEQUENCE, 1)]
+    require(same(actual, expected), "wrong original stop event sequence")
+
+
+def require_clean_terminal(data):
+    cleanup = data["cleanup"]
+    require(cleanup["status"] == "PASS" and cleanup["failures"] == cleanup["failed_case_cleanups"] == []
+            and not cleanup.get("pending_file_worker") and data.get("contaminated", False) is False,
+            "unconfirmed result cleanup")
+
+
+def require_stopped(stopped, retained, run_id):
+    for packet in (stopped, retained):
+        require(state.stopped_result(packet, run_id), "wrong stopped cleanup or retained stopped result")
+        require_clean_terminal(packet)
+    require(same(stopped["cleanup"], retained["cleanup"]), "stopped cleanup changed between replies")
+
+
+def require_timeout(data, run_id, duration, *, zero=False):
+    require(data["run_id"] == run_id and data["status"] == "BLOCKED" and data["final"] is False
+            and data["lifecycle_status"] == "RUNNING" and data["reason"] == "runtime smoke wait timed out"
+            and data.get("cleanup") is None and (0 if zero else 60_000_000) <= duration < WAIT_BUDGET_NS,
+            "wait timeout did not return the held run within its observed deadline")
+
+
+def require_missing(packet, run_id):
+    require(packet.get("run_id") == run_id and packet.get("status") == "FAIL"
+            and packet.get("reason") == "runtime smoke run not found" and packet.get("result") is None
+            and not any(packet.get(key) for key in ("cursor", "events", "source_deltas", "evidence_refs", "cleanup")),
+            "missing-run refusal was absent or disclosed evidence")
+
+
+def held_plan(path):
+    return {"schema": probes.SCHEMA, "name": "held-posix-control", "cases": [{
+        "id": "pending", "transitions": [{"id": "hold", "settle": {"idle_ms": 0}, "probes": [{
+            "kind": "app_diagnostics", "name": "pending", "phase": "after", "schema": DIAGNOSTIC_SCHEMA,
+            "app": {"name": "NativeOutputApp"}, "status": "PASS", "observations": [],
+            "redaction": {"omit_fields": []},
+            "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32768},
+            "wait_json": {"path": str(path), "timeout_ms": 14000, "poll_interval_ms": 40},
+        }]}],
+    }]}
+
+
+async def compact_result(wire, prefix, admission):
+    """Follow the same original evidence and delta route used by the installed probe replay."""
+    run_id = plans.run_id_of(admission)
+    require(run_id and not probes.admission_error(admission, run_id, agent_mode=True), "wrong compact run admission")
+    packet = await wire.call(prefix + "-evidence", BUNDLE, run_id=run_id, agent_mode=True, event_limit=20)
+    followup = probes.bundle_followup(packet, run_id)
+    waited = await wire.call(prefix + "-wait", WAIT, run_id=run_id, timeout_ms=8000)
+    require(waited.get("run_id") == run_id and waited.get("status") == "PASS" and waited.get("final") is True,
+            "completed wait did not return the admitted run")
+    require_clean_terminal(waited)
+    delta = await wire.call(prefix + "-delta", DELTA, **followup["arguments"])
+    probes.verify_evidence_delta(delta, packet, run_id)
+    result = await wire.call(prefix + "-result", RESULT, run_id=run_id)
+    require_clean_terminal(result)
+    return result
+
+
+async def durable(wire, project, value):
+    pending = project / PENDING
+    wire.absent("before-start", pending)
+    started = await wire.call("start", START, plan=held_plan(pending))
+    run_id = plans.run_id_of(started)
+    require(run_id and state.active_result(started, run_id), "start did not admit a durable run")
+    for index in range(75):
+        current = await wire.call(f"progress-{index}", BUNDLE, run_id=run_id)
+        require(state.active_result(current, run_id) and current["result"] is None, "diagnostic wait was not held")
+        diagnostics = current["event_cursor"].get("sources", {}).get("app_diagnostics", {})
+        if diagnostics.get("entry_count"):
+            require(type(diagnostics["entry_count"]) is int and diagnostics["entry_count"] == 1,
+                    "held diagnostic published more than one progress record")
+            break
+        await wire.poll()
+    else:
+        raise ValueError("no held diagnostic progress appeared")
+
+    overlap = await wire.call("overlap", START, plan={**held_plan(pending), "name": "second-posix-control"})
+    require(overlap["status"] == "BLOCKED" and overlap["reason"] == "runtime smoke run already active"
+            and overlap["run_created"] is False and overlap.get("run_id") is None
+            and overlap["active_run_id"] == run_id and overlap["active_status"] == "RUNNING",
+            "overlapping start did not refuse against the original active run")
+
+    flags = {"include_debug_output": False, "include_trace_source": False}
+    mark = await wire.call("mark", MARK, run_id=run_id, agent_mode=True, include_app_diagnostics=True, **flags)
+    excluded = await wire.call("mark-excluded", MARK, run_id=run_id, agent_mode=True,
+                               include_app_diagnostics=False, **flags)
+    for packet in (mark, excluded):
+        require(packet["status"] == "PASS" and packet["final"] is False and packet["run_id"] == run_id
+                and packet["agent_mode"]["profile"] == "compact", "mark is not from the held original run")
+    marked = mark["cursor"]
+    bare = excluded["cursor"]
+    require(same(bare, lifecycle_token(run_id, 1)) and same({k: v for k, v in marked.items() if k != "sources"}, bare)
+            and set(marked["sources"]) == {"app_diagnostics"}
+            and type(marked["sources"]["app_diagnostics"]["entry_count"]) is int
+            and marked["sources"]["app_diagnostics"]["entry_count"] == 1,
+            "mark did not include and exclude the original diagnostic source")
+
+    plain = await wire.call("wait", WAIT, run_id=run_id, timeout_ms=WAIT_MS, poll_interval_ms=10)
+    require_timeout(plain, run_id, elapsed(wire, "wait"))
+    zero = await wire.call("zero-wait", WAIT, run_id=run_id, after_cursor=1, event_limit=1,
+                           agent_mode=True, timeout_ms=0, poll_interval_ms=0)
+    require_timeout(zero, run_id, elapsed(wire, "zero-wait"), zero=True)
+    require(zero["events"] == [] and zero["agent_mode"]["profile"] == "compact", "zero wait replayed a consumed event")
+    require_window(zero["event_cursor"], 1, 1, 1)
+    wire.absent("before-stop", pending)
+    active = await wire.call("active-result", RESULT, run_id=run_id)
+    require(state.active_result(active, run_id), "timeout canceled the run or returned a foreign result")
+    stopped = await wire.call("stop", STOP, run_id=run_id)
+    retained = await wire.call("stopped-result", RESULT, run_id=run_id)
+    require_stopped(stopped, retained, run_id)
+    tail = await wire.call("all-events", TAIL, run_id=run_id)
+    require(tail["status"] == "STOPPED" and tail["final"] is True and tail["run_id"] == run_id,
+            "tail did not return the retained stopped lifecycle")
+    events = tail["events"]
+    require_stop_events(events, run_id)
+    bounded = await wire.call("bounded-tail", TAIL, run_id=run_id, after_cursor=1, limit=1)
+    compact = await wire.call("bounded-bundle", BUNDLE, run_id=run_id, after_cursor=1, event_limit=1, agent_mode=True)
+    require(all(packet["run_id"] == run_id and packet["final"] is True and same(packet["events"], events[1:2])
+                for packet in (bounded, compact)), "bounded reads did not return only the original stop request")
+    require(bounded["status"] == "STOPPED" and compact["status"] == "IMPASSE" and compact["lifecycle_status"] == "STOPPED"
+            and compact["agent_mode"]["profile"] == "compact" and compact["result"]["status"] == "IMPASSE"
+            and same(compact["cleanup"], retained["cleanup"]), "stopped evidence bundle lost the result or cleanup")
+    require_window(compact["event_cursor"], 1, 3, 1)
+    for after in range(1, 4):
+        packet = await wire.call(f"page-{after}", DELTA, cursor=bare, event_limit=1, agent_mode=True)
+        require_delta(packet, run_id, events, after, compact=True)
+        bare = packet["cursor"]
+    clean = await wire.call("clean", CLEAN)
+    require(clean["status"] == "PASS" and clean["contaminated"] is False, "stop left cleanup contamination")
+    wire.absent("after-stop", pending)
+
+    marker = project / MARKER
+    admission = await wire.call("recover", plans.RUN, plan=state.make_recovery_plan(marker), agent_mode=True)
+    recovered = plans.run_id_of(admission)
+    require(recovered and recovered != run_id, "cleanup did not admit a different recovery run")
+    result = await compact_result(wire, "recover", admission)
+    error = plans.result_error(result, recovered, marker, value)
+    require(not error, f"recovery: {error}")
+
+
+async def missing(wire, run_id):
+    failures = {}
+    for tool in (RESULT, STOP, MARK, TAIL, WAIT, BUNDLE, DELTA):
+        args = {"run_id": run_id} if tool != DELTA else {"cursor": {"run_id": run_id, "after_cursor": 0}}
+        packet = await wire.call(tool, tool, **args)
+        try:
+            require_missing(packet, run_id)
+        except ValueError as exc:
+            failures[tool] = str(exc)
+    require(not failures, f"missing-run control failures: {failures}")
+
+
+async def wrapper(wire, project, scenario, value):
+    if scenario == PREFLIGHT:
+        arguments = {"probe": {"kind": "file.json", "name": "preflight-control", "path": str(project / MARKER),
+                               "jsonpath": plans.EXPRESSION}, "debug_preflight": True}
+        summary = {**probes.generated_plan(arguments), "debug_preflight": True}
+    else:
+        arguments = {"probe": {"kind": "debug.tracepoint", "name": "guard-control", "file": str(project / GUARD_SOURCE),
+                               "line": 1, "expression": "1", "expected_hit_count": 0},
+                     "tracepoint_guard": {"cleanup": {"operations": [probes.REMOVE]}}}
+        summary = probes.generated_plan(arguments)
+    checked = await wire.call("validate", probes.VALIDATE_PROBE, **arguments)
+    require(not plans.validation_error(checked, None) and checked["run_created"] is False
+            and same(checked["generated_plan"], summary), "wrapper validation lost its option or attempted execution")
+    invalid = {**arguments, "budgets": {"max_actions": "not-an-integer"}}
+    rejected = await wire.call("reject", probes.RUN_PROBE, **invalid)
+    require(not plans.validation_error(rejected, None, probes.INVALID_BUDGET) and rejected["run_created"] is False
+            and same(rejected["generated_plan"], summary), "malformed wrapper request did not refuse without starting")
+    if scenario == PREFLIGHT:
+        started = await wire.call("run", probes.RUN_PROBE, **arguments)
+        run_id = plans.run_id_of(started)
+        require(run_id and started["run_created"] is True and same(started["generated_plan"], summary)
+                and not probes.admission_error(started, run_id, agent_mode=False), "preflight was not admitted")
+        waited = await wire.call("wait", WAIT, run_id=run_id, timeout_ms=8000)
+        result = await wire.call("result", RESULT, run_id=run_id)
+        require_clean_terminal(waited)
+        require_clean_terminal(result)
+        probe = probes.terminal_probe(result, run_id, "run_probe", "probe", "after")
+        require(plans.same_path(probe["resolved_path"], project / MARKER) and probe["name"] == "preflight-control"
+                and probe["status"] == "PASS" and probe["kind"] == "file.json"
+                and probe["jsonpath"] == plans.EXPRESSION and probe["value"] == value
+                and waited["run_id"] == run_id and waited["status"] == "PASS" and waited["final"] is True,
+                "preflight run did not observe the original file")
+        baseline = result["baseline"]
+        step, = baseline["steps"]
+        cleanup = step["result"]
+        require(baseline["status"] == "PASS" and baseline["cleanup"]["status"] == "PASS"
+                and baseline["cleanup"]["failures"] == [] and step["id"] == "debug_preflight"
+                and step["kind"] == "debug_hygiene_preflight" and step["status"] == cleanup["status"] == "PASS"
+                and cleanup["remaining_breakpoints"] == cleanup["cleanup_errors"] == [],
+                "terminal wrapper result did not prove the idle preflight step")
+
+
+async def check_idle(wire, label):
+    packet = await wire.call(label, plans.STATE)
+    status = packet["state"]
+    require((status.get("event") if isinstance(status, dict) else status) == "idle", "control changed debug state")
+
+
+async def exercise(wire, scenario, project, value):
+    await check_idle(wire, "before")
+    if scenario == DURABLE:
+        await durable(wire, project, value)
+    elif scenario == MISSING:
+        await missing(wire, value)
+    else:
+        await wrapper(wire, project, scenario, value)
+    await check_idle(wire, "after")
+
+
+async def capture(peer, project, folder, record, scenario):
+    """Run within an already admitted, idle, isolated installed Peer. Caller owns EOF and retirement."""
+    require(scenario in TOOLS and TOOLS[scenario] | {plans.STATE} <= set(peer.tools), "missing installed controls")
+    value = uuid4().hex
+    if scenario in (DURABLE, PREFLIGHT):
+        data = json.dumps({"run_id": value}).encode("utf-8")
+        for path in (project / MARKER, folder / MARKER):
+            with path.open("xb") as output:
+                output.write(data)
+    elif scenario == GUARD:
+        for path in (project / GUARD_SOURCE, folder / GUARD_SOURCE):
+            with path.open("xb") as output:
+                output.write(GUARD_BYTES)
+    else:
+        record["unallocatedRunId"] = value
+    await exercise(Live(peer, record), scenario, project, value)
+    if scenario in (DURABLE, PREFLIGHT):
+        require((project / MARKER).read_bytes() == data, "original recovery marker changed")
+    elif scenario == GUARD:
+        require((project / GUARD_SOURCE).read_bytes() == GUARD_BYTES, "original guard source changed")
+
+
+def require_process_cleanup(record, platform):
+    from .native_posix_behavior import validate_cleanup
+
+    validate_cleanup(record, platform.startswith("linux-"))
+    cleanup = record["cleanup"]
+    require(cleanup["remaining_identities"] == [] and "server" in cleanup["roles"],
+            "missing server witness or retained process identity after natural EOF")
+
+
+async def replay_cell(folder, record, platform):
+    """Regrade the original cell; the caller checks reservation and installed entry identity first."""
+    scenario = record["scenario"]
+    require(scenario in TOOLS and record["issues"] == [], "failed or foreign smoke control cell")
+    require_process_cleanup(record, platform)
+    frames = json.loads((folder / "frames.json").read_bytes())
+    calls = record["controlCalls"]
+    exchanged = transactions(frames, single_session=True)
+    require(sorted(calls.values()) == sorted(item["request"]["id"] for item in exchanged)
+            and all(item["response"] is not None for item in exchanged), "unattributed original control call")
+    wire = Replay(frames, calls, timings=record["controlTimingsNs"], absences=record["controlAbsent"])
+    value = None
+    if scenario in (DURABLE, PREFLIGHT):
+        marker = json.loads((folder / MARKER).read_bytes())
+        value = marker["run_id"]
+        require(marker == {"run_id": value} and isinstance(value, str) and uuid4_format(value), "invalid original marker")
+    elif scenario == GUARD:
+        require((folder / GUARD_SOURCE).read_bytes() == GUARD_BYTES, "unexpected retained guard source")
+    else:
+        value = record["unallocatedRunId"]
+        require(uuid4_format(value), "invalid missing-run control")
+    await exercise(wire, scenario, PurePosixPath(record["project"]), value)
+    require(wire.used.keys() == calls.keys(), "missing or unattributed control labels")
+    return wire.used
+
+
+def uuid4_format(value):
+    return isinstance(value, str) and len(value) == 32 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def profile_rows(captures):
+    """Map only independently replayed reference/candidate pairs into the POSIX workbook."""
+    rows = {}
+    for scenario, tools in PROFILES.items():
+        cells = captures.get(scenario, {})
+        if not {"reference", "candidate"} <= cells.keys():
+            continue
+        for tool, (label, *operands) in tools.items():
+            for operand in (*operands, "") if scenario == DURABLE else operands:
+                ident = f"tool:{tool}" + (f"/{operand}" if operand else "")
+                rows[ident] = {}
+                for side in ("reference", "candidate"):
+                    cell = cells[side]
+                    exchange = cell["calls"][label]
+                    require(exchange["tool"] == tool and (not operand or operand in exchange["arguments"]),
+                            f"{ident}: original request omitted its literal operand")
+                    rows[ident][side] = {"wire": cell["wire"], "requestId": exchange["id"],
+                                         "arguments": exchange["arguments"]}
+    return rows

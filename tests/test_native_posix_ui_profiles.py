@@ -162,7 +162,7 @@ def remember(history, profile, ident, payload):
     wire = exchange(profile, payload)
     wire["request"]["id"] = wire["response"]["id"] = ident
     status = observe(profile, wire, side=history.side, pid=history.pid)
-    history.remember(profile, decision, wire, status)
+    return history.remember(profile, decision, wire, status)
 
 
 def test_retained_profiles_use_exact_names_and_real_cursor_in_same_history():
@@ -235,11 +235,73 @@ def test_live_tree_and_annotation_are_retained_without_dispatching_physical_inpu
 
 def test_uncertain_mutation_stops_shared_history_without_a_retry():
     history = ActiveHistory("candidate", 812)
-    action = inputs("ui_click", "id")
-    remember(history, action, 23, {"error": "The click outcome could not be confirmed; do not automatically retry."})
+    action = inputs("ui_toggle", "id")
+    remember(history, action, 23, {"error": "The toggle could not be confirmed; do not automatically retry."})
     assert history.decision(action, {action.tool}) == {
         "status": "NOT_SENT_AFTER_UNCERTAIN_ACTION", "requestId": 23,
     }
+
+
+@pytest.mark.parametrize("side, diagnostic", [
+    ("reference", "Cannot connect to process 812: No module named 'pywinauto'"),
+    ("candidate", "The local discovery helper is unavailable."),
+])
+def test_tree_diagnostics_cannot_authorize_physical_input(side, diagnostic):
+    history = ActiveHistory(side, 812)
+    remember(history, inputs("ui_get_window_tree"), 23, {"error": diagnostic})
+    for tool, key in (("ui_hold_modifiers", "shift"), ("ui_send_keys", "focused-default"),
+                      ("ui_click", "id"), ("ui_hover", "id"), ("ui_file_dialog", "default-accept"),
+                      ("ui_grid", "click_row"), ("ui_clipboard_write", "unicode")):
+        action = inputs(tool, key)
+        assert history.decision(action, {tool}) == {
+            "status": "UNMET_PREREQUISITES", "missing": ["isolated-display-and-owned-input-receiver"],
+        }
+
+
+def test_cached_invoke_refusal_requires_the_prior_failed_find_in_this_history():
+    action = inputs("ui_invoke", "id")
+    find = inputs("ui_find_element", "missing-id")
+    error = "The previous find did not establish a current invokable element."
+    history = ActiveHistory("candidate", 812)
+    unavailable = {"error": "The local discovery helper is unavailable."}
+    assert history.decision(action, {action.tool}) == {
+        "status": "UNMET_PREREQUISITES", "missing": ["isolated-display-and-owned-input-receiver"],
+    }
+    remember(history, find, 24, unavailable)
+    assert history.decision(action, {action.tool}) == {"arguments": action.arguments, "sources": [24]}
+    xpath = inputs("ui_invoke", "xpath")
+    assert history.decision(xpath, {xpath.tool})["status"] == "UNMET_PREREQUISITES"
+    assert remember(history, action, 25, {"error": error}) == "CANDIDATE_INVOKE_CACHE_PRECONDITION"
+    assert history.stop_after is None
+    assert history.failed_find_request_id == 24
+
+    remember(history, find, 26, {"data": {"found": True, "automationId": "Ncd047Control"}})
+    assert history.decision(action, {action.tool})["status"] == "UNMET_PREREQUISITES"
+    assert history.failed_find_request_id is None
+
+    remember(history, find, 27, unavailable)
+    assert remember(history, action, 28, {"error": error, "effect_state": "unknown"}) == (
+        "APPLICATION_FAILURE_UNCLASSIFIED"
+    )
+    assert history.stop_after == 28
+
+
+def test_invoke_cache_message_on_another_tool_does_not_authorize_continuation():
+    history = ActiveHistory("candidate", 812)
+    remember(history, inputs("ui_find_element", "id"), 23,
+             {"error": "The local discovery helper is unavailable."})
+    action = inputs("ui_toggle", "id")
+    remember(history, action, 24, {"error": "The previous find did not establish a current invokable element."})
+    assert history.stop_after == 24
+
+
+def test_empty_candidate_modifier_ledger_is_a_distinct_observation():
+    profile = inputs("ui_get_held_modifiers")
+    wire = exchange(profile, {"data": {"modifiers": []}})
+    assert observe(profile, wire, side="candidate") == "CANDIDATE_EMPTY_MODIFIER_LEDGER"
+    assert observe(profile, wire) == "APPLICATION_REPLY_EFFECT_UNVERIFIED"
+    wire["response"]["result"]["isError"] = True
+    assert observe(profile, wire, side="candidate") == "PROTOCOL_OR_TOOL_ERROR"
 
 
 def test_idle_controls_do_not_repeat_the_whole_active_input_inventory():
@@ -253,6 +315,6 @@ def test_idle_controls_do_not_repeat_the_whole_active_input_inventory():
 
 def test_a_proven_pre_dispatch_refusal_does_not_poison_later_profiles():
     history = ActiveHistory("candidate", 812)
-    action = inputs("ui_double_click", "id")
-    remember(history, action, 23, {"error": "The bound debuggee window is unavailable."})
+    action = inputs("ui_switch_window", "id")
+    remember(history, action, 23, {"error": "The local discovery helper is unavailable."})
     assert history.decision(action, {action.tool}) == {"arguments": action.arguments, "sources": []}

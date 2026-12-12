@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import PurePath
 
 from .native_expression_consumer import tool_envelope
 
 IDLE_ERROR = "No debug session is active. Start debugging first."
 ANNOTATION_MISSING = "No annotation data. Call ui_take_annotated_screenshot first."
+REFUSAL_ENVELOPE_FIELDS = {"error", "state", "next_actions", "message"}
 CONTROL = "Ncd047Control"
 ABSENT = "Ncd047AbsentControl"
 UI_FIELDS = ("focus", "selection", "value", "text", "enabled", "visible", "window")
@@ -56,7 +57,7 @@ class Profile:
         return self.arguments | bindings
 
 
-def build_profiles(owned_file: Path) -> tuple[Profile, ...]:
+def build_profiles(owned_file: PurePath) -> tuple[Profile, ...]:
     """Use a real private file for the file dialog; bind live handles only at capture."""
     profiles = []
 
@@ -263,6 +264,11 @@ DISPLAY_ACTIONS = {
     "ui_bring_to_front", "ui_clipboard_read", "ui_clipboard_write", "ui_hold_modifiers",
     "ui_release_modifiers", "ui_send_system_event", "ui_send_keys_focused", "ui_send_keys_batch",
 }
+PHYSICAL_INPUT_TOOLS = DISPLAY_ACTIONS | {
+    "ui_click", "ui_click_at", "ui_click_annotated", "ui_double_click", "ui_drag", "ui_file_dialog",
+    "ui_hover", "ui_invoke", "ui_key_sequence", "ui_right_click", "ui_scroll", "ui_select_items", "ui_send_keys",
+    "ui_set_focus",
+}
 READS = {
     "ui_clipboard_read", "ui_diff", "ui_find_element", "ui_focus", "ui_get_focused_element",
     "ui_get_held_modifiers", "ui_get_selected_item", "ui_get_window_tree", "ui_monitor_events",
@@ -279,6 +285,15 @@ def mutation(profile: Profile) -> bool:
             "select_range", "select_row", "ensure_visible", "click_row", "right_click_row", "double_click_row",
         }
     return profile.tool not in READS and profile.tool != "ui_events" and profile.route not in FRESH_CONTROLS
+
+
+def requires_input_receiver(profile: Profile) -> bool:
+    if profile.route in FRESH_CONTROLS:
+        return False
+    return (profile.tool in PHYSICAL_INPUT_TOOLS
+            or profile.tool == "ui_grid" and profile.arguments["action"] in {
+                "click_row", "right_click_row", "double_click_row",
+            })
 
 
 def active_order(profile: Profile) -> int:
@@ -375,8 +390,11 @@ def classify(profile: Profile, exchange: dict, *, bindings: dict, side: str,
         if (side == "reference" and profile.route == "win32-capture"
                 and error == "module 'ctypes' has no attribute 'windll'"):
             return "REFERENCE_WIN32_API_MISSING"
-        if side == "candidate" and error == "The local discovery helper is unavailable.":
+        if (side == "candidate" and envelope.get("error") == "The local discovery helper is unavailable."
+                and envelope.keys() <= REFUSAL_ENVELOPE_FIELDS):
             return "CANDIDATE_HELPER_UNAVAILABLE_CAUSE_UNPROVEN"
+        if side == "candidate" and profile.tool == "ui_get_held_modifiers" and not error and data == {"modifiers": []}:
+            return "CANDIDATE_EMPTY_MODIFIER_LEDGER"
         if (side == "candidate" and profile.tool in ("ui_clipboard_read", "ui_clipboard_write")
                 and error == "FlaUI bridge required for Clipboard (STA threading)"):
             return "CANDIDATE_CLIPBOARD_BRIDGE_REQUIRED"
@@ -467,7 +485,7 @@ class ActiveHistory:
         self.pid = pid
         self.facts = {}
         self.snapshots = {}
-        self.headless_guard = False
+        self.failed_find_request_id = None
         self.stop_after = None
 
     def decision(self, profile: Profile, advertised: set[str]) -> dict:
@@ -476,28 +494,42 @@ class ActiveHistory:
         if profile.tool not in advertised:
             return {"status": "NOT_ADVERTISED"}
         missing = [need for need in profile.prerequisites if need not in self.facts]
+        # The candidate's failed find clears its invoke selection before any action can dispatch.
+        cache_refusal = (self.failed_find_request_id if self.side == "candidate" and profile.tool == "ui_invoke" and profile.key == "id"
+                         else None)
         if PHYSICAL_PREREQUISITES.intersection(profile.prerequisites) or (
-                profile.tool in DISPLAY_ACTIONS and not self.headless_guard):
+                requires_input_receiver(profile) and cache_refusal is None):
             missing.append("isolated-display-and-owned-input-receiver")
         if missing:
             return {"status": "UNMET_PREREQUISITES", "missing": missing}
         sources = {need: self.facts[need] for need in profile.prerequisites}
         bindings = {key: value for fact in sources.values() for key, value in fact["values"].items()
                     if key in profile.bound_fields}
-        return {"arguments": profile.request(bindings), "sources": sorted({ident for fact in sources.values()
-                for ident in fact["requestIds"]})}
+        source_ids = {ident for fact in sources.values() for ident in fact["requestIds"]}
+        if cache_refusal is not None:
+            source_ids.add(cache_refusal)
+        return {"arguments": profile.request(bindings), "sources": sorted(source_ids)}
 
     def remember(self, profile: Profile, decision: dict, exchange: dict, outcome: str):
         ident = exchange["request"]["id"]
         args = decision["arguments"]
         tool = profile.tool
         data = positive_application(exchange) if outcome == "APPLICATION_REPLY_EFFECT_UNVERIFIED" else {}
+        if tool in ("ui_find_element", "ui_switch_window"):
+            self.failed_find_request_id = ident if (
+                tool == "ui_find_element" and outcome == "CANDIDATE_HELPER_UNAVAILABLE_CAUSE_UNPROVEN"
+            ) else None
+        if (tool == "ui_invoke" and self.failed_find_request_id is not None and self.failed_find_request_id < ident
+                and outcome == "APPLICATION_FAILURE_UNCLASSIFIED"):
+            _, envelope = tool_envelope(exchange["response"]["result"])
+            if (envelope.get("error") == "The previous find did not establish a current invokable element."
+                    and envelope.keys() <= REFUSAL_ENVELOPE_FIELDS):
+                outcome = "CANDIDATE_INVOKE_CACHE_PRECONDITION"
 
         def retain(name, values, *ids):
             self.facts[name] = {"values": values, "requestIds": list(ids or (ident,))}
 
         if tool == "ui_get_window_tree":
-            self.headless_guard = outcome in BACKEND_OBSERVATIONS
             self.facts.pop("verified-tree-cache", None)
             windows = data.get("windows")
             roots = windows if isinstance(windows, list) else [data]
@@ -542,13 +574,18 @@ class ActiveHistory:
                           "expected_physical_height": capture.get("physical_height")}
                 if all(type(value) is int and value > 0 for value in values.values()):
                     retain("owned-physical-window", values)
-        if mutation(profile) or tool in DISPLAY_ACTIONS:
-            if self.action_uncertain(outcome, exchange):
+        if mutation(profile) or requires_input_receiver(profile):
+            if self.action_uncertain(profile, outcome, exchange):
                 self.stop_after = ident
+        return outcome
 
     @staticmethod
-    def action_uncertain(outcome: str, exchange: dict) -> bool:
-        if outcome in ACTIVE_GUARDS | BACKEND_OBSERVATIONS | {"CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT"}:
+    def action_uncertain(profile: Profile, outcome: str, exchange: dict) -> bool:
+        if outcome == "CANDIDATE_HELPER_UNAVAILABLE_CAUSE_UNPROVEN":
+            return profile.tool != "ui_switch_window"
+        if outcome in ACTIVE_GUARDS | BACKEND_OBSERVATIONS | {
+                "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT", "CANDIDATE_INVOKE_CACHE_PRECONDITION",
+        }:
             return False
         if outcome != "APPLICATION_FAILURE_UNCLASSIFIED":
             return True

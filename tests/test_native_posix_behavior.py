@@ -103,6 +103,49 @@ def test_original_launch_application_error_survives_a_sibling_protocol_error():
     }
 
 
+def test_entry_witness_cannot_be_omitted_or_substituted(tmp_path):
+    token = "ab" * 16
+    name = f"ncd-entry-{token}.json"
+    target = {"receipt": name, "pid": 812, "create_time": 1,
+              "program": "/owned/NativePauseApp.dll", "stateRequestId": 3,
+              "outputRequestId": 4, "lastStateRequestId": 5}
+    record = {"target": target, "project": "/owned", "targetPath": "/bin",
+              "launchRequestId": 2, "stopRequestId": 6, "after": {"requestId": 7}, "launchEpochMs": 1000,
+              "cleanup": {"observed": [{"role": "debuggee", "pid": 812, "create_time": 1}]}}
+    calls = [("start_debug", behavior.fixture_launch(target["program"], "/owned", token, "/bin"),
+              {"data": {"success": True}}),
+             (behavior.STATE, {}, {"data": {"state": "running", "debuggeePid": 812, "debuggeeAlive": True}}),
+             ("get_output_tail", {"lines": 30}, {"data": {"output": "NATIVE_PAUSE_READY"}}),
+             (behavior.STATE, {}, {"data": {"state": "running", "debuggeePid": 812, "debuggeeAlive": True}}),
+             ("stop_debug", {}, {"data": {"success": True}}), (behavior.STATE, {}, {"state": "idle"})]
+    messages = [("sent", {"id": 1, "method": "initialize", "params": {}}), ("received", {"id": 1, "result": {}}),
+                ("sent", {"method": "notifications/initialized", "params": {}})]
+    for ident, (tool, args, reply) in enumerate(calls, start=2):
+        messages.extend([("sent", {"id": ident, "method": "tools/call", "params": {"name": tool, "arguments": args}}),
+                         ("received", {"id": ident, "result": {"structuredContent": reply}})])
+    frames = [{"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **message})}
+              for direction, message in messages]
+    (tmp_path / "frames.json").write_text(json.dumps(frames), encoding="utf-8")
+    witness = {"token": token, "pid": 812, "writerStartUnixTicks": 10_000_000, "utcUnixMs": 1001}
+
+    with pytest.raises(ValueError, match="entry witness is missing"):
+        behavior.replay_fixture(tmp_path, record)
+    foreign = "ncd-entry-abcdef1234567890abcdef1234567890.json"
+    (tmp_path / foreign).write_text(json.dumps(witness), encoding="utf-8")
+    with pytest.raises(ValueError, match="entry witness name differs"):
+        behavior.replay_fixture(tmp_path, dict(record, target=dict(target, receipt=foreign)))
+    (tmp_path / name).write_text(json.dumps(dict(witness, token="wrong")), encoding="utf-8")
+    with pytest.raises(ValueError, match="entry witness token differs"):
+        behavior.replay_fixture(tmp_path, record)
+    (tmp_path / name).write_text(json.dumps(dict(witness, pid=813)), encoding="utf-8")
+    with pytest.raises(ValueError, match="original fixture lifetime witness differs"):
+        behavior.replay_fixture(tmp_path, record)
+    (tmp_path / name).write_text(json.dumps(witness), encoding="utf-8")
+    _, output, receipt = behavior.replay_fixture(tmp_path, record)
+    assert output["output"] == "NATIVE_PAUSE_READY"
+    assert receipt == witness
+
+
 def test_blocked_and_idle_rows_never_count_as_paired_active_requests():
     catalog = behavior.load(behavior.REFERENCE / "catalog.json")["catalog"]["tools"]
     profile_set = behavior.ui_profiles.build_profiles(Path(behavior.UI_FILE))
@@ -119,4 +162,7 @@ def test_blocked_and_idle_rows_never_count_as_paired_active_requests():
     assert result["uiProfileAccounting"]["pairedActiveRequests"] == 0
     assert result["uiProfileAccounting"]["pairedActiveGuardObservations"] == 0
     assert result["uiProfileAccounting"]["verifiedUiEffects"] == 0
+    assert result["uiProfileAccounting"]["activeMembership"] == {
+        "NO_PAIRED_ACTIVE_REQUEST": sorted(behavior.ui_profiles.identity(profile) for profile in profile_set),
+    }
     assert result["uiCases"]["ui_get_window_tree/default"]["originals"]["candidate"]["phases"]["idle"]["requestId"] == 9
