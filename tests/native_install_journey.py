@@ -812,8 +812,8 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
     async def observe(side, entry, stock):
         native = side == 'candidate'
         candidate_launch_failure = None
-        settings = await install_client(root, output, platform, host, sdk, side, entry, stock)
-        stock = Path(settings['adapter'])
+        installation = await install_client(root, output, platform, host, sdk, side, entry, stock)
+        stock = Path(installation['adapter'])
         work = root / side
         env = private_env(work, platform, sdk, entry, native)
         prefix = ['--legacy-compat'] if native else []
@@ -879,7 +879,7 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
             appended = content[len(prefix_bytes):].decode('utf-8')
             require((' - INFO - ' in appended) == (level == 'INFO'), f'{side}-{name}: log level or destination mismatch')
             route_rows[name]['diagnostics'] = {'file': log.name, 'level': level, 'appendedBytes': len(content) - len(prefix_bytes)}
-        return {**settings, 'routes': route_rows, 'clientCwd': str(cwd)}, stock, candidate_launch_failure
+        return {**installation, 'routes': route_rows, 'clientCwd': str(cwd)}, stock, candidate_launch_failure
 
     facts = await _paired_sides(observe, host, reference)
     return {'ownedCleanup': True, 'observed': f'{platform}: both installed entries produced usable SDK configurations, '
