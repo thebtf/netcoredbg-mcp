@@ -770,6 +770,94 @@ def headless_effect(result, cell, observed, action):
         require(action["duration_ms"] >= 50, f"{cell.name}: wait reported no occupied interval")
 
 
+TARGET_REQUIREMENTS = frozenset({
+    "ensure-background", "focus-original", "left-verified", "left-verified-observed-mismatch",
+    "right-verified", "double-verified",
+})
+ROW_WINDOWS = frozenset({"grid-state-window", "grid-probe-row-window"})
+
+
+def released_precondition(cell, action, before, after):
+    target = action["target"]
+    selector = cell.action["selector"]
+    require(action["status"] == "BLOCKED" and action["reason"] == "target precondition failed"
+            and same_json(action["requested"], {"visible": None}) and same_json(action["accepted"], {"visible": True})
+            and action["selector"] == target["selector"] == selector and target["found"] is True
+            and target["automationId"] == selector["automation_id"] and "visible" not in target
+            and "isVisible" not in target and "postcondition" not in action and "click_result" not in action,
+            f"{cell.name}: not the released missing visibility refusal")
+    actions.check_effect(actions.Cell(cell.name, cell.action), action, before, after, None)
+
+
+def window_values(rows, indices):
+    values = [(row["index"], row["cells"]["Name"]) for row in rows]
+    require(values == [(i, f"Virtual row {i}") for i in indices], "wrong row order or identity in Grid window")
+    return values
+
+
+def compare_window(cell, observed, action, old_observed, old_action, before, after):
+    first, last = actions.grid(before), actions.grid(after)
+    visible = first["visibleIndices"]
+    require(first == last and {1, 2} < set(visible), "wheel did not capture a wider unchanged viewport")
+    if cell.name == "grid-state-window":
+        require(old_action["rows"] == cell.action["rows"] and not any(old_observed["probes"].values())
+                and sorted(row["cells"]["Name"] for row in old_action["result"]["selected_rows"])
+                == sorted(last["selectedRowNames"]) == ["Virtual row 1", "Virtual row 2"],
+                "wheel changed the requested Grid window or lost selected identities")
+        snapshots = [(action["result"].get("snapshot", action["result"])["visible_rows"],
+                      old_action["result"]["visible_rows"])]
+    else:
+        snapshots = []
+        for phase in BEFORE_AFTER:
+            (native,) = observed["probes"][phase]
+            (released,) = old_observed["probes"][phase]
+            require(all(native[key] == released[key] for key in ("name", "kind", "path", "status")),
+                    "wheel Grid window probe changed")
+            snapshots.append((native["value"], released["value"]))
+    for current, former in snapshots:
+        # The bridge also enumerates realized containers outside the WPF viewport.
+        indices = [row["index"] for row in former]
+        require(indices[:len(visible)] == visible and indices == list(range(len(indices)))
+                and len(indices) <= first["rowCount"], "release lost or reordered visible Grid rows")
+        original = window_values(former, indices)
+        require(window_values(current, [1, 2]) == [item for item in original if 1 <= item[0] <= 2],
+                "native Grid window does not match the requested subset of the wheel")
+
+
+def compare_reveal(cell, observed, action, before, after):
+    first, last = actions.grid(before), actions.grid(after)
+    actions.check_effect(cell, action, before, after, None)
+    (prior,) = observed["probes"]["before"]
+    (probe,) = observed["probes"]["after"]
+    movement = probe["comparison"]
+    require(prior["status"] == "PASS" and probe["status"] == "BLOCKED"
+            and all(row["kind"] == "ui.grid.viewport" and row["name"] == "viewport" for row in (prior, probe))
+            and probe["reason"] == "selected row evidence unavailable"
+            and action["result"]["resolved_row"]["index"] == 0 and action["result"]["realized"] is True
+            and movement["viewport_moved"] is True and movement["direction"] == "up"
+            and movement["row_count_preserved"] is True and movement["selected_payload_preserved"] is None
+            and movement["selected_before"] == first["selectedRowNames"] == last["selectedRowNames"] == ["Virtual row 120"]
+            and movement["selected_after"] == [] and 120 in first["visibleIndices"] and 120 not in last["visibleIndices"],
+            "not the wheel's offscreen selection evidence gap")
+
+
+def paired_outcome(name, row):
+    if row["status"] == "REFERENCE_LIMIT":
+        return name == "click-noninvoke-inherited" and row.get("approvedMainDelta") == 472
+    if name in TARGET_REQUIREMENTS:
+        return (row["status"] == "CORRECTED" and row.get("correction") == "observed-target-state"
+                and row.get("candidateStatus") == ("FAIL" if name == "left-verified-observed-mismatch" else "PASS")
+                and row.get("referenceStatus") == row.get("referenceActionStatus") == "BLOCKED"
+                and row.get("candidateActionStatus") == row["candidateStatus"])
+    if name in ROW_WINDOWS or name == "grid-ensure-visible-provider":
+        window = name in ROW_WINDOWS
+        return (row["status"] == "CORRECTED"
+                and row.get("correction") == ("requested-row-window" if window else "retained-offscreen-selection")
+                and row.get("referenceStatus") == ("PASS" if window else "BLOCKED")
+                and row.get("candidateStatus") == row.get("candidateActionStatus") == row.get("referenceActionStatus") == "PASS")
+    return row["status"] == "MATCH"
+
+
 def compare_row(name, candidate, released, root_candidates, root_reference):
     left, right = candidate["result"], released["result"]
     group, cell = candidate["group"], candidate["cell"]
@@ -826,6 +914,32 @@ def compare_row(name, candidate, released, root_candidates, root_reference):
     old_case, old_observed, old_action = transition(right, cell, reference=True)
     status = {"candidateStatus": left["status"], "referenceStatus": right["status"],
               "candidateActionStatus": action.get("status"), "referenceActionStatus": old_action.get("status")}
+    if name in TARGET_REQUIREMENTS or name in ROW_WINDOWS or name == "grid-ensure-visible-provider":
+        before, after = (row["observation"] for row in released["bracket"])
+        verify_effect(root_candidates, cell, observed, action, *candidate["bracket"], reference=False, group=group)
+        expected = "PASS" if name in ROW_WINDOWS else "BLOCKED"
+        require(right["status"] == old_case["status"] == old_observed["status"] == expected
+                and old_action["status"] == ("BLOCKED" if name in TARGET_REQUIREMENTS else "PASS")
+                and not right["cleanup"]["failures"], f"unexpected released disposition: {status}")
+        if cell.classification:
+            require(old_action["input_policy"] == actions.PROTECTED and old_action["operator_isolated"] is True
+                    and old_action["physical_fallback_attempted"] is False
+                    and old_action["input_classification"] == cell.classification,
+                    "released protected route changed input policy")
+        if name in TARGET_REQUIREMENTS:
+            require(not any(old_observed["probes"].values()), "unexpected probe on refused target")
+            released_precondition(cell, old_action, before, after)
+            actions.check_target_evidence(cell, action)
+            correction = "observed-target-state"
+        elif name in ROW_WINDOWS:
+            compare_window(cell, observed, action, old_observed, old_action, before, after)
+            correction = "requested-row-window"
+        else:
+            compare_reveal(cell, old_observed, old_action, before, after)
+            correction = "retained-offscreen-selection"
+        return "CORRECTED", {**status, "correction": correction, "effect": cell.effect,
+                             "probeObservations": observed_probes(observed),
+                             "referenceProbeObservations": observed_probes(old_observed)}
     if name == "grid-set-duplicate-identity":
         require(action["reason"] == old_action["reason"] == "grid identity selection contains duplicate identities",
                 "duplicate selection did not give the typed row identity refusal")
@@ -964,7 +1078,7 @@ def compare_ordinary(candidate_evidence: Path, reference_evidence: Path) -> dict
                     rows[subrow] = {**row, "profile": profile, "attemptIndex": index}
         except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
             row.update(status="DIVERGENT", reason=str(error))
-    if not issues and rows and all(row["status"] in {"MATCH", "REFERENCE_LIMIT"} for row in rows.values()):
+    if not issues and rows and all(paired_outcome(name, row) for name, row in rows.items()):
         result["status"] = "COMPARED"
     elif any(row["status"] == "DIVERGENT" for row in rows.values()):
         result["status"] = "DIVERGENT"

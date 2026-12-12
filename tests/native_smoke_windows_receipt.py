@@ -854,14 +854,12 @@ def generated_originals(evidence, candidate, reservation, profile_identity, brid
 
 def criterion_rows(actions, composed, frameworks, generated, comparison, reference, profiles, expected_profiles):
     from .native_smoke_actions_pair import grid_cells, held_cells, keyboard_cells, pointer_cells
-    from .native_smoke_frozen_windows import DRAG, WAIT_ROWS
+    from .native_smoke_frozen_windows import DRAG, WAIT_ROWS, paired_outcome
 
     cases = actions["cases"]
     action_cases = (REQUIRED_UI | set(DRAG) | {name for name, _, _ in WAIT_ROWS}
                     | {cell.name for group in (pointer_cells(), keyboard_cells(), grid_cells(), held_cells()) for cell in group})
-    paired = {name: row for name, row in comparison["rows"].items() if row["status"] == "MATCH"
-              or (name == "click-noninvoke-inherited" and row["status"] == "REFERENCE_LIMIT"
-                  and row.get("approvedMainDelta") == 472)}
+    paired = {name: row for name, row in comparison["rows"].items() if paired_outcome(name, row)}
     require(not paired.keys() - cases.keys(), "reference comparison names a foreign action case")
     action_kinds = {kind for row in cases.values() for kind in row["effects"]}
     probe_kinds = {kind for row in cases.values() for kind in row["probes"]}

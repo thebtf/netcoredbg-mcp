@@ -926,6 +926,23 @@ def unchanged_decoy(before, after, owned, *, after_retirement=False):
         )
 
 
+def check_target_evidence(cell, action):
+    target = action["target"]
+    require(target.get("found") is True and target.get("verified") is True
+            and target.get("automationId") == cell.action["selector"]["automation_id"]
+            and target.get("visible", target.get("isVisible")) is True
+            and target.get("enabled", target.get("isEnabled")) is True,
+            f"{cell.name}: missing visible and enabled evidence for the original target")
+    if "postcondition" in cell.action:
+        post = action["postcondition"]
+        expected = cell.action["postcondition"]["equals"]
+        require(post["op"] == "ui.get_property" and post["property"] == "automationId"
+                and post["expected"] == expected and post["actual"] == target["automationId"]
+                and post["verified"] is (expected == post["actual"])
+                and post["verified"] is (cell.action_status == "PASS"),
+                f"{cell.name}: postcondition did not read back the requested property")
+
+
 def check_effect(cell, action, before, after, nonce):
     effect = cell.effect
     if "pointer" in before:
@@ -995,8 +1012,11 @@ def check_effect(cell, action, before, after, nonce):
         elif effect in {"straight-drag", "shaped-drag"}:
             check_drag_effect(cell, action, before, after, packets)
         else:
+            grid_focus = (effect == "grid-reveal" and old["focus"] == ""
+                          and new["focus"] == grid(before)["automationId"] == grid(after)["automationId"])
             require(
                 not packets
+                and (old["focus"] == new["focus"] or grid_focus)
                 and all(
                     old[key] == new[key]
                     for key in (
@@ -1009,7 +1029,6 @@ def check_effect(cell, action, before, after, nonce):
                         "doubleClicks",
                         "cursor",
                         "foregroundHwnd",
-                        "focus",
                     )
                 ),
                 f"{cell.name}: read/protected/refused action had a physical or receiver effect",
@@ -1414,10 +1433,21 @@ async def observe_cell(receiver, decoy, desktop, project, evidence, cell, rows):
     after = await receiver.sample(name + "-after")
     foreign_after = await foreign_sample(decoy, evidence, name + "-after", receiver.peer)
     unchanged_decoy(untouched, foreign_after, receiver.bound)
-    transition, action = check_result(cell, result, run_id)
-    check_effect(cell, action, before, after, receiver.nonce)
     check_released(desktop, evidence, name, receiver.peer)
-    check_probe_values(cell, transition, before, after)
+    require(result.get("run_id") == run_id and result["cleanup"]["status"] == "PASS"
+            and not result["cleanup"]["failures"], f"{name}: run or cleanup not confirmed")
+    (case,) = result["cases"]
+    (terminal,) = case["transitions"]
+    require(terminal["id"] == name and not any(
+        item.get("outcome_unknown") or item.get("delivery") == "Unknown" for item in terminal["actions"]
+    ), f"{name}: wrong transition or uncertain delivery")
+    try:
+        transition, action = check_result(cell, result, run_id)
+        check_effect(cell, action, before, after, receiver.nonce)
+        check_probe_values(cell, transition, before, after)
+    except (ValueError, KeyError, TypeError, IndexError) as error:
+        row.update(observed=False, transitionStatus=terminal["status"], failure=str(error))
+        return False
     row.update(
         observed=True,
         transitionStatus=transition["status"],
@@ -1438,6 +1468,7 @@ async def observe_cell(receiver, decoy, desktop, project, evidence, cell, rows):
             not grid(closed)["gestures"]["menuOpen"],
             "fixture Grid menu did not close on its own control",
         )
+    return True
 
 
 async def headless(peer, project, evidence, rows):
@@ -2102,11 +2133,17 @@ async def exercise(peer, owned, program, wpf_fixture, project, scratch, evidence
                             classification="REQUIRES_GLOBAL_INPUT",
                         ),
                     )
-                for cell in cases:
-                    await observe_cell(receiver, decoy, desktop, project, evidence, cell, rows)
-                if profile is POINTER:
-                    await v1_invoke(receiver, decoy, desktop, project, evidence, rows)
-                await receiver.stop()
+                try:
+                    for cell in cases:
+                        if not await observe_cell(receiver, decoy, desktop, project, evidence, cell, rows):
+                            report["issues"].append(f"{name}/{cell.name}: {rows[cell.name]['failure']}")
+                            break
+                    else:
+                        if profile is POINTER:
+                            await v1_invoke(receiver, decoy, desktop, project, evidence, rows)
+                finally:
+                    with smoke.cleanup_step("retire fixture"):
+                        await receiver.stop()
             directory = scratch / "baseline"
             directory.mkdir()
             receiver = Receiver(peer, owned, directory, evidence, program, POINTER, nonce=nonce)

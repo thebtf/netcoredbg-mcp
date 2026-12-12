@@ -12,6 +12,7 @@ internal static partial class Program
 {
     private sealed partial class DebugSessionRegistry
     {
+
         private sealed class SmokeUiAuthority
         {
             internal NativeSceneSessionBinding? Scene;
@@ -327,7 +328,12 @@ internal static partial class Program
                         ? new JsonObject { ["value"] = value?.DeepClone(), ["result"] = result }
                         : new JsonObject { ["value"] = value?.DeepClone() };
                 case LegacySmokeUiCommand.Find:
-                    return await Observe("ui_find_element", args).ConfigureAwait(false);
+                    var lookup = args.DeepClone().AsObject();
+                    if (primary) lookup["_smokeFindEvidence"] = true;
+                    var foundTarget = await Observe("ui_find_element", lookup).ConfigureAwait(false);
+                    if (primary || foundTarget.Delivery != LegacySmokeUiDelivery.Completed || foundTarget.Data is not { } row)
+                        return foundTarget;
+                    return SmokeFallbackFind(row);
                 case LegacySmokeUiCommand.TextState:
                 case LegacySmokeUiCommand.TextRead:
                     return await Observe(command == LegacySmokeUiCommand.TextRead ? NativeTextObservation.Extract : NativeTextObservation.State, args).ConfigureAwait(false);
@@ -365,6 +371,18 @@ internal static partial class Program
                 observed.Remove("data");
                 return LegacySmokeUiReply.Completed(data, recipient);
             }
+        }
+
+        private static LegacySmokeUiReply SmokeFallbackFind(JsonObject row)
+        {
+            if (LegacySmokeUiAction.Flag(row["found"]) == false) return LegacySmokeUiReply.Completed(row);
+            if (row.ContainsKey("found") || row.ContainsKey("error") || row.ContainsKey("status") ||
+                LegacySmokeUiAction.Text(row["automationId"]) is null || LegacySmokeUiAction.Text(row["controlType"]) is null ||
+                row["rectangle"] is not JsonObject || LegacySmokeUiAction.Flag(row["isVisible"]) is null ||
+                LegacySmokeUiAction.Flag(row["isEnabled"]) is null)
+                return LegacySmokeUiReply.Refused("The fallback did not observe the requested element.");
+            row["found"] = true;
+            return LegacySmokeUiReply.Completed(row);
         }
 
         private static LegacySmokeUiReply SmokeFieldReply(string tool, JsonObject data, bool pinReceipt)

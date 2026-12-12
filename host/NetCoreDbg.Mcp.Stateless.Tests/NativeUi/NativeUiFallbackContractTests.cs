@@ -90,6 +90,35 @@ public sealed class NativeUiFallbackContractTests
     }
 
     [Theory]
+    [InlineData("true", "true", "Completed")]
+    [InlineData("false", "false", "Completed")]
+    [InlineData("null", "true", "Refused")]
+    [InlineData("true", "1", "Refused")]
+    public void SmokeFallbackFindPreservesObservedFlags(string visible, string enabled, string delivery)
+    {
+        var registry = Contract.Assembly.GetType(AssemblyName + ".Program+DebugSessionRegistry", throwOnError: true)!;
+        var find = registry.GetMethod("SmokeFallbackFind", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var row = new JsonObject
+        {
+            ["automationId"] = "control", ["controlType"] = "Button", ["rectangle"] = new JsonObject(),
+            ["isVisible"] = JsonNode.Parse(visible), ["isEnabled"] = JsonNode.Parse(enabled),
+        };
+        var reply = find.Invoke(null, [row])!;
+        Assert.Equal(delivery, reply.GetType().GetProperty("Delivery")!.GetValue(reply)!.ToString());
+        if (delivery == "Completed")
+        {
+            Assert.True((bool?)row["found"]);
+            Assert.Equal(visible, row["isVisible"]!.ToJsonString());
+            Assert.Equal(enabled, row["isEnabled"]!.ToJsonString());
+        }
+        else Assert.False(row.ContainsKey("found"));
+        var missing = new JsonObject { ["found"] = false };
+        var miss = find.Invoke(null, [missing])!;
+        Assert.Equal("Completed", miss.GetType().GetProperty("Delivery")!.GetValue(miss)!.ToString());
+        Assert.False((bool?)missing["found"]);
+    }
+
+    [Theory]
     [InlineData(true, "[42,7]", true)]
     [InlineData(false, null, true)]
     [InlineData(false, "[42,7]", false)]

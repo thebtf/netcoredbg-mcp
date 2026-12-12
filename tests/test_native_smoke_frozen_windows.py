@@ -8,6 +8,89 @@ import pytest
 from tests import native_smoke_frozen_windows as frozen
 
 
+@pytest.mark.parametrize("state", [None, False, "true", 1])
+@pytest.mark.parametrize("field", ["visible", "enabled"])
+def test_correction_needs_both_observed_conditions_on_the_original_target(field, state):
+    cell = next(item for item in frozen.actions.pointer_cells() if item.name == "ensure-background")
+    target = dict(found=True, verified=True, automationId="PointerTarget", visible=True, enabled=True)
+    with pytest.raises(ValueError, match="original target"):
+        frozen.actions.check_target_evidence(cell, {"target": {**target, field: state}})
+    with pytest.raises(ValueError, match="original target"):
+        frozen.actions.check_target_evidence(cell, {"target": dict(target, automationId="other")})
+
+
+def test_verified_mismatch_requires_actual_readback_after_one_delivery():
+    cell = next(item for item in frozen.actions.pointer_cells() if item.name == "left-verified-observed-mismatch")
+    target = dict(found=True, verified=True, automationId="PointerTarget", visible=True, enabled=True)
+    post = dict(op="ui.get_property", property="automationId", expected="wrong", actual="PointerTarget", verified=False)
+    frozen.actions.check_target_evidence(cell, {"target": target, "postcondition": post})
+    for drift in (dict(actual=None), dict(expected="PointerTarget"), dict(verified=True)):
+        with pytest.raises(ValueError, match="postcondition"):
+            frozen.actions.check_target_evidence(cell, {"target": target, "postcondition": {**post, **drift}})
+
+
+def test_row_window_requires_requested_rows_in_order_with_the_same_names():
+    rows = [{"index": i, "cells": {"Name": f"Virtual row {i}"}} for i in (1, 2, 3)]
+    assert frozen.window_values(rows[:2], [1, 2]) == [(1, "Virtual row 1"), (2, "Virtual row 2")]
+    for drift in (rows, rows[:1], rows[1::-1], [rows[0], dict(rows[2], index=2)]):
+        with pytest.raises(ValueError, match="row order or identity"):
+            frozen.window_values(drift, [1, 2])
+
+
+@pytest.mark.parametrize("foreign", ["focus", "packet", "selection", "cursor"])
+def test_reveal_only_allows_collapsing_cell_focus_onto_its_original_grid(foreign):
+    from copy import deepcopy
+    from .test_native_grid_gesture_consumer import sample
+
+    before = sample(1, realized=True)
+    before["pointer"].update(focus="", buttonClicks=0, nonInvokeClicks=0, independentChildClicks=0,
+                             drag={}, menuOpens=0, menuOpen=False, doubleClicks=0)
+    before["virtualGrid"].update(visibleIndices=[119, 120], selectedRowNames=["Virtual row 120"])
+    after = deepcopy(before)
+    after["pointer"].update(seq=2, focus=before["virtualGrid"]["automationId"])
+    after["virtualGrid"].update(visibleIndices=[0, 1])
+    cell = next(c for c in frozen.actions.grid_cells() if c.name == "grid-ensure-visible-provider")
+    frozen.actions.check_effect(cell, {}, before, after, None)
+    if foreign == "focus":
+        after["pointer"]["focus"] = "AdjacentControl"
+    elif foreign == "packet":
+        after["pointer"].update(lastSequence=1, packets=[dict(seq=1, kind="left-down", signature=0)])
+    elif foreign == "cursor":
+        after["pointer"]["cursor"]["x"] += 1
+    else:
+        after["virtualGrid"]["selectionChanges"] += 1
+    with pytest.raises(ValueError):
+        frozen.actions.check_effect(cell, {}, before, after, None)
+
+
+def test_window_compares_only_requested_identities_but_keeps_original_viewport():
+    cell = next(c for c in frozen.actions.grid_cells() if c.name == "grid-probe-row-window")
+    from .test_native_grid_gesture_consumer import sample
+
+    witness = sample(1)
+    witness["virtualGrid"]["visibleIndices"] = [0, 1, 2, 3, 4]
+    rows = [{"index": i, "cells": {"Name": f"Virtual row {i}"}} for i in range(6)]
+
+    def probe(values):
+        return {"probes": {phase: [dict(name="window", kind="ui.grid", path="ui.grid.window", status="PASS",
+                                        value=values)] for phase in ("before", "after")}}
+
+    frozen.compare_window(cell, probe(rows[1:3]), {}, probe(rows), {}, witness, witness)
+    for bad in (rows[:-2], rows[1:], rows + rows[-1:], rows[::-1]):
+        with pytest.raises(ValueError, match="visible Grid rows"):
+            frozen.compare_window(cell, probe(rows[1:3]), {}, probe(bad), {}, witness, witness)
+
+
+def test_corrected_observation_never_licenses_another_case_or_a_native_refusal():
+    row = dict(status="CORRECTED", correction="observed-target-state", candidateStatus="PASS",
+               candidateActionStatus="PASS", referenceStatus="BLOCKED", referenceActionStatus="BLOCKED")
+    assert frozen.paired_outcome("left-verified", row)
+    for name in ("left-verified-observed-mismatch", "focus-protected", "grid-state-window", "foreign"):
+        assert not frozen.paired_outcome(name, row)
+    for drift in (dict(candidateStatus="BLOCKED"), dict(referenceStatus="PASS"), dict(status="MATCH")):
+        assert not frozen.paired_outcome("left-verified", {**row, **drift})
+
+
 def frame(direction, **message):
     return {"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **message})}
 

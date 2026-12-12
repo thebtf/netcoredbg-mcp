@@ -566,6 +566,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     private static ToolOutcome ObserveFind(
         int pid, string identity, List<AutomationElement> windows, WindowScope scope, JsonObject arguments, bool originalWindow)
     {
+        bool evidence = arguments["_smokeFindEvidence"] is JsonValue token && token.TryGetValue<bool>(out var requested) && requested;
+        if (evidence) arguments.Remove("_smokeFindEvidence");
         var uniqueForInvoke = arguments["_uniqueForInvoke"] is JsonValue flag && flag.TryGetValue<bool>(out var strict) && strict;
         if (uniqueForInvoke) arguments.Remove("_uniqueForInvoke");
         if (!TryReadElementArguments(arguments, out var selector, out var rootId, out var xpath, out _, out _))
@@ -643,6 +645,11 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         try
         {
             info = ElementCommands.BuildElementInfo(element);
+            if (evidence)
+            {
+                if (element.Properties.IsOffscreen.TryGetValue(out var offscreen)) info["visible"] = !offscreen;
+                if (element.Properties.IsEnabled.TryGetValue(out var enabled)) info["enabled"] = enabled;
+            }
         }
         catch (Exception)
         {
