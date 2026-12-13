@@ -785,6 +785,7 @@ public sealed class ModernProtocolContractTests
             var args = name == "get_output_tail" ? new JsonObject { ["lines"] = 1 } : new JsonObject();
             var expected = await LegacyConsoleCallAsync(driver, name, args.DeepClone().AsObject(), new JsonObject());
             args["unexpected"] = 1;
+            args["__invalid_legacy_arguments"] = true;
             args["debugSessionId"] = "not-a-selected-session";
             var observed = await LegacyConsoleCallAsync(driver, name, args, new JsonObject());
             Assert.True(JsonNode.DeepEquals(expected, observed), name);
@@ -800,14 +801,12 @@ public sealed class ModernProtocolContractTests
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
-        foreach (var name in new[] { "get_modules", "get_progress", "get_loaded_sources" })
+        foreach (var name in new[] { "get_debug_state", "get_threads", "get_progress", "get_modules",
+            "get_loaded_sources", "get_output_tail", "get_build_diagnostics" })
         {
-            var malformed = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("tools/call", new JsonObject
-            {
-                ["name"] = name,
-                ["arguments"] = new JsonArray(),
-            }, new RequestId($"malformed-{name}")));
-            Assert.Equal("Unsupported or invalid argument.", ModernMcpProcessDriver.LegacyPayload(malformed)?["error"]?.GetValue<string>());
+            var error = await Assert.ThrowsAsync<McpProtocolException>(async () => await driver.SendRawRequestAsync(
+                "tools/call", new JsonObject { ["name"] = name, ["arguments"] = new JsonArray() }, new RequestId($"malformed-{name}")));
+            Assert.Equal(McpErrorCode.InvalidParams, error.ErrorCode);
         }
     }
 
@@ -820,7 +819,7 @@ public sealed class ModernProtocolContractTests
         Assert.Equal("DAP client not running", threads["error"]?.GetValue<string>());
         var sources = await LegacyConsoleCallAsync(driver, "get_loaded_sources", new JsonObject(), new JsonObject());
         Assert.Equal("Adapter does not support loadedSources. This feature requires supportsLoadedSourcesRequest: true at initialize. Current netcoredbg builds usually do not advertise it.", sources["error"]?.GetValue<string>());
-        foreach (var lines in new[] { -1, 0, 1 })
+        foreach (var lines in new JsonNode[] { -1, 0, 1, "0", true })
         {
             var tail = await LegacyConsoleCallAsync(driver, "get_output_tail",
                 new JsonObject { ["lines"] = lines, ["unexpected"] = 1 }, new JsonObject());

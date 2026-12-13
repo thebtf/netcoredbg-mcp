@@ -23,7 +23,6 @@ namespace NetCoreDbg.Mcp.Stateless;
 internal static partial class Program
 {
     private const string UnixProcessGroupProxy = "--unix-process-group-proxy";
-    private const string InvalidLegacyArgumentsMarker = "__invalid_legacy_arguments";
     private static readonly TimeSpan CacheLifetime = TimeSpan.FromMinutes(5);
 
     private static async Task Main(string[] arguments)
@@ -203,18 +202,36 @@ internal static partial class Program
                         && !LegacySmokeJson.InputFitsWire(smokeArguments))
                         throw new McpProtocolException("Runtime smoke input contains an unpaired Unicode surrogate.", McpErrorCode.InvalidParams);
 
-                    if (context.JsonRpcMessage is JsonRpcRequest { Method: "tools/call", Params: JsonObject call }
+                    if (context.JsonRpcMessage is JsonRpcRequest { Method: "tools/call", Params: JsonObject call } toolRequest
                         && call["name"] is JsonValue toolName && toolName.TryGetValue<string>(out var name)
-                        && name is "pause_execution" or "quick_evaluate" or "get_modules" or "get_progress" or "get_loaded_sources" or "configure_exceptions" or "set_variable" or "search_output" or "get_stop_context" or "get_exception_context"
-                        && call.TryGetPropertyValue("arguments", out var rawArguments)
-                        && rawArguments is not null
-                        && (rawArguments is not JsonObject objectArguments
-                            || ((name is "configure_exceptions" or "set_variable") && !CanDeserializeMutationArguments(name, objectArguments, sessions.LegacyCompat))))
+                        && call["arguments"] is { } rawArguments)
                     {
-                        // A null legacy argument object means defaults; retain an invalid marker instead of executing them.
-                        call["arguments"] = sessions.LegacyCompat
-                            ? new JsonObject { [InvalidLegacyArgumentsMarker] = true }
-                            : null;
+                        if (sessions.LegacyCompat && ToolCatalog.IsOpenQuery(name))
+                        {
+                            if (rawArguments is not JsonObject fields)
+                            {
+                                await context.Server.SendMessageAsync(new JsonRpcError
+                                {
+                                    Id = toolRequest.Id,
+                                    Error = new JsonRpcErrorDetail { Code = (int)McpErrorCode.InvalidParams, Message = "Invalid request parameters" },
+                                }, cancellationToken).ConfigureAwait(false);
+                                return;
+                            }
+                            if (name == "get_output_tail" && fields["lines"] is JsonValue lines)
+                            {
+                                if (lines.TryGetValue<bool>(out var flag)) fields["lines"] = flag ? 1 : 0;
+                                else if (lines.TryGetValue<string>(out var text) && long.TryParse(text,
+                                    System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var count))
+                                    fields["lines"] = count;
+                            }
+                        }
+                        else if (name is "pause_execution" or "quick_evaluate" or "get_modules" or "get_progress" or "get_loaded_sources" or "configure_exceptions" or "set_variable" or "search_output" or "get_stop_context" or "get_exception_context"
+                            && (rawArguments is not JsonObject objectArguments
+                                || ((name is "configure_exceptions" or "set_variable") && !CanDeserializeMutationArguments(name, objectArguments, sessions.LegacyCompat))))
+                        {
+                            // A null legacy argument object means defaults; retain an invalid marker instead of executing them.
+                            call["arguments"] = sessions.LegacyCompat ? new JsonObject { ["__invalid_legacy_arguments"] = true } : null;
+                        }
                     }
 
                     if (!sessions.LegacyCompat ||
@@ -11537,10 +11554,12 @@ internal static partial class Program
 
         internal static ListToolsResult LegacyList() => new() { Tools = ReleasedCatalog.Definitions.Tools };
 
+        internal static bool IsOpenQuery(string name) => ReleasedCatalog.OpenQueries.ContainsKey(name);
+
         internal static Dictionary<string, JsonElement> LegacyArguments(string name, IDictionary<string, JsonElement>? supplied)
         {
             if (supplied is null || supplied.Count == 0) return new(StringComparer.Ordinal);
-            if (supplied.ContainsKey(InvalidLegacyArgumentsMarker) || !ReleasedCatalog.OpenQueries.TryGetValue(name, out var properties))
+            if (!ReleasedCatalog.OpenQueries.TryGetValue(name, out var properties))
                 return new(supplied, StringComparer.Ordinal);
 
             // Python ignores extra keys. Never forward them as native session or adapter arguments.
