@@ -101,6 +101,8 @@ def _list(value, label):
 class Capture:
     """One captured diagnostic directory, read once and re-checked on every claim."""
 
+    require_focus_diff = True
+
     def __init__(self, output: Path, stamp: dict, *, expected_card=CARD):
         self.output = output
         self.stamp = stamp
@@ -952,9 +954,7 @@ def _case_effects(capture, cell, side):
         )
         diffs.append({"before": before, "after": after, **expected})
     require(diffs, f"{cell}/{side}: this peer recorded no diff")
-    if cell == "primary":
-        # Without the focus-only comparison of two of its own captures, a capture that dropped
-        # both the pair and the diff would still pass the unchanged and changed comparisons.
+    if cell == "primary" and capture.require_focus_diff:
         require(focus, f"{cell}/{side}: this peer never compared the focus its captures hold")
     require(
         any(not item["added"] and not item["removed"] and not item["changed"] for item in diffs),

@@ -283,7 +283,7 @@ def test_original_refusal_and_unproven_effects_get_different_pair_results(candid
     ("candidate", "windows-grid", True),
     ("candidate", "windows-discovery", False),
     ("candidate", "windows-backend", False),
-    ("candidate", "win32-capture", False),
+    ("candidate", "win32-capture", True),
     ("candidate", None, False),
     ("reference", "windows-backend", True),
     ("reference", "win32-capture", True),

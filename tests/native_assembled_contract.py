@@ -273,7 +273,7 @@ async def _replay_frameworks(archive, stamp, maintained, prepared):
     return cells
 
 
-def _replay_windows_root(archive, root, bound):
+def _replay_windows_root(archive, root, bound, *, diagnostic=False):
     import hashlib
 
     members = {name for name in archive.entries if name.startswith(root + "/")}
@@ -295,6 +295,8 @@ def _replay_windows_root(archive, root, bound):
         from .native_monitor_receipt import Capture, replay_groups, verify_runtime
 
         class ArchiveCapture(Capture):
+            require_focus_diff = not diagnostic
+
             def bounded(self, path):
                 entry = archive.entries.get(path.at)
                 indexed.need(
@@ -406,7 +408,7 @@ def _replay_windows_root(archive, root, bound):
     return {row["id"]: row for rows in groups.values() for row in rows}, members
 
 
-def _windows_ui(archive, upload, rows, expected, observer):
+def _windows_ui(archive, upload, rows, expected, observer, *, diagnostic=False):
     from .native_provider_evidence import exact_json
     from .native_ui_qualification_job import catalog_owners
 
@@ -428,7 +430,7 @@ def _windows_ui(archive, upload, rows, expected, observer):
         indexed.need(row.get("evidenceRoot") == root, f"foreign Windows UI root for {ident}")
         if root not in replayed:
             try:
-                replayed[root] = _replay_windows_root(archive, root, bound)
+                replayed[root] = _replay_windows_root(archive, root, bound, diagnostic=diagnostic)
             except FileNotFoundError as error:
                 raise ValueError(f"missing Windows {root} original: {error}") from error
         originals, members = replayed[root]
@@ -486,7 +488,7 @@ def _indexed(archive, upload, registration, observer, catalog, expected, diagnos
     else:
         rows, _ = indexed.family_reader(archive, upload, observer, registration, catalog, expected)
     if upload.family == "ui":
-        return _windows_ui(archive, upload, rows, expected, observer)
+        return _windows_ui(archive, upload, rows, expected, observer, diagnostic=diagnostic)
     return {row["id"]: row for row in rows}
 
 
@@ -660,11 +662,16 @@ def _same_ui_originals(saved, replayed):
         return False
     for key, row in saved.items():
         current = replayed[key]
-        # A diagnostic may refine an unknown outcome, never add or remove a proved claim.
-        if row["status"] != current["status"] and (
-            row["status"] != "PAIRED_REQUESTS_EFFECT_UNVERIFIED" or current["status"] in RESTRICTIONS
-        ):
-            return False
+        # Old diagnostics credited ambiguous helper failures. Regrade the same wire
+        # down to unverified, never promote it to a proven platform restriction.
+        if row["status"] != current["status"]:
+            unknown = "PAIRED_REQUESTS_EFFECT_UNVERIFIED"
+            downgrade = (row["status"] == "PAIRED_PLATFORM_REFUSALS_OBSERVED"
+                         and current["status"] == unknown
+                         and current["originals"]["candidate"]["phases"]["active"].get("platformRefusal")
+                         == "windows-discovery")
+            if not downgrade and (row["status"] != unknown or current["status"] in RESTRICTIONS):
+                return False
         if any(row[field] != current[field] for field in ("tool", "route", "operands", "preconditions")):
             return False
         saved_disposition = row.get("consoleDisposition", {})

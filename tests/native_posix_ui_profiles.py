@@ -763,10 +763,6 @@ EXACT_WINDOWS_REFUSALS = {
     "candidate": frozenset(("windows-desktop-unavailable",)),
 }
 
-# A route whose cause was never established identifies no platform branch. It stays a
-# diagnostic observation on its own row and never credits a paired platform refusal.
-UNPROVEN_WINDOWS_REFUSALS = frozenset(("windows-discovery",))
-
 # Every route platform_refusal can name for the candidate's own native dispatch. The
 # reference-only branches are not creditable on the candidate side, and neither is a route
 # whose cause was never established.
@@ -783,8 +779,7 @@ CREDITED_WINDOWS_REFUSALS = {
 def credited_platform_refusal(side, row):
     """Whether this side's own route proves a Windows platform branch rather than a diagnostic."""
     route = row.get("platformRefusal")
-    return (isinstance(route, str) and route in CREDITED_WINDOWS_REFUSALS.get(side, frozenset())
-            and route not in UNPROVEN_WINDOWS_REFUSALS)
+    return isinstance(route, str) and route in CREDITED_WINDOWS_REFUSALS.get(side, ())
 
 
 # The wheel connects before these operations, and the native POSIX dispatch refuses
