@@ -2384,8 +2384,8 @@ jobs:
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/observation.json
           if-no-files-found: warn
 
-  candidate-capacity:
-    name: Check clean guest allocation
+  candidate-admission:
+    name: Validate candidate assembly request
     if: >-
       github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
       inputs.scope == 'candidate-assembled'
@@ -2422,7 +2422,16 @@ jobs:
             throw 'Cannot encrypt to the configured evidence recipient'
           }
           "NCD009_AGE_EXE=$($tool[0].FullName)" >> $env:GITHUB_ENV
-      - name: Require a reservation for both native Mac architectures before any build
+
+  candidate-mac-capacity:
+    name: Check clean Mac guest allocation
+    needs: candidate-admission
+    runs-on: windows-latest
+    outputs:
+      matrix: ${{ steps.controllers.outputs.matrix }}
+    steps:
+      - name: Select allocated clean Mac guests
+        id: controllers
         shell: bash
         env:
           MAC_CONTROLLER_SHA: ${{ vars.NCD047_MAC_CONTROLLER_SHA }}
@@ -2440,25 +2449,43 @@ jobs:
             echo '::error::Could not read the repository runner inventory. Check NCD047_RUNNER_INVENTORY_TOKEN access and the GitHub API response.'
             exit 1
           fi
-          if ! jq -e '
+          if ! matrix=$(jq -ce '
             def available($label):
               [.[] | .runners[] | select(.status == "online" and .busy == false)
                | select((.labels | map(.name | ascii_downcase)) | (index("self-hosted") != null and index("macos") != null and index($label) != null))
                | .id | numbers];
             available("ncd047-clean-intel") as $intel |
             available("ncd047-clean-apple-silicon") as $arm |
-            any($intel[]; . as $id | any($arm[]; . != $id))
-          ' <<<"$inventory" > /dev/null; then
+            any($intel[]; . as $id | any($arm[]; . != $id)) as $distinct |
+            {include: [
+              (select($distinct or (($intel | length) > 0 and ($arm | length) == 0))
+               | {platform: "macos-x64", controller: "ncd047-clean-intel"}),
+              (select($distinct or (($arm | length) > 0 and ($intel | length) == 0))
+               | {platform: "macos-arm64", controller: "ncd047-clean-apple-silicon"})
+            ]}
+          ' <<<"$inventory"); then
             echo '::error::Runner inventory did not confirm distinct idle Intel and Apple Silicon macOS controllers.'
+            exit 1
+          fi
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+      - name: Fail AC-047-2 for unallocated Mac guests
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          MAC_MATRIX: ${{ steps.controllers.outputs.matrix || '{"include":[]}' }}
+        run: |
+          missing=$(jq -r '(["macos-x64", "macos-arm64"] - [.include[].platform]) | join(", ")' <<<"$MAC_MATRIX")
+          if [[ -n "$missing" ]]; then
+            echo "::error::AC-047-2 BLOCKED for $missing: no distinct idle clean Mac controller allocation for this candidate."
             exit 1
           fi
 
   candidate-package:
-    needs: candidate-capacity
+    needs: candidate-admission
     name: Build candidate / ${{ matrix.platform }}
     if: >-
       !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
-      ((needs.candidate-capacity.result == 'success' && inputs.scope == 'candidate-assembled') ||
+      ((needs.candidate-admission.result == 'success' && inputs.scope == 'candidate-assembled') ||
        (inputs.card == 'NCD-047' && (inputs.scope == 'candidate-install' ||
         (inputs.scope == 'candidate-ui-refusals' && contains(fromJSON('["all","macos-x64","macos-arm64","linux-x64","linux-arm64"]'), inputs.install_platform)) || (inputs.scope == 'candidate-darwin' && contains(fromJSON('["all","macos-x64","macos-arm64"]'), inputs.install_platform))) && inputs.mode == 'diagnostic' && !inputs.candidate_run))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
@@ -2741,22 +2768,18 @@ jobs:
 
   candidate-macos:
     name: Installed macOS guest / ${{ matrix.platform }}
-    needs: candidate-package
+    needs: [candidate-package, candidate-mac-capacity]
     if: >-
-      github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
+      !cancelled() && github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/task/NCD-047' && github.run_attempt == '1' && inputs.card == 'NCD-047' &&
       inputs.scope == 'candidate-assembled' && inputs.mode == 'qualification' &&
-      needs.candidate-package.result == 'success' && vars.NCD047_MAC_CONTROLLER_SHA == github.sha
+      needs.candidate-package.result == 'success' && vars.NCD047_MAC_CONTROLLER_SHA == github.sha &&
+      needs.candidate-mac-capacity.outputs.matrix != '' && needs.candidate-mac-capacity.outputs.matrix != '{"include":[]}'
     runs-on: [self-hosted, macOS, "${{ matrix.controller }}"]
     timeout-minutes: 35
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: macos-x64
-            controller: ncd047-clean-intel
-          - platform: macos-arm64
-            controller: ncd047-clean-apple-silicon
+      matrix: ${{ fromJSON(needs.candidate-mac-capacity.outputs.matrix) }}
     env:
       CANDIDATE_SCOPE: ${{ inputs.scope }}
       CANDIDATE_MODE: ${{ inputs.mode }}
