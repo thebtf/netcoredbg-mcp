@@ -1186,11 +1186,13 @@ public sealed class ModernProtocolContractTests
             var launch = new JsonObject
             {
                 ["program"] = Path.Combine(scratch, "Probe.dll"), ["build_project"] = project, ["pre_build"] = true,
+                ["build_configuration"] = "Release",
             };
             var failure = await LegacyConsoleCallAsync(driver, "start_debug", launch, owner, TimeSpan.FromSeconds(90));
             Assert.Equal("Restore failed: 1 errors", failure["error"]?.GetValue<string>());
             var data = Assert.IsType<JsonObject>(failure["data"]);
             Assert.Equal("restore", data["command"]?.GetValue<string>());
+            Assert.Equal("Debug", data["configuration"]?.GetValue<string>());
             Assert.Equal(1, data["errorCount"]?.GetValue<int>());
             Assert.Equal("MSB4025", data["diagnostics"]?[0]?["code"]?.GetValue<string>());
             var retained = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject { ["include_warnings"] = false }, owner);
@@ -1324,6 +1326,42 @@ public sealed class ModernProtocolContractTests
             {
                 await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner, TimeSpan.FromSeconds(15)));
             }
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Theory]
+    [InlineData(1200, 256, false)]
+    [InlineData(600, 9000, true)]
+    public async Task LegacyCompat_BuildDiagnostics_LargeFailureKeepsLaunchReasonWithoutPartialOutput(
+        int lines, int width, bool truncated)
+    {
+        var scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            var project = Path.Combine(scratch, "Probe.csproj");
+            await File.WriteAllTextAsync(project, """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>""");
+            await File.WriteAllTextAsync(Path.Combine(scratch, "NuGet.Config"), """<configuration><packageSources><clear /></packageSources></configuration>""");
+            var warnings = string.Concat(Enumerable.Repeat($"#warning {new string('w', width)}\n", lines));
+            await File.WriteAllTextAsync(Path.Combine(scratch, "Program.cs"), warnings + "#error refused-launch\nSystem.Console.WriteLine(17);\n");
+            await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+                ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat", "--project", scratch],
+                StartupDirectory: scratch), startupTimeout: TimeSpan.FromSeconds(10));
+            var owner = new JsonObject { ["muxSessionId"] = "failed-large-build" };
+            var failure = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+            {
+                ["program"] = Path.Combine(scratch, "bin", "Release", "net8.0", "Probe.dll"),
+                ["build_project"] = project, ["build_configuration"] = "Release", ["pre_build"] = true,
+            }, owner, TimeSpan.FromSeconds(90));
+            var error = Assert.IsType<string>(failure["error"]?.GetValue<string>());
+            if (truncated) Assert.Equal("Build failed: diagnostic counts are unavailable.", error);
+            else Assert.Matches(@"^Build failed: [1-9][0-9]* errors$", error);
+            Assert.Equal("idle", failure["state"]?.GetValue<string>());
+            Assert.False(failure.ContainsKey("data"));
+            var details = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
+            Assert.Equal("Build diagnostics exceed the native 256 KiB response limit.", details["error"]?.GetValue<string>());
+            Assert.False(details.ContainsKey("data"));
+            Assert.Empty(await driver.ReadNativeActionsAsync());
         }
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }

@@ -4383,21 +4383,26 @@ internal static partial class Program
             bool includeWarnings, CancellationToken cancellationToken)
         {
             var stage = snapshot.Stage == "restore" ? "Restore" : "Build";
+            string Failure(int? count) => count is int n
+                ? $"{stage} failed: {n} errors"
+                : $"{stage} failed: diagnostic counts are unavailable.";
             try
             {
                 if (tool == RestartDebug)
-                    return LegacyError($"{stage} failed: {snapshot.CountErrors(cancellationToken)} errors", state);
+                    return LegacyError(Failure(snapshot.CountErrors(cancellationToken)), state);
 
-                var data = snapshot.ToData(includeWarnings, MaximumSerializedInspectionBytes, cancellationToken, out var message);
+                var report = snapshot.Read(includeWarnings, MaximumSerializedInspectionBytes, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
+                var diagnosticsOnly = tool == GetBuildDiagnostics;
+                if (report.Data is not { } data)
+                    return LegacyError(diagnosticsOnly ? LegacyBuildSnapshot.SizeLimit : Failure(report.Errors), state);
+
                 string serialized;
-                if (tool == GetBuildDiagnostics)
-                {
-                    serialized = JsonSerializer.Serialize(new { state, next_actions = LegacyActions(state), message, data });
-                }
+                if (diagnosticsOnly)
+                    serialized = JsonSerializer.Serialize(new { state, next_actions = LegacyActions(state), message = report.Message, data });
                 else
                 {
-                    var error = $"{stage} failed: {data["errorCount"]} errors";
+                    var error = Failure(report.Errors);
                     serialized = JsonSerializer.Serialize(new
                     {
                         error, state, next_actions = LegacyActions(state),
@@ -4405,13 +4410,13 @@ internal static partial class Program
                     });
                 }
                 if (Encoding.UTF8.GetByteCount(serialized) > MaximumSerializedInspectionBytes)
-                    return LegacyError("Build diagnostics exceed the native 256 KiB response limit.", state);
+                    return LegacyError(diagnosticsOnly ? LegacyBuildSnapshot.SizeLimit : Failure(report.Errors), state);
                 cancellationToken.ThrowIfCancellationRequested();
                 return SerializedResult(serialized, false);
             }
             catch (LegacyBuildDiagnosticsException exception)
             {
-                return LegacyError(tool == RestartDebug ? $"{stage} failed: diagnostic counts are unavailable." : exception.Message, state);
+                return LegacyError(tool == GetBuildDiagnostics ? exception.Message : Failure(null), state);
             }
         }
 
