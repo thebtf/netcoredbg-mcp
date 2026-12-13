@@ -206,23 +206,22 @@ internal static partial class Program
                         && call["name"] is JsonValue toolName && toolName.TryGetValue<string>(out var name)
                         && call["arguments"] is { } rawArguments)
                     {
-                        if (sessions.LegacyCompat && rawArguments is JsonObject legacyFields)
-                            ToolCatalog.BindLegacyIntegers(name, legacyFields);
-                        if (sessions.LegacyCompat && ToolCatalog.IsOpenQuery(name))
+                        var invalidFields = sessions.LegacyCompat && rawArguments is JsonObject legacyFields
+                            && !ToolCatalog.TryBindLegacyIntegers(name, legacyFields);
+                        var mutation = name is "configure_exceptions" or "set_variable";
+                        if ((invalidFields && !mutation) ||
+                            (sessions.LegacyCompat && ToolCatalog.IsOpenQuery(name) && rawArguments is not JsonObject))
                         {
-                            if (rawArguments is not JsonObject)
+                            await context.Server.SendMessageAsync(new JsonRpcError
                             {
-                                await context.Server.SendMessageAsync(new JsonRpcError
-                                {
-                                    Id = toolRequest.Id,
-                                    Error = new JsonRpcErrorDetail { Code = (int)McpErrorCode.InvalidParams, Message = "Invalid request parameters" },
-                                }, cancellationToken).ConfigureAwait(false);
-                                return;
-                            }
+                                Id = toolRequest.Id,
+                                Error = new JsonRpcErrorDetail { Code = (int)McpErrorCode.InvalidParams, Message = "Invalid request parameters" },
+                            }, cancellationToken).ConfigureAwait(false);
+                            return;
                         }
-                        else if (name is "pause_execution" or "quick_evaluate" or "get_modules" or "get_progress" or "get_loaded_sources" or "configure_exceptions" or "set_variable" or "search_output" or "get_stop_context" or "get_exception_context"
-                            && (rawArguments is not JsonObject objectArguments
-                                || ((name is "configure_exceptions" or "set_variable") && !CanDeserializeMutationArguments(name, objectArguments, sessions.LegacyCompat))))
+                        if ((mutation || name is "pause_execution" or "quick_evaluate" or "get_modules" or "get_progress" or "get_loaded_sources" or "search_output" or "get_stop_context" or "get_exception_context")
+                            && (invalidFields || rawArguments is not JsonObject objectArguments
+                                || (mutation && !CanDeserializeMutationArguments(name, objectArguments, sessions.LegacyCompat))))
                         {
                             // A null legacy argument object means defaults; retain an invalid marker instead of executing them.
                             call["arguments"] = sessions.LegacyCompat ? new JsonObject { ["__invalid_legacy_arguments"] = true } : null;
@@ -11566,9 +11565,12 @@ internal static partial class Program
 
         internal static ListToolsResult LegacyList() => new() { Tools = ReleasedCatalog.Definitions.Tools };
 
-        internal static void BindLegacyIntegers(string name, JsonObject arguments)
+        internal static bool TryBindLegacyIntegers(string name, JsonObject arguments)
         {
-            if (!ReleasedCatalog.IntegerFields.TryGetValue(name, out var keys)) return;
+            if (!ReleasedCatalog.IntegerFields.TryGetValue(name, out var keys)) return true;
+            // JsonObject materializes its dictionary lazily and rejects duplicate names here.
+            try { _ = arguments.Count; }
+            catch (ArgumentException) { return false; }
             foreach (var key in keys)
             {
                 if (arguments[key] is not JsonValue field) continue;
@@ -11581,6 +11583,7 @@ internal static partial class Program
                     if (JsonIntegerInput.ParseLegacyInteger(text) is { } number) arguments[key] = number;
                 }
             }
+            return true;
         }
 
         internal static bool IsOpenQuery(string name) => ReleasedCatalog.OpenQueries.ContainsKey(name);

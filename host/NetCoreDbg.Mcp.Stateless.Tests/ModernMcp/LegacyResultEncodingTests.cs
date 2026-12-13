@@ -42,7 +42,7 @@ public sealed class LegacyResultEncodingTests
         var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
             Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
         var validate = host.GetType("NetCoreDbg.Mcp.Stateless.Program+ToolCatalog", true)!.GetMethod(
-            "CheckReleasedRequiredInput", BindingFlags.Static | BindingFlags.NonPublic)!;
+            "CheckReleasedInput", BindingFlags.Static | BindingFlags.NonPublic)!;
         var arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(args)!;
         var error = Assert.IsType<CallToolResult>(validate.Invoke(null, [name, arguments]));
         Assert.True(error.IsError);
