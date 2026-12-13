@@ -799,15 +799,28 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
-    public async Task LegacyCompat_InventoryRejectsMalformedArgumentsBeforeDroppingExtraFields()
+    public async Task LegacyCompat_ProjectedInputsRejectMalformedAndDuplicateArguments()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
         foreach (var name in new[] { "get_debug_state", "get_threads", "get_progress", "get_modules",
-            "get_loaded_sources", "get_output_tail", "get_build_diagnostics" })
+            "get_loaded_sources", "get_output_tail", "get_build_diagnostics", "get_call_stack", "get_scopes",
+            "get_variables", "evaluate_expression", "list_snapshots" })
         {
             var error = await Assert.ThrowsAsync<McpProtocolException>(async () => await driver.SendRawRequestAsync(
                 "tools/call", new JsonObject { ["name"] = name, ["arguments"] = new JsonArray() }, new RequestId($"malformed-{name}")));
+            Assert.Equal(McpErrorCode.InvalidParams, error.ErrorCode);
+        }
+
+        foreach (var (name, arguments) in new[]
+        {
+            ("evaluate_expression", """{"expression":"6 * 7","expression":"tupleVar"}"""),
+            ("list_snapshots", """{"debugSessionId":"first","debugSessionId":"second"}"""),
+        })
+        {
+            var error = await Assert.ThrowsAsync<McpProtocolException>(async () => await driver.SendRawRequestAsync(
+                "tools/call", new JsonObject { ["name"] = name, ["arguments"] = JsonNode.Parse(arguments) },
+                new RequestId($"duplicate-{name}")));
             Assert.Equal(McpErrorCode.InvalidParams, error.ErrorCode);
         }
     }
@@ -6736,6 +6749,88 @@ public sealed class ModernProtocolContractTests
         Assert.Equal("43", Assert.IsType<JsonArray>(freshVariables["data"])[0]?["value"]?.GetValue<string>());
         var stop = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
         Assert.True(stop["data"]?["success"]?.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task LegacyCompat_StoppedInspectionProjectsExtrasWithoutChangingExecutionAuthority()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", SupportsSetVariable: true)),
+            startupTimeout: TimeSpan.FromSeconds(10));
+        var owner = new JsonObject { ["muxSessionId"] = "inspection-owner" };
+        var other = new JsonObject { ["muxSessionId"] = "inspection-other" };
+        const string extras = "unrecognized-session";
+        const string expression = " \t6 * 7\r\n";
+        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("inspection-catalog")));
+        var tools = Assert.IsType<JsonArray>(catalog["tools"]).ToDictionary(static tool => tool!["name"]!.GetValue<string>());
+        foreach (var name in new[] { "get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "list_snapshots" })
+        {
+            var schema = tools[name]!["inputSchema"]!;
+            Assert.True(schema["additionalProperties"]?.GetValue<bool>());
+            Assert.False(schema["properties"]!.AsObject().ContainsKey("debugSessionId"));
+        }
+        var evaluation = tools["evaluate_expression"]!;
+        Assert.Contains("expression", evaluation["inputSchema"]?["required"]!.AsArray().Select(static field => field!.GetValue<string>()));
+        Assert.True(evaluation["annotations"]?["destructiveHint"]?.GetValue<bool>());
+        Assert.False(tools["set_variable"]?["inputSchema"]?["additionalProperties"]?.GetValue<bool>() ?? true);
+
+        var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner);
+        Assert.True(started["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var stack = await LegacyConsoleCallAsync(driver, "get_call_stack",
+                new JsonObject { ["levels"] = 1, ["debugSessionId"] = extras }, owner);
+            var frame = Assert.Single(Assert.IsType<JsonArray>(stack["data"]?["frames"]))!["id"]!.GetValue<int>();
+            var scopes = await LegacyConsoleCallAsync(driver, "get_scopes", new JsonObject { ["debugSessionId"] = extras }, owner);
+            var local = Assert.Single(Assert.IsType<JsonArray>(scopes["data"]), item => item?["name"]?.GetValue<string>() == "Locals");
+            var reference = local!["variablesReference"]!.GetValue<int>();
+            var variables = await LegacyConsoleCallAsync(driver, "get_variables",
+                new JsonObject { ["variables_reference"] = reference, ["debugSessionId"] = extras }, owner);
+            var variable = Assert.Single(Assert.IsType<JsonArray>(variables["data"]), item => item?["name"]?.GetValue<string>() == "intVar");
+            Assert.Equal("42", variable?["value"]?.GetValue<string>());
+
+            var args = new JsonObject { ["expression"] = expression, ["frame_id"] = frame, ["debugSessionId"] = extras };
+            var denied = await LegacyConsoleCallAsync(driver, "evaluate_expression", args, other);
+            Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+            foreach (var invalid in new[]
+            {
+                new JsonObject { ["debugSessionId"] = extras },
+                new JsonObject { ["expression"] = 42, ["debugSessionId"] = extras },
+                new JsonObject { ["expression"] = expression, ["frame_id"] = "not-a-frame", ["debugSessionId"] = extras },
+            })
+            {
+                var refused = await LegacyConsoleCallAsync(driver, "evaluate_expression", invalid, owner);
+                Assert.NotNull(refused["error"]);
+            }
+            var mutation = await LegacyConsoleCallAsync(driver, "set_variable", new JsonObject
+            {
+                ["variables_reference"] = reference, ["name"] = "intVar", ["value"] = "77", ["debugSessionId"] = extras,
+            }, owner);
+            Assert.Equal("Unsupported or invalid argument.", mutation["error"]?.GetValue<string>());
+
+            var evaluated = await LegacyConsoleCallAsync(driver, "evaluate_expression", args, owner);
+            Assert.Equal("42", evaluated["data"]?["result"]?.GetValue<string>());
+            var actions = await driver.ReadNativeActionsAsync();
+            var native = JsonNode.Parse(Assert.Single(actions, static action => action.Command == "evaluate").Detail!)?["arguments"];
+            Assert.True(JsonNode.DeepEquals(new JsonObject { ["expression"] = expression, ["frameId"] = frame, ["context"] = "watch" }, native));
+            Assert.DoesNotContain(actions, static action => action.Command == "setVariable");
+
+            var saved = await LegacyConsoleCallAsync(driver, "create_snapshot", new JsonObject { ["name"] = "before" }, owner);
+            Assert.Equal("before", saved["data"]?["name"]?.GetValue<string>());
+            var listed = await LegacyConsoleCallAsync(driver, "list_snapshots", new JsonObject { ["debugSessionId"] = extras }, owner);
+            var snapshot = Assert.Single(Assert.IsType<JsonArray>(listed["data"]?["snapshots"]));
+            Assert.Equal("before", snapshot?["name"]?.GetValue<string>());
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
     }
 
     [Fact]
