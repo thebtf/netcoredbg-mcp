@@ -172,12 +172,26 @@ def verify_diagnostics(result, source, expected, *, filtered):
         )
 
 
+def verify_build_failure(started, full, filtered):
+    require(
+        started.get("error") == f"Build failed: {filtered['errorCount']} errors"
+        and started.get("state") == "idle"
+        and started.get("data") == filtered,
+        "Launch did not return the filtered diagnostics of this failed build",
+    )
+    output = full["stdout"] + "\n" + full["stderr"]
+    expected = set()
+    for severity, code, line, column in (("warning", "CS1030", 1, 10), ("error", "CS1029", 3, 8)):
+        prefix = f"Probe.cs({line},{column}): {severity} {code}: "
+        messages = {row.partition(prefix)[2].rsplit(" [", 1)[0] for row in output.splitlines() if prefix in row}
+        require(len(messages) == 1 and f"native-diagnostics-{severity}" in next(iter(messages)),
+                f"Missing or inconsistent compiler message for {code}")
+        expected.add((severity, code, line, messages.pop()))
+    return expected
+
+
 async def exercise_diagnostics(wire, project, output):
     source = project / "Probe.cs"
-    expected = {
-        ("warning", "CS1030", 1, "#warning: 'native-diagnostics-warning'"),
-        ("error", "CS1029", 3, "#error: 'native-diagnostics-error'"),
-    }
     source.write_text(
         "#warning native-diagnostics-warning\n\n"
         "#error native-diagnostics-error\nSystem.Console.WriteLine(17);\n",
@@ -219,6 +233,7 @@ async def exercise_diagnostics(wire, project, output):
     filtered = inspection_data(
         await wire.tool("errors-only", "get_build_diagnostics", include_warnings=False)
     )
+    expected = verify_build_failure(started, full, filtered)
     verify_diagnostics(full, source, expected, filtered=False)
     verify_diagnostics(filtered, source, expected, filtered=True)
     require(

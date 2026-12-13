@@ -1168,6 +1168,58 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_BuildDiagnostics_RestoreAndMissingProjectsRetainOnlyTheCurrentAttempt()
+    {
+        var scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            var project = Path.Combine(scratch, "Probe.csproj");
+            await File.WriteAllTextAsync(project, "<Project>");
+            await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+                ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat", "--project", scratch],
+                StartupDirectory: scratch), startupTimeout: TimeSpan.FromSeconds(10));
+            var owner = new JsonObject { ["muxSessionId"] = "failed-project" };
+            var launch = new JsonObject
+            {
+                ["program"] = Path.Combine(scratch, "Probe.dll"), ["build_project"] = project, ["pre_build"] = true,
+            };
+            var failure = await LegacyConsoleCallAsync(driver, "start_debug", launch, owner, TimeSpan.FromSeconds(90));
+            Assert.Equal("Restore failed: 1 errors", failure["error"]?.GetValue<string>());
+            var data = Assert.IsType<JsonObject>(failure["data"]);
+            Assert.Equal("restore", data["command"]?.GetValue<string>());
+            Assert.Equal(1, data["errorCount"]?.GetValue<int>());
+            Assert.Equal("MSB4025", data["diagnostics"]?[0]?["code"]?.GetValue<string>());
+            var retained = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject { ["include_warnings"] = false }, owner);
+            Assert.True(JsonNode.DeepEquals(data, retained["data"]));
+
+            var disabled = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+            {
+                ["program"] = driver.InertProgramPath, ["pre_build"] = false, ["build_project"] = "missing.csproj",
+            }, owner);
+            Assert.Equal("Path does not exist: missing.csproj", disabled["error"]?.GetValue<string>());
+            var unchanged = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject { ["include_warnings"] = false }, owner);
+            Assert.True(JsonNode.DeepEquals(data, unchanged["data"]));
+
+            foreach (var path in new[] { Path.Combine(scratch, "missing.csproj"), "unknown folder/missing.csproj", null })
+            {
+                var request = launch.DeepClone().AsObject();
+                if (path is null) request.Remove("build_project");
+                else request["build_project"] = path;
+                var rejected = await LegacyConsoleCallAsync(driver, "start_debug", request, owner);
+                Assert.Equal(path is null
+                    ? "pre_build=True requires build_project path to .csproj file. Either provide build_project or set pre_build=False."
+                    : $"Path does not exist: {path}", rejected["error"]?.GetValue<string>());
+                Assert.Equal("idle", rejected["state"]?.GetValue<string>());
+                Assert.False(rejected.ContainsKey("data"));
+                var current = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
+                Assert.True(JsonNode.DeepEquals(new JsonObject { ["message"] = "No build has been performed yet." }, current["data"]));
+            }
+            Assert.Empty(await driver.ReadNativeActionsAsync());
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Fact]
     public async Task LegacyCompat_BuildDiagnostics_BeforeBuildReportsNoBuild()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(

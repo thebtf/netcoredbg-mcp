@@ -880,9 +880,8 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
                     lastTransition = request.CompletedOrder;
                 }
                 else if (IsLegacyComplete(request.Result, request.ReleasedEncoding) && payload?["state"]?.GetValue<string>() == "idle"
-                    && IsLegacyBuildFailure(payload))
+                    && (IsLegacyBuildFailure(payload) || IsRejectedBuildProject(request, payload)))
                 {
-                    // The completed build failed before an adapter could be started.
                     lastTransition = request.CompletedOrder;
                 }
                 else return false;
@@ -1026,6 +1025,15 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
             && result["content"] is JsonArray { Count: 1 } blocks && StringValue(blocks[0]?["type"]) == "text"
             && StringValue(blocks[0]?["text"]) is not null
         : IsComplete(result, false);
+
+    private static bool IsRejectedBuildProject(ModernMcpRequestObservation request, JsonObject payload)
+    {
+        if (StringValue(request.Parameters?["name"]) != "start_debug" || payload.ContainsKey("data")) return false;
+        var path = StringValue(request.Parameters?["arguments"]?["build_project"]);
+        return StringValue(payload["error"]) == (string.IsNullOrEmpty(path)
+            ? "pre_build=True requires build_project path to .csproj file. Either provide build_project or set pre_build=False."
+            : $"Path does not exist: {path}");
+    }
 
     private static bool IsLegacyBuildFailure(JsonObject? payload) =>
         StringValue(payload?["error"]) is { } error && (error == "Build diagnostics exceed the native 256 KiB response limit."

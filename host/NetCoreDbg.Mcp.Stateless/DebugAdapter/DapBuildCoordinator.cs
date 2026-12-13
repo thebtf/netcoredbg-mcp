@@ -132,9 +132,11 @@ internal static class DapBuildCoordinator
         "The process cannot access the file", "because it is being used by another process",
     ];
 
-    internal static bool TryCreatePlan(string projectRoot, string? project, string? configuration, out DapBuildPlan? plan)
+    internal static bool TryCreatePlan(string projectRoot, string? project, string? configuration,
+        out DapBuildPlan? plan, out bool missingProject)
     {
         plan = null;
+        missingProject = false;
         if (string.IsNullOrWhiteSpace(project) || project.Contains('\0') ||
             configuration is not ("Debug" or "Release")) return false;
         try
@@ -142,9 +144,14 @@ internal static class DapBuildCoordinator
             var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectRoot));
             if (IsNetworkOrDevicePath(root) || IsNetworkOrDevicePath(project) || !Directory.Exists(root)) return false;
             var path = Path.GetFullPath(project);
-            if ((!File.Exists(path) && !Directory.Exists(path)) || HasReparsePoint(path)) return false;
+            if (HasReparsePoint(path)) return false;
             plan = new DapBuildPlan(root, path, configuration);
             return true;
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            missingProject = true;
+            return false;
         }
         catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
         {

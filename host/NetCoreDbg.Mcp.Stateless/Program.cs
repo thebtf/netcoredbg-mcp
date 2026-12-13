@@ -4481,13 +4481,19 @@ internal static partial class Program
                     requestedStealth: requestedStealth, captureForeground: foreground is null ? null : foreground.Capture,
                     resolvedProjectRoot: resolvedProjectRoot,
                     launchTraceExecution: new LegacyTraceExecution(traceGeneration, muxId)).ConfigureAwait(false);
-                if (started.StructuredContent is { } result && result.TryGetProperty("kind", out var kind)
-                    && kind.ValueEquals("start_debug_build_failed"))
+                if (started.IsError == true && started.StructuredContent is { } result && result.TryGetProperty("kind", out var kind))
                 {
-                    LegacyBuildSnapshot snapshot;
-                    lock (_lifetimeGate) snapshot = _legacyBuildSnapshot!;
-                    buildFailure = LegacyBuildResponse(snapshot, "idle", restarting ? RestartDebug : StartDebug,
-                        includeWarnings: false, cancellationToken);
+                    if (kind.ValueEquals("start_debug_build_failed"))
+                    {
+                        LegacyBuildSnapshot snapshot;
+                        lock (_lifetimeGate) snapshot = _legacyBuildSnapshot!;
+                        buildFailure = LegacyBuildResponse(snapshot, "idle", restarting ? RestartDebug : StartDebug,
+                            includeWarnings: false, cancellationToken);
+                    }
+                    else if (kind.ValueEquals("start_debug_build_project_required") || kind.ValueEquals("start_debug_build_project_missing"))
+                    {
+                        lock (_lifetimeGate) _legacyBuildUnavailable = null;
+                    }
                 }
                 startCompleted = true;
             }
@@ -7221,7 +7227,9 @@ internal static partial class Program
             }
 
             if (preBuild.Enabled && preBuild.Project is null)
-                return Error("start_debug_build_project_required", "START_DEBUG_BUILD_PROJECT_REQUIRED");
+                return Error("start_debug_build_project_required", argumentsOverride is null
+                    ? "START_DEBUG_BUILD_PROJECT_REQUIRED"
+                    : "pre_build=True requires build_project path to .csproj file. Either provide build_project or set pre_build=False.");
 
             if (!preBuild.Enabled && launchOptions?.WorkingDirectory is { } workingDirectory && !Directory.Exists(workingDirectory))
             {
@@ -7362,10 +7370,23 @@ internal static partial class Program
 
                 startupCancellation.Token.ThrowIfCancellationRequested();
                 captureForeground?.Invoke();
+                if (argumentsOverride is not null && !preBuild.Enabled)
+                {
+                    try { program = LegacyLaunchCompatibility.ResolveProgram(Environment.CurrentDirectory, program!, out _); }
+                    catch (Exception exception) when (exception is ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException)
+                    { return Error("start_debug_program_unavailable", "START_DEBUG_PROGRAM_UNAVAILABLE"); }
+                }
+                DapBuildPlan? plan = null;
+                if ((preBuild.Enabled || (argumentsOverride is not null && preBuild.Project is not null)) &&
+                    !DapBuildCoordinator.TryCreatePlan(projectRoot, preBuild.Project, preBuild.Configuration, out plan, out var missingProject))
+                {
+                    if (missingProject && argumentsOverride is not null)
+                        return Error("start_debug_build_project_missing", $"Path does not exist: {preBuild.Project}");
+                    if (preBuild.Enabled)
+                        return Error("start_debug_build_project_invalid", "START_DEBUG_BUILD_PROJECT_INVALID");
+                }
                 if (preBuild.Enabled)
                 {
-                    if (!DapBuildCoordinator.TryCreatePlan(projectRoot, preBuild.Project, preBuild.Configuration, out var plan))
-                        return Error("start_debug_build_project_invalid", "START_DEBUG_BUILD_PROJECT_INVALID");
                     if (progress is { } buildTarget)
                         await LegacyLaunchProgress.ReportAsync(buildTarget, LegacyLaunchStage.BuildStarting, startupCancellation.Token).ConfigureAwait(false);
                     DapBuildResult build;
@@ -7418,12 +7439,7 @@ internal static partial class Program
                     if (progress is { } buildDoneTarget)
                         await LegacyLaunchProgress.ReportAsync(buildDoneTarget, LegacyLaunchStage.BuildCompleted, startupCancellation.Token).ConfigureAwait(false);
                 }
-                if (argumentsOverride is not null && !preBuild.Enabled)
-                {
-                    try { program = LegacyLaunchCompatibility.ResolveProgram(Environment.CurrentDirectory, program!, out _); }
-                    catch (Exception exception) when (exception is ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException)
-                    { return Error("start_debug_program_unavailable", "START_DEBUG_PROGRAM_UNAVAILABLE"); }
-                }
+
 
                 var legacyDefaultCwd = cleanupAuthority.IsLegacy && launchOptions?.WorkingDirectory is null
                     ? Path.GetDirectoryName(program!) : null;

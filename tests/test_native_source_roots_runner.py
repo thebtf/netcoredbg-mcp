@@ -5,6 +5,7 @@ from .native_source_roots_runner import (
     locations,
     require_source_refusal,
     stage,
+    verify_build_failure,
     verify_diagnostics,
     verify_root,
 )
@@ -75,3 +76,19 @@ def test_diagnostics_reject_wrong_location_and_ignored_warning_filter(tmp_path, 
         result["diagnostics"] = [error, warning]
     with pytest.raises(ValueError, match="diagnostic|Diagnostic"):
         verify_diagnostics(result, source, expected, filtered=True)
+
+
+@pytest.mark.parametrize("opening_quote", ["'", '"'])
+def test_failed_launch_uses_compiler_text_and_returns_current_errors(opening_quote):
+    warning = f"#warning: {opening_quote}native-diagnostics-warning'"
+    error = "#error: 'native-diagnostics-error'"
+    full = {"stdout": f"Probe.cs(1,10): warning CS1030: {warning} [Probe.csproj]\n"
+                      f"Probe.cs(3,8): error CS1029: {error} [Probe.csproj]\n", "stderr": ""}
+    filtered = {"errorCount": 1, "diagnostics": [{"code": "CS1029", "message": error}]}
+    started = {"state": "idle", "error": "Build failed: 1 errors", "data": filtered}
+    assert verify_build_failure(started, full, filtered) == {
+        ("warning", "CS1030", 1, warning), ("error", "CS1029", 3, error),
+    }
+    for invalid in ({"data": None}, {"data": {"errorCount": 1}}, {"error": "Build failed: 0 errors"}):
+        with pytest.raises(ValueError, match="filtered diagnostics"):
+            verify_build_failure({**started, **invalid}, full, filtered)
