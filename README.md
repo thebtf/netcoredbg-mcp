@@ -96,7 +96,13 @@ excessively nested configuration before replacement; successful configuration
 updates use UTF-8 without BOM. Failures report recovery paths, and replacement
 is not crash-atomic. Without `--enc`, `--legacy-compat setup` (or `--setup`)
 prints a JSON MCP client configuration for this exact source-built apphost or
-`dotnet` and managed host. It reuses an existing debugger or downloads the
+`dotnet` and managed host. If your client uses a fixed project, run setup with
+`--project PATH` from the directory where that path is valid. The generated
+configuration saves the absolute path so the client can restart elsewhere.
+Without a pin, setup emits `--project-from-cwd`. A missing project directory
+produces an error instead of a configuration for a different workspace.
+
+Setup reuses an existing debugger or downloads the
 stock Samsung archive pinned for the server architecture into the managed
 directory. Windows x64, Linux x64/arm64 and macOS arm64 use
 [3.2.0-1092](https://github.com/Samsung/netcoredbg/releases/tag/3.2.0-1092).

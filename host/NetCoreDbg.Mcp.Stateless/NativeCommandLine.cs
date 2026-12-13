@@ -38,7 +38,7 @@ internal static class NativeCommandLine
         if (!arguments.Contains("--legacy-compat", StringComparer.Ordinal))
             return false;
 
-        var projectSpecified = false;
+        string? projectPath = null;
         var projectFromCwd = false;
         var setupRequested = false;
         var encRequested = false;
@@ -67,8 +67,7 @@ internal static class NativeCommandLine
                 case "--project":
                     if (index + 1 >= arguments.Length || arguments[index + 1].StartsWith('-'))
                         return await ErrorAsync("--project requires a path").ConfigureAwait(false);
-                    index++;
-                    projectSpecified = true;
+                    projectPath = arguments[++index];
                     break;
                 case "setup":
                 case "--setup":
@@ -80,21 +79,21 @@ internal static class NativeCommandLine
                 default:
                     if (argument.StartsWith("--project=", StringComparison.Ordinal))
                     {
-                        projectSpecified = true;
+                        projectPath = argument["--project=".Length..];
                         break;
                     }
                     return await ErrorAsync($"unrecognized argument: {argument}").ConfigureAwait(false);
             }
         }
 
-        if (projectSpecified && projectFromCwd)
+        if (projectPath is not null && projectFromCwd)
             return await ErrorAsync("--project-from-cwd cannot be used with --project", setupRequested ? 2 : 1).ConfigureAwait(false);
         if (encRequested && !setupRequested)
             return await ErrorAsync("--enc must be used with setup or --setup").ConfigureAwait(false);
         if (setupRequested && encRequested)
             return await RunEncSetupAsync().ConfigureAwait(false);
         if (setupRequested)
-            return await NativeSetup.RunAsync().ConfigureAwait(false);
+            return await NativeSetup.RunAsync(projectPath).ConfigureAwait(false);
         return false;
     }
 
@@ -138,7 +137,7 @@ internal static class NativeCommandLine
                netcoredbg-mcp-stateless --legacy-compat [--help | --version]
 
         --legacy-compat     Run the experimental legacy-client MCP route.
-        --project PATH      Set the default project root.
+        --project PATH      Set the project root; setup saves its absolute path.
         --project-from-cwd  Detect the project root from the current directory.
         --help, -h          Show this help and exit.
         --version           Show the native host build version and exit.
