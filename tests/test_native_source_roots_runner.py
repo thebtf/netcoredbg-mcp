@@ -79,16 +79,31 @@ def test_diagnostics_reject_wrong_location_and_ignored_warning_filter(tmp_path, 
 
 
 @pytest.mark.parametrize("opening_quote", ["'", '"'])
-def test_failed_launch_uses_compiler_text_and_returns_current_errors(opening_quote):
+def test_failed_launch_uses_compiler_text_and_returns_current_errors(tmp_path, opening_quote):
+    source = tmp_path / "Probe.cs"
+    project = str(source.with_suffix(".csproj"))
     warning = f"#warning: {opening_quote}native-diagnostics-warning'"
     error = "#error: 'native-diagnostics-error'"
-    full = {"stdout": f"Probe.cs(1,10): warning CS1030: {warning} [Probe.csproj]\n"
-                      f"Probe.cs(3,8): error CS1029: {error} [Probe.csproj]\n", "stderr": ""}
-    filtered = {"errorCount": 1, "diagnostics": [{"code": "CS1029", "message": error}]}
-    started = {"state": "idle", "error": "Build failed: 1 errors", "data": filtered}
-    assert verify_build_failure(started, full, filtered) == {
-        ("warning", "CS1030", 1, warning), ("error", "CS1029", 3, error),
+    location = {"file": str(source), "project": project}
+    err = dict(location, severity="error", code="CS1029", message=error, line=3, column=8)
+    warn = dict(location, severity="warning", code="CS1030", message=warning, line=1, column=10)
+    full = {
+        "stdout": f"{source}(1,10): warning CS1030: {warning} [{project}]\n"
+                  f"{source}(3,8): error CS1029: {error} [{project}]\n",
+        "stderr": "", "errorCount": 1, "warningCount": 1, "diagnostics": [err, warn],
+        "success": False, "state": "failed", "command": "build", "configuration": "Debug", "exitCode": 1,
+        "projectPath": project, "workingDirectory": str(tmp_path), "commandLine": ["dotnet", "build", project],
     }
+    filtered = {**full, "diagnostics": [err]}
+    started = {"state": "idle", "error": "Build failed: 1 errors", "data": filtered}
+    verify_build_failure(started, full, filtered, source)
     for invalid in ({"data": None}, {"data": {"errorCount": 1}}, {"error": "Build failed: 0 errors"}):
         with pytest.raises(ValueError, match="filtered diagnostics"):
-            verify_build_failure({**started, **invalid}, full, filtered)
+            verify_build_failure({**started, **invalid}, full, filtered, source)
+    with pytest.raises(ValueError, match="Diagnostic content"):
+        verify_build_failure(started, {**full, "diagnostics": [err, dict(warn, message="wrong")]}, filtered, source)
+    wrong = {**filtered, "diagnostics": [dict(err, line=1)]}
+    with pytest.raises(ValueError, match="Diagnostic content"):
+        verify_build_failure({**started, "data": wrong}, full, wrong, source)
+    with pytest.raises(ValueError, match="compiler message"):
+        verify_build_failure(started, {**full, "stdout": full["stdout"].replace("error'", "error-old'")}, filtered, source)

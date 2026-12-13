@@ -140,9 +140,11 @@ def verify_diagnostics(result, source, expected, *, filtered):
         "Diagnostics did not observe a completed compiler rejection",
     )
     project = source.with_suffix(".csproj")
+    path_type = type(source)
     require(
-        Path(result.get("projectPath", "")).resolve() == project
-        and Path(result.get("workingDirectory", "")).resolve() == project.parent
+        source.is_absolute()
+        and path_type(result.get("projectPath", "")) == project
+        and path_type(result.get("workingDirectory", "")) == project.parent
         and isinstance(result.get("commandLine"), list)
         and str(project) in result["commandLine"],
         "Diagnostics selected the wrong project or omitted its actual command",
@@ -152,8 +154,8 @@ def verify_diagnostics(result, source, expected, *, filtered):
     actual_rows = set()
     for row in rows:
         require(
-            Path(row.get("file", "")).resolve() == source
-            and Path(row.get("project", "")).resolve() == project
+            path_type(row.get("file", "")) == source
+            and path_type(row.get("project", "")) == project
             and type(row.get("column")) is int
             and row["column"] > 0,
             "A diagnostic did not identify its actual source coordinate",
@@ -172,7 +174,7 @@ def verify_diagnostics(result, source, expected, *, filtered):
         )
 
 
-def verify_build_failure(started, full, filtered):
+def verify_build_failure(started, full, filtered, source):
     require(
         started.get("error") == f"Build failed: {filtered['errorCount']} errors"
         and started.get("state") == "idle"
@@ -184,10 +186,11 @@ def verify_build_failure(started, full, filtered):
     for severity, code, line, column in (("warning", "CS1030", 1, 10), ("error", "CS1029", 3, 8)):
         prefix = f"Probe.cs({line},{column}): {severity} {code}: "
         messages = {row.partition(prefix)[2].rsplit(" [", 1)[0] for row in output.splitlines() if prefix in row}
-        require(len(messages) == 1 and f"native-diagnostics-{severity}" in next(iter(messages)),
-                f"Missing or inconsistent compiler message for {code}")
+        allowed = {f"#{severity}: {quote}native-diagnostics-{severity}'" for quote in ("'", '"')}
+        require(len(messages) == 1 and messages <= allowed, f"Missing or inconsistent compiler message for {code}")
         expected.add((severity, code, line, messages.pop()))
-    return expected
+    verify_diagnostics(full, source, expected, filtered=False)
+    verify_diagnostics(filtered, source, expected, filtered=True)
 
 
 async def exercise_diagnostics(wire, project, output):
@@ -233,9 +236,7 @@ async def exercise_diagnostics(wire, project, output):
     filtered = inspection_data(
         await wire.tool("errors-only", "get_build_diagnostics", include_warnings=False)
     )
-    expected = verify_build_failure(started, full, filtered)
-    verify_diagnostics(full, source, expected, filtered=False)
-    verify_diagnostics(filtered, source, expected, filtered=True)
+    verify_build_failure(started, full, filtered, source)
     require(
         all(
             full.get(k) == filtered.get(k)

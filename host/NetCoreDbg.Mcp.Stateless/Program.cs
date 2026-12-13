@@ -4490,7 +4490,8 @@ internal static partial class Program
                         buildFailure = LegacyBuildResponse(snapshot, "idle", restarting ? RestartDebug : StartDebug,
                             includeWarnings: false, cancellationToken);
                     }
-                    else if (kind.ValueEquals("start_debug_build_project_required") || kind.ValueEquals("start_debug_build_project_missing"))
+                    else if (arguments["pre_build"].ValueKind == JsonValueKind.True &&
+                        (kind.ValueEquals("start_debug_build_project_required") || kind.ValueEquals("start_debug_build_project_missing")))
                     {
                         lock (_lifetimeGate) _legacyBuildUnavailable = null;
                     }
@@ -7377,7 +7378,8 @@ internal static partial class Program
                     { return Error("start_debug_program_unavailable", "START_DEBUG_PROGRAM_UNAVAILABLE"); }
                 }
                 DapBuildPlan? plan = null;
-                if ((preBuild.Enabled || (argumentsOverride is not null && preBuild.Project is not null)) &&
+                var suppliedProject = argumentsOverride is not null && resolvedLaunch is null && preBuild.Project is not null;
+                if ((preBuild.Enabled || suppliedProject) &&
                     !DapBuildCoordinator.TryCreatePlan(projectRoot, preBuild.Project, preBuild.Configuration, out plan, out var missingProject))
                 {
                     if (missingProject && argumentsOverride is not null)

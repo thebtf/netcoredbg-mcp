@@ -1124,10 +1124,13 @@ public sealed class ModernProtocolContractTests
         var other = new JsonObject { ["muxSessionId"] = "restart-other" };
         Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_function_breakpoint", new JsonObject { ["function_name"] = "Example.Restart" }, owner))["data"]);
         var cwd = Path.GetDirectoryName(driver.InertProgramPath)!;
+        var savedProject = Path.Combine(cwd, $"{Guid.NewGuid():N}.csproj");
+        await File.WriteAllTextAsync(savedProject, "<Project />");
         var launch = new JsonObject
         {
             ["program"] = driver.InertProgramPath,
             ["cwd"] = cwd,
+            ["build_project"] = savedProject,
             ["args"] = new JsonArray("first argument", "second"),
             ["env"] = new JsonObject { ["RESTART_MARKER"] = "retained" },
             ["pre_build"] = false,
@@ -1141,6 +1144,7 @@ public sealed class ModernProtocolContractTests
         var denied = await LegacyConsoleCallAsync(driver, "restart_debug", new JsonObject { ["rebuild"] = false }, other);
         Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
         Assert.Equal(before, (await driver.ReadNativeActionsAsync()).Count);
+        File.Delete(savedProject);
         if (stopFirst)
             Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>());
 

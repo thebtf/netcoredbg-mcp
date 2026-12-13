@@ -197,7 +197,12 @@ def success_rows(output, inputs, side, *, posix_stock=False):
         and build["errors-only"].body["data"]["warningCount"] > 0,
         "No real failed build with retained warning count",
     )
-    verify_build_failure(build["failed-build"].body, build["all-diagnostics"].body["data"], build["errors-only"].body["data"])
+    path_type = PureWindowsPath if inputs["platform"] == "windows-x64" else PurePosixPath
+    project = path_type(build["failed-build"].request["params"]["arguments"]["build_project"])
+    verify_build_failure(
+        build["failed-build"].body, build["all-diagnostics"].body["data"],
+        build["errors-only"].body["data"], project.with_suffix(".cs"),
+    )
     diagnostics = [step(row.request, row.response) for row in build.values()]
     enc = output / "enc"
     if inputs["platform"] == "linux-x64" or posix_stock:
