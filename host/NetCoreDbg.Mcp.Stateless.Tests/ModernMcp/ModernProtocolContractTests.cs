@@ -819,17 +819,20 @@ public sealed class ModernProtocolContractTests
         Assert.Equal("DAP client not running", threads["error"]?.GetValue<string>());
         var sources = await LegacyConsoleCallAsync(driver, "get_loaded_sources", new JsonObject(), new JsonObject());
         Assert.Equal("Adapter does not support loadedSources. This feature requires supportsLoadedSourcesRequest: true at initialize. Current netcoredbg builds usually do not advertise it.", sources["error"]?.GetValue<string>());
-        foreach (var lines in new JsonNode[] { -1, 0, 1, "0", true })
+        foreach (var lines in new JsonNode[] { -1, 0, 1, "0", true, " +1_0.00 ", "-01.0", "9223372036854775808", new string('9', 4300) })
         {
             var tail = await LegacyConsoleCallAsync(driver, "get_output_tail",
                 new JsonObject { ["lines"] = lines, ["unexpected"] = 1 }, new JsonObject());
             Assert.Equal(0, tail["data"]?["returned_lines"]?.GetValue<int>());
         }
-        var invalid = ModernMcpProcessDriver.RequireResult(await driver.CallToolRawAsync("get_output_tail",
-            new JsonObject { ["lines"] = "invalid" }, new JsonObject(), new RequestId("invalid-lines")));
-        Assert.True(invalid["isError"]?.GetValue<bool>());
-        Assert.Contains("lines\n  Input should be a valid integer", invalid["content"]?[0]?["text"]?.GetValue<string>());
-        Assert.Null(invalid["structuredContent"]);
+        foreach (var lines in new[] { "invalid", "1\0", "2\0a", "1__0", "1_", "_1", "1.", "1.1", "1e3", new string('9', 4301) })
+        {
+            var invalid = ModernMcpProcessDriver.RequireResult(await driver.CallToolRawAsync("get_output_tail",
+                new JsonObject { ["lines"] = lines }, new JsonObject(), new RequestId("invalid-lines")));
+            Assert.True(invalid["isError"]?.GetValue<bool>());
+            Assert.Contains("lines\n  Input should be a valid integer", invalid["content"]?[0]?["text"]?.GetValue<string>());
+            Assert.Null(invalid["structuredContent"]);
+        }
     }
 
     [Fact]

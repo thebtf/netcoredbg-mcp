@@ -220,8 +220,7 @@ internal static partial class Program
                             if (name == "get_output_tail" && fields["lines"] is JsonValue lines)
                             {
                                 if (lines.TryGetValue<bool>(out var flag)) fields["lines"] = flag ? 1 : 0;
-                                else if (lines.TryGetValue<string>(out var text) && long.TryParse(text,
-                                    System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var count))
+                                else if (lines.TryGetValue<string>(out var text) && JsonIntegerInput.TryReadLegacyTailCount(text, out var count))
                                     fields["lines"] = count;
                             }
                         }
