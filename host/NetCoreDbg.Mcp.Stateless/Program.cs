@@ -704,6 +704,7 @@ internal static partial class Program
         private int? _legacyCurrentFrameId;
         private int? _legacyInspectionThreadId;
         private long _legacyInspectionRevision;
+        private long _legacyInitialInspectionRevision;
         private readonly LegacyResourceOwner _legacyResources = new();
 
         private sealed class LegacyResourceOwner
@@ -2005,6 +2006,7 @@ internal static partial class Program
                     if (attachRegistered)
                     {
                         _legacySessionId = attachToken;
+                        _legacyInitialInspectionRevision = _legacyInspectionRevision;
                         _legacyAttachSession = attached;
                         _legacyAttachSlot = attachSlot;
                         _legacyAttachClosing = !attachSucceeded;
@@ -2782,6 +2784,38 @@ internal static partial class Program
                 }
                 if (name == GetCallStack)
                     arguments["includeInspectionContext"] = JsonSerializer.SerializeToElement(true);
+                if (name == GetScopes && _legacyInspectionRevision == _legacyInitialInspectionRevision
+                    && (!_legacyHasOwner || StringComparer.Ordinal.Equals(_legacyOwner, muxId))
+                    && (!arguments.TryGetValue("frame_id", out var initialFrame) || initialFrame.ValueKind == JsonValueKind.Null
+                        || JsonIntegerInput.TryRead(initialFrame, out var frameIndex) && frameIndex == 0)
+                    && _sessions.TryGetValue(sessionId, out var initialSession)
+                    && initialSession.CaptureStoppedContext() is { } initialStop)
+                {
+                    var stackRequest = LegacyRequest(GetCallStack, sessionId, new(StringComparer.Ordinal)
+                    {
+                        ["levels"] = JsonSerializer.SerializeToElement(1),
+                        ["includeInspectionContext"] = JsonSerializer.SerializeToElement(true),
+                    });
+                    _legacyGate.Release();
+                    gateHeld = false;
+                    var firstStack = await GetCallStackAsync(stackRequest, cancellationToken).ConfigureAwait(false);
+                    await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    gateHeld = true;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (_legacySessionId != sessionId || stackRevision != _legacyInspectionRevision
+                        || _legacyHasOwner && !StringComparer.Ordinal.Equals(_legacyOwner, muxId)
+                        || !_sessions.TryGetValue(sessionId, out var activeSession) || !ReferenceEquals(activeSession, initialSession)
+                        || !initialSession.IsStoppedContextCurrent(initialStop.State.CurrentThreadId!.Value, initialStop.Context))
+                        return LegacyInspectionChanged(name);
+                    if (firstStack.IsError == true || firstStack.StructuredContent is not { } stackBody)
+                        return LegacyNativeError(firstStack);
+                    if (stackBody.GetProperty("inspectionContextId").GetString() != initialStop.Context)
+                        return LegacyInspectionChanged(name);
+                    var topFrames = stackBody.GetProperty("frames");
+                    if (topFrames.GetArrayLength() == 0) return LegacyError("No current stack frame.");
+                    stackRevision = ++_legacyInspectionRevision;
+                    SelectLegacyFrame(sessionId, muxId, initialStop.Context, topFrames[0], initialStop.State.CurrentThreadId);
+                }
                 if (name is GetScopes or GetVariables or EvaluateExpression or SetVariable or GetStepInTargets)
                 {
                     if (_legacyInspectionSessionId != sessionId || _legacyInspectionContextId is null || _legacyCurrentFrameId is null
@@ -3088,13 +3122,9 @@ internal static partial class Program
                     var frames = content.GetProperty("frames");
                     if (frames.GetArrayLength() > 0)
                     {
-                        _legacyInspectionSessionId = sessionId;
-                        _legacyInspectionContextId = stackContext;
-                        _legacyInspectionMuxId = muxId;
-                        _legacyCurrentFrameId = frames[0].GetProperty("id").GetInt32();
-                        _legacyInspectionThreadId = arguments.TryGetValue("thread_id", out var stackThread) &&
-                            JsonIntegerInput.TryRead(stackThread, out var threadNumber) ? (int)threadNumber : stackState.CurrentThreadId;
-                        _legacyResources.SignalSession(sessionId, "state");
+                        SelectLegacyFrame(sessionId, muxId, stackContext, frames[0],
+                            arguments.TryGetValue("thread_id", out var stackThread) && JsonIntegerInput.TryRead(stackThread, out var threadNumber)
+                                ? (int)threadNumber : stackState.CurrentThreadId);
                     }
                     return content.TryGetProperty("source_context", out var sourceContext)
                         ? LegacyResponse(new { frames, source_context = sourceContext }, observedState)
@@ -4525,6 +4555,7 @@ internal static partial class Program
                 return buildFailure ?? LegacyNativeError(started);
             }
             _legacySessionId = token;
+            _legacyInitialInspectionRevision = _legacyInspectionRevision;
             lock (_lifetimeGate)
                 if (_outputs.TryGetValue(token, out var legacyOutput)) _legacyBreakpointObserverSession = legacyOutput.LegacySession;
             ReconcileLegacyFunctionBreakpoints();
@@ -6464,6 +6495,16 @@ internal static partial class Program
             }
         }
 
+        private void SelectLegacyFrame(string sessionId, string? muxId, string context, JsonElement frame, int? threadId)
+        {
+            _legacyInspectionSessionId = sessionId;
+            _legacyInspectionContextId = context;
+            _legacyInspectionMuxId = muxId;
+            _legacyCurrentFrameId = frame.GetProperty("id").GetInt32();
+            _legacyInspectionThreadId = threadId;
+            _legacyResources.SignalSession(sessionId, "state");
+        }
+
         private static CallToolRequestParams LegacyRequest(string name, string sessionId, Dictionary<string, JsonElement>? arguments)
         {
             arguments ??= new Dictionary<string, JsonElement>(StringComparer.Ordinal);
@@ -7214,7 +7255,7 @@ internal static partial class Program
                 || !TryReadBreakpoints(arguments, out var breakpoints)
                 || !TryReadLaunchOptions(arguments, out var launchOptions)
                 || !TryReadLaunchProfileArguments(arguments, out var projectRoot, out var profileName)
-                || !TryReadPreBuildArguments(arguments, out var preBuild))
+                || !TryReadPreBuildArguments(arguments, legacy: argumentsOverride is not null, out var preBuild))
             {
                 return InvalidArguments(StartDebug);
             }
@@ -10736,7 +10777,16 @@ internal static partial class Program
             return true;
         }
 
-        private static bool TryReadPreBuildArguments(IDictionary<string, JsonElement>? arguments, out PreBuildOptions options)
+        private static bool IsBuildConfiguration(string value, bool legacy)
+        {
+            if (!legacy) return value is "Debug" or "Release";
+            if (value.Length == 0 || value[0] is '-' or '.' or ' ' || value[^1] is '.' or ' ') return false;
+            foreach (var c in value)
+                if (!char.IsLetterOrDigit(c) && c is not ('_' or '-' or '.' or ' ')) return false;
+            return true;
+        }
+
+        private static bool TryReadPreBuildArguments(IDictionary<string, JsonElement>? arguments, bool legacy, out PreBuildOptions options)
         {
             var enabled = false;
             string? project = null;
@@ -10757,8 +10807,8 @@ internal static partial class Program
             }
             if (config.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
             {
-                if (config.ValueKind != JsonValueKind.String || config.GetString() is not ("Debug" or "Release")) return false;
-                configuration = config.GetString()!;
+                if (config.ValueKind != JsonValueKind.String || config.GetString() is not { } name || !IsBuildConfiguration(name, legacy)) return false;
+                configuration = name;
             }
             options = new PreBuildOptions(enabled, project, configuration);
             return true;
@@ -11740,7 +11790,7 @@ internal static partial class Program
                 Tool("ui_invoke", "Invoke the selected control through InvokePattern. A prior observation remains pinned. No physical click or automatic retry.", FlaUIBridge.Commands.NativeUiActionContract.SchemaInvoke, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
                 Tool("ui_take_annotated_screenshot", "Capture the original or explicitly selected owned window and draw numbered UI element boxes. Returns an inline WebP preview, a session-owned HD file, and a compact or full element index.", ObservedWindowScreenshot.AnnotatedInputSchema, new ToolAnnotations { IdempotentHint = true, ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("ui_take_screenshot", "Return a full-window inline WebP preview and a session-owned HD file of the original main window or the explicitly selected main window. Both honor max_width without upscaling (default 1568). Unrecognized format names use WebP. NETCOREDBG_SCREENSHOT_QUALITY sets lossy HD quality (default 80); preview quality is always 80. Eligible evidence capture may briefly activate the original owned window for one verified BitBlt after a probable-black PrintWindow and restore the previous foreground window.", ObservedWindowScreenshot.InputSchema, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
-                Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode defaults to false.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"],"default":null},"args":{"type":["array","null"],"items":{"type":"string"},"default":null},"env":{"type":["object","null"],"default":null},"launch_profile":{"type":["string","null"],"default":null},"stop_at_entry":{"type":"boolean","default":false},"pre_build":{"type":"boolean","default":true},"build_project":{"type":["string","null"],"default":null},"build_configuration":{"type":"string","enum":["Debug","Release"],"default":"Debug"},"stealth_mode":{"type":"boolean","default":false}},"required":["program"],"additionalProperties":false}"""),
+                Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode defaults to false.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"],"default":null},"args":{"type":["array","null"],"items":{"type":"string"},"default":null},"env":{"type":["object","null"],"default":null},"launch_profile":{"type":["string","null"],"default":null},"stop_at_entry":{"type":"boolean","default":false},"pre_build":{"type":"boolean","default":true},"build_project":{"type":["string","null"],"default":null},"build_configuration":{"type":"string","minLength":1,"default":"Debug","description":"Project configuration name, such as Debug, Release or Staging."},"stealth_mode":{"type":"boolean","default":false}},"required":["program"],"additionalProperties":false}"""),
                 Tool("inspect_debug_launch_compatibility", "Inspect target and active dbgshim versions without launching. Native launch does not automatically select cached shims.", """{"type":"object","properties":{"program":{"type":"string","minLength":1}},"required":["program"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_validate_plan", "Validate a supported native runtime-smoke plan without running it. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. file.json, debug.evaluate, debug.tracepoint and process.metric accept before and after. process.metric samples a supported live owned Windows or Linux debug target. oracle_pack accepts file, output, evaluation, tracepoints, process metrics and app diagnostic sources. Output probes and oracle packs also accept before and after.", """{"type":"object","properties":{"plan":{"type":["object","null"],"default":null},"plan_path":{"type":["string","null"],"default":null}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("run_runtime_smoke", "Run a supported inline runtime-smoke plan. debug.evaluate and debug.tracepoint can execute code in the owned debug session.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
@@ -11783,7 +11833,7 @@ internal static partial class Program
                 Tool("clear_trace_log", "Clear retained trace entries with owner permission.", """{"type":"object","properties":{},"additionalProperties":false}""", ClosedDestructive),
                 Tool("clear_breakpoints", "Clear source breakpoints for one file, or all source and function breakpoints. Uncertain writes are not retried.", """{"type":"object","properties":{"file":{"default":null,"type":["string","null"]}},"additionalProperties":false}""", ClosedDestructive),
                 Tool("debug_hygiene_preflight", "Clear scoped direct instrumentation and report remaining points; group owners are preserved and unconfirmed writes are not retried.", """{"type":"object","properties":{"file":{"type":["string","null"],"default":null},"clear_breakpoints":{"type":"boolean","default":true},"clear_trace_log":{"type":"boolean","default":true},"clear_exception_filters":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("get_scopes", "Get scopes for the current stopped stack frame, or an explicit frame ID. Select a fresh stack after execution.", """{"type":"object","properties":{"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":true}""", ClosedRead),
+                Tool("get_scopes", "Get scopes for the selected frame. The first stop defaults to the top frame. Select a fresh stack after execution.", """{"type":"object","properties":{"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":true}""", ClosedRead),
                 Tool("get_variables", "Get variables for a reference in the current stopped context. The adapter can filter named or indexed children before paging.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"filter":{"default":null,"type":["string","null"],"enum":["named","indexed",null]},"start":{"default":null,"type":["integer","null"],"minimum":0,"maximum":2147483647},"count":{"default":null,"type":["integer","null"],"minimum":0,"maximum":2147483647}},"required":["variables_reference"],"additionalProperties":true}"""),
                 Tool("evaluate_expression", "Evaluate in the current stopped context. Undeclared fields are ignored and cannot select a session or frame. Expressions may mutate the debuggee; mux ownership is required and uncertain writes are not retried.", """{"type":"object","properties":{"expression":{"type":"string"},"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["expression"],"additionalProperties":true}""", UncertainEvaluation),
                 Tool("quick_evaluate", "Pause a running owned session, evaluate once and resume only the same observed pause stop. Uncertain actions are not retried.", """{"type":"object","properties":{"expression":{"type":"string"},"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["expression"],"additionalProperties":false}""", UncertainEvaluation),

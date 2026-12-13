@@ -132,13 +132,12 @@ internal static class DapBuildCoordinator
         "The process cannot access the file", "because it is being used by another process",
     ];
 
-    internal static bool TryCreatePlan(string projectRoot, string? project, string? configuration,
+    internal static bool TryCreatePlan(string projectRoot, string? project, string configuration,
         out DapBuildPlan? plan, out bool missingProject)
     {
         plan = null;
         missingProject = false;
-        if (string.IsNullOrWhiteSpace(project) || project.Contains('\0') ||
-            configuration is not ("Debug" or "Release")) return false;
+        if (string.IsNullOrWhiteSpace(project) || project.Contains('\0')) return false;
         try
         {
             var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectRoot));
