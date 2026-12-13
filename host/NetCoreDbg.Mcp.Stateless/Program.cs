@@ -1103,9 +1103,7 @@ internal static partial class Program
                 or SetVariable or ApplyCodeChange or ConfigureExceptions or GetExceptionInfo or GetStopContext or GetExceptionContext or GetModules or GetProgress or GetLoadedSources or GetStepInTargets or ReadMemory or WriteMemory or Disassemble or GetLocations or InspectLaunchCompatibility or RuntimeSmokeValidatePlan or RunRuntimeSmoke
                 or "create_snapshot" or "list_snapshots" or "diff_snapshots" or "analyze_collection" or "summarize_object") && !IsLegacyWpfTool(name) && !LegacyRuntimeSmokeFacade.IsTool(name))
                 return UnknownTool(name);
-            var arguments = context.Params.Arguments is null
-                ? new Dictionary<string, JsonElement>(StringComparer.Ordinal)
-                : new Dictionary<string, JsonElement>(context.Params.Arguments, StringComparer.Ordinal);
+            var arguments = ToolCatalog.LegacyArguments(name, context.Params.Arguments);
             string? encRoot = null;
             string? encFile = null;
             List<LegacyEncEdit>? encEdits = null;
@@ -11517,6 +11515,10 @@ internal static partial class Program
         private static class ReleasedCatalog
         {
             internal static readonly ListToolsResult Definitions = CreateLegacyList();
+            internal static readonly Dictionary<string, JsonElement> OpenQueries = Definitions.Tools
+                .Where(static tool => tool.InputSchema.TryGetProperty("additionalProperties", out var extra) &&
+                    extra.ValueKind == JsonValueKind.True && tool.Annotations?.ReadOnlyHint == true)
+                .ToDictionary(static tool => tool.Name, static tool => tool.InputSchema.GetProperty("properties"), StringComparer.Ordinal);
             internal static readonly HashSet<string> StructuredTools = Definitions.Tools
                 .Where(static tool => tool.OutputSchema.HasValue).Select(static tool => tool.Name).ToHashSet(StringComparer.Ordinal);
             internal static readonly Dictionary<string, string[]> RequiredInputs = Definitions.Tools
@@ -11530,6 +11532,19 @@ internal static partial class Program
         }
 
         internal static ListToolsResult LegacyList() => new() { Tools = ReleasedCatalog.Definitions.Tools };
+
+        internal static Dictionary<string, JsonElement> LegacyArguments(string name, IDictionary<string, JsonElement>? supplied)
+        {
+            if (supplied is null || supplied.Count == 0) return new(StringComparer.Ordinal);
+            if (!ReleasedCatalog.OpenQueries.TryGetValue(name, out var properties))
+                return new(supplied, StringComparer.Ordinal);
+
+            // Python ignores extra keys. Never forward them as native session or adapter arguments.
+            var arguments = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            foreach (var (key, value) in supplied)
+                if (properties.TryGetProperty(key, out _)) arguments.Add(key, value);
+            return arguments;
+        }
 
         internal static bool IsReleasedEncoding(string? version) =>
             version is not null && string.CompareOrdinal(version, "2026-07-28") < 0;
@@ -11638,10 +11653,10 @@ internal static partial class Program
                 Tool("terminate_debug", "Terminate the owned debuggee or disconnect if terminate is unsupported.", """{"type":"object","properties":{},"additionalProperties":false}""", ClosedDestructive),
                 Tool("apply_code_change", "Apply sequential same-line Edit-and-Continue deltas while the source and observed module state remain compatible. Windows and an EnC-enabled debugger are required; unconfirmed outcomes are not retried.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"edits":{"type":"array","items":{"type":"object","properties":{"start_line":{"type":"integer"},"end_line":{"type":"integer"},"new_text":{"type":"string"}},"required":["start_line","end_line","new_text"]}}},"required":["file","edits"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }, dictionaryOutput: true),
                 Tool("cleanup_processes", "View process observations or join captured cleanup owners. PIDs do not authorize termination; attached detach remains unconfirmed.", """{"type":"object","properties":{"force":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("get_debug_state", "Read observed implicit session state. Inventories are not atomic; active debuggee liveness and unobserved threads remain null. Unavailable or oversized details return only execution state with a warning.", """{"type":"object","properties":{},"additionalProperties":false}""", ClosedRead),
+                Tool("get_debug_state", "Read observed implicit session state. Inventories are not atomic; active debuggee liveness and unobserved threads remain null. Unavailable or oversized details return only execution state with a warning.", """{"type":"object","properties":{},"additionalProperties":true}""", ClosedRead),
                 Tool("debuggee_activity", "Observe DAP events and trace entries during a bounded running-session window.", """{"type":"object","properties":{"window_ms":{"type":"integer","minimum":1,"maximum":30000,"default":1000}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("verify_debug_freshness", "Compare recorded DAP process metadata, observed inventories, workspace and artifact paths; a recorded PID does not prove liveness or process identity.", """{"type":"object","properties":{"expected_process_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647,"default":null},"expected_process_name":{"type":["string","null"],"default":null},"expected_workspace":{"type":["string","null"],"default":null},"expected_sources":{"type":["array","null"],"items":{"type":"string"},"default":null},"expected_modules":{"type":["array","null"],"items":{"type":"string"},"default":null},"expected_artifacts":{"type":["array","null"],"items":{"type":"string"},"default":null},"require_active_process":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("get_threads", "Get threads from the implicit session.", """{"type":"object","properties":{},"additionalProperties":false}""", ClosedRead),
+                Tool("get_threads", "Get threads from the implicit session.", """{"type":"object","properties":{},"additionalProperties":true}""", ClosedRead),
                 Tool("get_call_stack", "Read up to 256 frames from a stopped thread.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"]},"levels":{"default":20,"type":"integer","minimum":1,"maximum":256}},"additionalProperties":false}""", ClosedRead),
                 Tool("add_breakpoint", "Set a source breakpoint; requested options require advertised adapter support and are not proof of enforcement.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647},"condition":{"default":null,"type":["string","null"]},"hit_condition":{"default":null,"type":["string","null"]}},"required":["file","line"],"additionalProperties":false}""", ClosedChange),
                 Tool("remove_breakpoint", "Remove a requested source breakpoint.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["file","line"],"additionalProperties":false}""", ClosedReplacement),
@@ -11673,9 +11688,9 @@ internal static partial class Program
                 Tool("diff_snapshots", "Compare named process-local snapshots in sorted name order.", """{"type":"object","properties":{"name1":{"type":"string"},"name2":{"type":"string"}},"required":["name1","name2"],"additionalProperties":false}""", ClosedRead),
                 Tool("analyze_collection", "Analyze bounded variables in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"sample_size":{"default":5,"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
                 Tool("summarize_object", "Summarize a bounded object graph in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"max_depth":{"default":2,"type":"integer"},"max_properties":{"default":50,"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
-                Tool("get_modules", "Read the bounded module event inventory for the implicit session.", """{"type":"object","properties":{},"additionalProperties":false}""", ClosedRead),
-                Tool("get_progress", "Read the bounded progress event inventory for the implicit session.", """{"type":"object","properties":{},"additionalProperties":false}""", ClosedRead),
-                Tool("get_loaded_sources", "Query and refresh loaded sources when the debugger supports it.", """{"type":"object","properties":{},"additionalProperties":false}""", ClosedRead),
+                Tool("get_modules", "Read the bounded module event inventory for the implicit session.", """{"type":"object","properties":{},"additionalProperties":true}""", ClosedRead),
+                Tool("get_progress", "Read the bounded progress event inventory for the implicit session.", """{"type":"object","properties":{},"additionalProperties":true}""", ClosedRead),
+                Tool("get_loaded_sources", "Query and refresh loaded sources when the debugger supports it.", """{"type":"object","properties":{},"additionalProperties":true}""", ClosedRead),
                 Tool("read_memory", "Read memory when the adapter advertises supportsReadMemoryRequest; count defaults to zero.", """{"type":"object","properties":{"memory_reference":{"type":"string","minLength":1},"offset":{"type":"integer","minimum":-2147483648,"maximum":2147483647,"default":0},"count":{"type":"integer","minimum":0,"maximum":2147483647,"default":0}},"required":["memory_reference"],"additionalProperties":false}""", ClosedRead, dictionaryOutput: true),
                 Tool("write_memory", "Write base64 bytes to debuggee memory with owner permission when supportsWriteMemoryRequest is advertised. Uncertain writes must not be retried automatically.", """{"type":"object","properties":{"memory_reference":{"type":"string","minLength":1},"data":{"type":"string"},"offset":{"type":"integer","minimum":-2147483648,"maximum":2147483647,"default":0},"allow_partial":{"type":"boolean","default":false}},"required":["memory_reference","data"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }, dictionaryOutput: true),
                 Tool("disassemble", "Disassemble memory when the adapter advertises supportsDisassembleRequest.", """{"type":"object","properties":{"memory_reference":{"type":"string","minLength":1},"offset":{"type":"integer","minimum":-2147483648,"maximum":2147483647,"default":0},"instruction_offset":{"type":"integer","minimum":-2147483648,"maximum":2147483647,"default":0},"instruction_count":{"type":"integer","minimum":1,"maximum":2147483647,"default":64},"resolve_symbols":{"type":"boolean","default":true}},"required":["memory_reference"],"additionalProperties":false}""", ClosedRead),
@@ -11686,8 +11701,8 @@ internal static partial class Program
                 Tool("step_out", "Step out using a stopped thread; uncertain outcomes are not retried.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}""", ClosedChange),
                 Tool("pause_execution", "Request pause; acknowledgement does not itself prove a stopped event.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}""", ClosedChange),
                 Tool("get_output", "Read captured output. Clearing the whole buffer requires mux ownership; filtered reads do not clear it.", """{"type":"object","properties":{"clear":{"default":false,"type":"boolean"},"category":{"default":null,"type":["string","null"]}},"additionalProperties":false}""", ClosedDestructive),
-                Tool("get_output_tail", "Read the tail of captured output.", """{"type":"object","properties":{"lines":{"default":50,"type":"integer","minimum":-9223372036854775808,"maximum":9223372036854775807},"category":{"default":null,"type":["string","null"]}},"additionalProperties":false}""", ClosedRead),
-                Tool("get_build_diagnostics", "Read the latest legacy pre-build result. Output retention and interrupted attempts can make diagnostic counts unavailable.", """{"type":"object","properties":{"include_warnings":{"type":"boolean","default":true}},"additionalProperties":false}""", ClosedRead),
+                Tool("get_output_tail", "Read the tail of captured output.", """{"type":"object","properties":{"lines":{"default":50,"type":"integer","minimum":-9223372036854775808,"maximum":9223372036854775807},"category":{"default":null,"type":["string","null"]}},"additionalProperties":true}""", ClosedRead),
+                Tool("get_build_diagnostics", "Read the latest legacy pre-build result. Output retention and interrupted attempts can make diagnostic counts unavailable.", """{"type":"object","properties":{"include_warnings":{"type":"boolean","default":true}},"additionalProperties":true}""", ClosedRead),
                 Tool("search_output", "Search shared retained output with case-insensitive Python re syntax. Counts all lines and returns at most 50 matches; bounded failures return errors.", """{"type":"object","properties":{"pattern":{"type":"string"},"context_lines":{"type":"integer","default":2},"category":{"default":null,"type":["string","null"]}},"required":["pattern"],"additionalProperties":false}""", ClosedRead),
                 Tool("output_checkpoint", "Create an owner-guarded output checkpoint, including before start; successful stop clears it.", """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}""", ClosedReplacement),
                 Tool("output_assert_since", "Assert required and forbidden patterns since an owner-guarded checkpoint. Regex matching uses case-sensitive Python re syntax by default. Discarded output fails; bounded work returns errors.", """{"type":"object","properties":{"checkpoint":{"type":"string"},"required":{"default":null,"type":["array","null"],"items":{"type":"string"}},"forbidden":{"default":null,"type":["array","null"],"items":{"type":"string"}},"regex":{"type":"boolean","default":true},"max_matches":{"type":"integer","default":20}},"required":["checkpoint"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),

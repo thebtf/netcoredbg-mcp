@@ -771,6 +771,31 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_InventoryQueriesIgnoreExtraFieldsButDoNotForwardThem()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var response = await driver.SendRawRequestAsync("tools/list", new JsonObject(), new RequestId("inventory-catalog"));
+        var tools = Assert.IsType<JsonArray>(ModernMcpProcessDriver.RequireResult(response)["tools"]);
+        var schemas = tools.ToDictionary(tool => tool!["name"]!.GetValue<string>(), tool => tool!["inputSchema"]!);
+        foreach (var name in new[] { "get_debug_state", "get_threads", "get_progress", "get_modules",
+            "get_loaded_sources", "get_output_tail", "get_build_diagnostics" })
+        {
+            Assert.True(schemas[name]["additionalProperties"]!.GetValue<bool>());
+            var args = name == "get_output_tail" ? new JsonObject { ["lines"] = 1 } : new JsonObject();
+            var expected = await LegacyConsoleCallAsync(driver, name, args.DeepClone().AsObject(), new JsonObject());
+            args["unexpected"] = 1;
+            args["debugSessionId"] = "not-a-selected-session";
+            var observed = await LegacyConsoleCallAsync(driver, name, args, new JsonObject());
+            Assert.True(JsonNode.DeepEquals(expected, observed), name);
+        }
+        Assert.False(schemas["clear_breakpoints"]["additionalProperties"]!.GetValue<bool>());
+        var refused = await LegacyConsoleCallAsync(driver, "clear_breakpoints",
+            new JsonObject { ["unexpected"] = 1 }, new JsonObject());
+        Assert.Equal("Unsupported or invalid argument.", refused["error"]?.GetValue<string>());
+    }
+
+    [Fact]
     public async Task LegacyCompat_IdleDebugState_ContainsTheIdleResourceStateAndAvailableActions()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
