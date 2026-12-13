@@ -4382,9 +4382,9 @@ internal static partial class Program
         private static CallToolResult LegacyBuildResponse(LegacyBuildSnapshot snapshot, string state, string tool,
             bool includeWarnings, CancellationToken cancellationToken)
         {
+            var stage = snapshot.Stage == "restore" ? "Restore" : "Build";
             try
             {
-                var stage = snapshot.Stage == "restore" ? "Restore" : "Build";
                 if (tool == RestartDebug)
                     return LegacyError($"{stage} failed: {snapshot.CountErrors(cancellationToken)} errors", state);
 
@@ -4411,7 +4411,7 @@ internal static partial class Program
             }
             catch (LegacyBuildDiagnosticsException exception)
             {
-                return LegacyError(exception.Message, state);
+                return LegacyError(tool == RestartDebug ? $"{stage} failed: diagnostic counts are unavailable." : exception.Message, state);
             }
         }
 

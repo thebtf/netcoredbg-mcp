@@ -1029,7 +1029,7 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
 
     private static bool IsLegacyBuildFailure(JsonObject? payload) =>
         StringValue(payload?["error"]) is { } error && (error == "Build diagnostics exceed the native 256 KiB response limit."
-            || System.Text.RegularExpressions.Regex.IsMatch(error, @"\A(?:Build|Restore) failed: [0-9]+ errors\z"));
+            || System.Text.RegularExpressions.Regex.IsMatch(error, @"\A(?:Build|Restore) failed: (?:[0-9]+ errors|diagnostic counts are unavailable\.)\z"));
 
     private static bool LegacyStopped(JsonObject? result, bool released)
     {

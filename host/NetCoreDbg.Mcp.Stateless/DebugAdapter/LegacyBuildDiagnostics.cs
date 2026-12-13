@@ -10,7 +10,7 @@ internal sealed class LegacyBuildDiagnosticsException(string message) : Exceptio
 internal sealed record LegacyBuildSnapshot(DapBuildPlan Plan, DapBuildResult? Result, string? Stage, string? Interruption, double DurationMs)
 {
     private static readonly Regex Detailed = new(
-        @"^(?<file>[^\(]+)\((?<line>\d+),(?<column>\d+)\):\s*(?<severity>error|warning|info)\s+(?<code>\w+):\s*(?<message>.+?)(?:\s+\[(?<project>[^\]]+)\])?$",
+        @"^(?<file>.+?)\((?<line>\d+),(?<column>\d+)\):\s*(?<severity>error|warning|info)\s+(?<code>\w+):\s*(?<message>.+?)(?:\s+\[(?<project>[^\]]+)\])?$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
     private static readonly Regex Simple = new(
         @"^(?<severity>error|warning|info)\s+(?<code>\w+):\s*(?<message>.+)$",

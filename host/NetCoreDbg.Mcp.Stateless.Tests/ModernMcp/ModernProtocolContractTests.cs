@@ -1185,7 +1185,7 @@ public sealed class ModernProtocolContractTests
         try
         {
             var project = Path.Combine(scratch, "BuildProbe.csproj");
-            var source = Path.Combine(scratch, "Program.cs");
+            var source = Path.Combine(scratch, "Program (legacy).cs");
             var output = Path.Combine(scratch, "bin", "Debug", "net8.0", "BuildProbe.dll");
             await File.WriteAllTextAsync(project, """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>""");
             await File.WriteAllTextAsync(Path.Combine(scratch, "NuGet.Config"), """<configuration><packageSources><clear /></packageSources></configuration>""");
@@ -1317,9 +1317,11 @@ public sealed class ModernProtocolContractTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LegacyCompat_RestartWithoutRebuild_PreservesSavedPreBuildAndRefusesCompilerFailure(bool oversized)
+    [InlineData(0, 0, false)]
+    [InlineData(1200, 256, false)]
+    [InlineData(600, 9000, true)]
+    public async Task LegacyCompat_RestartWithoutRebuild_PreservesSavedPreBuildAndRefusesCompilerFailure(
+        int warningLines, int warningWidth, bool truncated)
     {
         var scratch = ModernMcpScratchDirectory.Create();
         try
@@ -1348,13 +1350,14 @@ public sealed class ModernProtocolContractTests
                 }, owner, TimeSpan.FromSeconds(90));
                 Assert.True(started["data"]?["success"]?.GetValue<bool>());
                 Assert.True(File.Exists(output));
-                var warnings = oversized ? string.Concat(Enumerable.Repeat($"#warning {new string('w', 256)}\n", 1200)) : "";
+                var warnings = string.Concat(Enumerable.Repeat($"#warning {new string('w', warningWidth)}\n", warningLines));
                 await File.WriteAllTextAsync(source, warnings + "#error refused-restart\nSystem.Console.WriteLine(17);\n");
                 var restarted = await LegacyConsoleCallAsync(driver, "restart_debug", new JsonObject { ["rebuild"] = false }, owner, TimeSpan.FromSeconds(90));
                 var build = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
                 var error = Assert.IsType<string>(restarted["error"]?.GetValue<string>());
-                Assert.Matches(@"^Build failed: [1-9][0-9]* errors$", error);
-                if (oversized)
+                if (truncated) Assert.Equal("Build failed: diagnostic counts are unavailable.", error);
+                else Assert.Matches(@"^Build failed: [1-9][0-9]* errors$", error);
+                if (warningLines > 0)
                 {
                     Assert.Equal("Build diagnostics exceed the native 256 KiB response limit.", build["error"]?.GetValue<string>());
                     Assert.False(build.ContainsKey("data"));
