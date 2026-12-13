@@ -796,6 +796,44 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_InventoryRejectsMalformedArgumentsBeforeDroppingExtraFields()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        foreach (var name in new[] { "get_modules", "get_progress", "get_loaded_sources" })
+        {
+            var malformed = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("tools/call", new JsonObject
+            {
+                ["name"] = name,
+                ["arguments"] = new JsonArray(),
+            }, new RequestId($"malformed-{name}")));
+            Assert.Equal("Unsupported or invalid argument.", ModernMcpProcessDriver.LegacyPayload(malformed)?["error"]?.GetValue<string>());
+        }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_InventoryPreservesIdleAndValidationErrors()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var threads = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), new JsonObject());
+        Assert.Equal("DAP client not running", threads["error"]?.GetValue<string>());
+        var sources = await LegacyConsoleCallAsync(driver, "get_loaded_sources", new JsonObject(), new JsonObject());
+        Assert.Equal("Adapter does not support loadedSources. This feature requires supportsLoadedSourcesRequest: true at initialize. Current netcoredbg builds usually do not advertise it.", sources["error"]?.GetValue<string>());
+        foreach (var lines in new[] { -1, 0, 1 })
+        {
+            var tail = await LegacyConsoleCallAsync(driver, "get_output_tail",
+                new JsonObject { ["lines"] = lines, ["unexpected"] = 1 }, new JsonObject());
+            Assert.Equal(0, tail["data"]?["returned_lines"]?.GetValue<int>());
+        }
+        var invalid = ModernMcpProcessDriver.RequireResult(await driver.CallToolRawAsync("get_output_tail",
+            new JsonObject { ["lines"] = "invalid" }, new JsonObject(), new RequestId("invalid-lines")));
+        Assert.True(invalid["isError"]?.GetValue<bool>());
+        Assert.Contains("lines\n  Input should be a valid integer", invalid["content"]?[0]?["text"]?.GetValue<string>());
+        Assert.Null(invalid["structuredContent"]);
+    }
+
+    [Fact]
     public async Task LegacyCompat_IdleDebugState_ContainsTheIdleResourceStateAndAvailableActions()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(

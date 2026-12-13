@@ -23,6 +23,7 @@ namespace NetCoreDbg.Mcp.Stateless;
 internal static partial class Program
 {
     private const string UnixProcessGroupProxy = "--unix-process-group-proxy";
+    private const string InvalidLegacyArgumentsMarker = "__invalid_legacy_arguments";
     private static readonly TimeSpan CacheLifetime = TimeSpan.FromMinutes(5);
 
     private static async Task Main(string[] arguments)
@@ -145,7 +146,7 @@ internal static partial class Program
                     try
                     {
                         var search = NativeCodeSearch.IsNativeTool(name) || name == "search_source";
-                        var invalid = releasedProtocol ? ToolCatalog.CheckReleasedRequiredInput(name, context.Params.Arguments) : null;
+                        var invalid = releasedProtocol ? ToolCatalog.CheckReleasedInput(name, context.Params.Arguments) : null;
                         legacy = invalid ?? (search
                             ? await sessions.CallLegacySearchAsync(projectSearch, context, cancellationToken).ConfigureAwait(false)
                             : await sessions.CallLegacyAsync(context, cancellationToken).ConfigureAwait(false));
@@ -212,7 +213,7 @@ internal static partial class Program
                     {
                         // A null legacy argument object means defaults; retain an invalid marker instead of executing them.
                         call["arguments"] = sessions.LegacyCompat
-                            ? new JsonObject { ["__invalid_legacy_arguments"] = true }
+                            ? new JsonObject { [InvalidLegacyArgumentsMarker] = true }
                             : null;
                     }
 
@@ -2550,7 +2551,7 @@ internal static partial class Program
                     return WithModifierWarning(smokeDrainPending ? LegacyError("Debugger is idle; runtime smoke is still draining.", "idle")
                         : LegacyResponse(new { success = true }));
                 }
-                if (_legacySessionId is null && name is (GetModules or GetProgress))
+                if (_legacySessionId is null && name is (GetModules or GetProgress or GetThreads or GetLoadedSources))
                 {
                     if (_legacyStarting || _legacyStopping || _legacyAttachClosing)
                         return LegacyError("Debug session transition is in progress.");
@@ -2559,6 +2560,9 @@ internal static partial class Program
                         if (HasUnconfirmedStartCleanup)
                             return LegacyUncertainError("Debug session cleanup is unconfirmed.", "unknown");
                     }
+                    if (name == GetThreads) return WithModifierWarning(LegacyError("DAP client not running", "idle"));
+                    if (name == GetLoadedSources) return WithModifierWarning(LegacyError(
+                        "Adapter does not support loadedSources. This feature requires supportsLoadedSourcesRequest: true at initialize. Current netcoredbg builds usually do not advertise it.", "idle"));
                     return name == GetModules
                         ? LegacyResponse(new { modules = Array.Empty<object>(), count = 0 }, "idle")
                         : LegacyResponse(new { progress = Array.Empty<object>(), count = 0 }, "idle");
@@ -11536,7 +11540,7 @@ internal static partial class Program
         internal static Dictionary<string, JsonElement> LegacyArguments(string name, IDictionary<string, JsonElement>? supplied)
         {
             if (supplied is null || supplied.Count == 0) return new(StringComparer.Ordinal);
-            if (!ReleasedCatalog.OpenQueries.TryGetValue(name, out var properties))
+            if (supplied.ContainsKey(InvalidLegacyArgumentsMarker) || !ReleasedCatalog.OpenQueries.TryGetValue(name, out var properties))
                 return new(supplied, StringComparer.Ordinal);
 
             // Python ignores extra keys. Never forward them as native session or adapter arguments.
@@ -11549,8 +11553,15 @@ internal static partial class Program
         internal static bool IsReleasedEncoding(string? version) =>
             version is not null && string.CompareOrdinal(version, "2026-07-28") < 0;
 
-        internal static CallToolResult? CheckReleasedRequiredInput(string name, IDictionary<string, JsonElement>? arguments)
+        internal static CallToolResult? CheckReleasedInput(string name, IDictionary<string, JsonElement>? arguments)
         {
+            if (name == "get_output_tail" && arguments is not null && arguments.TryGetValue("lines", out var lines)
+                && !JsonIntegerInput.TryRead(lines, out _))
+                return new CallToolResult
+                {
+                    IsError = true,
+                    Content = [new TextContentBlock { Text = "Error executing tool get_output_tail: 1 validation error for get_output_tailArguments\nlines\n  Input should be a valid integer" }]
+                };
             if (!ReleasedCatalog.RequiredInputs.TryGetValue(name, out var fields)) return null;
             foreach (var key in fields)
                 if (arguments?.ContainsKey(key) != true)
