@@ -14,9 +14,11 @@ import pytest
 
 from . import native_protocol_content as content
 from .native_assembled_profiles import (
+    Archive,
     FamilyUpload,
     compose_current_profiles,
     read_diagnostic_family,
+    smoke_record,
 )
 
 # Independent pins for the exact archived controls, never accepted as current evidence.
@@ -333,6 +335,45 @@ def test_smoke_rejects_an_absent_original_observation(side):
     )
     with pytest.raises(ValueError, match="missing original request/reference/actual"):
         read_diagnostic_family(registration, altered)
+
+
+@pytest.mark.parametrize("side", ["reference", "actual"])
+def test_resource_render_does_not_replace_active_observation(side):
+    registration, upload = retained("linux-debugger")
+
+    def remove_runtime(document):
+        state = next(r for r in document["records"] if r["id"] == "resource:debug://state")
+        del state[side]["runtime"]
+
+    altered = rewrite(upload, "traces/mcp.json", remove_runtime)
+    with pytest.raises(ValueError, match="active resource observation"):
+        read_diagnostic_family(registration, altered)
+
+
+def test_preflight_rejects_another_observer_even_with_unchanged_wire():
+    _, upload = retained("windows-smoke")
+    with ZipFile(upload.archive) as source:
+        archive = Archive(source)
+        rows = archive.json("installed-profiles/replayed.json")["rows"]
+        row = next(r for r in rows if r["request"].get("case") == "debug-preflight")
+        row["reference"]["jobId"] += 1
+        with pytest.raises(ValueError, match="foreign frozen reference smoke"):
+            smoke_record(archive, row, {})
+
+
+@pytest.mark.parametrize("side", ["actual", "reference"])
+def test_smoke_rejects_an_answer_before_its_request(side):
+    _, upload = retained("windows-smoke")
+    with ZipFile(upload.archive) as source:
+        archive = Archive(source)
+        rows = archive.json("installed-profiles/replayed.json")["rows"]
+        row = next(r for r in rows if r["id"] == "tool:runtime_smoke_start")
+        observed = row[side]
+        wire = archive.wire("installed-profiles/" + observed["wire"])
+        start, end = (i for i, (_, msg) in enumerate(wire) if msg.get("id") == observed["requestId"])
+        wire[start], wire[end] = wire[end], wire[start]
+        with pytest.raises(ValueError, match="reversed .* smoke exchange"):
+            smoke_record(archive, row, {})
 
 
 def test_smoke_rejects_a_modified_original_wire():

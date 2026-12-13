@@ -539,6 +539,31 @@ def inline_debugger_wire(archive, arm, request, reply):
     return matches[0]
 
 
+def resource_originals(archive, row):
+    from .native_protocol_qualification import console_observers
+
+    ident = row["id"]
+    names, replay = console_observers()[ident]
+    origin = archive.json("origin.json")
+    captures = []
+    for name in names:
+        raw = archive.json(name)
+        arm = "candidate" if name.startswith("raw/candidate") else "reference"
+        capture = raw["capture"]
+        need(
+            raw["origin"] == origin and capture["command"][:1] == [origin[f"{arm}Entry"]],
+            f"foreign {arm} resource capture: {name}",
+        )
+        captures.append(capture)
+    _, reference, actual = replay(*captures)
+    for side, observed in (("reference", reference), ("actual", actual)):
+        need(
+            observed and json_bytes(row[side].get("runtime")) == json_bytes(observed),
+            f"unbound {side} active resource observation: {ident}",
+        )
+    return names
+
+
 def debugger_record(archive, row, protocol):
     ident = row["id"]
     originals = set()
@@ -570,6 +595,8 @@ def debugger_record(archive, row, protocol):
                     f"missing {arm} MCP render variant: {ident}",
                 )
             originals.add(member)
+        if ident.startswith("resource:"):
+            originals.update(resource_originals(archive, row))
         return originals
     for side, arm in (("actual", "candidate"), ("reference", "reference")):
         observations = row[side]
@@ -675,14 +702,21 @@ def smoke_record(archive, row, historical):
                 side == "reference" and request.get("case") == "debug-preflight",
                 "missing smoke original",
             )
+            from .native_smoke_qualification_capture import historical_reference
+
+            pin = historical_reference("windows-x64", request["case"])
+            check_header(
+                observation,
+                {key: pin[key] for key in ("sourceSha", "runId", "attempt", "jobId", "artifactId", "member")},
+                "frozen reference smoke",
+            )
             original = observation["original"]
             member = f"installed-profiles/{original['member']}"
             nested = observation["member"]
             expected, request_id = observation["archiveSha256"], observation["call"]["id"]
             need(
                 original["member"] == f"frozen-reference/{observation['artifactId']}.zip"
-                and original["sha256"] == expected
-                and nested == "scenarios/debug-preflight/reference/frames.json"
+                and original["sha256"] == expected == pin["artifactSha256"]
                 and observation["installation"]["releaseCommit"] == RELEASE
                 and observation["installation"]["wheelSha256"] == WHEEL_SHA,
                 "foreign frozen reference smoke original",
@@ -698,19 +732,17 @@ def smoke_record(archive, row, historical):
             archive.digests[member] == expected and positive(request_id),
             "smoke original digest or request ID differs",
         )
-        sent = [
-            msg for direction, msg in wire if direction == "sent" and msg.get("id") == request_id
-        ]
-        received = [
-            msg
-            for direction, msg in wire
-            if direction == "received" and msg.get("id") == request_id
-        ]
+        pair = [(direction, msg) for direction, msg in wire if msg.get("id") == request_id]
         need(
-            len(sent) == len(received) == 1
-            and exchange_matches(sent[0], received[0])
-            and proves_request(sent[0], ident)
-            and sent[0]["params"]["arguments"] == observation["arguments"],
+            [direction for direction, _ in pair] == ["sent", "received"],
+            f"missing, repeated or reversed {side} smoke exchange: {ident}",
+        )
+        (_, sent), (_, received) = pair
+        need(
+            positive(sent["id"]) and positive(received["id"])
+            and exchange_matches(sent, received)
+            and proves_request(sent, ident)
+            and sent["params"]["arguments"] == observation["arguments"],
             f"unbound {side} smoke exchange: {ident}",
         )
     return originals
@@ -974,6 +1006,12 @@ def compose_current_profiles(
             records, sources = family_reader(
                 archive, upload, observer, registration, catalog, expected[upload.family]
             )
+            if upload.family == "ui":
+                from .native_assembled_contract import _windows_ui
+
+                verified = _windows_ui(archive, upload, records, expected["ui"], observer)
+                need(verified.keys() == expected["ui"], "incomplete Windows UI replay")
+                records = verified.values()
         for row in records:
             name = sources[row["id"]].removeprefix("traces/")
             locator = f"traces/{upload.family}-{name}"
