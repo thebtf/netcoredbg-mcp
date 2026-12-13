@@ -376,6 +376,39 @@ def test_smoke_rejects_an_answer_before_its_request(side):
             smoke_record(archive, row, {})
 
 
+@pytest.mark.parametrize("side", ["actual", "reference"])
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        {"error": {"code": -32603, "message": "Internal error"}},
+        {"result": {"isError": True, "content": [{"type": "text", "text": '{"data":{"status":"RUNNING"}}'}]}},
+        {"result": []},
+        {"result": {"content": [{"type": "text", "text": "not JSON"}]}},
+        {"result": {"content": [{"type": "text", "text": '{"error":"Run refused","data":{"status":"RUNNING"}}'}]}},
+        {"result": {"content": [{"type": "text", "text": '{"data":{"status":"INVALID_SETUP"}}'}]}},
+    ],
+    ids=[
+        "protocol-error", "tool-error", "malformed-result", "malformed-text", "application-error", "invalid-setup",
+    ],
+)
+def test_smoke_rejects_an_original_reply_without_an_observation(side, replacement):
+    _, upload = retained("windows-smoke")
+    with ZipFile(upload.archive) as source:
+        archive = Archive(source)
+        rows = archive.json("installed-profiles/replayed.json")["rows"]
+        row = next(r for r in rows if r["id"] == "tool:runtime_smoke_start")
+        observed = row[side]
+        wire = archive.wire("installed-profiles/" + observed["wire"])
+        (reply,) = (
+            msg for direction, msg in wire
+            if direction == "received" and msg.get("id") == observed["requestId"]
+        )
+        del reply["result"]
+        reply.update(replacement)
+        with pytest.raises(ValueError, match=f"unsuccessful {side} smoke reply"):
+            smoke_record(archive, row, {})
+
+
 def test_smoke_rejects_a_modified_original_wire():
     registration, upload = retained("windows-smoke")
     member = "installed-profiles/scenarios/plan-files/candidate/frames.json"

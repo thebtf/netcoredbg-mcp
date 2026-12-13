@@ -745,7 +745,36 @@ def smoke_record(archive, row, historical):
             and sent["params"]["arguments"] == observation["arguments"],
             f"unbound {side} smoke exchange: {ident}",
         )
+        need(smoke_reply_succeeded(received), f"unsuccessful {side} smoke reply: {ident}")
     return originals
+
+
+def smoke_reply_succeeded(reply):
+    from .native_inspection_wire_replay import tool_body
+
+    # All indexed smoke profiles expect a successful call, which can report a blocked or stopped run.
+    result = reply.get("result")
+    if (
+        reply.get("jsonrpc") != "2.0"
+        or "method" in reply
+        or not isinstance(result, dict)
+        or result.get("isError", False) is not False
+    ):
+        return False
+    try:
+        envelope = tool_body(reply)
+        if "structuredContent" in result and json_bytes(result["structuredContent"]) != json_bytes(envelope):
+            return False
+    except ValueError:
+        return False
+    return (
+        "error" not in envelope
+        and "protocolError" not in envelope
+        and isinstance(data := envelope.get("data"), dict)
+        and isinstance(status := data.get("status"), str)
+        and bool(status.strip())
+        and status != "INVALID_SETUP"
+    )
 
 
 def family_reader(archive, upload, observer, registration, catalog, expected):
