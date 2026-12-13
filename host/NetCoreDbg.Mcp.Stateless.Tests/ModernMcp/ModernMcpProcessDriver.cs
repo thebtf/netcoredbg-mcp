@@ -880,7 +880,7 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
                     lastTransition = request.CompletedOrder;
                 }
                 else if (IsLegacyComplete(request.Result, request.ReleasedEncoding) && payload?["state"]?.GetValue<string>() == "idle"
-                    && (IsLegacyBuildFailure(payload) || IsRejectedBuildProject(request, payload)))
+                    && (IsLegacyBuildFailure(payload) || IsRejectedLaunchInput(request, payload)))
                 {
                     lastTransition = request.CompletedOrder;
                 }
@@ -1026,9 +1026,10 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
             && StringValue(blocks[0]?["text"]) is not null
         : IsComplete(result, false);
 
-    private static bool IsRejectedBuildProject(ModernMcpRequestObservation request, JsonObject payload)
+    private static bool IsRejectedLaunchInput(ModernMcpRequestObservation request, JsonObject payload)
     {
         if (StringValue(request.Parameters?["name"]) != "start_debug" || payload.ContainsKey("data")) return false;
+        if (StringValue(payload["error"]) == "INVALID_TOOL_ARGUMENTS") return true;
         var path = StringValue(request.Parameters?["arguments"]?["build_project"]);
         return StringValue(payload["error"]) == (string.IsNullOrEmpty(path)
             ? "pre_build=True requires build_project path to .csproj file. Either provide build_project or set pre_build=False."
