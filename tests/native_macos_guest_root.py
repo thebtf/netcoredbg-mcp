@@ -39,8 +39,8 @@ def verify_audit(path, inputs, session, server_pid, controls):
         require(header.get('schema') == 'mac-guest-executions-v1' and header.get('binding') == reservation(inputs)
                 and header.get('controls') == controls and header.get('dropped') == 0,
                 'wrong or incomplete clean Mac audit reservation')
-        pending, retired, checked_controls = set(), set(), set()
-        parent_of = {}
+        retired, checked_controls = set(), set()
+        live_parents = {}
         original_pid = session['originalPid']
         launch_pid = session['launchPid']
         sealed = clr_loaded = False
@@ -49,7 +49,7 @@ def verify_audit(path, inputs, session, server_pid, controls):
             require(not sealed and row['sequence'] == index, 'unattributed or incomplete Mac audit chronology')
             kind = row['event']
             if kind == 'end':
-                require(not pending and row['dropped'] == 0, 'dropped observations or guest processes still live')
+                require(not live_parents and row['dropped'] == 0, 'dropped observations or guest processes still live')
                 sealed = True
                 continue
             pid = row['pid']
@@ -59,50 +59,48 @@ def verify_audit(path, inputs, session, server_pid, controls):
                 require(name in controls and row['path'] == controls[name], 'unrelated process control')
                 require(name not in checked_controls, 'repeated process control')
                 before = name in {'before', 'positiveBefore'}
-                require((server_pid not in pending and server_pid not in retired) if before else server_pid in retired,
+                require((server_pid not in live_parents and server_pid not in retired) if before else server_pid in retired,
                         'process control outside its Mac session phase')
                 require(row['errno'] == (2 if name in {'before', 'after'} else 0), 'incorrect process control result')
                 checked_controls.add(name)
                 continue
             if kind == 'exit':
-                require(pid in pending and row['forced'] is False and row['code'] == 0, 'missing or forced process exit')
+                require(pid in live_parents and row['forced'] is False and row['code'] == 0, 'missing or forced process exit')
                 if pid == server_pid:
                     require(original_pid in retired, 'peer exited before the original attach target')
-                pending.remove(pid)
+                del live_parents[pid]
                 retired.add(pid)
                 continue
             name = PurePosixPath(row['path']).name
             require(not re.search(r'^(?:lib)?(?:python|pypy|uvx?$)', name, re.I), 'interpreter attempt or module')
             if kind == 'module':
-                require(pid in pending, 'module outside its process lifetime')
+                require(pid in live_parents, 'module outside its process lifetime')
                 if pid == server_pid and name == 'libcoreclr.dylib':
                     clr_loaded = True
                 continue
             require(kind == 'exec' and pid not in retired, 'unknown or reused execution identity')
             if row['errno']:
-                require(row['parent'] in pending or pid in pending, 'unowned failed execution')
+                require(row['parent'] in live_parents or pid in live_parents, 'unowned failed execution')
                 continue
             if pid == launch_pid:
-                # A launch counts only inside the original session, never before its peer starts.
-                require(server_pid in pending, 'launch started outside the live MCP session peer')
-            parent_of[pid] = row['parent']
+                # Later exec events can replace these edges. The seal still requires every live PID to retire.
+                require(server_pid in live_parents, 'launch started outside the live MCP session peer')
+                ancestor = row['parent']
+                visited = {pid}
+                while ancestor != server_pid:
+                    require(ancestor not in visited and len(visited) < 32,
+                            'cyclic or unbounded launch ancestry')
+                    require(ancestor in live_parents, 'launch has no live parent chain to the session peer')
+                    visited.add(ancestor)
+                    ancestor = live_parents[ancestor]
             if pid in (server_pid, original_pid):
-                require(pid not in pending, 'duplicate original execution')
+                require(pid not in live_parents, 'duplicate original execution')
             else:
-                require(pid in pending or row['parent'] in pending, 'unowned guest execution')
+                require(pid in live_parents or row['parent'] in live_parents, 'unowned guest execution')
             if pid == server_pid:
-                require(original_pid in pending, 'peer started without the original live attach target')
+                require(original_pid in live_parents, 'peer started without the original live attach target')
                 require(row['sha256'] == inputs['hostSha256'], 'substituted installed executable')
-            pending.add(pid)
-    ancestry = []
-    current = launch_pid
-    while current != server_pid:
-        require(current in parent_of, 'launch has no observed parent chain to the session peer')
-        current = parent_of[current]
-        require(current not in ancestry and len(ancestry) < 32,
-                'cyclic or unbounded launch ancestry')
-        ancestry.append(current)
-    require(ancestry, 'launch ancestry is not the retired session chain')
+            live_parents[pid] = row['parent']
     require(sealed and {server_pid, session['launchPid'], original_pid} <= retired
             and checked_controls == controls.keys() and clr_loaded, 'no continuous process, control and CLR evidence for this session')
     return {'naturalExits': sorted(retired), 'audit': 'execution-events.jsonl'}

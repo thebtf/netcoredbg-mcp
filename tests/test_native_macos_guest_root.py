@@ -11,7 +11,8 @@ from .native_macos_guest_session import _launch_witness
 @pytest.mark.parametrize('change', [
     None, 'foreign', 'dropped', 'missing-control', 'missing-end', 'python', 'forced', 'child', 'missing-clr', 'reused',
     'other-server', 'target-after-peer', 'target-ends-after-peer', 'before-late', 'positive-before-late', 'after-early', 'positive-after-early', 'duplicate-control',
-    'launch-before-peer', 'launch-under-target',
+    'launch-before-peer', 'launch-under-target', 'launch-exited-proxy',
+    'launch-live-proxy', 'launch-reparented-later', 'launch-attributed-later', 'launch-cycle', 'launch-too-deep',
 ])
 def test_guest_audit_binds_every_native_lifetime_and_failed_attempt(tmp_path, platform, change):
     inputs = dict(platform=platform, sourceSha='a'*40, runId=1, attempt=1, jobId=2,
@@ -67,11 +68,30 @@ def test_guest_audit_binds_every_native_lifetime_and_failed_attempt(tmp_path, pl
         rows.insert(3, row)
     elif change == 'launch-under-target':
         rows[6]['parent'] = 12
+    elif change in ('launch-exited-proxy', 'launch-live-proxy'):
+        rows[5]['parent'] = 15
+        rows.insert(5, dict(event='exec', pid=15, parent=11, path='/installed/host', errno=0))
+        rows.insert(7 if change == 'launch-exited-proxy' else 10,
+                    dict(event='exit', pid=15, code=0, forced=False))
+    elif change == 'launch-reparented-later':
+        rows.insert(7, dict(rows[5], parent=12))
+    elif change == 'launch-attributed-later':
+        rows[5]['parent'] = 12
+        rows.insert(7, dict(rows[5], parent=11))
+    elif change == 'launch-cycle':
+        rows.insert(6, dict(rows[5], parent=13))
+    elif change == 'launch-too-deep':
+        ancestors = range(100, 131)
+        rows[6]['parent'] = ancestors[-1]
+        rows[6:6] = [dict(rows[5], pid=pid, parent=13 if pid == ancestors[0] else pid - 1)
+                     for pid in ancestors]
+        rows[-4:-4] = [dict(event='exit', pid=pid, code=0, forced=False) for pid in reversed(ancestors)]
     record = tmp_path / 'events.jsonl'
     record.write_text('\n'.join([json.dumps(header), *(json.dumps(dict(row, sequence=n)) for n, row in enumerate(rows, 1))]))
     session = {'launchPid': 14, 'originalPid': 12, 'serverPid': 19 if change == 'other-server' else 11}
-    if change is None:
-        assert guest.verify_audit(record, inputs, session, 11, controls)['naturalExits'] == [11, 12, 13, 14]
+    if change in (None, 'launch-live-proxy', 'launch-reparented-later'):
+        expected = [11, 12, 13, 14, 15] if change == 'launch-live-proxy' else [11, 12, 13, 14]
+        assert guest.verify_audit(record, inputs, session, 11, controls)['naturalExits'] == expected
     else:
         with pytest.raises(ValueError):
             guest.verify_audit(record, inputs, session, 11, controls)

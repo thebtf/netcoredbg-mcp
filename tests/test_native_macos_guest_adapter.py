@@ -261,13 +261,14 @@ def test_interrupted_observation_retires_its_local_ssh(tmp_path, monkeypatch, mo
             0 if mode == "timeout" and seconds == 12 else seconds))
         pending = asyncio.create_task(observer.command("admitted-files", mac._PREFLIGHT))
         expected = {"timeout": TimeoutError, "cancel": asyncio.CancelledError, "spawn-error": OSError}
+        async with real(1):
+            if mode != "timeout":
+                done, _ = await asyncio.wait((waiting, pending), return_when=asyncio.FIRST_COMPLETED)
+                if pending not in done:
+                    pending.cancel()
+            await asyncio.wait((pending,))
         with pytest.raises(expected[mode]) as captured:
-            async with real(1):
-                if mode != "timeout":
-                    done, _ = await asyncio.wait((waiting, pending), return_when=asyncio.FIRST_COMPLETED)
-                    if pending not in done:
-                        pending.cancel()
-                await pending
+            pending.result()
         if mode == "spawn-error":
             assert captured.value is failure
         else:
