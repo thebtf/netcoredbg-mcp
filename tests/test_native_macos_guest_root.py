@@ -11,6 +11,7 @@ from .native_macos_guest_session import _launch_witness
 @pytest.mark.parametrize('change', [
     None, 'foreign', 'dropped', 'missing-control', 'missing-end', 'python', 'forced', 'child', 'missing-clr', 'reused',
     'other-server', 'target-after-peer', 'target-ends-after-peer', 'before-late', 'positive-before-late', 'after-early', 'positive-after-early', 'duplicate-control',
+    'launch-before-peer', 'launch-under-target',
 ])
 def test_guest_audit_binds_every_native_lifetime_and_failed_attempt(tmp_path, platform, change):
     inputs = dict(platform=platform, sourceSha='a'*40, runId=1, attempt=1, jobId=2,
@@ -60,6 +61,12 @@ def test_guest_audit_binds_every_native_lifetime_and_failed_attempt(tmp_path, pl
         rows.insert(4, rows.pop(-2))
     elif change == 'duplicate-control':
         rows.insert(1, dict(rows[0]))
+    elif change == 'launch-before-peer':
+        row = rows.pop(6)
+        row['parent'] = 12
+        rows.insert(3, row)
+    elif change == 'launch-under-target':
+        rows[6]['parent'] = 12
     record = tmp_path / 'events.jsonl'
     record.write_text('\n'.join([json.dumps(header), *(json.dumps(dict(row, sequence=n)) for n, row in enumerate(rows, 1))]))
     session = {'launchPid': 14, 'originalPid': 12, 'serverPid': 19 if change == 'other-server' else 11}

@@ -59,7 +59,8 @@ def test_launch_retirement_rejects_substituted_peer():
 
 
 def original_session_trace(directory, *, cancel_id=2, returned_root="file:///private/project", repeated_attach=False,
-                           initialize_change=None, early_eof=False, request_pid=12, reply_pid=12, cancelled_reply_in_drain=False):
+                           initialize_change=None, early_eof=False, request_pid=12, reply_pid=12, cancelled_reply_in_drain=False,
+                           cancelled_reply_before_cancel=False, cancelled_reply_absent=False):
     tx, rx = "tx", "rx"
     root = PurePosixPath("/private/project")
     nonce = "9264254dfb6945d8a2e46f4fd6959f4f"
@@ -92,17 +93,25 @@ def original_session_trace(directory, *, cancel_id=2, returned_root="file:///pri
     elif initialize_change == "no-roots":
         initialize["capabilities"] = {}
     cancelled_reply = (rx, {"id": 2, "error": error})
+    cancel_at = (tx, {"method": "notifications/cancelled", "params": {"reason": mac.CANCEL_REASON, "requestId": cancel_id}})
+    answered_at = (tx, {"id": "first-roots", "error": error})
+    lookup_at = (tx, {"id": 2, "method": "tools/call", "params": lookup})
+    placement = "after cancel"
+    if cancelled_reply_absent:
+        placement = "absent"
+    elif cancelled_reply_before_cancel:
+        placement = "before cancel"
     frames = [
         (tx, {"id": 0, "method": "initialize", "params": initialize}),
         (rx, {"id": 0, "result": initialized}),
         (tx, {"method": "notifications/initialized"}),
         (tx, {"id": 1, "method": "tools/list"}),
         (rx, {"id": 1, "result": {"tools": [{"name": name} for name in sorted(mac.TOOLS)]}}),
-        (tx, {"id": 2, "method": "tools/call", "params": lookup}),
+        lookup_at,
         (rx, {"id": "first-roots", "method": "roots/list"}),
-        (tx, {"method": "notifications/cancelled", "params": {"reason": mac.CANCEL_REASON, "requestId": cancel_id}}),
-        (tx, {"id": "first-roots", "error": error}),
-        *([] if cancelled_reply_in_drain else [cancelled_reply]),
+        cancel_at,
+        answered_at,
+        *([cancelled_reply] if placement == "after cancel" and not cancelled_reply_in_drain else []),
         (tx, {"id": 3, "method": "tools/call", "params": lookup}),
         (rx, {"id": "second-roots", "method": "roots/list"}),
         (tx, {"id": "second-roots", "result": {"roots": [{"uri": returned_root}]}}),
@@ -112,6 +121,8 @@ def original_session_trace(directory, *, cancel_id=2, returned_root="file:///pri
     ]
     if initialize_change == "late":
         frames[1], frames[2] = frames[2], frames[1]
+    if placement == "before cancel":
+        frames.insert(frames.index(cancel_at), cancelled_reply)
     key = 3
 
     def call(name, data, **arguments):
@@ -202,18 +213,24 @@ def original_session_trace(directory, *, cancel_id=2, returned_root="file:///pri
             ledger.write(json.dumps([direction] if payload is None else [direction, payload]) + "\n")
 
 
-@pytest.mark.parametrize("cancelled_reply_in_drain", [False, True])
-def test_original_record_qualifies_the_witnessed_lifecycle(tmp_path, cancelled_reply_in_drain):
-    original_session_trace(tmp_path, cancelled_reply_in_drain=cancelled_reply_in_drain)
+@pytest.mark.parametrize(("placement", "reply_observed"), [("after", True), ("drain", True), ("absent", False)])
+def test_original_record_qualifies_the_witnessed_lifecycle(tmp_path, placement, reply_observed):
+    if placement == "drain":
+        original_session_trace(tmp_path, cancelled_reply_in_drain=True)
+    elif placement == "absent":
+        original_session_trace(tmp_path, cancelled_reply_absent=True)
+    else:
+        original_session_trace(tmp_path)
 
     assert mac.replay_session(tmp_path) == {
         "serverPid": 11, "launchPid": 14, "originalPid": 12, "heldRunId": "held", "publishedRunId": "effect",
-        "cancelRequestId": 2, "cancelReplyObserved": True, "rootsCallbacks": ["first-roots", "second-roots"],
+        "cancelRequestId": 2, "cancelReplyObserved": reply_observed, "rootsCallbacks": ["first-roots", "second-roots"],
     }
 
 
 @pytest.mark.parametrize(("change", "message"), [
     ({"cancel_id": 3}, "cancel its original marker lookup"),
+    ({"cancelled_reply_before_cancel": True}, "incorrectly accepted after cancellation"),
     ({"returned_root": "file:///private/sibling"}, "different guest directory"),
     ({"repeated_attach": True}, "position for original get_debug_state call"),
     ({"early_eof": True}, "stdin EOF"),
@@ -233,7 +250,7 @@ def test_replay_rejects_substituted_or_repeated_action(tmp_path, change, message
 @pytest.mark.parametrize("journey_fails", [True, False])
 def test_connector_second_timeout_keeps_first_failure_and_closes_stdin(tmp_path, monkeypatch, journey_fails):
     primary = ValueError("original tool failure")
-    timeout, wait_for = asyncio.timeout, asyncio.wait_for
+    real = mac._timeout
     share = tmp_path / "share"
     share.mkdir()
     project = mac.GuestProject(share, PurePosixPath("/private/project"))
@@ -269,9 +286,7 @@ def test_connector_second_timeout_keeps_first_failure_and_closes_stdin(tmp_path,
                 raise primary
 
         monkeypatch.setattr(mac.asyncio, "create_subprocess_exec", spawn)
-        monkeypatch.setattr(mac.asyncio, "timeout", lambda seconds: timeout(0 if seconds in (5, 15) else seconds))
-        monkeypatch.setattr(mac.asyncio, "wait_for", lambda awaitable, seconds: wait_for(
-            awaitable, 0 if seconds == 5 else seconds))
+        monkeypatch.setattr(mac, "_timeout", lambda seconds: real(0 if seconds in (5, 15) else seconds))
         monkeypatch.setattr(mac, "_exercise", exercise)
         with pytest.raises(ValueError if journey_fails else TimeoutError) as captured:
             await mac.run_session(project=project, console=mac.ConsolePaths(project.inside / "fixture.dll", project.inside),

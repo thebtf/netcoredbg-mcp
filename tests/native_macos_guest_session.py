@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from uuid import UUID, uuid4
@@ -17,6 +18,16 @@ from .native_expression_consumer import file_json_plan, tool_envelope
 from .native_install_runner import require
 from .native_smoke_plan_files import EXPRESSION, plan_source, restore_v2_result_error, validation_error
 from .native_smoke_state_matrix import stopped_result
+
+if sys.version_info < (3, 11):
+    from anyio import fail_after
+
+    @asynccontextmanager
+    async def _timeout(seconds):
+        with fail_after(seconds):
+            yield
+else:
+    from asyncio import timeout as _timeout
 
 SOURCE = "get_source_context"
 START = "start_debug"
@@ -161,6 +172,18 @@ class _Wire:
         self.event("stdout-eof")
 
 
+def _note(error, note):
+    add_note = getattr(error, "add_note", None)
+    if add_note is not None:
+        add_note(note)
+        return
+    notes = getattr(error, "__notes__", None)
+    if notes is None:
+        notes = []
+        error.__notes__ = notes
+    notes.append(note)
+
+
 class _Cleanup:
     def __init__(self):
         self.errors = []
@@ -177,9 +200,9 @@ class _Cleanup:
         for description, error in self.errors:
             if first is None:
                 first = error
-                first.add_note(description)
+                _note(first, description)
             else:
-                first.add_note(f"{description}: {error!r}")
+                _note(first, f"{description}: {error!r}")
         if primary is None and first is not None:
             raise first
 
@@ -197,12 +220,18 @@ async def _kill_connector(process, cleanup, label):
         with suppress(ProcessLookupError):
             process.kill()
     with cleanup.step(f"{label} exit after kill was not confirmed"):
-        async with asyncio.timeout(5):
+        async with _timeout(5):
             if process.stdout is None:
                 return await process.wait()
-            async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(_drain_connector(process.stdout))
-                return await process.wait()
+            drain = asyncio.ensure_future(_drain_connector(process.stdout))
+            try:
+                code = await process.wait()
+                await drain
+                return code
+            finally:
+                drain.cancel()
+                with suppress(asyncio.CancelledError):
+                    await drain
     return None
 
 
@@ -355,14 +384,19 @@ async def _exercise(wire, project, console, evidence, hooks, marker, nonce, inpu
             return data
 
         lookup = {"file": MARKER, "line": 1, "radius": 0}
-        async with asyncio.TaskGroup() as tasks:
-            request = tasks.create_task(peer.call_tool(SOURCE, lookup))
+        request = asyncio.ensure_future(peer.call_tool(SOURCE, lookup))
+        try:
             await held.wait()
             require(not request.done() and type(wire.first_lookup) in (str, int), "Source lookup was not held on roots")
             await peer.send_notification(types.ClientNotification(types.CancelledNotification(
                 params=types.CancelledNotificationParams(requestId=wire.first_lookup, reason=CANCEL_REASON))))
             request.cancel()
+        finally:
             cancelled.set()
+            if not request.done():
+                request.cancel()
+            with suppress(asyncio.CancelledError):
+                await request
         await wire.roots_released.wait()
         recovered = await call(SOURCE, **lookup)
         require(recovered["project_root"] == str(root) and
@@ -372,7 +406,7 @@ async def _exercise(wire, project, console, evidence, hooks, marker, nonce, inpu
         started = await call(START, program=str(console.program), cwd=str(console.cwd), stop_at_entry=False,
                              pre_build=False, env={FACTS: nonce})
         require(started["success"] is True, "Installed host did not start the console fixture")
-        async with asyncio.timeout(15):
+        async with _timeout(15):
             while True:
                 lines = (await call(OUTPUT, lines=30))["output"].splitlines()
                 if marker in lines and any(line.startswith(FACTS + " ") for line in lines):
@@ -401,7 +435,7 @@ async def _exercise(wire, project, console, evidence, hooks, marker, nonce, inpu
             return _admission(await call(RUN, plan_path=str(path)), path)
 
         first = await begin(HELD)
-        async with asyncio.timeout(7):
+        async with _timeout(7):
             while True:
                 live = await call(EVIDENCE, run_id=first)
                 require(live["run_id"] == first and live["final"] is False, "Held plan no longer active before stop")
@@ -519,8 +553,11 @@ def _replay_wire(evidence, project):
             requests[first[0]][0] < callbacks[hold] < cancellation[0] < answered[hold] < requests[recovery[0]][0]
             < callbacks[resolved] < answered[resolved] < replies[recovery[0]][0],
             "Roots callbacks do not belong to the cancelled and recovering requests")
+    first_reply = replies.get(first[0])
+    cancelled = {"code": 0, "message": "Request cancelled"}
     require(all(key in replies and "result" in replies[key][1] for key in requests if key != first[0]) and
-            (first[0] not in replies or replies[first[0]][1].get("error") == {"code": 0, "message": "Request cancelled"}),
+            (first_reply is None or (first_reply[1].get("error") == cancelled
+                                     and cancellation[0] < first_reply[0])),
             "Original SDK replies are absent, mismatched or incorrectly accepted after cancellation")
     # The cancelled lookup has no waiter, so its reply may be recorded while draining stdout.
     require(all(replied < eofs["stdin-eof"] for key, (replied, _) in replies.items() if key != first[0]),
@@ -691,7 +728,7 @@ async def run_session(
         wire = _Wire(*streams, incoming, outgoing, ledger)
         journey_error = None
         try:
-            async with asyncio.timeout(90):
+            async with _timeout(90):
                 server_pid = await _exercise(wire, project, console, evidence, hooks, launch_marker, nonce, inputs)
         except BaseException as error:
             journey_error = error
@@ -699,7 +736,7 @@ async def run_session(
         finally:
             cleanup, code = _Cleanup(), None
             with cleanup.step("MCP EOF cleanup failed"):
-                async with asyncio.timeout(15):
+                async with _timeout(15):
                     await wire.finish()
                     if process is not None:
                         code = await process.wait()

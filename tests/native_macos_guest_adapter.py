@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shlex
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -18,6 +20,7 @@ from .native_macos_guest_session import (
     _Cleanup,
     _drain_connector,
     _kill_connector,
+    _timeout,
     run_session,
 )
 
@@ -258,6 +261,71 @@ def _row(raw: bytes, first: int | None = None) -> tuple[int, int]:
     return left, right
 
 
+_OBSERVATION_LIMIT = 4096
+_PINNED_OPEN = os.open in os.supports_dir_fd
+
+
+async def _observe(control: Path, name: str) -> bytes:
+    """Read one guest observation from the descriptor that was validated.
+
+    The control directory is pinned once on platforms that support it and the
+    file is opened relative to it without following links. Type, size and the
+    read all use that one descriptor, so a replacement of the name in the
+    shared folder cannot substitute bytes that never passed the check.
+    """
+    _check(
+        isinstance(name, str) and name not in ("", ".", "..") and "/" not in name,
+        "Unexpected guest observation name",
+    )
+    _check(
+        control.is_dir() and not control.is_symlink() and control.resolve(strict=True) == control,
+        "Guest observations must come from the dedicated control directory",
+    )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(
+        os, "O_CLOEXEC", 0
+    )
+    directory = os.open(control, flags | getattr(os, "O_DIRECTORY", 0)) if _PINNED_OPEN else None
+    try:
+        while True:
+            try:
+                if directory is None:
+                    handle = os.open(control / name, flags)
+                else:
+                    handle = os.open(name, flags, dir_fd=directory)
+                break
+            except FileNotFoundError:
+                await asyncio.sleep(0.05)
+            except OSError as error:
+                raise ValueError(f"Unexpected guest observation file: {name}") from error
+        try:
+            opened = os.fstat(handle)
+            if not hasattr(os, "O_NOFOLLOW"):
+                named = os.stat(
+                    name if directory is not None else control / name, follow_symlinks=False
+                )
+                _check(
+                    os.path.samestat(opened, named),
+                    f"Unexpected guest observation file: {name}",
+                )
+            _check(
+                stat.S_ISREG(opened.st_mode) and opened.st_size <= _OBSERVATION_LIMIT,
+                f"Unexpected guest observation file: {name}",
+            )
+            raw = b""
+            while len(raw) <= _OBSERVATION_LIMIT:
+                chunk = os.read(handle, _OBSERVATION_LIMIT + 1 - len(raw))
+                if not chunk:
+                    break
+                raw += chunk
+        finally:
+            os.close(handle)
+    finally:
+        if directory is not None:
+            os.close(directory)
+    _check(len(raw) <= _OBSERVATION_LIMIT, f"Unexpected guest observation file: {name}")
+    return raw
+
+
 class _Observer:
     def __init__(self, guest: MacGuest, audit: Path, control: Path, home, launch_debugger):
         self.guest, self.audit, self.control = guest, audit, control
@@ -278,7 +346,7 @@ class _Observer:
                 self.guest.ssh_alias, script, *args, stdout=stdout, stderr=stderr
             )
             try:
-                async with asyncio.timeout(12):
+                async with _timeout(12):
                     code = await process.wait()
             except BaseException as failure:
                 cleanup = _Cleanup()
@@ -368,15 +436,8 @@ class _Observer:
         )
 
     async def file(self, name):
-        path = self.control / name
-        async with asyncio.timeout(8):
-            while not path.exists():
-                await asyncio.sleep(0.05)
-        _check(
-            path.is_file() and not path.is_symlink() and path.stat().st_size <= 4096,
-            f"Unexpected guest observation file: {name}",
-        )
-        raw = path.read_bytes()
+        async with _timeout(8):
+            raw = await _observe(self.control, name)
         _save(self.audit / name, raw)
         return raw
 
@@ -395,7 +456,7 @@ class _Observer:
     async def bind(self, role, argv):
         pid, parent = _row(await self.file(role + ".pid"))
         _check(parent > 1 and parent != pid, "Invalid shell parent for owned child")
-        async with asyncio.timeout(8):
+        async with _timeout(8):
             while True:
                 entry = await self.process(pid)
                 if entry is not None and entry.argv == argv:
@@ -428,7 +489,7 @@ class _Observer:
 
     async def retired(self, *entries):
         pending = list(entries)
-        async with asyncio.timeout(8):
+        async with _timeout(8):
             while pending:
                 pending = [entry for entry in pending if await self.process(entry.pid) is not None]
                 if pending:
@@ -645,7 +706,7 @@ async def run_guest(*, guest: MacGuest, evidence: Path, expected_host_sha256: st
                     continue
                 code = None
                 with cleanup.step(f"{role} SSH supervisor exit could not be confirmed"):
-                    async with asyncio.timeout(12):
+                    async with _timeout(12):
                         if process.stdout is not None:
                             await _drain_connector(process.stdout)
                         code = await process.wait()

@@ -40,7 +40,9 @@ def verify_audit(path, inputs, session, server_pid, controls):
                 and header.get('controls') == controls and header.get('dropped') == 0,
                 'wrong or incomplete clean Mac audit reservation')
         pending, retired, checked_controls = set(), set(), set()
+        parent_of = {}
         original_pid = session['originalPid']
+        launch_pid = session['launchPid']
         sealed = clr_loaded = False
         for index, raw in enumerate(stream, 1):
             row = json.loads(raw)
@@ -80,6 +82,10 @@ def verify_audit(path, inputs, session, server_pid, controls):
             if row['errno']:
                 require(row['parent'] in pending or pid in pending, 'unowned failed execution')
                 continue
+            if pid == launch_pid:
+                # A launch counts only inside the original session, never before its peer starts.
+                require(server_pid in pending, 'launch started outside the live MCP session peer')
+            parent_of[pid] = row['parent']
             if pid in (server_pid, original_pid):
                 require(pid not in pending, 'duplicate original execution')
             else:
@@ -88,6 +94,15 @@ def verify_audit(path, inputs, session, server_pid, controls):
                 require(original_pid in pending, 'peer started without the original live attach target')
                 require(row['sha256'] == inputs['hostSha256'], 'substituted installed executable')
             pending.add(pid)
+    ancestry = []
+    current = launch_pid
+    while current != server_pid:
+        require(current in parent_of, 'launch has no observed parent chain to the session peer')
+        current = parent_of[current]
+        require(current not in ancestry and len(ancestry) < 32,
+                'cyclic or unbounded launch ancestry')
+        ancestry.append(current)
+    require(ancestry, 'launch ancestry is not the retired session chain')
     require(sealed and {server_pid, session['launchPid'], original_pid} <= retired
             and checked_controls == controls.keys() and clr_loaded, 'no continuous process, control and CLR evidence for this session')
     return {'naturalExits': sorted(retired), 'audit': 'execution-events.jsonl'}

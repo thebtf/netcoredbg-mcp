@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 import pytest
 
 from . import native_macos_guest_adapter as mac
+from . import native_macos_guest_session as session
 
 
 def guest(tmp_path):
@@ -193,11 +194,43 @@ def test_owned_shell_forwards_stdin_and_preserves_a_nonzero_child_exit(tmp_path)
     assert observed.returncode == mac._row(base.with_suffix(".exit").read_bytes(), pid)[1] == 7
 
 
+def test_observation_reads_one_bounded_regular_file(tmp_path):
+    control = tmp_path / "control"
+    control.mkdir()
+    raw = b"4" * 4096
+    (control / "target.pid").write_bytes(raw)
+
+    assert asyncio.run(mac._observe(control, "target.pid")) == raw
+
+    (control / "oversize.pid").write_bytes(raw + b"5")
+    with pytest.raises(ValueError, match="Unexpected guest observation file"):
+        asyncio.run(mac._observe(control, "oversize.pid"))
+
+    (control / "directory.pid").mkdir()
+    with pytest.raises(ValueError, match="Unexpected guest observation file"):
+        asyncio.run(mac._observe(control, "directory.pid"))
+
+
+def test_observation_refuses_a_link_or_nested_name(tmp_path):
+    control = tmp_path / "control"
+    control.mkdir()
+    (control / "real.pid").write_bytes(b"4031 4030\n")
+    try:
+        (control / "link.pid").symlink_to(control / "real.pid")
+    except (OSError, NotImplementedError):
+        pytest.skip("requires local symbolic link creation")
+    with pytest.raises(ValueError, match="Unexpected guest observation file"):
+        asyncio.run(mac._observe(control, "link.pid"))
+    for name in ("", ".", "..", "../real.pid", "nested/real.pid"):
+        with pytest.raises(ValueError, match="Unexpected guest observation name"):
+            asyncio.run(mac._observe(control, name))
+
+
 @pytest.mark.parametrize("mode", ["timeout", "cancel", "spawn-error"])
 def test_interrupted_observation_retires_its_local_ssh(tmp_path, monkeypatch, mode):
     g = guest(tmp_path)
     observer = mac._Observer(g, tmp_path, tmp_path / "control", None, g.debugger)
-    timeout, wait_for = asyncio.timeout, asyncio.wait_for
+    real = mac._timeout
     failure = OSError("could not start the connector")
 
     async def drive():
@@ -224,13 +257,12 @@ def test_interrupted_observation_retires_its_local_ssh(tmp_path, monkeypatch, mo
             return connector
 
         monkeypatch.setattr(mac, "_start", spawn)
-        monkeypatch.setattr(mac.asyncio, "timeout", lambda seconds: timeout(0 if mode == "timeout" and seconds == 12 else seconds))
-        monkeypatch.setattr(mac.asyncio, "wait_for", lambda awaitable, seconds: wait_for(
-            awaitable, 0 if mode == "timeout" and seconds == 12 else seconds))
+        monkeypatch.setattr(mac, "_timeout", lambda seconds: real(
+            0 if mode == "timeout" and seconds == 12 else seconds))
         pending = asyncio.create_task(observer.command("admitted-files", mac._PREFLIGHT))
         expected = {"timeout": TimeoutError, "cancel": asyncio.CancelledError, "spawn-error": OSError}
         with pytest.raises(expected[mode]) as captured:
-            async with timeout(1):
+            async with real(1):
                 if mode != "timeout":
                     done, _ = await asyncio.wait((waiting, pending), return_when=asyncio.FIRST_COMPLETED)
                     if pending not in done:
@@ -252,7 +284,7 @@ def test_supervisor_cleanup_continues_after_target_error(tmp_path, monkeypatch, 
     g, evidence = guest(tmp_path), tmp_path / "evidence"
     primary = ValueError("original journey failed")
     save = mac._save
-    timeout, wait_for = asyncio.timeout, asyncio.wait_for
+    real = mac._timeout
 
     async def prepare(observer, expected):
         observer.environment = ()
@@ -281,12 +313,14 @@ def test_supervisor_cleanup_continues_after_target_error(tmp_path, monkeypatch, 
                     await asyncio.Event().wait()
                 return self.returncode
 
+        def shrink(seconds):
+            return real(0 if seconds in (5, 12) else seconds)
+
         target, peer = Process(), Process()
         if fault == "target-timeout":
             target.returncode = None
-            monkeypatch.setattr(mac.asyncio, "timeout", lambda seconds: timeout(0 if seconds in (5, 12) else seconds))
-            monkeypatch.setattr(mac.asyncio, "wait_for", lambda awaitable, seconds: wait_for(
-                awaitable, 0 if seconds in (5, 12) else seconds))
+            monkeypatch.setattr(mac, "_timeout", shrink)
+            monkeypatch.setattr(session, "_timeout", shrink)
         peer.stdout = asyncio.StreamReader()
         peer.stdout.feed_eof()
         peer.stdin = peer
