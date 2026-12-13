@@ -1316,8 +1316,10 @@ public sealed class ModernProtocolContractTests
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
 
-    [Fact]
-    public async Task LegacyCompat_RestartWithoutRebuild_PreservesSavedPreBuildAndRefusesCompilerFailure()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyCompat_RestartWithoutRebuild_PreservesSavedPreBuildAndRefusesCompilerFailure(bool oversized)
     {
         var scratch = ModernMcpScratchDirectory.Create();
         try
@@ -1346,11 +1348,18 @@ public sealed class ModernProtocolContractTests
                 }, owner, TimeSpan.FromSeconds(90));
                 Assert.True(started["data"]?["success"]?.GetValue<bool>());
                 Assert.True(File.Exists(output));
-                await File.WriteAllTextAsync(source, "public static class Program { public static void Main() { int value = ; } }\n");
+                var warnings = oversized ? string.Concat(Enumerable.Repeat($"#warning {new string('w', 256)}\n", 1200)) : "";
+                await File.WriteAllTextAsync(source, warnings + "#error refused-restart\nSystem.Console.WriteLine(17);\n");
                 var restarted = await LegacyConsoleCallAsync(driver, "restart_debug", new JsonObject { ["rebuild"] = false }, owner, TimeSpan.FromSeconds(90));
                 var build = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
-                Assert.True(build["data"]?["errorCount"]?.GetValue<int>() > 0);
-                Assert.Equal($"Build failed: {build["data"]?["errorCount"]} errors", restarted["error"]?.GetValue<string>());
+                var error = Assert.IsType<string>(restarted["error"]?.GetValue<string>());
+                Assert.Matches(@"^Build failed: [1-9][0-9]* errors$", error);
+                if (oversized)
+                {
+                    Assert.Equal("Build diagnostics exceed the native 256 KiB response limit.", build["error"]?.GetValue<string>());
+                    Assert.False(build.ContainsKey("data"));
+                }
+                else Assert.Equal($"Build failed: {build["data"]?["errorCount"]} errors", error);
                 Assert.False(restarted.ContainsKey("data"));
                 Assert.Equal("idle", restarted["state"]?.GetValue<string>());
                 Assert.Single(await driver.ReadNativeActionsAsync(), static action => action.Command == "launch");

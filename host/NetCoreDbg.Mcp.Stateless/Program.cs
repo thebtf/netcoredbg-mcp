@@ -4384,6 +4384,10 @@ internal static partial class Program
         {
             try
             {
+                var stage = snapshot.Stage == "restore" ? "Restore" : "Build";
+                if (tool == RestartDebug)
+                    return LegacyError($"{stage} failed: {snapshot.CountErrors(cancellationToken)} errors", state);
+
                 var data = snapshot.ToData(includeWarnings, MaximumSerializedInspectionBytes, cancellationToken, out var message);
                 cancellationToken.ThrowIfCancellationRequested();
                 string serialized;
@@ -4393,9 +4397,7 @@ internal static partial class Program
                 }
                 else
                 {
-                    var stage = snapshot.Stage == "restore" ? "Restore" : "Build";
                     var error = $"{stage} failed: {data["errorCount"]} errors";
-                    if (tool == RestartDebug) return LegacyError(error, state);
                     serialized = JsonSerializer.Serialize(new
                     {
                         error, state, next_actions = LegacyActions(state),

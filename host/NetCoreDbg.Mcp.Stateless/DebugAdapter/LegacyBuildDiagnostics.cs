@@ -19,14 +19,7 @@ internal sealed record LegacyBuildSnapshot(DapBuildPlan Plan, DapBuildResult? Re
     internal Dictionary<string, object> ToData(bool includeWarnings, int maximumBytes, CancellationToken cancellationToken, out string message)
     {
         var command = Result?.Command;
-        var started = Stopwatch.GetTimestamp();
-        void CheckBudget()
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (Stopwatch.GetElapsedTime(started) > TimeSpan.FromSeconds(2))
-                throw new LegacyBuildDiagnosticsException("Build diagnostics exceeded the native processing time limit.");
-        }
-        CheckBudget();
+        cancellationToken.ThrowIfCancellationRequested();
         var success = command?.ExitCode == 0;
         var data = new Dictionary<string, object>
         {
@@ -57,7 +50,7 @@ internal sealed record LegacyBuildSnapshot(DapBuildPlan Plan, DapBuildResult? Re
             if (Interruption == "cancelled") data["cancelled"] = true;
         }
 
-        if (command is null || command.Stdout.Length >= DapBuildOutput.MaximumRetainedCharacters || command.Stderr.Length >= DapBuildOutput.MaximumRetainedCharacters)
+        if (command is null || OutputTruncated(command))
         {
             message = command is null
                 ? "Build output and diagnostic counts are unavailable for the interrupted attempt."
@@ -68,6 +61,36 @@ internal sealed record LegacyBuildSnapshot(DapBuildPlan Plan, DapBuildResult? Re
         }
 
         var diagnostics = new List<Dictionary<string, object>>();
+        var (errorCount, warningCount) = ParseDiagnostics(command, diagnostics, includeWarnings, maximumBytes, cancellationToken);
+        data["errorCount"] = errorCount;
+        data["warningCount"] = warningCount;
+        if (diagnostics.Count != 0) data["diagnostics"] = diagnostics;
+        if (!includeWarnings && warningCount > 0) data["warningHint"] = $"{warningCount} warnings hidden. Call get_build_diagnostics() to see them.";
+        message = $"Build: {errorCount} errors, {warningCount} warnings";
+        return data;
+    }
+
+    internal int CountErrors(CancellationToken cancellationToken)
+    {
+        var command = Result!.Command;
+        if (OutputTruncated(command))
+            throw new LegacyBuildDiagnosticsException("Build output may be truncated; diagnostic counts are unavailable.");
+        return ParseDiagnostics(command, null, false, DapBuildOutput.MaximumRetainedCharacters, cancellationToken).Errors;
+    }
+
+    private static bool OutputTruncated(DapBuildCommandResult command) =>
+        command.Stdout.Length >= DapBuildOutput.MaximumRetainedCharacters || command.Stderr.Length >= DapBuildOutput.MaximumRetainedCharacters;
+
+    private static (int Errors, int Warnings) ParseDiagnostics(DapBuildCommandResult command,
+        List<Dictionary<string, object>>? diagnostics, bool includeWarnings, int maximumBytes, CancellationToken cancellationToken)
+    {
+        var started = Stopwatch.GetTimestamp();
+        void CheckBudget()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Stopwatch.GetElapsedTime(started) > TimeSpan.FromSeconds(2))
+                throw new LegacyBuildDiagnosticsException("Build diagnostics exceeded the native processing time limit.");
+        }
         var errors = 0;
         var warnings = 0;
         var retainedBytes = 0;
@@ -93,7 +116,7 @@ internal sealed record LegacyBuildSnapshot(DapBuildPlan Plan, DapBuildResult? Re
                     var severity = match.Groups["severity"].Value.ToLowerInvariant();
                     if (severity == "error") errors++;
                     if (severity == "warning") warnings++;
-                    if (!includeWarnings && severity != "error") continue;
+                    if (diagnostics is null || (!includeWarnings && severity != "error")) continue;
                     var diagnostic = new Dictionary<string, object>
                     {
                         ["severity"] = severity,
@@ -120,11 +143,6 @@ internal sealed record LegacyBuildSnapshot(DapBuildPlan Plan, DapBuildResult? Re
         {
             throw new LegacyBuildDiagnosticsException("Build diagnostic parsing exceeded the native processing time limit.");
         }
-        data["errorCount"] = errors;
-        data["warningCount"] = warnings;
-        if (diagnostics.Count != 0) data["diagnostics"] = diagnostics;
-        if (!includeWarnings && warnings > 0) data["warningHint"] = $"{warnings} warnings hidden. Call get_build_diagnostics() to see them.";
-        message = $"Build: {errors} errors, {warnings} warnings";
-        return data;
+        return (errors, warnings);
     }
-}
+}
