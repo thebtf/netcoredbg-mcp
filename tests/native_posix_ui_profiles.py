@@ -763,6 +763,30 @@ EXACT_WINDOWS_REFUSALS = {
     "candidate": frozenset(("windows-desktop-unavailable",)),
 }
 
+# A route whose cause was never established identifies no platform branch. It stays a
+# diagnostic observation on its own row and never credits a paired platform refusal.
+UNPROVEN_WINDOWS_REFUSALS = frozenset(("windows-discovery",))
+
+# Every route platform_refusal can name for the candidate's own native dispatch. The
+# reference-only branches are not creditable on the candidate side, and neither is a route
+# whose cause was never established.
+CREDITED_WINDOWS_REFUSALS = {
+    "reference": EXACT_WINDOWS_REFUSALS["reference"],
+    "candidate": frozenset((
+        "windows-desktop-unavailable", "windows-file-dialog", "windows-hover", "windows-keys",
+        "windows-pattern", "windows-grid", "win32-capture", "windows-annotation", "windows-clipboard",
+        "windows-window-state", "windows-window-input", "windows-selector",
+    )),
+}
+
+
+def credited_platform_refusal(side, row):
+    """Whether this side's own route proves a Windows platform branch rather than a diagnostic."""
+    route = row.get("platformRefusal")
+    return (isinstance(route, str) and route in CREDITED_WINDOWS_REFUSALS.get(side, frozenset())
+            and route not in UNPROVEN_WINDOWS_REFUSALS)
+
+
 # The wheel connects before these operations, and the native POSIX dispatch refuses
 # before provider acquisition. Keys are literal text, never an input command sequence.
 # Only the reserved POSIX receiver may probe numeric dispatch. These signed

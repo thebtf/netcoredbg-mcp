@@ -361,6 +361,21 @@ def primary_journey(side="reference"):
         wire.frames[-1]["monotonicNs"] = (1 + number) * 1_000_000_000
     wire.call("ui_snapshot", {"snapshot": "again", "fields": FIELDS, "root_id": ROOT}, snapshot("again", BASE))
     wire.frames[-1]["monotonicNs"] = 4_000_000_000
+    # The retained focus pair: two captures of one unchanged scene and the diff between them.
+    # It is appended so the witness boundaries above keep the ids this fixture fixes.
+    focus_fields = ["enabled", "focus"]
+    for name in ("focus-a", "focus-b"):
+        body = snapshot(name, BASE, fields=focus_fields)
+        for row in body["elements"]:
+            row["focus"] = False
+        body["evidence_refs"][0]["summary"] = f"returned={len(BASE)} omitted=0 fields=enabled,focus"
+        wire.call("ui_snapshot", {"snapshot": name, "fields": focus_fields, "root_id": ROOT}, body)
+    wire.call("ui_diff", {"before": "focus-a", "after": "focus-b", "fields": ["focus"]}, {
+        "status": "PASS", "before": "focus-a", "after": "focus-b", "fields": ["focus"],
+        "added": [], "removed": [], "changed": [],
+        "evidence_refs": [{"kind": "ui_diff", "ref": "ui_diff:focus-a->focus-b",
+                           "summary": "added=0 removed=0 changed=0"}],
+    })
     for tool in TOOLS:
         satisfy_properties(wire, tool)
     # The session retires, so every store it held is gone and nothing is listed.
@@ -702,6 +717,43 @@ def test_same_body_does_not_substitute_for_same_input():
                     {"result": {"structuredContent": {"data": body}}})
     with pytest.raises(ValueError, match="ordered requested operations and arguments"):
         _pair("primary", "tool:ui_snapshot/root_id", {"reference": [request(ROOT)], "candidate": [request(KEPT)]})
+
+
+def test_the_primary_case_requires_the_original_focus_only_diff(tmp_path):
+    write, stamp = journey_capture(tmp_path, keys=list(CASES))
+    intact = _case_effects(Capture(write, stamp), "primary", "candidate")
+    assert intact["kind"] == "observed" and intact["diffs"] >= 3
+    path = write / "wpf-candidate-wire.json"
+    frames = load(path)
+
+    def focus_exchange(message):
+        params = message.get("params") or {}
+        arguments = params.get("arguments") or {}
+        return (params.get("name") == "ui_diff" and arguments.get("fields") == ["focus"]
+                or params.get("name") == "ui_snapshot"
+                and arguments.get("snapshot") in {"focus-a", "focus-b"})
+
+    dropped = {json.loads(frame["text"]).get("id") for frame in frames
+               if frame["direction"] == "sent" and focus_exchange(json.loads(frame["text"]))}
+    assert len(dropped) == 3
+    # Both directions of the three focus requests go, and nothing else does.
+    kept = [frame for frame in frames if json.loads(frame["text"]).get("id") not in dropped]
+    assert len(kept) == len(frames) - 2 * len(dropped)
+    path.write_bytes(encoded(kept))
+    # The unchanged and the changed comparisons still hold, so only this requirement notices.
+    damaged = Capture(write, stamp)
+    assert not [call for call in damaged.peer_calls("primary", "candidate")
+                if call.arguments.get("fields") == ["focus"]]
+    with pytest.raises(ValueError, match="never compared the focus its captures hold"):
+        _case_effects(damaged, "primary", "candidate")
+
+
+def test_the_bridge_less_peer_is_not_asked_for_a_focus_diff(tmp_path):
+    write, stamp = journey_capture(tmp_path, keys=list(CASES))
+    capture = Capture(write, stamp)
+    assert not [call for call in capture.peer_calls("fallback", "candidate")
+                if call.arguments.get("fields") == ["focus"]]
+    assert _case_effects(capture, "fallback", "candidate")["kind"] == "refused"
 
 
 def test_diff_must_follow_both_source_responses(tmp_path):

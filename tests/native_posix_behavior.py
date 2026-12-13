@@ -114,7 +114,38 @@ def validate_receiver_binding(inputs, record, job_scope):
                     "headless receiver proof does not identify the fresh owned process group")
 
 
-def receiver_wire(frames, project):
+SERVER_IDENTITIES = {"reference": "netcoredbg-mcp", "candidate": "netcoredbg-mcp-stateless"}
+
+
+def validate_initialize(initialized, side):
+    """Reject an initialize reply that did not negotiate MCP with the installed peer's identity."""
+    install.require(side in SIDES, f"unknown installed side {side!r}")
+    install.require(isinstance(initialized, dict) and initialized.get("protocolVersion") == plans.PROTOCOL,
+                    "protocol negotiation failed")
+    server = initialized.get("serverInfo")
+    install.require(isinstance(server, dict) and server.get("name") == SERVER_IDENTITIES[side]
+                    and isinstance(server.get("version"), str) and server["version"].strip(),
+                    f"initialize reply does not identify the installed {side} server: {server}")
+    capabilities = initialized.get("capabilities")
+    install.require(isinstance(capabilities, dict) and capabilities
+                    and all(value is None or isinstance(value, dict) for value in capabilities.values()),
+                    f"initialize reply advertises no usable capabilities: {capabilities}")
+    install.require(isinstance(capabilities.get("tools"), dict),
+                    "initialize reply does not advertise the tool catalog it answers")
+    return initialized
+
+
+async def negotiate(peer, side):
+    """Read and check the initialize reply before the server is told the session initialized."""
+    initialized = await peer.request("initialize", {
+        "protocolVersion": plans.PROTOCOL, "clientInfo": CLIENT, "capabilities": {"roots": {}},
+    })
+    validate_initialize(initialized, side)
+    await peer.send(method="notifications/initialized", params={})
+    return initialized
+
+
+def receiver_wire(frames, project, side):
     def unique(pairs):
         values = dict(pairs)
         install.require(len(values) == len(pairs), "duplicate JSON key in receiver frame")
@@ -159,8 +190,7 @@ def receiver_wire(frames, project):
     initialized = exchange(next(wire, end), "initialize", {
         "protocolVersion": plans.PROTOCOL, "clientInfo": CLIENT, "capabilities": {"roots": {}},
     }).get("result")
-    install.require(isinstance(initialized, dict) and initialized.get("protocolVersion") == plans.PROTOCOL,
-                    "receiver protocol negotiation failed")
+    validate_initialize(initialized, side)
     install.require(next(wire, end) == ("sent", {
         "jsonrpc": "2.0", "method": "notifications/initialized", "params": {},
     }), "foreign receiver operation: expected initialized notification")
@@ -598,8 +628,7 @@ async def capture_cell(root, evidence, inputs, scenario, side, family, *, reserv
                 peer = Peer(process, project)
                 frames = peer.frames
                 async with asyncio.timeout(timeout):
-                    init = await peer.initialize()
-                    install.require(init.get("protocolVersion") == plans.PROTOCOL, "protocol negotiation failed")
+                    await negotiate(peer, side)
                     actual = psutil.Process(process.pid)
                     expected = entry if native else published_reference(entry, root)
                     command = actual.cmdline()
@@ -807,7 +836,7 @@ def ui_exchanges(folder, record, *, receiver_job_scope=None):
     frames = load(folder / "frames.json")
     if receiver:
         validate_receiver_binding(inputs, record, receiver_job_scope)
-        calls, advertised = receiver_wire(frames, record["project"])
+        calls, advertised = receiver_wire(frames, record["project"], record["side"])
     else:
         install.require("headlessReceiver" not in record and "uiRefusalHaltRequestId" not in record,
                         "receiver proof belongs to a different capture version")
@@ -1182,10 +1211,11 @@ def ui_workbook(catalog, captures):
             status = "PAIRED_PLATFORM_REFUSALS_OBSERVED"
         elif key in active_pairs and sides & deltas:
             status = "PAIRED_REQUESTS_UI_DELTA_OBSERVED"
-        elif key in active_pairs and all(row.get("platformRefusal") for row in active_rows.values()):
+        elif key in active_pairs and all(ui_profiles.credited_platform_refusal(side, row)
+                                         for side, row in active_rows.items()):
             status = "PAIRED_PLATFORM_REFUSALS_OBSERVED"
         elif (key in active_pairs and ui_profiles.FILE_DIALOG_PATH_REFUSAL in sides
-              and active_rows["reference"].get("platformRefusal")):
+              and ui_profiles.credited_platform_refusal("reference", active_rows["reference"])):
             status = "PAIRED_DIFFERENT_PRE_DISPATCH_REFUSALS_OBSERVED"
         elif key in active_pairs and "PROTOCOL_OR_TOOL_ERROR" in sides:
             status = "PAIRED_REQUESTS_PROTOCOL_OR_TOOL_FAILURE"

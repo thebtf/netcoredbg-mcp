@@ -27,6 +27,79 @@ def response(error, *, transport_error=False):
 SIDES = ("reference", "candidate")
 
 
+def initialize_result(side, **overrides):
+    return {
+        "protocolVersion": behavior.plans.PROTOCOL,
+        "serverInfo": {"name": behavior.SERVER_IDENTITIES[side], "version": "1.0.0"},
+        "capabilities": {"tools": {"listChanged": False}},
+        **overrides,
+    }
+
+
+@pytest.mark.parametrize(("side", "overrides", "message"), [
+    ("candidate", {}, None),
+    ("reference", {}, None),
+    ("candidate", {"protocolVersion": "2024-11-05"}, "protocol negotiation failed"),
+    ("candidate", {"serverInfo": None}, "does not identify the installed candidate server"),
+    ("candidate", {"serverInfo": {"name": "netcoredbg-mcp", "version": "1.25.0"}},
+     "does not identify the installed candidate server"),
+    ("reference", {"serverInfo": {"name": "netcoredbg-mcp-stateless", "version": "1.0.0"}},
+     "does not identify the installed reference server"),
+    ("candidate", {"serverInfo": {"name": "netcoredbg-mcp-stateless"}},
+     "does not identify the installed candidate server"),
+    ("candidate", {"serverInfo": {"name": "netcoredbg-mcp-stateless", "version": "  "}},
+     "does not identify the installed candidate server"),
+    ("candidate", {"capabilities": {}}, "advertises no usable capabilities"),
+    ("candidate", {"capabilities": None}, "advertises no usable capabilities"),
+    ("candidate", {"capabilities": {"tools": None}}, "does not advertise the tool catalog"),
+    ("candidate", {"capabilities": {"tools": {}}}, None),
+])
+def test_initialize_reply_must_identify_the_installed_server(side, overrides, message):
+    result = initialize_result(side, **overrides)
+    if message is None:
+        assert behavior.validate_initialize(result, side) is result
+    else:
+        with pytest.raises(ValueError, match=message):
+            behavior.validate_initialize(result, side)
+
+
+def test_each_side_has_its_own_installed_identity():
+    for side in SIDES:
+        other = "reference" if side == "candidate" else "candidate"
+        with pytest.raises(ValueError, match=f"does not identify the installed {side} server"):
+            behavior.validate_initialize(initialize_result(other), side)
+
+
+class NegotiationPeer:
+    """The initialize request and the initialized notification, in the order they are sent."""
+
+    def __init__(self, result):
+        self.result = result
+        self.calls = []
+
+    async def request(self, method, params):
+        self.calls.append(("request", method, params))
+        return self.result
+
+    async def send(self, **fields):
+        self.calls.append(("send", fields.get("method"), fields))
+
+
+@pytest.mark.parametrize("overrides", [{}, {"serverInfo": {"name": "another-server", "version": "1"}}])
+def test_live_initialize_is_checked_before_the_session_is_initialized(overrides):
+    result = initialize_result("candidate", **overrides)
+    peer = NegotiationPeer(result)
+    if not overrides:
+        assert asyncio.run(behavior.negotiate(peer, "candidate")) == result
+        assert [(kind, method) for kind, method, _ in peer.calls] == [
+            ("request", "initialize"), ("send", "notifications/initialized"),
+        ]
+        return
+    with pytest.raises(ValueError, match="does not identify the installed candidate server"):
+        asyncio.run(behavior.negotiate(peer, "candidate"))
+    assert [(kind, method) for kind, method, _ in peer.calls] == [("request", "initialize")]
+
+
 def test_replay_rejects_a_call_substituted_from_a_different_profile():
     original = {"request": {"id": 4, "params": {"name": "ui_get_window_tree", "arguments": {"max_depth": 1}}},
                 **response("The local discovery helper is unavailable.")}
@@ -173,6 +246,10 @@ def test_blocked_and_idle_rows_never_count_as_paired_active_requests():
 @pytest.mark.parametrize(("candidate", "expected"), [
     ({"status": "APPLICATION_FAILURE_UNCLASSIFIED", "platformRefusal": "windows-grid"},
      "PAIRED_PLATFORM_REFUSALS_OBSERVED"),
+    ({"status": "APPLICATION_FAILURE_UNCLASSIFIED", "platformRefusal": "windows-discovery"},
+     "PAIRED_REQUESTS_EFFECT_UNVERIFIED"),
+    ({"status": "APPLICATION_FAILURE_UNCLASSIFIED", "platformRefusal": "windows-backend"},
+     "PAIRED_REQUESTS_EFFECT_UNVERIFIED"),
     ({"status": "APPLICATION_FAILURE_UNCLASSIFIED"}, "PAIRED_REQUESTS_EFFECT_UNVERIFIED"),
     ({"status": "CANDIDATE_FILE_DIALOG_PATH_VALIDATION_REFUSAL"}, "PAIRED_DIFFERENT_PRE_DISPATCH_REFUSALS_OBSERVED"),
     ({"status": "CANDIDATE_REQUIRES_NEW_WRITE_ARGUMENT"}, "PAIRED_REQUESTS_UI_DELTA_OBSERVED"),
@@ -199,6 +276,54 @@ def test_original_refusal_and_unproven_effects_get_different_pair_results(candid
     assert result["uiCases"][selected]["status"] == expected
     assert (selected not in result["unresolvedUiProfiles"]) is (expected == "PAIRED_PLATFORM_REFUSALS_OBSERVED")
     assert result["uiProfileAccounting"]["verifiedUiEffects"] == 0
+
+
+@pytest.mark.parametrize(("side", "route", "expected"), [
+    ("candidate", "windows-desktop-unavailable", True),
+    ("candidate", "windows-grid", True),
+    ("candidate", "windows-discovery", False),
+    ("candidate", "windows-backend", False),
+    ("candidate", "win32-capture", False),
+    ("candidate", None, False),
+    ("reference", "windows-backend", True),
+    ("reference", "win32-capture", True),
+    ("reference", "windows-discovery", False),
+    ("reference", "windows-desktop-unavailable", False),
+    ("reference", "windows-grid", False),
+    ("unknown", "windows-desktop-unavailable", False),
+])
+def test_only_a_proved_refusal_route_credits_its_own_side(side, route, expected):
+    row = {} if route is None else {"platformRefusal": route}
+    assert behavior.ui_profiles.credited_platform_refusal(side, row) is expected
+
+
+def test_an_unproven_discovery_refusal_stays_a_diagnostic_without_crediting_the_pair():
+    catalog = behavior.load(behavior.REFERENCE / "catalog.json")["catalog"]["tools"]
+    planned = behavior.ui_profiles.build_profiles(Path(behavior.UI_FILE))
+    selected = "ui_get_focused_element/default"
+    profile, = (p for p in planned if behavior.ui_profiles.identity(p) == selected)
+    captures = {}
+    for side in SIDES:
+        rows = {behavior.ui_profiles.identity(p): {"status": "UNMET_PREREQUISITES"} for p in planned}
+        diagnostic = {"requestId": 11, "arguments": profile.arguments,
+                      "status": "CANDIDATE_HELPER_UNAVAILABLE_CAUSE_UNPROVEN",
+                      "platformRefusal": "windows-discovery"}
+        rows[selected] = (
+            diagnostic if side == "candidate"
+            else {"requestId": 11, "arguments": profile.arguments,
+                  "status": "REFERENCE_WINDOWS_BACKEND_MISSING", "platformRefusal": "windows-backend"}
+        )
+        captures[side] = {"wire": {"member": side}, "calls": {"platform": "linux-x64", "captureVersion": 2,
+                          "phases": {"active": rows}, "prerequisites": {}, "stoppedAfterRequestId": None}}
+    result = behavior.ui_workbook(catalog, captures)
+    row = result["uiCases"][selected]
+    assert row["status"] == "PAIRED_REQUESTS_EFFECT_UNVERIFIED"
+    assert selected in result["unresolvedUiProfiles"]
+    assert result["uiProfileAccounting"]["pairedPlatformRefusals"] == 0
+    # The observation itself is preserved, only its credit is withheld.
+    assert row["originals"]["candidate"]["phases"]["active"]["platformRefusal"] == "windows-discovery"
+    assert (behavior.ui_profiles.credited_platform_refusal("candidate", {"platformRefusal": "windows-discovery"})
+            is False)
 
 
 @pytest.mark.parametrize(("key", "requirements"), [
@@ -369,7 +494,11 @@ class ReceiverPeer:
         append_frame(self.frames, "sent", id=1, method="initialize", params={
             "protocolVersion": behavior.plans.PROTOCOL, "clientInfo": CLIENT, "capabilities": {"roots": {}},
         })
-        append_frame(self.frames, "received", id=1, result={"protocolVersion": behavior.plans.PROTOCOL})
+        append_frame(self.frames, "received", id=1, result={
+            "protocolVersion": behavior.plans.PROTOCOL,
+            "serverInfo": {"name": behavior.SERVER_IDENTITIES[side], "version": "1.0.0"},
+            "capabilities": {"tools": {"listChanged": False}, "resources": {"subscribe": True}},
+        })
         append_frame(self.frames, "sent", method="notifications/initialized", params={})
         append_frame(self.frames, "sent", id=2, method="tools/list", params={})
         catalog = set(tools) | {behavior.STATE, "start_debug", "stop_debug", "get_output_tail"}
@@ -438,6 +567,7 @@ class ReceiverPeer:
     ("candidate", "swapped-job-scope"), ("candidate", "wrong-final-state"),
     ("candidate", "foreign-operation"), ("candidate", "reused-pid"), ("candidate", "qualification"),
     ("candidate", "foreign-method"), ("candidate", "catalog-after-ui"), ("candidate", "initialize-payload"),
+    ("candidate", "initialize-identity"), ("candidate", "initialize-capabilities"),
     ("candidate", "wrong-poll-arguments"), ("candidate", "wrong-poll-order"), ("candidate", "bad-poll-reply"),
     ("candidate", "reused-pid-stop-failed"), ("candidate", "stop-failed"), ("candidate", "interrupted-wire"),
 ])
@@ -539,6 +669,13 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
         peer.frames.extend(trailing)
     elif failure == "initialize-payload":
         peer.frames[0]["text"] = peer.frames[0]["text"].replace(behavior.plans.PROTOCOL, "2024-11-05")
+    elif failure in {"initialize-identity", "initialize-capabilities"}:
+        message = json.loads(peer.frames[1]["text"])
+        if failure == "initialize-identity":
+            message["result"]["serverInfo"] = {"name": "another-server", "version": "1"}
+        else:
+            message["result"]["capabilities"] = {}
+        peer.frames[1]["text"] = json.dumps(message)
     elif failure in {"wrong-poll-arguments", "wrong-poll-order", "bad-poll-reply"}:
         ident = record["launchRequestId"] + 2
         direction = "received" if failure == "bad-poll-reply" else "sent"
@@ -556,10 +693,12 @@ def test_headless_receiver_sends_and_replays_only_same_target_negatives(tmp_path
     behavior.install.save(folder / "frames.json", peer.frames)
     if failure in {"cross-job", "stale-source", "post-halt-call", "late-reply", "changed-point",
                    "swapped-job-scope", "wrong-final-state", "foreign-operation", "foreign-method", "catalog-after-ui",
-                   "initialize-payload", "wrong-poll-arguments", "wrong-poll-order", "bad-poll-reply"}:
+                   "initialize-payload", "initialize-identity", "initialize-capabilities",
+                   "wrong-poll-arguments", "wrong-poll-order", "bad-poll-reply"}:
         with pytest.raises(ValueError, match="proof does not identify|provenance differs|followed the recorded receiver halt|"
                                              "late receiver reply|fixture stop not idle|foreign receiver operation|"
-                                             "foreign or incomplete|did not return application data"):
+                                             "foreign or incomplete|did not return application data|"
+                                             "protocol negotiation failed|initialize reply"):
             behavior.ui_exchanges(folder, record, receiver_job_scope=job_scope)
         return
     replayed = behavior.ui_exchanges(folder, record, receiver_job_scope=job_scope)

@@ -920,7 +920,7 @@ def _case_effects(capture, cell, side):
 
     _, frames = capture.wire(cell, side)
     positions = {(f["direction"], json.loads(f["text"]).get("id")): i for i, f in enumerate(frames)}
-    diffs = []
+    diffs, focus = [], 0
     for call in calls:
         item = shape(call, cell)
         if item["kind"] != "diff":
@@ -942,6 +942,7 @@ def _case_effects(capture, cell, side):
                     and all("focus" in row and row["focus"] is later[key].get("focus")
                             for key, row in earlier.items()),
                     f"{cell}/{side}: the focus diff lacks the unchanged original focus values")
+            focus += 1
         require(
             item["added"] == expected["added"]
             and item["removed"] == expected["removed"]
@@ -951,6 +952,10 @@ def _case_effects(capture, cell, side):
         )
         diffs.append({"before": before, "after": after, **expected})
     require(diffs, f"{cell}/{side}: this peer recorded no diff")
+    if cell == "primary":
+        # Without the focus-only comparison of two of its own captures, a capture that dropped
+        # both the pair and the diff would still pass the unchanged and changed comparisons.
+        require(focus, f"{cell}/{side}: this peer never compared the focus its captures hold")
     require(
         any(not item["added"] and not item["removed"] and not item["changed"] for item in diffs),
         f"{cell}/{side}: this peer never compared two captures of one unchanged scene",
