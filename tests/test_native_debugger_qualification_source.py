@@ -41,7 +41,9 @@ def linux_source_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr(
         source.source,
         "success_rows",
-        lambda *_: (queries, [], {"platformQualification": setup, "noLiveTarget": True}),
+        lambda *_, posix_stock: (
+            queries, [], {"platformQualification": setup, "noLiveTarget": True}
+        ),
     )
     return tmp_path, expected
 
