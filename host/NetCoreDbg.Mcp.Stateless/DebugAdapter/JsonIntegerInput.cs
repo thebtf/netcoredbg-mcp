@@ -5,39 +5,37 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal static class JsonIntegerInput
 {
-    internal static bool TryReadLegacyTailCount(ReadOnlySpan<char> text, out long lines)
+    internal static JsonNode? ParseLegacyInteger(ReadOnlySpan<char> text)
     {
-        lines = 0;
         text = text.Trim();
-        if (text.IsEmpty) return false;
+        if (text.IsEmpty) return null;
         var negative = text[0] == '-';
         if (negative || text[0] == '+') text = text[1..];
-        if (text.IsEmpty || !char.IsAsciiDigit(text[0])) return false;
+        if (text.IsEmpty || !char.IsAsciiDigit(text[0])) return null;
 
         var point = text.IndexOf('.');
         if (point >= 0)
         {
             var fraction = text[(point + 1)..];
-            if (fraction.IsEmpty || fraction.ContainsAnyExcept('0')) return false;
+            if (fraction.IsEmpty || fraction.ContainsAnyExcept('0')) return null;
             text = text[..point];
         }
 
-        // Python 0.23.17 bounds significant decimal digits, not the slice size.
+        // Keep the exact integer for downstream range checks, including IDs larger than Int64.
         const int maxDigits = 4300;
         var digits = 0;
-        long magnitude = 0;
+        var number = new System.Text.StringBuilder(Math.Min(text.Length, maxDigits) + 1);
+        if (negative) number.Append('-');
         for (var i = 0; i < text.Length; i++)
         {
             var c = text[i];
             if (c == '_' && i + 1 < text.Length && char.IsAsciiDigit(text[i + 1])) continue;
-            if (!char.IsAsciiDigit(c)) return false;
+            if (!char.IsAsciiDigit(c)) return null;
             if (c == '0' && digits == 0) continue;
-            if (++digits > maxDigits) return false;
-            var digit = c - '0';
-            magnitude = magnitude > (long.MaxValue - digit) / 10 ? long.MaxValue : magnitude * 10 + digit;
+            if (++digits > maxDigits) return null;
+            number.Append(c);
         }
-        lines = negative ? -magnitude : magnitude;
-        return true;
+        return digits == 0 ? JsonValue.Create(0) : JsonNode.Parse(number.ToString());
     }
 
     internal static bool TryRead(JsonNode? node, out long value)

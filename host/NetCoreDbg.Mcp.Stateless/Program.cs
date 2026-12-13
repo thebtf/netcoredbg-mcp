@@ -206,9 +206,11 @@ internal static partial class Program
                         && call["name"] is JsonValue toolName && toolName.TryGetValue<string>(out var name)
                         && call["arguments"] is { } rawArguments)
                     {
+                        if (sessions.LegacyCompat && rawArguments is JsonObject legacyFields)
+                            ToolCatalog.BindLegacyIntegers(name, legacyFields);
                         if (sessions.LegacyCompat && ToolCatalog.IsOpenQuery(name))
                         {
-                            if (rawArguments is not JsonObject fields)
+                            if (rawArguments is not JsonObject)
                             {
                                 await context.Server.SendMessageAsync(new JsonRpcError
                                 {
@@ -216,12 +218,6 @@ internal static partial class Program
                                     Error = new JsonRpcErrorDetail { Code = (int)McpErrorCode.InvalidParams, Message = "Invalid request parameters" },
                                 }, cancellationToken).ConfigureAwait(false);
                                 return;
-                            }
-                            if (name == "get_output_tail" && fields["lines"] is JsonValue lines)
-                            {
-                                if (lines.TryGetValue<bool>(out var flag)) fields["lines"] = flag ? 1 : 0;
-                                else if (lines.TryGetValue<string>(out var text) && JsonIntegerInput.TryReadLegacyTailCount(text, out var count))
-                                    fields["lines"] = count;
                             }
                         }
                         else if (name is "pause_execution" or "quick_evaluate" or "get_modules" or "get_progress" or "get_loaded_sources" or "configure_exceptions" or "set_variable" or "search_output" or "get_stop_context" or "get_exception_context"
@@ -11535,6 +11531,23 @@ internal static partial class Program
         private static class ReleasedCatalog
         {
             internal static readonly ListToolsResult Definitions = CreateLegacyList();
+            internal static readonly Dictionary<string, string[]> IntegerFields = Definitions.Tools
+                .Where(static tool => tool.InputSchema.TryGetProperty("properties", out _))
+                .ToDictionary(static tool => tool.Name, static tool => tool.InputSchema.GetProperty("properties")
+                    .EnumerateObject().Where(static field => IsIntegerSchema(field.Value))
+                    .Select(static field => field.Name).ToArray(), StringComparer.Ordinal);
+
+            private static bool IsIntegerSchema(JsonElement schema)
+            {
+                if (schema.TryGetProperty("type", out var type))
+                    return type.ValueKind == JsonValueKind.String ? type.ValueEquals("integer") :
+                        type.ValueKind == JsonValueKind.Array && type.GetArrayLength() == 2 &&
+                        type.EnumerateArray().Any(t => t.ValueEquals("integer")) && type.EnumerateArray().Any(t => t.ValueEquals("null"));
+                return schema.TryGetProperty("anyOf", out var variants) && variants.GetArrayLength() == 2 &&
+                    variants.EnumerateArray().Any(v => v.TryGetProperty("type", out var t) && t.ValueEquals("integer")) &&
+                    variants.EnumerateArray().Any(v => v.TryGetProperty("type", out var t) && t.ValueEquals("null"));
+            }
+
             internal static readonly Dictionary<string, JsonElement> OpenQueries = Definitions.Tools
                 .Where(static tool => tool.InputSchema.TryGetProperty("additionalProperties", out var extra) &&
                     extra.ValueKind == JsonValueKind.True && tool.Annotations?.ReadOnlyHint == true)
@@ -11552,6 +11565,23 @@ internal static partial class Program
         }
 
         internal static ListToolsResult LegacyList() => new() { Tools = ReleasedCatalog.Definitions.Tools };
+
+        internal static void BindLegacyIntegers(string name, JsonObject arguments)
+        {
+            if (!ReleasedCatalog.IntegerFields.TryGetValue(name, out var keys)) return;
+            foreach (var key in keys)
+            {
+                if (arguments[key] is not JsonValue field) continue;
+                if (field.TryGetValue<bool>(out var flag)) arguments[key] = flag ? 1 : 0;
+                else if (field.GetValueKind() == JsonValueKind.String)
+                {
+                    string text;
+                    try { text = field.GetValue<string>(); }
+                    catch (InvalidOperationException) { continue; }
+                    if (JsonIntegerInput.ParseLegacyInteger(text) is { } number) arguments[key] = number;
+                }
+            }
+        }
 
         internal static bool IsOpenQuery(string name) => ReleasedCatalog.OpenQueries.ContainsKey(name);
 

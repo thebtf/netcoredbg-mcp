@@ -310,6 +310,8 @@ public sealed class ModernProtocolContractTests
                 Assert.Equal(2, references["data"]?["count"]?.GetValue<int>());
                 var context = await SearchAsync("get_source_context", new JsonObject { ["file"] = "Alpha.cs", ["line"] = 2, ["radius"] = 1 }, state);
                 Assert.Equal(3, Assert.IsType<JsonArray>(context["data"]?["lines"]).Count);
+                var coerced = await SearchAsync("get_source_context", new JsonObject { ["file"] = "Alpha.cs", ["line"] = "2.0", ["radius"] = true }, state);
+                Assert.True(JsonNode.DeepEquals(context["data"], coerced["data"]));
                 var search = await SearchAsync("search_source", new JsonObject { ["pattern"] = "SearchNeedle[0-9]+" }, state);
                 var searchData = Assert.IsType<JsonObject>(search["data"]);
                 Assert.Equal(root, searchData["project_root"]?.GetValue<string>());
@@ -808,6 +810,24 @@ public sealed class ModernProtocolContractTests
                 "tools/call", new JsonObject { ["name"] = name, ["arguments"] = new JsonArray() }, new RequestId($"malformed-{name}")));
             Assert.Equal(McpErrorCode.InvalidParams, error.ErrorCode);
         }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_IntegerFieldsApplyToBreakpointIntentWithoutCoercingText()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var file = Path.ChangeExtension(driver.InertProgramPath, ".cs");
+        var added = await LegacyConsoleCallAsync(driver, "add_breakpoint",
+            new JsonObject { ["file"] = file, ["line"] = " +02.0 ", ["condition"] = "01" }, new JsonObject());
+        Assert.Equal(2, added["data"]?["line"]?.GetValue<int>());
+        Assert.Equal("01", added["data"]?["condition"]?.GetValue<string>());
+        var rejected = await LegacyConsoleCallAsync(driver, "remove_breakpoint",
+            new JsonObject { ["file"] = file, ["line"] = "2\0" }, new JsonObject());
+        Assert.Equal("Invalid breakpoint line.", rejected["error"]?.GetValue<string>());
+        var removed = await LegacyConsoleCallAsync(driver, "remove_breakpoint",
+            new JsonObject { ["file"] = file, ["line"] = "2" }, new JsonObject());
+        Assert.True(removed["data"]?["removed"]?.GetValue<bool>());
     }
 
     [Fact]
