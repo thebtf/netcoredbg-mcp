@@ -19,7 +19,9 @@ import sys
 from pathlib import Path
 
 legacy, project_flag, project, fixture, case = sys.argv[1:]
-assert (legacy, project_flag, Path(project)) == ("--legacy-compat", "--project", Path.cwd())
+assert (legacy, project_flag) == ("--legacy-compat", "--project")
+assert os.path.isdir(project), "missing peer project"
+assert os.path.samefile(project, os.getcwd()), "peer cwd is not the project"
 assert os.environ["CAPTURE_TEST_VALUE"] == "restricted environment"
 assert "GITHUB_ACTIONS" not in os.environ
 catalog = json.loads(Path(fixture).read_text(encoding="utf-8"))["catalog"]

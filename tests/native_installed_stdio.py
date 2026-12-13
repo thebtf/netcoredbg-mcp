@@ -206,7 +206,7 @@ async def _cleanup(process, owner, seen):
             errors.append(str(error))
     try:
         await asyncio.wait_for(process.communicate(), EOF_TIMEOUT)
-    except (TimeoutError, OSError) as error:
+    except (asyncio.TimeoutError, OSError) as error:
         errors.append(f"{type(error).__name__}: {error}")
     _, alive = await asyncio.to_thread(psutil.wait_procs, seen, timeout=5)
     return {
@@ -216,6 +216,50 @@ async def _cleanup(process, owner, seen):
         "remainingObservedPids": sorted(child.pid for child in alive),
         "errors": errors,
     }
+
+
+async def _session(wire, trace, process, owner, seen, output):
+    init = await wire.request(
+        "initialize",
+        {
+            "protocolVersion": PROTOCOL,
+            "clientInfo": {"name": "installed-stdio", "version": "1"},
+            "capabilities": {},
+        },
+    )
+    content.require(init.get("protocolVersion") == PROTOCOL, "incompatible negotiated protocol")
+    await wire.send(method="notifications/initialized", params={})
+    listed = {}
+    for method, field, key in content.FAMILIES:
+        listed[field], _, _ = await wire.catalog(method, field, key)
+    trace["capture"] = await content.capture(wire, listed)
+    trace["protocol"] = init["protocolVersion"]
+    read = await wire.call("tools/call", {"name": "get_debug_state", "arguments": {}})
+    record = _bind(trace)
+    catalog = _catalog(record)
+    content.require(not differences(listed, catalog), "peer changed its catalog")
+    if owner is not None:
+        seen.update(_descendants(owner))
+    process.stdin.close()
+    await asyncio.wait_for(process.stdin.wait_closed(), EOF_TIMEOUT)
+    residue = await asyncio.wait_for(process.stdout.read(4096), EOF_TIMEOUT)
+    if residue:
+        (output / "stdout-tail.bin").write_bytes(residue)
+        raise ValueError("unexpected stdout after the last MCP reply")
+    code = await asyncio.wait_for(process.wait(), EOF_TIMEOUT)
+    _, alive = await asyncio.to_thread(psutil.wait_procs, seen, timeout=5)
+    content.require(
+        code == 0 and not alive,
+        f"unclean stdio EOF: exit={code}, live descendants={len(alive)}",
+    )
+    trace["eof"] = {
+        "natural": True,
+        "signalled": [],
+        "exitCode": code,
+        "remainingObservedPids": [],
+        "errors": [],
+    }
+    return catalog, read
 
 
 async def capture_installed(
@@ -254,49 +298,9 @@ async def capture_installed(
                 pass  # Fast startup failures still have a wire/stderr to read.
             if owner is not None:
                 seen.update(_descendants(owner))
-            async with asyncio.timeout(SESSION_TIMEOUT):
-                init = await wire.request(
-                    "initialize",
-                    {
-                        "protocolVersion": PROTOCOL,
-                        "clientInfo": {"name": "installed-stdio", "version": "1"},
-                        "capabilities": {},
-                    },
-                )
-                content.require(
-                    init.get("protocolVersion") == PROTOCOL, "incompatible negotiated protocol"
-                )
-                await wire.send(method="notifications/initialized", params={})
-                listed = {}
-                for method, field, key in content.FAMILIES:
-                    listed[field], _, _ = await wire.catalog(method, field, key)
-                trace["capture"] = await content.capture(wire, listed)
-                trace["protocol"] = init["protocolVersion"]
-                read = await wire.call("tools/call", {"name": "get_debug_state", "arguments": {}})
-                record = _bind(trace)
-                catalog = _catalog(record)
-                content.require(not differences(listed, catalog), "peer changed its catalog")
-                if owner is not None:
-                    seen.update(_descendants(owner))
-                process.stdin.close()
-                await asyncio.wait_for(process.stdin.wait_closed(), EOF_TIMEOUT)
-                residue = await asyncio.wait_for(process.stdout.read(4096), EOF_TIMEOUT)
-                if residue:
-                    (output / "stdout-tail.bin").write_bytes(residue)
-                    raise ValueError("unexpected stdout after the last MCP reply")
-                code = await asyncio.wait_for(process.wait(), EOF_TIMEOUT)
-                _, alive = await asyncio.to_thread(psutil.wait_procs, seen, timeout=5)
-                content.require(
-                    code == 0 and not alive,
-                    f"unclean stdio EOF: exit={code}, live descendants={len(alive)}",
-                )
-                trace["eof"] = {
-                    "natural": True,
-                    "signalled": [],
-                    "exitCode": code,
-                    "remainingObservedPids": [],
-                    "errors": [],
-                }
+            catalog, read = await asyncio.wait_for(
+                _session(wire, trace, process, owner, seen, output), SESSION_TIMEOUT
+            )
         summary = _summary(trace, catalog, _families(frozen), read)
         _save(output / "summary.json", summary)
         return summary
