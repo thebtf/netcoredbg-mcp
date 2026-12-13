@@ -799,7 +799,7 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
-    public async Task LegacyCompat_ProjectedInputsRejectMalformedAndDuplicateArguments()
+    public async Task LegacyCompat_ProjectedInputsRejectMalformedArguments()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
@@ -809,18 +809,6 @@ public sealed class ModernProtocolContractTests
         {
             var error = await Assert.ThrowsAsync<McpProtocolException>(async () => await driver.SendRawRequestAsync(
                 "tools/call", new JsonObject { ["name"] = name, ["arguments"] = new JsonArray() }, new RequestId($"malformed-{name}")));
-            Assert.Equal(McpErrorCode.InvalidParams, error.ErrorCode);
-        }
-
-        foreach (var (name, arguments) in new[]
-        {
-            ("evaluate_expression", """{"expression":"6 * 7","expression":"tupleVar"}"""),
-            ("list_snapshots", """{"debugSessionId":"first","debugSessionId":"second"}"""),
-        })
-        {
-            var error = await Assert.ThrowsAsync<McpProtocolException>(async () => await driver.SendRawRequestAsync(
-                "tools/call", new JsonObject { ["name"] = name, ["arguments"] = JsonNode.Parse(arguments) },
-                new RequestId($"duplicate-{name}")));
             Assert.Equal(McpErrorCode.InvalidParams, error.ErrorCode);
         }
     }
@@ -6771,7 +6759,7 @@ public sealed class ModernProtocolContractTests
             Assert.False(schema["properties"]!.AsObject().ContainsKey("debugSessionId"));
         }
         var evaluation = tools["evaluate_expression"]!;
-        Assert.Contains("expression", evaluation["inputSchema"]?["required"]!.AsArray().Select(static field => field!.GetValue<string>()));
+        Assert.Contains("expression", Assert.IsType<JsonArray>(evaluation["inputSchema"]?["required"]).Select(static field => field!.GetValue<string>()));
         Assert.True(evaluation["annotations"]?["destructiveHint"]?.GetValue<bool>());
         Assert.False(tools["set_variable"]?["inputSchema"]?["additionalProperties"]?.GetValue<bool>() ?? true);
 

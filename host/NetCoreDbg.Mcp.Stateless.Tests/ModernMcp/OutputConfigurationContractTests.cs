@@ -270,6 +270,10 @@ public sealed class OutputConfigurationContractTests
             Assert.Equal("Unsupported or invalid argument.", JsonNode.Parse(text)?["error"]?.GetValue<string>());
             var query = await Exchange("""{"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_output_tail","arguments":{"lines":1,"lines":2}},"id":4}""");
             Assert.Equal(-32602, query["error"]?["code"]?.GetValue<int>());
+            var expression = await Exchange("""{"jsonrpc":"2.0","method":"tools/call","params":{"name":"evaluate_expression","arguments":{"expression":"6 * 7","expression":"tupleVar"}},"id":6}""");
+            Assert.Equal(-32602, expression["error"]?["code"]?.GetValue<int>());
+            var snapshot = await Exchange("""{"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_snapshots","arguments":{"debugSessionId":"first","debugSessionId":"second"}},"id":7}""");
+            Assert.Equal(-32602, snapshot["error"]?["code"]?.GetValue<int>());
             var valid = await Exchange("""{"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_output_tail","arguments":{"lines":"2"}},"id":5}""");
             var tail = Assert.IsType<string>(valid["result"]?["content"]?[0]?["text"]?.GetValue<string>());
             Assert.Equal(0, JsonNode.Parse(tail)?["data"]?["returned_lines"]?.GetValue<int>());
