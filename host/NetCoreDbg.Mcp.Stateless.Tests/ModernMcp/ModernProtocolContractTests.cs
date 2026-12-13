@@ -8190,10 +8190,16 @@ public sealed class ModernProtocolContractTests
         {
             var list = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/list", new JsonObject(), new RequestId("legacy-resources-list")));
             var resources = Assert.IsType<JsonArray>(list["resources"]);
-            var output = Assert.Single(resources, item => item?["uri"]?.GetValue<string>() == "debug://output");
-            var threads = Assert.Single(resources, item => item?["uri"]?.GetValue<string>() == "debug://threads");
-            Assert.Equal("text/plain", output?["mimeType"]?.GetValue<string>());
-            Assert.Equal("application/json", threads?["mimeType"]?.GetValue<string>());
+            var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
+            var released = JsonNode.Parse(await File.ReadAllTextAsync(baseline))!["catalog"]!["resources"]!.AsObject();
+            Assert.Equal(released.Count, resources.Count);
+            foreach (var (uri, expected) in released)
+            {
+                var resource = Assert.Single(resources, item => item?["uri"]?.GetValue<string>() == uri);
+                Assert.Equal(expected!["name"]?.GetValue<string>(), resource!["name"]?.GetValue<string>());
+                Assert.Equal(expected["mimeType"]?.GetValue<string>(), resource["mimeType"]?.GetValue<string>());
+                Assert.Equal(expected["description"]?.GetValue<string>(), resource["description"]?.GetValue<string>());
+            }
             Assert.True(driver.Client.ServerCapabilities?.Resources?.Subscribe);
             foreach (var uri in new[] { "debug://output", "debug://output", "debug://threads", "debug://threads" })
                 _ = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/subscribe", new JsonObject { ["uri"] = uri }, new RequestId(Guid.NewGuid().ToString("N"))));

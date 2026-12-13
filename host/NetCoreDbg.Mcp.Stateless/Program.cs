@@ -263,10 +263,26 @@ internal static partial class Program
             mcp.WithListResourcesHandler((_, _) => ValueTask.FromResult(new ListResourcesResult
             {
                 Resources = [
-                    new Resource { Name = "debug_output_resource", Uri = "debug://output", MimeType = "text/plain" },
-                    new Resource { Name = "debug_threads_resource", Uri = "debug://threads", MimeType = "application/json" },
-                    new Resource { Name = "debug_breakpoints_resource", Uri = "debug://breakpoints", MimeType = "application/json" },
-                    new Resource { Name = "debug_state_resource", Uri = "debug://state", MimeType = "application/json" },
+                    new Resource
+                    {
+                        Name = "debug_output_resource", Uri = "debug://output", MimeType = "text/plain",
+                        Description = "Debug console output (plain text).\n\n        Contains: stdout/stderr from debugged process.\n        Updates when: new output arrives.\n        ",
+                    },
+                    new Resource
+                    {
+                        Name = "debug_threads_resource", Uri = "debug://threads", MimeType = "application/json",
+                        Description = "Current threads in the debugged process (JSON).\n\n        Contains: thread id and name for each active thread.\n        Updates when: process stops (breakpoint, step, pause).\n        ",
+                    },
+                    new Resource
+                    {
+                        Name = "debug_breakpoints_resource", Uri = "debug://breakpoints", MimeType = "application/json",
+                        Description = "All active breakpoints (JSON).\n\n        Contains: file paths with line numbers, conditions, verified status.\n        Updates when: breakpoints added/removed/verified.\n        ",
+                    },
+                    new Resource
+                    {
+                        Name = "debug_state_resource", Uri = "debug://state", MimeType = "application/json",
+                        Description = "Current debug session state (JSON).\n\n        Contains: status, stop_reason, threads, process info.\n        Updates when: session starts/stops, breakpoint hit, step completes.\n        ",
+                    },
                 ],
             }))
             .WithReadResourceHandler((context, cancellationToken) => sessions.ReadLegacyResourceAsync(context.Params.Uri, cancellationToken))
