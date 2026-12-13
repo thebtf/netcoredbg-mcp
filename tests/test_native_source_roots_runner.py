@@ -46,11 +46,11 @@ def test_out_of_order_or_truncated_locations_cannot_pass(tmp_path):
         expect_rows({"count": 2, "results": rows[:1]}, rows)
 
 
-@pytest.mark.parametrize("substitution", ["another-file", "wrong-line", "warning-unfiltered"])
+@pytest.mark.parametrize("substitution", ["another-file", "wrong-line", "wrong-column", "warning-unfiltered"])
 def test_diagnostics_reject_wrong_location_and_ignored_warning_filter(tmp_path, substitution):
     source = tmp_path / "Probe.cs"
     project = source.with_suffix(".csproj")
-    expected = {("error", "CS1029", 3, "probe failed"), ("warning", "CS1030", 1, "probe warning")}
+    expected = {("error", "CS1029", 3, 5, "probe failed"), ("warning", "CS1030", 1, 5, "probe warning")}
     common = {"file": str(source), "project": str(project), "column": 5}
     error = dict(common, severity="error", code="CS1029", line=3, message="probe failed")
     warning = dict(common, severity="warning", code="CS1030", line=1, message="probe warning")
@@ -72,6 +72,8 @@ def test_diagnostics_reject_wrong_location_and_ignored_warning_filter(tmp_path, 
         error["file"] = str(tmp_path / "Other.cs")
     elif substitution == "wrong-line":
         error["line"] = 2
+    elif substitution == "wrong-column":
+        error["column"] = 1
     else:
         result["diagnostics"] = [error, warning]
     with pytest.raises(ValueError, match="diagnostic|Diagnostic"):
@@ -94,7 +96,7 @@ def test_failed_launch_uses_compiler_text_and_returns_current_errors(tmp_path, o
         "success": False, "state": "failed", "command": "build", "configuration": "Debug", "exitCode": 1,
         "projectPath": project, "workingDirectory": str(tmp_path), "commandLine": ["dotnet", "build", project],
     }
-    filtered = {**full, "diagnostics": [err]}
+    filtered = {**full, "diagnostics": [err], "warningHint": "1 warning hidden"}
     started = {"state": "idle", "error": "Build failed: 1 errors", "data": filtered}
     verify_build_failure(started, full, filtered, source)
     for invalid in ({"data": None}, {"data": {"errorCount": 1}}, {"error": "Build failed: 0 errors"}):
@@ -102,8 +104,11 @@ def test_failed_launch_uses_compiler_text_and_returns_current_errors(tmp_path, o
             verify_build_failure({**started, **invalid}, full, filtered, source)
     with pytest.raises(ValueError, match="Diagnostic content"):
         verify_build_failure(started, {**full, "diagnostics": [err, dict(warn, message="wrong")]}, filtered, source)
-    wrong = {**filtered, "diagnostics": [dict(err, line=1)]}
-    with pytest.raises(ValueError, match="Diagnostic content"):
-        verify_build_failure({**started, "data": wrong}, full, wrong, source)
+    for altered in (dict(err, line=1), dict(err, column=1)):
+        wrong = {**filtered, "diagnostics": [altered]}
+        with pytest.raises(ValueError, match="Diagnostic content"):
+            verify_build_failure({**started, "data": wrong}, full, wrong, source)
+        with pytest.raises(ValueError, match="Diagnostic content"):
+            verify_build_failure(started, {**full, "diagnostics": [altered, warn]}, filtered, source)
     with pytest.raises(ValueError, match="compiler message"):
         verify_build_failure(started, {**full, "stdout": full["stdout"].replace("error'", "error-old'")}, filtered, source)

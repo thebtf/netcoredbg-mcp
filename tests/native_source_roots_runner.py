@@ -156,12 +156,12 @@ def verify_diagnostics(result, source, expected, *, filtered):
         require(
             path_type(row.get("file", "")) == source
             and path_type(row.get("project", "")) == project
-            and type(row.get("column")) is int
-            and row["column"] > 0,
+            and type(row.get("line")) is int
+            and type(row.get("column")) is int,
             "A diagnostic did not identify its actual source coordinate",
         )
-        actual_rows.add((row.get("severity"), row.get("code"), row.get("line"), row.get("message")))
-    require(actual_rows == expected_rows, "Diagnostic content, severity or source line differed")
+        actual_rows.add((row.get("severity"), row.get("code"), row["line"], row["column"], row.get("message")))
+    require(actual_rows == expected_rows, "Diagnostic content, severity or source coordinates differed")
     for kind in ("error", "warning"):
         count = result.get(f"{kind}Count")
         require(
@@ -188,9 +188,15 @@ def verify_build_failure(started, full, filtered, source):
         messages = {row.partition(prefix)[2].rsplit(" [", 1)[0] for row in output.splitlines() if prefix in row}
         allowed = {f"#{severity}: {quote}native-diagnostics-{severity}'" for quote in ("'", '"')}
         require(len(messages) == 1 and messages <= allowed, f"Missing or inconsistent compiler message for {code}")
-        expected.add((severity, code, line, messages.pop()))
+        expected.add((severity, code, line, column, messages.pop()))
     verify_diagnostics(full, source, expected, filtered=False)
     verify_diagnostics(filtered, source, expected, filtered=True)
+    require(
+        all(full[k] == filtered[k] for k in ("errorCount", "warningCount", "stdout", "stderr", "exitCode"))
+        and filtered.get("warningHint")
+        and filtered["diagnostics"] == [row for row in full["diagnostics"] if row["severity"] == "error"],
+        "Hiding warnings changed the compiler output, counts or error rows",
+    )
 
 
 async def exercise_diagnostics(wire, project, output):
@@ -237,16 +243,6 @@ async def exercise_diagnostics(wire, project, output):
         await wire.tool("errors-only", "get_build_diagnostics", include_warnings=False)
     )
     verify_build_failure(started, full, filtered, source)
-    require(
-        all(
-            full.get(k) == filtered.get(k)
-            for k in ("errorCount", "warningCount", "stdout", "stderr", "exitCode")
-        )
-        and filtered.get("warningHint")
-        and "native-diagnostics-error" in full["stdout"] + full["stderr"]
-        and "native-diagnostics-warning" in full["stdout"] + full["stderr"],
-        "Hiding warning rows changed metadata or the actual failed build output",
-    )
 
 
 @contextmanager
