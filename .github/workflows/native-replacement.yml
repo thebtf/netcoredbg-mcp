@@ -2426,9 +2426,22 @@ jobs:
         shell: bash
         env:
           MAC_CONTROLLER_SHA: ${{ vars.NCD047_MAC_CONTROLLER_SHA }}
+          GH_TOKEN: ${{ secrets.NCD047_RUNNER_INVENTORY_TOKEN || github.token }}
         run: |
           if [[ "$MAC_CONTROLLER_SHA" != "$GITHUB_SHA" ]]; then
             echo '::error::No clean Intel and Apple Silicon Mac allocation for this candidate.'
+            exit 1
+          fi
+          if ! gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" | jq -e '
+            def available($label):
+              [.[] | .runners[] | select(.status == "online" and .busy == false)
+               | select((.labels | map(.name | ascii_downcase)) | (index("self-hosted") != null and index("macos") != null and index($label) != null))
+               | .id | numbers];
+            available("ncd047-clean-intel") as $intel |
+            available("ncd047-clean-apple-silicon") as $arm |
+            any($intel[]; . as $id | any($arm[]; . != $id))
+          ' > /dev/null; then
+            echo '::error::Cannot confirm two distinct idle macOS controllers. Check runner access and both clean Mac allocations.'
             exit 1
           fi
 
