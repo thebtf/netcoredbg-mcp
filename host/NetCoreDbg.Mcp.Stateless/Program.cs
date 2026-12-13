@@ -765,6 +765,13 @@ internal static partial class Program
                 }
             }
 
+            internal void PublishIdleReset()
+            {
+                var idle = Begin();
+                idle.Observe("output");
+                Publish(idle);
+            }
+
             internal void SignalSession(string sessionId, string name)
             {
                 lock (_gate)
@@ -1848,9 +1855,7 @@ internal static partial class Program
                         _legacyBreakpointObserverSession = null;
                         _legacyHasOwner = false;
                         _legacyOwner = null;
-                        var idleGeneration = _legacyResources.Begin();
-                        idleGeneration.Observe("thread");
-                        _legacyResources.Publish(idleGeneration);
+                        _legacyResources.PublishIdleReset();
                     }
                     arguments = restartArguments;
                     name = StartDebug;
@@ -2048,23 +2053,8 @@ internal static partial class Program
                     var capturedState = LegacySnapshot().State;
                     _legacyGate.Release();
                     gateHeld = false;
-                    var parsed = await Task.Run(() =>
-                    {
-                        try
-                        {
-                            var data = buildSnapshot.ToData(includeWarnings, MaximumSerializedInspectionBytes, cancellationToken, out var message);
-                            cancellationToken.ThrowIfCancellationRequested();
-                            var serialized = JsonSerializer.Serialize(new { state = capturedState, next_actions = LegacyActions(capturedState), message, data });
-                            if (Encoding.UTF8.GetByteCount(serialized) > MaximumSerializedInspectionBytes)
-                                return LegacyError("Build diagnostics exceed the native 256 KiB response limit.", capturedState);
-                            cancellationToken.ThrowIfCancellationRequested();
-                            return SerializedResult(serialized, false);
-                        }
-                        catch (LegacyBuildDiagnosticsException exception)
-                        {
-                            return LegacyError(exception.Message, capturedState);
-                        }
-                    }, cancellationToken).ConfigureAwait(false);
+                    var parsed = await Task.Run(() => LegacyBuildResponse(buildSnapshot, capturedState, GetBuildDiagnostics,
+                        includeWarnings, cancellationToken), cancellationToken).ConfigureAwait(false);
                     await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                     gateHeld = true;
                     lock (_lifetimeGate)
@@ -2559,8 +2549,10 @@ internal static partial class Program
                     cancellationToken.ThrowIfCancellationRequested();
                     _legacyOutputEvidence.Clear();
                     ClearLegacyGroupsAfterConfirmedStop();
-                    return WithModifierWarning(smokeDrainPending ? LegacyError("Debugger is idle; runtime smoke is still draining.", "idle")
-                        : LegacyResponse(new { success = true }));
+                    if (smokeDrainPending)
+                        return WithModifierWarning(LegacyError("Debugger is idle; runtime smoke is still draining.", "idle"));
+                    _legacyResources.PublishIdleReset();
+                    return WithModifierWarning(LegacyResponse(new { success = true }));
                 }
                 if (_legacySessionId is null && name is (GetModules or GetProgress or GetThreads or GetLoadedSources))
                 {
@@ -2707,8 +2699,7 @@ internal static partial class Program
                     }
                     if (close.IsCompletedSuccessfully && _legacySessionId == sessionId)
                     {
-                        OutputLifetime? retiringOutput;
-                        lock (_lifetimeGate) _outputs.Remove(sessionId, out retiringOutput);
+                        lock (_lifetimeGate) _outputs.Remove(sessionId);
                         _legacyOutputEvidence.Clear();
                         if (_legacyBreakpointObserverSession is { } breakpointSession)
                             breakpointSession.WithLegacyBreakpointLock(() =>
@@ -2727,10 +2718,7 @@ internal static partial class Program
                         _legacyBreakpointObserverSession = null;
                         _legacyHasOwner = false;
                         _legacyOwner = null;
-                        var idleGeneration = _legacyResources.Begin();
-                        if (retiringOutput?.Buffer.Snapshot(false, null).Length > 0) idleGeneration.Observe("output");
-                        idleGeneration.Observe("thread");
-                        _legacyResources.Publish(idleGeneration);
+                        _legacyResources.PublishIdleReset();
                         if (passiveSession.PassiveAdapterStopped && !smokeDrainPending)
                             return WithModifierWarning(cleanupForce ? LegacyCleanupResult(cleanupObservations!, true,
                                     "Debugger adapter stopped; CLR detach is unconfirmed.", "idle") :
@@ -4391,6 +4379,40 @@ internal static partial class Program
             catch (InvalidOperationException ex) { return LegacyError(ex.Message); }
         }
 
+        private static CallToolResult LegacyBuildResponse(LegacyBuildSnapshot snapshot, string state, string tool,
+            bool includeWarnings, CancellationToken cancellationToken)
+        {
+            try
+            {
+                var data = snapshot.ToData(includeWarnings, MaximumSerializedInspectionBytes, cancellationToken, out var message);
+                cancellationToken.ThrowIfCancellationRequested();
+                string serialized;
+                if (tool == GetBuildDiagnostics)
+                {
+                    serialized = JsonSerializer.Serialize(new { state, next_actions = LegacyActions(state), message, data });
+                }
+                else
+                {
+                    var stage = snapshot.Stage == "restore" ? "Restore" : "Build";
+                    var error = $"{stage} failed: {data["errorCount"]} errors";
+                    if (tool == RestartDebug) return LegacyError(error, state);
+                    serialized = JsonSerializer.Serialize(new
+                    {
+                        error, state, next_actions = LegacyActions(state),
+                        message = $"Error: {error}. Try one of the suggested next_actions.", data,
+                    });
+                }
+                if (Encoding.UTF8.GetByteCount(serialized) > MaximumSerializedInspectionBytes)
+                    return LegacyError("Build diagnostics exceed the native 256 KiB response limit.", state);
+                cancellationToken.ThrowIfCancellationRequested();
+                return SerializedResult(serialized, false);
+            }
+            catch (LegacyBuildDiagnosticsException exception)
+            {
+                return LegacyError(exception.Message, state);
+            }
+        }
+
         private async Task<CallToolResult> StartLegacyUnderGateAsync(
             RequestContext<CallToolRequestParams>? context, Dictionary<string, JsonElement> arguments,
             string? muxId, bool restarting, CancellationToken cancellationToken,
@@ -4438,6 +4460,7 @@ internal static partial class Program
             _legacyStarting = true;
             _legacyGate.Release();
             CallToolResult started;
+            CallToolResult? buildFailure = null;
             var startCompleted = false;
             var adapterStartAttempted = false;
             LegacyResourceOwner.Generation? generation = null;
@@ -4456,6 +4479,14 @@ internal static partial class Program
                     requestedStealth: requestedStealth, captureForeground: foreground is null ? null : foreground.Capture,
                     resolvedProjectRoot: resolvedProjectRoot,
                     launchTraceExecution: new LegacyTraceExecution(traceGeneration, muxId)).ConfigureAwait(false);
+                if (started.StructuredContent is { } result && result.TryGetProperty("kind", out var kind)
+                    && kind.ValueEquals("start_debug_build_failed"))
+                {
+                    LegacyBuildSnapshot snapshot;
+                    lock (_lifetimeGate) snapshot = _legacyBuildSnapshot!;
+                    buildFailure = LegacyBuildResponse(snapshot, "idle", restarting ? RestartDebug : StartDebug,
+                        includeWarnings: false, cancellationToken);
+                }
                 startCompleted = true;
             }
             finally
@@ -4477,7 +4508,7 @@ internal static partial class Program
                 _legacyResources.Discard(generation!);
                 _legacyHasOwner = false;
                 _legacyOwner = null;
-                return LegacyNativeError(started);
+                return buildFailure ?? LegacyNativeError(started);
             }
             _legacySessionId = token;
             lock (_lifetimeGate)
@@ -6640,8 +6671,7 @@ internal static partial class Program
             if (_sessions.TryGetValue(sessionId, out var stopSession)) stopSession.VetoQuickPause();
             _legacySessionGeneration++;
             _legacySessionStopActive = true;
-            OutputLifetime? retiringOutput;
-            lock (_lifetimeGate) _outputs.TryGetValue(sessionId, out retiringOutput);
+
             var breakpointSession = _legacyBreakpointObserverSession;
             _legacyGate.Release();
             CallToolResult stopped;
@@ -6676,10 +6706,7 @@ internal static partial class Program
             _legacyBreakpointObserverSession = null;
             _legacyHasOwner = false;
             _legacyOwner = null;
-            var idleGeneration = _legacyResources.Begin();
-            if (retiringOutput?.Buffer.Snapshot(false, null).Length > 0) idleGeneration.Observe("output");
-            idleGeneration.Observe("thread");
-            _legacyResources.Publish(idleGeneration);
+            _legacyResources.PublishIdleReset();
             return stopped;
         }
 

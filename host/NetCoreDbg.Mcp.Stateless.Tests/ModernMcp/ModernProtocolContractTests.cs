@@ -1232,7 +1232,7 @@ public sealed class ModernProtocolContractTests
                 Assert.NotNull(filteredData["warningHint"]);
                 Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>());
 
-                await File.WriteAllTextAsync(source, "#error diagnostic-failure-probe\nSystem.Console.WriteLine(\"build-probe\");\n");
+                await File.WriteAllTextAsync(source, "#error diagnostic-failure-probe\n#warning hidden-by-default\nSystem.Console.WriteLine(\"build-probe\");\n");
                 var failed = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
                 {
                     ["program"] = output,
@@ -1241,10 +1241,14 @@ public sealed class ModernProtocolContractTests
                     ["build_configuration"] = "Release",
                     ["stop_at_entry"] = true,
                 }, owner, TimeSpan.FromSeconds(90));
-                Assert.NotNull(failed["error"]);
-                var latest = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
+                var failure = Assert.IsType<JsonObject>(failed["data"]);
+                Assert.Equal($"Build failed: {failure["errorCount"]} errors", failed["error"]?.GetValue<string>());
+                Assert.Equal("idle", failed["state"]?.GetValue<string>());
+                Assert.True(failure["warningCount"]?.GetValue<int>() > 0);
+                Assert.NotNull(failure["warningHint"]);
+                var latest = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject { ["include_warnings"] = false }, owner);
                 Assert.Null(latest["error"]);
-                var failure = Assert.IsType<JsonObject>(latest["data"]);
+                Assert.True(JsonNode.DeepEquals(failure, latest["data"]));
                 Assert.False(failure["success"]?.GetValue<bool>() ?? true);
                 Assert.Equal("failed", failure["state"]?.GetValue<string>());
                 Assert.Equal("build", failure["command"]?.GetValue<string>());
@@ -1252,12 +1256,13 @@ public sealed class ModernProtocolContractTests
                 Assert.Equal("Release", failure["configuration"]?.GetValue<string>());
                 Assert.NotEqual(0, Assert.IsType<int>(failure["exitCode"]?.GetValue<int>()));
                 Assert.True(failure["errorCount"]?.GetValue<int>() > 0);
-                Assert.Equal(0, failure["warningCount"]?.GetValue<int>());
                 var diagnostics = Assert.IsType<JsonArray>(failure["diagnostics"]);
                 Assert.Contains(diagnostics, item => item?["severity"]?.GetValue<string>() == "error"
                     && item?["code"]?.GetValue<string>() == "CS1029" && item?["file"]?.GetValue<string>() == source
                     && item?["line"]?.GetValue<int>() == 1);
                 Assert.DoesNotContain(diagnostics, item => item?["code"]?.GetValue<string>() == "CS1030");
+                var unfiltered = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
+                Assert.Contains(Assert.IsType<JsonArray>(unfiltered["data"]?["diagnostics"]), item => item?["code"]?.GetValue<string>() == "CS1030");
             }
             finally
             {
@@ -1343,7 +1348,10 @@ public sealed class ModernProtocolContractTests
                 Assert.True(File.Exists(output));
                 await File.WriteAllTextAsync(source, "public static class Program { public static void Main() { int value = ; } }\n");
                 var restarted = await LegacyConsoleCallAsync(driver, "restart_debug", new JsonObject { ["rebuild"] = false }, owner, TimeSpan.FromSeconds(90));
-                Assert.Equal("START_DEBUG_BUILD_FAILED", restarted["error"]?.GetValue<string>());
+                var build = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
+                Assert.True(build["data"]?["errorCount"]?.GetValue<int>() > 0);
+                Assert.Equal($"Build failed: {build["data"]?["errorCount"]} errors", restarted["error"]?.GetValue<string>());
+                Assert.False(restarted.ContainsKey("data"));
                 Assert.Equal("idle", restarted["state"]?.GetValue<string>());
                 Assert.Single(await driver.ReadNativeActionsAsync(), static action => action.Command == "launch");
             }
@@ -8409,6 +8417,35 @@ public sealed class ModernProtocolContractTests
             Assert.Equal("initial\nsubscribed\nafter-unsubscribe\n", after["contents"]?[0]?["text"]?.GetValue<string>());
         }
         finally { Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>()); }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_IdleStop_NotifiesSubscribedResetResources()
+    {
+        var updates = new ConcurrentQueue<string>();
+        using var signal = new SemaphoreSlim(0);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            NotificationHandler: (notification, _) =>
+            {
+                if (notification.Params?["uri"]?.GetValue<string>() is { } uri)
+                {
+                    updates.Enqueue(uri);
+                    signal.Release();
+                }
+                return ValueTask.CompletedTask;
+            }), startupTimeout: TimeSpan.FromSeconds(10));
+        string[] reset = ["debug://output", "debug://state", "debug://threads"];
+        foreach (var uri in reset.Append("debug://breakpoints"))
+            _ = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/subscribe",
+                new JsonObject { ["uri"] = uri }, new RequestId(uri)));
+
+        var stopped = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), new JsonObject());
+        Assert.True(stopped["data"]?["success"]?.GetValue<bool>());
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        foreach (var _ in reset) await signal.WaitAsync(timeout.Token);
+        Assert.Equal(reset, updates.Order(StringComparer.Ordinal));
+        Assert.Empty(await driver.ReadNativeActionsAsync());
     }
 
     [Fact]

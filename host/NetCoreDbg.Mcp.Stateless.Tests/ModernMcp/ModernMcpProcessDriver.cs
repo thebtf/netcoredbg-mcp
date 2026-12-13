@@ -880,7 +880,7 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
                     lastTransition = request.CompletedOrder;
                 }
                 else if (IsLegacyComplete(request.Result, request.ReleasedEncoding) && payload?["state"]?.GetValue<string>() == "idle"
-                    && StringValue(payload["error"]) == "START_DEBUG_BUILD_FAILED")
+                    && IsLegacyBuildFailure(payload))
                 {
                     // The completed build failed before an adapter could be started.
                     lastTransition = request.CompletedOrder;
@@ -893,7 +893,7 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
                 if (StringValue(payload?["error"]) is "No previous launch configuration for restart"
                     or "Cannot rebuild on restart: no build_project in saved configuration"
                     or "Debug session is owned by another agent.") continue;
-                if (StringValue(payload?["error"]) == "START_DEBUG_BUILD_FAILED" && StringValue(payload?["state"]) == "idle"
+                if (IsLegacyBuildFailure(payload) && StringValue(payload?["state"]) == "idle"
                     && request.StartedOrder > lastTransition
                     && (active is null || JsonNode.DeepEquals(active.Parameters?["_meta"], request.Parameters?["_meta"])))
                 {
@@ -1026,6 +1026,10 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
             && result["content"] is JsonArray { Count: 1 } blocks && StringValue(blocks[0]?["type"]) == "text"
             && StringValue(blocks[0]?["text"]) is not null
         : IsComplete(result, false);
+
+    private static bool IsLegacyBuildFailure(JsonObject? payload) =>
+        StringValue(payload?["error"]) is { } error && (error == "Build diagnostics exceed the native 256 KiB response limit."
+            || System.Text.RegularExpressions.Regex.IsMatch(error, @"\A(?:Build|Restore) failed: [0-9]+ errors\z"));
 
     private static bool LegacyStopped(JsonObject? result, bool released)
     {
