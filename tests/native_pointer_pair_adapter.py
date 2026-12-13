@@ -1,25 +1,31 @@
 """Bind the original pointer journeys to NCD-006's prepared installed pair."""
 
+import asyncio
 from functools import partial
 from pathlib import Path
 
 from . import native_pointer_qualification_replay as replay
 from .installed_python_reference import DIGEST, RELEASE
 from .native_pointer_qualification import STAGES, capture_stage, check_offset_placement, group_profiles
-from .native_replacement_verify import load, require, sha256
-from .native_ui_qualification_pair import CARD, PLATFORM, attachment_identity, staged_file
+from .native_replacement_verify import load, require, save, sha256
+from .native_target_binding_consumer import require_runner
+from .native_ui_qualification_pair import CARD, PLATFORM, admitted_run, attachment_identity, staged_file
 
 BUTTON = replay.fallback.BUTTON
 GESTURE = {**BUTTON, 'name': 'Pointer target', 'control_type': 'Button', 'root_id': 'ScopedRoot',
            'xpath': "//*[@AutomationId='PointerTarget']"}
+RELEASED_CLICK_CELLS = ('released-click', 'released-click-scoped-xpath')
 RELEASED_CASES = {
-    'click': (
+    'released-click': (
         ('provider', 'ui_click', BUTTON, 'buttonPoint'),
         ('ordinary-with-secondary', 'ui_click', {**BUTTON, 'name': 'Pointer target'}, 'buttonPoint'),
+    ),
+    # WPF classifies nearby consecutive presses in the same fixture as a double-click.
+    'released-click-scoped-xpath': (
         ('scoped-xpath', 'ui_click', {'root_id': 'PointerClickScope',
                                      'xpath': "//*[@AutomationId='PointerTarget' and @Name='Pointer target']"}, 'buttonPoint'),
     ),
-    'element': (
+    'released-element': (
         ('ordinary/ui_double_click', 'ui_double_click', GESTURE, 'buttonPoint'),
         ('compound-right', 'ui_right_click', GESTURE, 'buttonPoint'),
     ),
@@ -90,13 +96,13 @@ def display_pair(rows):
     return displays
 
 
-def stage_journey(stage, side, displays):
+def stage_journey(stage, side, cell, displays):
     if stage == 'fallback':
         return replay.fallback.CASE, replay.fallback.journey
     if stage == 'offset':
         return 'physical-click', partial(replay.physical.journey, topology=displays)
-    if side == 'reference' and stage in RELEASED_CASES:
-        return STAGES[stage][0], partial(replay.fallback.journey, cases=RELEASED_CASES[stage])
+    if cell in RELEASED_CASES:
+        return STAGES[stage][0], partial(replay.fallback.journey, cases=RELEASED_CASES[cell])
     if side == 'reference' and stage == 'drag':
         return STAGES[stage][0], partial(replay.drag.journey, paired=True)
     return STAGES[stage]
@@ -106,22 +112,55 @@ def sides(stage):
     return ('candidate',) if stage == 'physical' else ('reference', 'candidate')
 
 
-def cell_name(stage, side):
-    return f'released-{stage}' if side == 'reference' else stage
+def stage_cells(stage, side):
+    if side != 'reference':
+        return (stage,)
+    return RELEASED_CLICK_CELLS if stage == 'click' else (f'released-{stage}',)
+
+
+async def capture_cell(prepared, output, identity, stage, side, cell, *, displays=None, lease=None):
+    profile = 'fallback' if stage == 'fallback' else 'primary'
+    current = identity['profiles'][profile] if side == 'candidate' else identity['released']
+    bridge = Path(current['bridge']) if profile == 'primary' else None
+    paths = (Path(identity['fixture']), Path(current['entry']), bridge, Path(identity['stockDebugger']),
+             Path(identity['fixtureRuntime']))
+    case, journey = stage_journey(stage, side, cell, displays)
+    run = capture_stage if lease is None else partial(lease.capture, capture_stage)
+    await run(output / 'pointer', prepared.work / 'pointer', identity, cell,
+              paths, journey, case, side=side, profile=profile)
 
 
 async def capture(prepared, output, identity, stages, *, displays=None, lease=None):
-    run = capture_stage if lease is None else partial(lease.capture, capture_stage)
     for stage in stages:
-        profile = 'fallback' if stage == 'fallback' else 'primary'
         for side in sides(stage):
-            current = identity['profiles'][profile] if side == 'candidate' else identity['released']
-            bridge = Path(current['bridge']) if profile == 'primary' else None
-            paths = (Path(identity['fixture']), Path(current['entry']), bridge, Path(identity['stockDebugger']),
-                     Path(identity['fixtureRuntime']))
-            case, journey = stage_journey(stage, side, displays)
-            await run(output / 'pointer', prepared.work / 'pointer', identity, cell_name(stage, side),
-                      paths, journey, case, side=side, profile=profile)
+            for cell in stage_cells(stage, side):
+                await capture_cell(prepared, output, identity, stage, side, cell, displays=displays, lease=lease)
+
+
+def read_cell(output, identity, stage, side, cell):
+    profile = 'fallback' if stage == 'fallback' else 'primary'
+    cases = replay.fallback.CASES if stage == 'fallback' else RELEASED_CASES.get(cell)
+    try:
+        return replay.prepared_records(output, identity, cell, stage, side, profile, fallback_cases=cases)
+    except (OSError, ValueError) as error:
+        error.add_note(f'Pointer replay: {stage}/{side}, raw cell {cell}')
+        raise
+
+
+def capture_missing_restored(prepared, debugger, output, *, side):
+    """Probe one previously failed or unreached cell, never publish qualification rows."""
+    boundary = prepared.boundary
+    require_runner(boundary['sourceSha'])
+    require(admitted_run(boundary['sourceSha']) == boundary and boundary.get('registered') is True,
+            'remaining restored clicks require the registered Windows diagnostic')
+    require(side in ('reference', 'candidate'), 'unknown remaining restored click side')
+    cell = RELEASED_CLICK_CELLS[-1] if side == 'reference' else 'click'
+    output, identity = inputs(prepared, debugger, output)
+    asyncio.run(capture_cell(prepared, output, identity, 'click', side, cell))
+    rows = read_cell(output, identity, 'click', side, cell)
+    save(output / 'pointer' / 'raw' / cell / 'diagnostic-replay.json', {
+        'stage': 'click', 'side': side, 'observations': {row['scenario']: compact(row) for row in rows},
+    })
 
 
 def verified_display(output, stamp, info):
@@ -225,6 +264,12 @@ def anchors(native, released, cleanup):
     return groups
 
 
+def require_separate_click_receivers(ordinary, scoped):
+    first, second = (row['target'][0]['observation']['receiver'] for row in (ordinary, scoped))
+    require(replay.lifetime(first)[:2] != replay.lifetime(second)[:2],
+            'released ordinary and XPath clicks reused a fixture process lifetime')
+
+
 def replay_pointer(output, identity, display_cleanup):
     require((identity['card'], identity['platform']) == (CARD, PLATFORM) and
             (identity['released']['wheelSha256'], identity['released']['sourceSha']) == (DIGEST, RELEASE),
@@ -232,14 +277,15 @@ def replay_pointer(output, identity, display_cleanup):
     displays, cleanup = verified_display(output, identity, display_cleanup)
     observations = {'candidate': {}, 'reference': {}}
     for stage in (*BASE, *OFFSET, *RESTORED):
-        profile = 'fallback' if stage == 'fallback' else 'primary'
         for side in sides(stage):
-            cases = replay.fallback.CASES if stage == 'fallback' else RELEASED_CASES.get(stage) if side == 'reference' else None
-            rows = replay.prepared_records(output, identity, cell_name(stage, side), stage, side, profile, fallback_cases=cases)
-            if stage == 'offset':
-                check_offset_placement(rows[0], *displays)
-            for row in rows:
-                key = stage, row['scenario']
-                require(key not in observations[side], 'reused pointer scenario')
-                observations[side][key] = row
-    return anchors(observations['candidate'], observations['reference'], cleanup)
+            for cell in stage_cells(stage, side):
+                rows = read_cell(output, identity, stage, side, cell)
+                if stage == 'offset':
+                    check_offset_placement(rows[0], *displays)
+                for row in rows:
+                    key = stage, row['scenario']
+                    require(key not in observations[side], 'reused pointer scenario')
+                    observations[side][key] = row
+    native, released = observations['candidate'], observations['reference']
+    require_separate_click_receivers(released['click', 'ordinary-with-secondary'], released['click', 'scoped-xpath'])
+    return anchors(native, released, cleanup)

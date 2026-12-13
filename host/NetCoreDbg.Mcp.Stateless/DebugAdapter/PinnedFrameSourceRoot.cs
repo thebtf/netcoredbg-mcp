@@ -10,7 +10,7 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
 {
     private const int MaximumSourceBytes = 1024 * 1024;
 
-    internal static PinnedFrameSourceRoot? TryOpen(string path)
+    internal static PinnedFrameSourceRoot? TryOpen(string path, bool allowOverlay = false)
     {
         try
         {
@@ -22,7 +22,7 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
             if (OperatingSystem.IsWindows())
                 return new PinnedFrameSourceRoot(prefix, NativeShimStage.OpenScopedSourceDirectory(full));
             if (LinuxRegularJsonFile.Supported)
-                return new PinnedFrameSourceRoot(prefix, LinuxRegularJsonFile.OpenScopedDirectory(full));
+                return new PinnedFrameSourceRoot(prefix, LinuxRegularJsonFile.OpenScopedDirectory(full, allowOverlay));
             // Old Darwin kernels may ignore unrecognized open flags. Do not use a weaker fall-through.
             if (!OperatingSystem.IsMacOSVersionAtLeast(15, 5)) return null;
             var root = OpenDarwin(DarwinCurrentDirectory, full, DarwinDirectory);
@@ -59,6 +59,9 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
             : OperatingSystem.IsLinux() ? LinuxRegularJsonFile.OpenScopedSource(directory, relative, maximumBytes)
             : OpenDarwinSource(relative);
     }
+
+    internal (byte[] Content, DarwinRegularJsonFile.DiagnosticTimestamp Modified) ReadDarwinDiagnostic(string full, int maximumBytes) =>
+        DarwinRegularJsonFile.ReadScopedDiagnostic(directory, darwinDevice, RelativeWorkspacePath(full), maximumBytes);
 
     internal bool HasDiagnosticArtifact(string full)
     {

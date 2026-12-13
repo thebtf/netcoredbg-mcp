@@ -52,6 +52,9 @@ from typing import Any, BinaryIO, TypeVar
 
 import psutil
 
+from .native_debugger_platforms import (
+    ADDITIONAL, admit_assembled, darwin_adjacent_shim, replay_platform, shim_name, shim_source,
+)
 from .native_installed_pair import sha256, stream_sha256
 
 from . import native_lifecycle_observations as observations
@@ -1717,10 +1720,7 @@ async def inspect_before_start(
     )
 
 
-SHIM_NAMES = {"windows-x64": "dbgshim.dll", "linux-x64": "libdbgshim.so"}
-
-
-def windows_shim_modules(pid: int, module_name: str = SHIM_NAMES["windows-x64"]) -> list[Path]:
+def windows_shim_modules(pid: int, module_name: str = shim_name("windows-x64")) -> list[Path]:
     """Read the loader's module list, not data mappings or debuggee memory."""
     import ctypes
     from ctypes import wintypes
@@ -1783,7 +1783,7 @@ def windows_shim_modules(pid: int, module_name: str = SHIM_NAMES["windows-x64"])
 def loaded_shim_paths(process: psutil.Process, platform_key: str) -> list[Path]:
     if platform_key == "windows-x64":
         return windows_shim_modules(process.pid)
-    name = SHIM_NAMES[platform_key]
+    name = shim_name(platform_key)
     return list(dict.fromkeys(
         path for mapping in process.memory_maps(grouped=False)
         if "x" in mapping.perms and (path := Path(mapping.path)).name == name
@@ -1791,12 +1791,12 @@ def loaded_shim_paths(process: psutil.Process, platform_key: str) -> list[Path]:
 
 
 def stock_shim_baseline(inputs: Inputs) -> dict[str, str]:
-    shim = inputs.debugger.with_name(SHIM_NAMES[inputs.platform])
+    shim = inputs.debugger.with_name(shim_name(inputs.platform))
     return {"adapterSha256": sha256(inputs.debugger), "path": str(shim), "sha256": sha256(shim)}
 
 
 def observe_stock_shim(inputs: Inputs, owned: Owned, launch: dict[str, Any],
-                       stock: dict[str, str]) -> dict[str, Any]:
+                       stock: dict[str, str], image_trace=None) -> dict[str, Any]:
     target_id = (launch["pid"], launch["birth"])
     adapter_id = tuple(launch["osProcess"]["parent"])
     adapter = owned.known.get(adapter_id)
@@ -1811,9 +1811,17 @@ def observe_stock_shim(inputs: Inputs, owned: Owned, launch: dict[str, Any],
                 "The launched fixture is not a child of the owned stock adapter image")
         return adapter_live
 
-    paths = loaded_shim_paths(adapter_process(), inputs.platform)
-    require(len(paths) == 1, f"Expected exactly one loaded {SHIM_NAMES[inputs.platform]} in the owned adapter: {paths}")
-    module, = paths
+    process = adapter_process()
+    loader = None
+    if inputs.platform.startswith("macos-"):
+        require(image_trace is not None, "Missing the launch-scoped Darwin loader trace")
+        loader = image_trace.observe([adapter_id], inputs.debugger)
+        darwin_adjacent_shim(loader, adapter_id, inputs.platform)
+        module = inputs.debugger.with_name(shim_name(inputs.platform))
+    else:
+        paths = loaded_shim_paths(process, inputs.platform)
+        require(len(paths) == 1, f"Expected exactly one loaded {shim_name(inputs.platform)} in the owned adapter: {paths}")
+        module, = paths
     require(module.is_absolute() and same_path(module, stock["path"]),
             f"Loader selected {module}, not the stock adjacent shim {stock['path']}")
     digest = sha256(module)
@@ -1822,7 +1830,8 @@ def observe_stock_shim(inputs: Inputs, owned: Owned, launch: dict[str, Any],
     adapter_process()
 
     return {
-        "source": "windows-toolhelp-modules" if inputs.platform == "windows-x64" else "linux-executable-mappings",
+        "source": shim_source(inputs.platform),
+        **({"loader": loader} if loader is not None else {}),
         "selection": "stock-adjacent",
         "alternateSelection": "not-exercised",
         "nativePrivateStagingPlatformApplicable": inputs.platform == "windows-x64",
@@ -2037,10 +2046,42 @@ class Inputs:
     sha: str
     journey: str = "full"
     shim_inputs: tuple[Path, Path] | None = None
+    attach_temp: Path | None = None
 
 
 def prepare(arguments: argparse.Namespace) -> Inputs:
-    admit(arguments.platform, arguments.sha)
+    assembled = arguments.platform in ADDITIONAL
+    if assembled:
+        work = admit_assembled(arguments.platform)
+        origin = json.loads((work / "evidence/origin.json").read_bytes())
+        expected = origin["candidateEntry" if arguments.peer == "native" else "referenceEntry"]
+        if arguments.journey in {"startup-failure", "stop-overlap"}:
+            identity = json.loads((work / "evidence/lifecycle/identity.json").read_bytes())
+            adapter = work / "lifecycle/controlled-adapter/ControlledDapAdapter"
+            adapter_digest = identity["controlledAdapterSha256"]
+        else:
+            adapter = Path(origin["stockAdapter"]["path"])
+            adapter_digest = origin["stockAdapter"]["sha256"]
+        require(replay_platform(origin) == arguments.platform and origin["sourceSha"] == arguments.sha
+                and arguments.sha == os.environ["GITHUB_SHA"]
+                and str(arguments.entry) == expected and arguments.debugger == adapter
+                and arguments.program.resolve(strict=True).is_relative_to(work / "lifecycle/fixture")
+                and arguments.root.resolve(strict=True).is_relative_to(work)
+                and arguments.output.resolve(strict=True).is_relative_to(work),
+                "Wrong assembled lifecycle inputs")
+        require(sha256(arguments.entry) == (origin["hostSha256"] if arguments.peer == "native"
+                else origin["referenceEntrySha256"]) and sha256(arguments.debugger) == adapter_digest,
+                "The assembled lifecycle entry or stock image changed")
+    else:
+        admit(arguments.platform, arguments.sha)
+    attach_temp = getattr(arguments, "attach_temp", None)
+    require((attach_temp is not None) == (assembled and arguments.journey == "attach"),
+            "Only assembled POSIX attach needs the private short socket directory")
+    if attach_temp is not None:
+        require(attach_temp.parent == Path("/tmp").resolve(strict=True) and attach_temp.name.startswith("n47-")
+                and attach_temp.resolve(strict=True) == attach_temp and not any(attach_temp.iterdir())
+                and attach_temp.stat().st_uid == os.geteuid() and stat.S_IMODE(attach_temp.stat().st_mode) == 0o700,
+                "Wrong short private CLR socket namespace")
     entry = arguments.entry.resolve(strict=True)
     debugger = arguments.debugger.resolve(strict=True)
     program = arguments.program.resolve(strict=True)
@@ -2089,6 +2130,7 @@ def prepare(arguments: argparse.Namespace) -> Inputs:
         sha=arguments.sha,
         journey=arguments.journey,
         shim_inputs=shim_inputs,
+        attach_temp=attach_temp,
     )
 
 
@@ -2635,6 +2677,8 @@ async def attach_sibling(
     directory.mkdir()
     env = child_environment(inputs.root, dotnet, inputs.debugger, dotnet)
     env["NCD037_ATTACH_ORACLE_DIR"] = str(directory)
+    if inputs.attach_temp is not None:
+        env.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(inputs.attach_temp)))
     temporary = Path(env.get("TMPDIR", str(inputs.root)))
     linux = inputs.platform in ("linux-x64", "linux-arm64")
     linux_arm = inputs.platform == "linux-arm64"
@@ -2759,7 +2803,7 @@ async def attach_sibling(
         result["adapterExitedBeforeTarget"] = live(adapters[0]["pid"], adapters[0]["birth"]) is None
         result["remainingAttachScratch"] = (sorted(entry.name for entry in temporary.iterdir()
                                                     if entry.is_dir() and entry.name not in scratch_before)
-                                            if linux else [])
+                                            if linux or inputs.attach_temp is not None else [])
         if stage is not None:
             require(not stage.exists(), "Verified stock adapter stage survived passive stop")
         if native:
@@ -3257,6 +3301,7 @@ async def journey(
     cwd: Path,
     stages: dict[str, Any],
     shim: alternate_shim.Fixture | None = None,
+    image_trace=None,
 ) -> dict[str, Any]:
     initialized = await peer.initialize()
     if inputs.journey == "stop-overlap":
@@ -3353,7 +3398,8 @@ async def journey(
             await refusal_case(peer, owned, program, target_cwd, MISSING_PROFILE, "unknown-profile")
         )
         stages["refusals"].append(await corrupt_profile_case(peer, owned, profile, program, target_cwd))
-        initial = await observe_launch_boundary(inputs, peer, owned, program, target_cwd, nonce, stages, project=cwd)
+        initial = await observe_launch_boundary(inputs, peer, owned, program, target_cwd, nonce, stages,
+                                                project=cwd, image_trace=image_trace)
         final = await observe_restarts(peer, owned, initial, cwd, stages, stop_at_entry=True, remove_inherited=True)
         owned.sample()
         adapters = [row for row in owned.known.values() if row["role"] == "adapter" and
@@ -3407,14 +3453,15 @@ async def journey(
 
 
 async def observe_launch_boundary(inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path,
-                                  nonce: str, stages: dict[str, Any], *, project: Path | None = None) -> dict[str, Any]:
+                                  nonce: str, stages: dict[str, Any], *, project: Path | None = None,
+                                  image_trace=None) -> dict[str, Any]:
     stock = stock_shim_baseline(inputs) if inputs.journey == "full" else None
     stages["inspection"] = await inspect_before_start(peer, program, inputs)
     stages["artifactBeforeLaunch"] = artifact(program)
     generation = f"{nonce}-g1"
     start_id = peer.next_id
     # A console launch exercises `true` without opening an extra GUI or starting another peer.
-    stealth_mode = True if inputs.journey == "full" and inputs.platform == "linux-x64" else None
+    stealth_mode = True if inputs.journey == "full" and inputs.platform != "windows-x64" else None
     removal = None
     if inputs.journey == "full":
         process = need(live(*owned.anchor), "The installed peer exited before its environment sample")
@@ -3431,7 +3478,8 @@ async def observe_launch_boundary(inputs: Inputs, peer: Peer, owned: Owned, prog
     first = await finish_launch(peer, owned, program, cwd, generation, collected, body, fixture_environment=removal)
     stages["launches"].append(first)
     if stock is not None:
-        stages["shimSelection"] = {"startRequestId": start_id, **observe_stock_shim(inputs, owned, first, stock)}
+        stages["shimSelection"] = {"startRequestId": start_id,
+                                   **observe_stock_shim(inputs, owned, first, stock, image_trace)}
     stages["observations"] = await observe_launched(peer, first, project if project is not None else cwd)
     return first
 
@@ -3448,6 +3496,8 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     env = child_environment(
         inputs.root, inputs.entry, inputs.debugger, Path(dotnet) if dotnet else None
     )
+    if inputs.attach_temp is not None:
+        env.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(inputs.attach_temp)))
     if (inputs.peer == "native" and inputs.platform == "windows-x64"
             and inputs.journey in ("owner-tools", ATTACH_CASE_MEMORY)):
         env["LOG_LEVEL"] = "DEBUG"
@@ -3456,8 +3506,14 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         stock, alternate = inputs.shim_inputs
         shim = alternate_shim.prepare(inputs, env, stock_archive=stock, alternate_package=alternate,
                                       trusted_adapter_sha256=sha256(inputs.debugger))
+    image_trace = None
     if inputs.journey == "full":
         env[INHERITED_ENV_NAME] = INHERITED_ENV_VALUE
+        if inputs.platform.startswith("macos-"):
+            from .native_install_target_trace import AdapterImageTrace
+
+            image_trace = AdapterImageTrace(inputs.root)
+            env.update(image_trace.environment())
     if inputs.journey == "stop-overlap":
         env.update(CONTROLLED_DAP_OPTIONS="--spawn-descendant;--block-graceful-shutdown;--lifecycle-mode=all-stop",
                    CONTROLLED_DAP_TRANSCRIPT=str(inputs.output / "controlled-dap.jsonl"),
@@ -3501,7 +3557,7 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     }
     try:
         outcome = await asyncio.wait_for(
-            journey(inputs, peer, owned, profile, program, project, stages, shim), JOURNEY_TIMEOUT
+            journey(inputs, peer, owned, profile, program, project, stages, shim, image_trace), JOURNEY_TIMEOUT
         )
     except BaseException as caught:  # noqa: BLE001 - recorded, then re-raised below
         failure = caught
@@ -3584,7 +3640,8 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--peer", required=True, choices=("native", "python"))
-    parser.add_argument("--platform", required=True, choices=sorted(PLATFORMS))
+    supported = (*PLATFORMS, *ADDITIONAL) if os.environ.get("GITHUB_JOB") == "candidate-debugger" else PLATFORMS
+    parser.add_argument("--platform", required=True, choices=sorted(supported))
     parser.add_argument("--entry", required=True, type=Path)
     parser.add_argument("--debugger", required=True, type=Path)
     parser.add_argument("--program", required=True, type=Path)
@@ -3593,6 +3650,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--shim-inputs", nargs=2, type=Path, metavar=("STOCK_ZIP", "ALTERNATE_NUPKG"))
+    parser.add_argument("--attach-temp", type=Path)
     parser.add_argument("peer_arguments", nargs="*", default=[])
     arguments = parser.parse_args(argv)
     inputs = prepare(arguments)

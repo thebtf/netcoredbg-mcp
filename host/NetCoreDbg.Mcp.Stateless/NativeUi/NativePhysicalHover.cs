@@ -196,7 +196,7 @@ internal static partial class NativePhysicalClick
             }
             if (!holds() || !Foreground(out _) || !inWindow(root))
                 return Fail("The selected window is not the original foreground window.");
-            var selection = ResolveHover(root, hover.Criteria, automation, hwnd, pid, inWindow, CheckBeforeMove);
+            var selection = ResolveHover(root, hover.Criteria, automation, hwnd, pid, inWindow, CheckBeforeMove, preparing: true);
             if (selection.Element is not { } target) return Fail(selection.Reason!);
             if (!inWindow(target) || target.GetRuntimeId() is not { Length: > 0 and <= 64 } targetId ||
                 target.CurrentIsOffscreen != 0) return Fail("The hover target is not visible in the selected window.");
@@ -219,7 +219,8 @@ internal static partial class NativePhysicalClick
                 !JsonNode.DeepEquals(commit["window"], window) || !JsonNode.DeepEquals(commit["physicalHover"], permit)) return 1;
 
             var fresh = ResolveHover(root, hover.Criteria, automation, hwnd, pid, inWindow, CheckBeforeMove);
-            if (fresh.Element is not { } live || automation.CompareElements(target, live) == 0 || !inWindow(live) ||
+            if (fresh.Element is not { } live) return Fail(fresh.Reason!);
+            if (automation.CompareElements(target, live) == 0 || !inWindow(live) ||
                 !targetId.AsSpan().SequenceEqual(live.GetRuntimeId()) || HoverBounds(live) != bounds ||
                 !JsonNode.DeepEquals(selection.Selector, fresh.Selector) || live.CurrentIsOffscreen != 0 || Hit(live, point) is null)
                 return Fail("The uniquely resolved hover target or its hit changed before movement.");
@@ -279,7 +280,7 @@ internal static partial class NativePhysicalClick
     }
     private static (IUIAutomationElement? Element, JsonObject? Selector, string? Reason) ResolveHover(
         IUIAutomationElement root, Selector criteria, IUIAutomation automation, nint hwnd, int pid,
-        Func<IUIAutomationElement, bool> inWindow, Func<string, bool> checkBudget)
+        Func<IUIAutomationElement, bool> inWindow, Func<string, bool> checkBudget, bool preparing = false)
     {
         var phase = "resolve_root";
         bool TimeLeft() => checkBudget(phase);
@@ -312,8 +313,13 @@ internal static partial class NativePhysicalClick
             ? (matches[0], selector, null) : (null, null, "The hover target selector is ambiguous.");
         if (TimeLeft() && !string.IsNullOrWhiteSpace(criteria.AutomationId))
         {
-            var matches = Find(ById(criteria.AutomationId));
-            if (matches.Count != 0) return Result(matches, new JsonObject { ["criterion"] = "automationId", ["automationId"] = criteria.AutomationId });
+            var condition = ById(criteria.AutomationId);
+            var selector = new JsonObject { ["criterion"] = "automationId", ["automationId"] = criteria.AutomationId };
+            // Preparation only proposes a point. Commit requires the full uniqueness check before any movement.
+            if (preparing && root.FindFirst(TreeScope.TreeScope_Descendants, condition) is { } candidate && Local(candidate) && inWindow(candidate))
+                return (candidate, selector, null);
+            var matches = Find(condition);
+            if (matches.Count != 0) return Result(matches, selector);
         }
         if (TimeLeft() && !string.IsNullOrWhiteSpace(criteria.XPath))
         {

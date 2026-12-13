@@ -6,6 +6,22 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
 
 public class ModernMcpLegacyCleanupAccountingTests
 {
+    [Theory]
+    [InlineData("start_debug", "idle", false, true)]
+    [InlineData("attach_debug", "idle", false, false)]
+    [InlineData("start_debug", "unknown", false, false)]
+    [InlineData("start_debug", "idle", true, false)]
+    public async Task InvalidLaunchArgumentsOnlyConfirmAnIdleRefusalWithoutData(
+        string tool, string state, bool includesData, bool expected)
+    {
+        var (start, _, _) = History();
+        start.Parameters!["name"] = tool;
+        var payload = new JsonObject { ["state"] = state, ["error"] = "INVALID_TOOL_ARGUMENTS" };
+        if (includesData) payload["data"] = new JsonObject { ["success"] = true };
+        start.Result = new JsonObject { ["resultType"] = "complete", ["structuredContent"] = payload };
+        Assert.Equal(expected, await ReconstructCleanupAsync(start));
+    }
+
     [Fact]
     public void OrderedSameMuxForceCleanupProvesRecovery()
     {

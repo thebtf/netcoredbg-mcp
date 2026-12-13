@@ -1,7 +1,11 @@
+import asyncio
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from . import native_pointer_pair_adapter as adapter
 from .native_pointer_pair_adapter import check_pair, display_pair, verified_display
 from .native_pointer_qualification_replay import RELEASED_SCROLL_REFUSAL, prepared_records
 from .native_replacement_verify import save
@@ -132,6 +136,40 @@ def test_scroll_uses_the_current_wheel_replies_and_real_observation_brackets(tmp
         rows = replay()
         assert [row['call']['request']['id'] for row in rows] == list(range(4, 12))
         assert {row['outcome'] for row in rows} == {'released-refusal-without-scroll'}
+
+
+def test_restored_reference_click_selectors_use_distinct_fixture_workspaces(monkeypatch):
+    sent = []
+
+    async def record(root, work, identity, cell, paths, journey, case, *, side, profile):
+        if side == 'reference':
+            sent.extend((work / cell, spec[0], spec[2]) for spec in journey.keywords['cases'])
+
+    monkeypatch.setattr(adapter, 'capture_stage', record)
+    entry = {'entry': 'peer', 'bridge': 'bridge'}
+    identity = {'profiles': {'primary': entry}, 'released': entry, 'fixture': 'fixture',
+                'stockDebugger': 'debugger', 'fixtureRuntime': 'runtime'}
+    asyncio.run(adapter.capture(SimpleNamespace(work=Path('work')), Path('evidence'), identity, adapter.RESTORED))
+    assert [(label, args) for _, label, args in sent] == [
+        ('provider', {'automation_id': 'PointerTarget'}),
+        ('ordinary-with-secondary', {'automation_id': 'PointerTarget', 'name': 'Pointer target'}),
+        ('scoped-xpath', {'root_id': 'PointerClickScope',
+                          'xpath': "//*[@AutomationId='PointerTarget' and @Name='Pointer target']"}),
+    ]
+    assert sent[0][0] == sent[1][0] != sent[2][0]
+
+
+@pytest.mark.parametrize('second_birth', ('1234', '2345'))
+def test_restored_reference_replay_requires_a_new_fixture_process(second_birth):
+    def bracket(birth, hwnd):
+        return {'target': [{'observation': {'receiver': {'pid': 7, 'processStartTicks': birth, 'hwnd': hwnd}}}]}
+
+    ordinary, scoped = bracket('1234', '101'), bracket(second_birth, '102')
+    if second_birth == '1234':
+        with pytest.raises(ValueError, match='reused a fixture process lifetime'):
+            adapter.require_separate_click_receivers(ordinary, scoped)
+    else:
+        adapter.require_separate_click_receivers(ordinary, scoped)
 
 
 def test_a_different_released_option_cannot_fill_a_native_anchor():

@@ -32,6 +32,7 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 from . import native_installed_pair as pair
 from .installed_reference_consumer import require
+from .native_debugger_platforms import ADDITIONAL, extra_host
 
 CARD = "NCD-043"
 RELEASE = "v0.33.3"
@@ -46,6 +47,21 @@ DOWNLOADS = {
         "mcp-mux-linux-amd64",
         "e61c9945a8e0e2292767cef6c447da0a990a55f058c6fd8ae93bcb86f59fc80e",
         8375467,
+    ),
+    "linux-arm64": (
+        "mcp-mux-linux-arm64",
+        "532b8dbe4dc522fe8e97bfe41f4d0f8e9fff024828ba7f2628faf1d84fdc531a",
+        7978241,
+    ),
+    "macos-arm64": (
+        "mcp-mux-darwin-arm64",
+        "1bde4a32d0888bb000b78f618e0dd669517df0305155e995ae57ac96caa05c2f",
+        8082050,
+    ),
+    "macos-x64": (
+        "mcp-mux-darwin-amd64",
+        "75fdb1bed68889e7a9b35b2ad7a668c1775e3b3903af5a588b2c05557537bee1",
+        8457872,
     ),
 }
 ENGINE = "mcp-mux"
@@ -84,17 +100,22 @@ def check(path: Path, expected: str, size: int) -> str:
     return observed
 
 
-def stage(platform_key: str, work: Path, *, opener=fetch) -> tuple[Path, dict]:
-    """Download the pinned release asset once and refuse anything but its exact bytes."""
+def stage(platform_key: str, work: Path, *, opener=fetch, pre_staged: Path | None = None) -> tuple[Path, dict]:
+    """Require the released bytes whether supplied by the runner or downloaded here."""
     asset, expected, size = download(platform_key)
-    work = Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    staged = work / asset
-    require(not staged.exists(), f"the staged mux binary already exists: {staged.name}")
-    opener(BASE + asset, staged)
-    require(staged.is_file(), f"the mux download produced no {asset}")
+    if pre_staged is None:
+        work = Path(work)
+        work.mkdir(parents=True, exist_ok=True)
+        staged = work / asset
+        require(not staged.exists(), f"the staged mux binary already exists: {staged.name}")
+        opener(BASE + asset, staged)
+        require(staged.is_file(), f"the mux download produced no {asset}")
+    else:
+        staged = pre_staged
+        require(staged.name == asset and staged.is_file() and staged.resolve(strict=True) == staged
+                and os.access(staged, os.X_OK), "Wrong pre-staged mux executable")
     observed = check(staged, expected, size)
-    if os.name != "nt":
+    if pre_staged is None and os.name != "nt":
         staged.chmod(0o755)
     return staged, {
         "release": RELEASE,
@@ -123,7 +144,8 @@ def attestable(platform_key: str) -> str:
     """Refuse a platform whose namespace this host cannot actually dial or observe."""
     download(platform_key)
     require(
-        (platform_key == "windows-x64") == (os.name == "nt"),
+        extra_host(platform_key) if platform_key in ADDITIONAL
+        else (platform_key == "windows-x64") == (os.name == "nt"),
         f"a {platform_key} namespace can only be attested on that platform",
     )
     return platform_key
@@ -166,7 +188,8 @@ def namespace(platform_key: str, temp) -> dict:
         # longest of those must fit the kernel's socket address.
         for path in (control, temp / f"{ENGINE}-{OWNER_ID}.sock"):
             length = socket_length(path)
-            require(length <= SUN_PATH_MAX, f"{path.name} needs {length} AF_UNIX bytes")
+            limit = 103 if platform_key.startswith("macos-") else SUN_PATH_MAX
+            require(length <= limit, f"{path.name} needs {length} AF_UNIX bytes")
     return derived
 
 
@@ -296,6 +319,7 @@ def derive_side(
     require(len({row["marker"] for row in clients}) == len(CLIENTS),
             "the clients of one side would share one breakpoint marker")
     return {
+        "platform": platform_key,
         "private": str(where["private"]),
         "namespace": space,
         "endpoint": endpoint(space),
@@ -345,10 +369,11 @@ def plan(
     ambient: Path | None = None,
     shared_identity: bool = True,
     opener=fetch,
+    pre_staged: Path | None = None,
 ) -> dict:
     """Stage the pinned engine once, then derive both sides from that verified file."""
     attestable(platform_key)
-    executable, staged = stage(platform_key, work, opener=opener)
+    executable, staged = stage(platform_key, work, opener=opener, pre_staged=pre_staged)
     derived = derive(
         platform_key,
         executable,

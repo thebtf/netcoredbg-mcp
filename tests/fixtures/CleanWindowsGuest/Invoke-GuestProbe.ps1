@@ -1,7 +1,19 @@
-param([Parameter(Mandatory)][ValidatePattern('^ncd051[a-f0-9]{10}$')][string]$Account, [switch]$StockFirst, [switch]$GuestPaired)
+param([Parameter(Mandatory)][ValidatePattern('^ncd051[a-f0-9]{10}$')][string]$Account, [switch]$StockFirst, [switch]$GuestPaired, [switch]$GuestProduct)
 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\GuestEvidence.ps1"
+
+function Get-ProbeArguments
+{
+    param([string]$Payload, [string]$Workspace, [string]$Evidence, [bool]$Stock, [bool]$Paired, [bool]$Product)
+    if (($Stock -and $Paired) -or ($Product -and -not $Paired))
+    { throw 'Conflicting Windows guest observation modes' }
+    $base = '"{0}" "{1}" "{2}"' -f $Payload, $Workspace, $Evidence
+    if ($Product) { return "$base --guest-product" }
+    if ($Paired) { return "$base --guest-ordinary" }
+    if ($Stock) { return "$base --stock-first" }
+    return $base
+}
 
 $evidence = Get-EvidenceRoot
 $receipt = [ordered]@{ status = 'incomplete'; wrapperPid = $PID; phase = 'desktop' }
@@ -100,7 +112,9 @@ try
 
     if ($GuestPaired)
     {
-        if ($StockFirst) { throw 'Conflicting Windows guest observation modes' }
+        if ($StockFirst)
+        { throw 'Conflicting Windows guest observation modes' 
+        }
         $receipt.phase = 'guest-stock-control'
         $directWorkspace = (New-Item -Path (Join-Path $scratch 'direct-control') -ItemType Directory).FullName
         $directEvidence = (New-Item -Path (Join-Path $evidence 'direct-control') -ItemType Directory).FullName
@@ -108,18 +122,18 @@ try
         $direct = Invoke-GuestProcess $client $directArguments $directWorkspace $directEvidence 300000
         $receipt.directClient = $direct
         if ($direct.status -ne 'exited' -or $direct.exitCode -ne 0)
-        { throw 'The direct control did not reach receiver readiness and natural retirement. Ordinary MCP was not started.' }
+        { throw 'The direct control did not reach receiver readiness and natural retirement. Ordinary MCP was not started.' 
+        }
     }
 
-    $receipt.phase = if ($StockFirst) { 'stock-first' } else { 'ordinary-mcp-client' }
+    $receipt.phase = if ($StockFirst)
+    { 'stock-first' 
+    } else
+    { 'ordinary-mcp-client' 
+    }
     $workspace = (New-Item -Path (Join-Path $scratch 'client') -ItemType Directory).FullName
     $clientEvidence = (New-Item -Path (Join-Path $evidence 'client') -ItemType Directory).FullName
-    $arguments = "`"$payload`" `"$workspace`" `"$clientEvidence`""
-    if ($StockFirst)
-    {
-        $arguments += ' --stock-first'
-    }
-    if ($GuestPaired) { $arguments += ' --guest-ordinary' }
+    $arguments = Get-ProbeArguments $payload $workspace $clientEvidence $StockFirst.IsPresent $GuestPaired.IsPresent $GuestProduct.IsPresent
     $process = Invoke-GuestProcess $client $arguments $workspace (Join-Path $evidence 'client') 300000
     $receipt.clientPid = $process.pid
     $receipt.clientStatus = $process.status
@@ -130,7 +144,13 @@ try
     if ($process.exitCode -ne 0)
     { throw 'The consumer returned a failure'
     }
-    $receipt.status = if ($GuestPaired) { 'guest-pair-observed' } elseif ($StockFirst) { 'stock-first-observed' } else { 'completed' }
+    $receipt.status = if ($GuestPaired)
+    { 'guest-pair-observed' 
+    } elseif ($StockFirst)
+    { 'stock-first-observed' 
+    } else
+    { 'completed' 
+    }
 } catch
 {
     $receipt.error = $_.Exception.Message

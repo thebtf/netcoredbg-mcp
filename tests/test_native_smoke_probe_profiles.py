@@ -97,6 +97,28 @@ def test_public_admission_hints_distinguish_a_run_from_refusal(actions, running,
     assert (profiles.admission_hints_error({"next_actions": actions}, running=running) is None) is accepted
 
 
+@pytest.mark.parametrize(("expected", "observed", "matches"), [
+    (None, 1, True), (None, 0, False), (0, 0, True), (0, 1, False), (0, False, False),
+])
+def test_terminal_bundle_matches_the_issued_action_count(expected, observed, matches):
+    cursor = {"run_id": "run", "after_cursor": 2, "next_cursor": 2, "oldest_cursor": 1,
+              "dropped_count": 0, "stale_cursor": False}
+    arguments = {"cursor": cursor, "agent_mode": True, "event_limit": 20}
+    packet = {"run_id": "run", "status": "PASS", "lifecycle_status": "PASS", "final": True,
+              "events": [{"run_id": "run", "cursor": 1, "kind": "started", "status": "RUNNING"},
+                         {"run_id": "run", "cursor": 2, "kind": "completed", "status": "PASS"}],
+              "event_cursor": {**{key: value for key, value in cursor.items() if key != "run_id"},
+                               "after_cursor": 0, "limit": 20},
+              "result": {"status": "PASS", "action_count": observed, "cleanup": {"status": "PASS"}},
+              "agent_mode": {**guidance(profiles.EVENT_DELTA, arguments), "cursor": cursor}}
+    options = {} if expected is None else {"expected_action_count": expected}
+    if matches:
+        assert profiles.bundle_followup(packet, "run", **options)["arguments"] == arguments
+    else:
+        with pytest.raises(ValueError, match="in a bounded result"):
+            profiles.bundle_followup(packet, "run", **options)
+
+
 def terminal(probe, cleanup):
     action = {"route": "noop", "status": "PASS"}
     return {"run_id": "run", "status": "PASS", "final": True, "action_count": 1, "cleanup": cleanup,

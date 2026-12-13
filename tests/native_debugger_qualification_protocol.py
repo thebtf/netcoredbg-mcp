@@ -67,7 +67,7 @@ def replay(archive: protocol.Originals) -> dict:
     }
 
 
-def capture(prepared: PreparedDebuggerPair, checkout: Path) -> dict:
+def capture(prepared: PreparedDebuggerPair, checkout: Path, *, mux_input: Path | None = None) -> dict:
     archive = originals(prepared.evidence, prepared.origin)
     work = prepared.scratch
     output = prepared.evidence
@@ -90,6 +90,7 @@ def capture(prepared: PreparedDebuggerPair, checkout: Path) -> dict:
         diagnostics,
         keep,
         owner_observer=foreign.observe,
+        mux_input=mux_input,
     )
     prompts.capture_console_prompts(
         checkout,

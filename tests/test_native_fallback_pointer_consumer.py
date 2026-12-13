@@ -4,7 +4,7 @@ from copy import deepcopy
 import pytest
 
 from .native_fallback_pointer_consumer import (
-    CASES, COUNTERS, SCOPED_CASES, TOOLS, compare_observations, observe, replay, require_scoped_click,
+    CASES, COUNTERS, SCOPED_CASES, TOOLS, checked_observation, compare_observations, observe, replay, require_scoped_click,
 )
 from .native_physical_click_consumer import SIGNATURE
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Call, Recorder
@@ -91,6 +91,19 @@ def test_false_effects_drift_and_misdelivery_cannot_pass(case, corrupt, reason):
     corrupt(after, decoy)
     with pytest.raises(ValueError, match=reason):
         observe(spec, reply, before, after, decoy)
+
+
+@pytest.mark.parametrize('double_clicks', (0, 1))
+def test_signed_selector_click_keeps_unintended_double_click_as_a_failure(double_clicks):
+    case, reply, _, _, _ = evidence('scoped-button')
+    _, _, before, after, decoy = evidence('double-button')
+    observed = after['receiver']
+    observed.update(packets=observed['packets'][:2], lastSequence=2, buttonClicks=1, doubleClicks=double_clicks)
+    if double_clicks:
+        with pytest.raises(ValueError, match='scoped-button request 5: wrong receiver effect: doubleClicks'):
+            checked_observation(case, reply, before, after, decoy)
+    else:
+        assert checked_observation(case, reply, before, after, decoy)['outcome'] == 'physical-delivery'
 
 
 def test_comparison_keeps_raw_refusals_and_labels_a_lost_working_route():

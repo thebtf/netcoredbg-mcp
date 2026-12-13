@@ -55,6 +55,7 @@ require = replay.require
 
 
 WINDOWS_QUALIFICATION = ("qualification", "smoke-installed-windows")
+WINDOWS_ASSEMBLY = ("qualification", "candidate-assembled")
 WINDOWS_OBSERVERS = {
     ("diagnostic", "smoke-installed-actions"): ("actions", "actions-reference"),
     ("diagnostic", "smoke-installed-frameworks"): ("frameworks",),
@@ -63,6 +64,7 @@ WINDOWS_OBSERVERS = {
     ("diagnostic", "smoke-installed-profiles"): ("installed-profiles",),
 }
 WINDOWS_OBSERVERS[WINDOWS_QUALIFICATION] = tuple(name for group in WINDOWS_OBSERVERS.values() for name in group)
+WINDOWS_OBSERVERS[WINDOWS_ASSEMBLY] = WINDOWS_OBSERVERS[WINDOWS_QUALIFICATION]
 WINDOWS_OBSERVERS["diagnostic", "smoke-installed-custody"] = ("custody",)
 WINDOWS_OBSERVERS["diagnostic", "smoke-installed-grid-refresh"] = ("grid-refresh",)
 WINDOWS_OBSERVERS["diagnostic", "smoke-installed-attachment"] = ("attachment",)
@@ -108,17 +110,60 @@ async def run_observers(mode, scope, lanes, evidence, qualify):
         pair.save(evidence / "ordinary-comparison.json", comparison)
         require(comparison["status"] == "COMPARED", "paired action evidence is incomplete or divergent")
     require(all(status == "OBSERVED" for status in outcomes.values()), "incomplete installed smoke observations")
-    if (mode, scope) == WINDOWS_QUALIFICATION:
+    if mode == "qualification":
         qualify()
+
+
+def verify_smoke_receiver(root, evidence, stamp, package, candidate, inputs):
+    from .native_assembled_candidate import Origin, require_assembly_dispatch, require_consumer, verify_install
+
+    env = os.environ
+    mode = env["CANDIDATE_MODE"]
+    route = (env.get("NCD009_MODE"), env.get("NCD009_SCOPE"))
+    require(env.get("SMOKE_CARD") == stamp["card"] == "NCD-047"
+            and env.get("GITHUB_JOB") == "smoke-installed-windows"
+            and mode == route[0] and route in (("diagnostic", "candidate-smoke"), WINDOWS_ASSEMBLY),
+            "wrong installed smoke dispatch")
+    if mode == "qualification":
+        from .native_assembled_profiles import check_registration, positive, same_keys
+
+        require(env.get("GITHUB_ACTIONS") == "true", "Expected a hosted smoke qualification")
+        require_assembly_dispatch(env)
+        run, attempt = int(env["GITHUB_RUN_ID"]), int(env["GITHUB_RUN_ATTEMPT"])
+        current = Origin(PLATFORM, env["GITHUB_SHA"], run, attempt)
+        observer = current.stamp()
+        admitted = pair.admission(stamp["card"], PLATFORM, frozen.TESTS.parent, current.source,
+                                  run_id=run, attempt=attempt, owned_children=0)
+        check_registration(inputs)
+        require(same_keys(stamp, admitted, admitted)
+                and positive(stamp["jobId"]) and str(stamp["jobId"]) == env.get("NCD009_JOB_ID")
+                and stamp["jobId"] != inputs["producerJobId"] and inputs.get("runnerImage") == admitted["runnerImage"]
+                and isinstance(inputs.get("observer"), dict)
+                and same_keys(inputs["observer"], observer, observer)
+                and root == pair.owned_scratch("009", PLATFORM, run, attempt)
+                and evidence == pair.owned_evidence("009", PLATFORM, run, attempt)
+                and package == root / current.package and candidate == root / "installed" / HOST
+                and inputs == load(root / "received.json"), "wrong assembled smoke producer or observer")
+    require(candidate == Path(inputs["host"])
+            and package == Path(inputs["package"]) and candidate.parent.parent == root,
+            "wrong installed smoke receiver")
+    require_consumer(inputs, stamp, mode)
+    verify_install(inputs)
+
+
+def reserve_smoke(root, evidence, stamp, package, candidate, inputs):
+    verify_smoke_receiver(root, evidence, stamp, package, candidate, inputs)
+    pair.save(evidence / "candidate.json", inputs)
 
 
 def reservation_identity(reservation, package, candidate):
     stamp = replay.binding(reservation)
-    require(stamp["card"] == CARD and stamp["platform"] == PLATFORM
+    require(stamp["card"] in (CARD, "NCD-047") and stamp["platform"] == PLATFORM
             and pair.SHA_PATTERN.fullmatch(stamp["sourceSha"])
             and all(type(stamp[key]) is int and stamp[key] > 0 for key in ("runId", "attempt", "jobId")),
             "invalid exact Windows reservation")
-    require(package.name == PACKAGE and candidate.name == HOST
+    expected_package = "candidate.zip" if stamp["card"] == "NCD-047" else PACKAGE
+    require(package.name == expected_package and candidate.name == HOST
             and not package.is_symlink() and not candidate.is_symlink()
             and pair.sha256(package) == stamp["packageSha256"]
             and pair.sha256(candidate) == pair.packaged_host_sha(package, HOST) == stamp["hostSha256"],
@@ -233,7 +278,7 @@ def profile_rows(profile_root, identity, scenarios):
 def profile_inputs(reservation, package, candidate, stock, root, evidence):
     stamp, members = reservation_identity(reservation, package, candidate)
     run, attempt, job = (int(os.environ[name]) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "NCD009_JOB_ID"))
-    admitted = pair.admission(CARD, PLATFORM, frozen.TESTS.parent, os.environ["GITHUB_SHA"], run_id=run, attempt=attempt, owned_children=0)
+    admitted = pair.admission(stamp["card"], PLATFORM, frozen.TESTS.parent, os.environ["GITHUB_SHA"], run_id=run, attempt=attempt, owned_children=0)
     require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and job == stamp["jobId"]
             and all(reservation[key] == admitted[key] for key in admitted)
             and root == pair.owned_scratch("009", PLATFORM, run, attempt)
@@ -1089,6 +1134,10 @@ def assemble(reservation, package, candidate, evidence, *, media_private, job_id
     stamp, members = reservation_identity(reservation, package, candidate)
     require(stamp["jobId"] == job_id and reservation == load(evidence / "reservation.json")
             and media_private == candidate.parent.parent / "media/private", "observer was outside this reservation")
+    if stamp["card"] == "NCD-047" and (os.environ.get("CANDIDATE_MODE") == "qualification"
+                                     or os.environ.get("NCD009_SCOPE") == WINDOWS_ASSEMBLY[1]):
+        verify_smoke_receiver(candidate.parent.parent, evidence, reservation, package, candidate,
+                              load(evidence / "candidate.json"))
     actions_birth, actions = action_originals(evidence, candidate, reservation)
     media_birth, composed = media_originals(evidence, media_private, candidate, reservation)
     require(actions_birth != media_birth, "media and actions reused the same installed process lifetime")
@@ -1117,6 +1166,7 @@ def assemble(reservation, package, candidate, evidence, *, media_private, job_id
 
 def emit(reservation, package, candidate, evidence, *, archive_digest, package_digest, private_media_digest):
     stamp, members = reservation_identity(reservation, package, candidate)
+    require(stamp["card"] == CARD, "an assembly consumer cannot issue standalone smoke acceptance")
     seal = load(candidate.parent.parent / "qualification-seal.json")
     require(replay.binding(seal) == stamp and seal["sha256"] == pair.sha256(evidence / "qualification.json"),
             "staged qualification does not match the pre-upload reservation seal")

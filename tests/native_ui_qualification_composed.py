@@ -20,7 +20,7 @@ from . import native_scoped_keys_consumer as keys
 from .installed_python_reference import DIGEST
 from .native_grid_qualification import require_process
 from .native_installed_pair import STOCK
-from .native_keyboard_qualification import exchanges
+from .native_keyboard_qualification import exchanges, retired_input_matches
 from .native_keyboard_qualification_editor import backend_refusal
 from .native_physical_click_consumer import DesktopWitness, foreground_observer
 from .native_raster_qualification import inventory
@@ -125,18 +125,8 @@ def check_retirement(owner, decoy, target_tail, decoy_tail, desktop):
             and all(decoy_tail[field] == decoy[field] for field in identity_fields),
             'a foreign lifetime appeared during retirement')
 
-    # Stopping the main window can give the decoy activation and focus without delivering input.
-    error = 'a decoy input effect or invalid counter appeared during retirement'
-    for section, input_fields, focus_fields in (
-        ('events', {'key', 'mouse', 'invoke'}, {'activated', 'focus'}),
-        ('childEvents', {'mouse'}, {'focus'}),
-    ):
-        before, after = decoy[section], decoy_tail[section]
-        require(before.keys() == after.keys() == input_fields | focus_fields
-                and all(type(count) is int and type(after[field]) is int and 0 <= count
-                        and (count <= after[field] if field in focus_fields else count == after[field])
-                        for field, count in before.items()), error)
-    require(decoy_tail.get('keyboard', {}).get('packets') == decoy.get('keyboard', {}).get('packets'), error)
+    require(retired_input_matches(decoy, decoy_tail),
+            'a decoy input effect or invalid counter appeared during retirement')
 
 
 def raster_arguments(sample) -> dict[str, Any]:
@@ -382,14 +372,14 @@ async def journey(channel, fixture, directory, framework, profile, side):
         receiver, decoy = await channel.observe(label, protect=protect, at_least=at_least)
         sample_contract(initial, receiver, physical=physical, affinity=0x11 if protected else 0)
         check_decoy(owner, initial_decoy, decoy)
-        return receiver
+        return receiver, decoy
 
     selected = await channel.call('ui_switch_window', WINDOW)
     if primary:
         require(switch_facts(selected).get('title') == TITLES['main'], 'the original HWND was not explicitly selected')
     else:
         require(SWITCH_REASON in (selected.error or ''), 'bridge-less switch lost the released refusal')
-    current = await sample('selected')
+    current, _ = await sample('selected')
     if not primary:
         check_packets(initial, current, [])
     if wpf:
@@ -399,17 +389,17 @@ async def journey(channel, fixture, directory, framework, profile, side):
         else:
             require(FIND_MISSING_REASON in (closed.error or '') and not keyboard(current)['submenuOpen'],
                     'bridge-less search did not refuse the closed submenu')
-        before = await sample('popup-closed')
+        before, _ = await sample('popup-closed')
         if not primary:
             check_packets(current, before, [])
         enter = await channel.call(keys.TOOL, keys.arguments(keys.MENU_SELECTOR, ['ENTER']))
-        opened = await sample('popup-enter')
+        opened, _ = await sample('popup-enter')
         if primary:
             keys.check_menu_enter(enter, keyboard(before), keyboard(opened))
             keys.check_menu_child(await channel.call(FIND, keys.CHILD_SELECTOR))
-            menu = await sample('popup-child')
+            menu, _ = await sample('popup-child')
             invoke = await channel.call('ui_invoke', keys.CHILD_SELECTOR)
-            current = await sample('popup-invoked')
+            current, _ = await sample('popup-invoked')
             keys.check_menu_invoke(invoke, keyboard(menu), keyboard(current))
         else:
             backend_refusal(enter, side)
@@ -425,14 +415,14 @@ async def journey(channel, fixture, directory, framework, profile, side):
             'the selected window did not resolve the exact named editor')
     focused = await channel.call(FOCUS, editor_name if primary else fallback_editor)
     require(not focused.error and focused.body.get('focused') is True, 'the installed tool did not accept editor focus')
-    focus = await sample('editor-focus')
+    focus, _ = await sample('editor-focus')
     expect_focus(focus)
     check_packets(current, focus, [])
 
     hold = await channel.call(held.HOLD, CHORD)
     owed = held.CTRL if primary else ()
-    pressed = await sample('ctrl-held', physical=owed,
-                           at_least=len(keyboard(focus)['packets']) + int(primary))
+    pressed, _ = await sample('ctrl-held', physical=owed,
+                              at_least=len(keyboard(focus)['packets']) + int(primary))
     expect_focus(pressed)
     check_packets(focus, pressed, [held.CTRL_DOWN] if primary else [])
     if primary:
@@ -440,7 +430,7 @@ async def journey(channel, fixture, directory, framework, profile, side):
     else:
         backend_refusal(hold, side)
     rejected = await channel.guarded_call(keys.TOOL, keys.arguments(EDITOR, ['F8', INVALID_KEY]))
-    refused = await sample('refused-while-held', physical=owed)
+    refused, _ = await sample('refused-while-held', physical=owed)
     expect_focus(refused)
     check_packets(pressed, refused, [])
     require(not refused['foregroundEvents'], 'the refused action changed foreground')
@@ -450,7 +440,7 @@ async def journey(channel, fixture, directory, framework, profile, side):
     ledger = await channel.call(held.GET)
     require(not ledger.error and ledger.body == {'modifiers': ['ctrl'] if primary else []}, 'refusal changed the owned modifier ledger')
     release = await channel.call(held.RELEASE, CHORD)
-    released = await sample('ctrl-released', at_least=len(keyboard(refused)['packets']) + int(primary))
+    released, _ = await sample('ctrl-released', at_least=len(keyboard(refused)['packets']) + int(primary))
     expect_focus(released)
     check_packets(refused, released, [held.CTRL_UP] if primary else [])
     if primary:
@@ -462,31 +452,31 @@ async def journey(channel, fixture, directory, framework, profile, side):
 
     args = raster_arguments(released)
     permitted = await channel.guarded_call(SCREEN, args)
-    cropped = await sample('permitted-crop')
+    cropped, _ = await sample('permitted-crop')
     check_packets(released, cropped, [])
     if primary:
         check_crop(permitted, released, *channel.raster(permitted), side=side)
         require(cropped['files'] and not cropped['foregroundEvents'], 'permitted capture did not retain its raster without activation')
     else:
         check_capture_refusal(permitted, released, cropped, side=side, primary=False, protected=False)
-    protected = await sample('protected-before', protected=True, protect=True)
+    protected, _ = await sample('protected-before', protected=True, protect=True)
     require(cropped['files'] == protected['files'], 'activating fixture protection wrote a raster')
     check_packets(cropped, protected, [])
     if side == 'candidate':
         # An absent bridge cannot reach the guarded route. Keep this distinct from Windows policy denial.
         refusal = await channel.guarded_call(SCREEN, dict(args, compositor_fallback=True))
-        final = await sample('protected-after', protected=True)
+        final, final_decoy = await sample('protected-after', protected=True)
         check_capture_refusal(refusal, protected, final, side=side, primary=primary, protected=True)
     else:
         tools = await channel.catalog()
         expected = frozen('catalog')['catalog']['tools'][SCREEN]['inputSchema']['properties']
         require(tools[SCREEN]['inputSchema']['properties'] == expected and 'compositor_fallback' not in expected,
                 'the installed wheel did not demonstrate the frozen guarded-capture limitation')
-        final = await sample('protected-after', protected=True)
+        final, final_decoy = await sample('protected-after', protected=True)
         require(protected['files'] == final['files'], 'wheel capability probe wrote protected pixels')
     expect_focus(final)
     check_packets(protected, final, [])
-    return owner, initial_decoy, final
+    return owner, final_decoy, final
 
 
 def read_samples(path):

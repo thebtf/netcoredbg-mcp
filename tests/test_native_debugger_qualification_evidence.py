@@ -52,6 +52,12 @@ def groups():
     }
 
 
+def test_family_cannot_emit_a_standalone_receipt_for_an_assembly(tmp_path):
+    assembled = {**origin("linux-x64"), "assembly": {"card": "NCD-047"}}
+    with pytest.raises(ValueError, match="Wrong installed debugger qualification"):
+        proof.receipt(tmp_path, assembled, groups(), owned_cleanup=True)
+
+
 @pytest.mark.parametrize("platform", ["windows-x64", "linux-x64"])
 def test_index_binds_the_complete_frozen_contract_to_registered_uploads(tmp_path, platform):
     stamp = origin(platform)

@@ -127,6 +127,13 @@ def build_groups(tool_phases, protocol, race, originals):
 
 
 def capture(platform: str, checkout: Path) -> None:
+    prepared = prepare(platform, checkout)
+    groups = capture_groups(prepared, checkout)
+    result = evidence.receipt(prepared.evidence, prepared.origin, groups, owned_cleanup=True)
+    pair.save(prepared.scratch / RECEIPT, result)
+
+
+def capture_groups(prepared, checkout: Path) -> dict:
     from . import native_debugger_qualification_inspection as inspection
     from . import native_debugger_qualification_instrumentation as instrumentation
     from . import native_debugger_qualification_lifecycle as lifecycle
@@ -138,10 +145,18 @@ def capture(platform: str, checkout: Path) -> None:
     from . import native_protocol_mux_active as mux_active
     from . import native_value_qualification as values
 
-    prepared = prepare(platform, checkout)
+    platform = prepared.origin["platform"]
+    from .native_debugger_platforms import ADDITIONAL
+
+    mux_input = None
+    if platform in ADDITIONAL:
+        directory = prepared.scratch / "mux-input"
+        reserved = directory / mux.download(platform)[0]
+        mux_input, mux_record = mux.stage(platform, directory, pre_staged=reserved if reserved.exists() else None)
+        pair.save(prepared.evidence / "mux-input.json", mux_record)
     lifecycle_result = lifecycle.capture(prepared, checkout)
-    protocol_result = protocol.capture(prepared, checkout)
-    mux_engine = prepared.scratch / mux_active.JOURNEY / "mux-bin" / mux.download(platform)[0]
+    protocol_result = protocol.capture(prepared, checkout, mux_input=mux_input)
+    mux_engine = mux_input or prepared.scratch / mux_active.JOURNEY / "mux-bin" / mux.download(platform)[0]
     race_result = controlled.capture(prepared, lifecycle_result, mux_engine)
     phases = (
         lifecycle_result.observations,
@@ -158,8 +173,53 @@ def capture(platform: str, checkout: Path) -> None:
         (phase["profiles"] for phase in phases), protocol_result, race_result,
         controlled_originals(prepared.evidence),
     )
-    result = evidence.receipt(prepared.evidence, prepared.origin, groups, owned_cleanup=True)
-    pair.save(prepared.scratch / RECEIPT, result)
+    return groups
+
+
+def run_installed(inputs, root, checkout):
+    from .native_assembled_candidate import verify_install
+    from .native_debugger_qualification_pair import prepare_installed
+
+    prepared = prepare_installed(inputs, root, root / "evidence", checkout)
+    if os.environ.get("CANDIDATE_SCOPE") == "candidate-exception":
+        from . import native_protocol_qualification_prompts as prompts
+
+        require(os.environ["CANDIDATE_MODE"] == "diagnostic" and inputs["platform"] == "macos-arm64",
+                "The exception-only observation is diagnostic")
+        output = prepared.evidence
+        (output / "raw").mkdir()
+        originals = {}
+
+        def retain(name, original):
+            path = output / name
+            path.parent.mkdir(exist_ok=True)
+            pair.save(path, original)
+            originals[name] = original
+
+        prompts.capture_console_prompts(checkout, root, prepared.candidate, prepared.reference.executable,
+                                        prepared.adapter, output, retain, journeys=(prompts.EXCEPTION,))
+        left, right = (originals[prompts.member(side, prompts.EXCEPTION)] for side in ("reference", "candidate"))
+        _, reference, actual = prompts.replay_console_prompt(left, right, journey=prompts.EXCEPTION,
+                                                             profile="debug-exception")
+        prompts.exception.require_pair({"reference": reference, "candidate": actual})
+        verify_install(inputs)
+        pair.save(output / "exception-inputs.json", inputs)
+        return
+    if os.environ.get("CANDIDATE_SCOPE") == "candidate-lifecycle":
+        from . import native_debugger_qualification_lifecycle as lifecycle
+
+        require(os.environ["CANDIDATE_MODE"] == "diagnostic", "Partial lifecycle evidence is diagnostic only")
+        lifecycle.capture(prepared, checkout)
+        verify_install(inputs)
+        pair.save(prepared.evidence / "lifecycle-inputs.json", inputs)
+        return
+    groups = capture_groups(prepared, checkout)
+    verify_install(inputs)
+    header = {**inputs["observer"], "packageSha256": inputs["packageSha256"], "jobId": inputs["jobId"]}
+    cases = evidence.write_index(prepared.evidence, header, groups,
+                                 profiles=evidence.required_profiles(), cases=evidence.CASES)
+    evidence._structured_budget(prepared.evidence)
+    pair.save(prepared.evidence / "candidate.json", {**inputs, "cases": cases, "ownedCleanup": True})
 
 
 def emit(platform: str, checkout: Path) -> None:

@@ -121,6 +121,39 @@ def compare_catalog(actual, expected, *, candidate):
         require(actual[name] == {**released, 'description': known_description}, f'keyboard descriptor drift: {name}')
 
 
+def retired_input_matches(last, terminal):
+    # Closing the main window can activate and focus the decoy without delivering input.
+    for section, inputs, focus in (
+        ('events', {'key', 'mouse', 'invoke'}, {'activated', 'focus'}),
+        ('childEvents', {'mouse'}, {'focus'}),
+    ):
+        before, after = last.get(section), terminal.get(section)
+        if not isinstance(before, dict) or not isinstance(after, dict) or before.keys() != inputs | focus or before.keys() != after.keys():
+            return False
+        for field, previous in before.items():
+            current = after[field]
+            if type(previous) is not int or type(current) is not int or not 0 <= previous <= current:
+                return False
+            if field in inputs and previous != current:
+                return False
+    if 'keyboard' in terminal or 'keyboard' not in last:
+        return last.get('keyboard', {}).get('packets') == terminal.get('keyboard', {}).get('packets')
+    # A window-independent exit record has no editor. Bind it to the last live input sample.
+    return (terminal.get('role') == last.get('role') == 'decoy' and terminal.get('exitRequested') is True
+            and terminal.get('visible') is False and last['keyboard'].get('packets') == []
+            and type(last.get('seq')) is int and type(terminal.get('seq')) is int
+            and terminal.get('sampledSeq') == last.get('sampledSeq') == last['seq'] < terminal['seq'])
+
+
+def check_decoy_exit(last, terminal):
+    if 'keyboard' in terminal:
+        text.unchanged_decoy(last, terminal)
+        return
+    require('keyboard' in last and retired_input_matches(last, terminal)
+            and all(terminal[k] == last[k] for k in ('pid', 'processStartTicks', 'handle')),
+            'incomplete or changed decoy at exit')
+
+
 def stage_origin(root, stamp, stage, *, relative_to=None):
     folder = root / 'raw' / stage
     observed = load(folder / 'observations.json')
@@ -180,7 +213,7 @@ def stage_origin(root, stamp, stage, *, relative_to=None):
                 for row in decoy), f'{stage}: missing or substituted independent decoy')
     for row in decoy:
         text.unchanged_decoy(decoy[0]['observation'], row['observation'])
-    text.unchanged_decoy(decoy[-1]['observation'], foreign)
+    check_decoy_exit(decoy[-1]['observation'], foreign)
     for row in fixture:
         original = row['observation'].get('fixture', row['observation'])
         if stage.startswith('editor-') or 'pid' in original:

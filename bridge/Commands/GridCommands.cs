@@ -11,10 +11,10 @@ namespace FlaUIBridge.Commands;
 
 public static partial class GridCommands
 {
+    private const string WpfCellDisplayNameMarker = "column display index:";
     private static readonly string[] CellPlaceholderSubstrings =
     {
         "display column index",
-        "column display index:",
         "индекс отображения столбца"
     };
 
@@ -97,7 +97,10 @@ public static partial class GridCommands
             _boundActionEvidence = boundActionEvidence;
         }
 
-        internal GridReadScope Fresh() => new(_pid, _boundary, _excludedLimit, _boundActionEvidence);
+        internal bool ProjectReleasedCellNames { get; private init; }
+
+        internal GridReadScope Fresh(bool projectReleasedCellNames = false) =>
+            new(_pid, _boundary, _excludedLimit, _boundActionEvidence) { ProjectReleasedCellNames = projectReleasedCellNames };
 
         internal bool Contains(AutomationElement ancestor, AutomationElement element) =>
             ScopedDiscoveryXPath.WithinRoot(element, ancestor, _pid, node => !_boundary.IsContentOfRoot(node));
@@ -901,9 +904,15 @@ public static partial class GridCommands
         bool allowBlank, out string text, string? patternText = null)
     {
         text = patternText ?? "";
-        if (Usable(text)) return true;
+        if (IsProjectedCellText(text, allowWpfDisplayName: false)) return true;
         text = ReadCellText(cell, scope);
-        if (Usable(text)) return true;
+        if (IsProjectedCellText(text, allowWpfDisplayName: false)) return true;
+
+        // The released read exposes the indexed cell's display name before falling back to an empty ValuePattern.
+        if (scope?.ProjectReleasedCellNames == true && IsProjectedCellText(text, allowWpfDisplayName: true) &&
+            cell.Patterns.GridItem.TryGetPattern(out var item) &&
+            item.Row.TryGetValue(out var row) && row >= 0 && item.Column.TryGetValue(out var column) && column >= 0)
+            return true;
 
         // An empty value is evidence only when the bound cell's provider explicitly supplies it.
         if (allowBlank && cell.Patterns.Value.TryGetPattern(out var valuePattern) &&
@@ -913,10 +922,11 @@ public static partial class GridCommands
             return true;
         }
         return false;
-
-        static bool Usable(string value) =>
-            !string.IsNullOrWhiteSpace(value) && !IsLikelyClrTypeName(value) && !IsLikelyCellPlaceholder(value);
     }
+
+    internal static bool IsProjectedCellText(string value, bool allowWpfDisplayName) =>
+        !string.IsNullOrWhiteSpace(value) && !IsLikelyClrTypeName(value) &&
+        !IsLikelyCellPlaceholder(value, allowWpfDisplayName);
 
     private static void AddCellEvidence((JsonObject Object, JsonArray Array) cells,
         AutomationElement cell, string key, string text)
@@ -1439,11 +1449,9 @@ public static partial class GridCommands
                value.Any(char.IsLower);
     }
 
-    private static bool IsLikelyCellPlaceholder(string value)
-    {
-        return CellPlaceholderSubstrings.Any(
-            marker => value.Contains(marker, StringComparison.OrdinalIgnoreCase));
-    }
+    private static bool IsLikelyCellPlaceholder(string value, bool allowWpfDisplayName = false) =>
+        (!allowWpfDisplayName && value.Contains(WpfCellDisplayNameMarker, StringComparison.OrdinalIgnoreCase)) ||
+        CellPlaceholderSubstrings.Any(marker => value.Contains(marker, StringComparison.OrdinalIgnoreCase));
 
     private static string SafeString(Func<string?> read)
     {

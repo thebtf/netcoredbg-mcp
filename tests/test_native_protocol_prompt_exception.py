@@ -260,16 +260,19 @@ def evidence(tmp_path):
     ):
         ids[name] = add("prompts/get", {"name": name, **({"arguments": arguments} if arguments else {})},
                         {"messages": [{"role": "user", "content": {"type": "text", "text": text}}]})
-    tool("start_debug", body={"success": True}, arguments={
+    tool("start_debug", state="running", body={"success": True}, arguments={
         "program": prepared["program"], "cwd": str(root), "pre_build": True, "stop_at_entry": True,
         "build_project": prepared["buildProject"], "build_configuration": "Debug",
         "env": {"NCD038_ORACLE_DIR": workspace, "NCD038_ORACLE_NONCE": NONCE},
     })
-    tool("get_build_diagnostics", body={"success": True, "command": "build", "projectPath": prepared["buildProject"],
-                                        "configuration": "Debug", "errorCount": 0, "warningCount": 0})
     entry = {"state": "stopped", "stopReason": "entry", "currentThreadId": 81, "debuggeePid": PID, "lastStopAt": 110.0}
     thrown = {**entry, "stopReason": "exception", "currentThreadId": THREAD, "lastStopAt": 112.0}
+    tool("entry-running", "get_debug_state", state="running",
+         body={**entry, "state": "running", "stopReason": None, "lastStopAt": None})
     tool("entry-state", "get_debug_state", body=entry)
+    tool("get_build_diagnostics", body={"success": True, "command": "build", "projectPath": prepared["buildProject"],
+                                        "configuration": "Debug", "errorCount": 0, "warningCount": 0})
+    tool("post-diagnostics-entry-state", "get_debug_state", body=entry)
     tool("add_breakpoint", arguments={"file": source, "line": 77})
     worker = "NativeInspectApp.Program.WorkerB()"
     fixture = Path(__file__).parent / "fixtures" / "NativeInspectApp" / "Program.cs"
@@ -349,6 +352,34 @@ def evidence(tmp_path):
 def verify(evidence, *, released=False):
     record = evidence["promptException"]
     return asyncio.run(probe.verify(evidence, record["prepared"], Path(record["workspace"]), released=released))
+
+
+def test_diagnostics_wait_for_the_owned_entry_stop(evidence):
+    result = verify(evidence)
+    ids = evidence["ids"]
+    diagnostics = result["debugMistakes"]["8"]["get_build_diagnostics"]
+    assert ids["entry-running"] < ids["entry-state"] < diagnostics["toolRequestId"] < ids["post-diagnostics-entry-state"]
+
+
+def test_diagnostics_refusal_is_retained_at_the_owned_entry_stop(evidence):
+    replace_payload(evidence, evidence["ids"]["get_build_diagnostics"],
+                    lambda row: row.update(error="Debug session changed before diagnostics completed."))
+    with pytest.raises(ValueError, match=r"get_build_diagnostics was refused: Debug session changed before diagnostics completed"):
+        verify(evidence)
+
+
+def test_diagnostics_require_an_entry_stop(evidence):
+    replace_payload(evidence, evidence["ids"]["entry-state"],
+                    lambda row: row["data"].update(stopReason="breakpoint"))
+    with pytest.raises(ValueError, match="missing owned entry stop"):
+        verify(evidence)
+
+
+def test_diagnostics_reject_a_different_entry_stop(evidence):
+    replace_payload(evidence, evidence["ids"]["post-diagnostics-entry-state"],
+                    lambda row: row["data"].update(lastStopAt=111.0))
+    with pytest.raises(ValueError, match="build diagnostics did not stay on the owned entry stop"):
+        verify(evidence)
 
 
 def test_replay_binds_rendered_examples_and_observed_references(evidence):

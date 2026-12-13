@@ -14,6 +14,8 @@ from pathlib import Path
 
 import psutil
 
+from .native_debugger_platforms import replay_platform
+
 
 SCOPES = {
     "full": ("terminalStop", "stop_debug"),
@@ -278,7 +280,7 @@ def verify_record(record, scope, stages, anchor, processes, eof, remaining, fram
 
 def verify_port_custody(output: Path, identity: dict) -> dict:
     """Verify both sides' four scopes without querying the machine that replays them."""
-    _require(identity["platform"] in ("windows-x64", "linux-x64"), "unsupported port custody platform")
+    platform = replay_platform(identity)
     result = {}
     for side, peer in (("candidate", "native"), ("reference", "python")):
         result[side] = {}
@@ -289,7 +291,8 @@ def verify_port_custody(output: Path, identity: dict) -> dict:
                                         ("observation.json", "cleanup.json", "frames.json"))
                 stages = cleanup["stages"]
                 record = stages["portCustody"]
-                _require(obs["journey"] == scope and obs["peer"] == peer and obs["platform"] == identity["platform"] and
+                _require(obs["journey"] == scope and obs["peer"] == peer and
+                         obs["platform"] == platform and
                          obs["portCustody"] == record and obs["eof"] == {"exit_code": 0, "remaining": 0} and
                          obs.get("complete", True) is True and cleanup["failure"] is None,
                          "socket evidence does not match the completed raw observation")

@@ -6,7 +6,9 @@ from pathlib import Path
 from . import native_installed_pair as pair
 from . import native_lifecycle_driver as lifecycle
 from .installed_python_reference import RELEASE, WHEEL
+from .native_debugger_platforms import replay_platform
 from .native_debugger_qualification_pair import CARD, PreparedDebuggerPair
+from .native_install_runner import PLATFORMS as HOSTS
 from .native_lifecycle_acceptance_launch import prove_launch
 from .native_lifecycle_acceptance_ownership import replay_ownership
 from .native_lifecycle_port_custody import verify_port_custody
@@ -59,8 +61,7 @@ def capture(prepared: PreparedDebuggerPair, checkout: Path) -> InstalledLifecycl
     output.mkdir()
     work = prepared.scratch / "lifecycle"
     program, sources = lifecycle.build_fixture(checkout, work / "fixture")
-    platform = prepared.origin["platform"]
-    stock = prepared.scratch / pair.STOCK[platform][0]
+    platform = replay_platform(prepared.origin)
     stamp = {
         **prepared.origin,
         "ownedChildren": len(lifecycle.compound_scopes(platform)) * len(lifecycle.SIDES),
@@ -69,7 +70,7 @@ def capture(prepared: PreparedDebuggerPair, checkout: Path) -> InstalledLifecycl
         "journey": lifecycle.COMPOUND,
         "package": prepared.package.name,
         "hostName": prepared.candidate.name,
-        "rid": pair.RIDS[platform],
+        "rid": HOSTS[platform][2],
         "wheelName": WHEEL,
         "releaseCommit": RELEASE,
         "fixtureSources": sources,
@@ -86,7 +87,7 @@ def capture(prepared: PreparedDebuggerPair, checkout: Path) -> InstalledLifecycl
         output,
         stamp,
         hashes,
-        staged_stock=(prepared.adapter, stock),
+        staged_stock=(prepared.adapter, prepared.stock_archive),
         console_only=True,
     )
     pair.save(output / "summary.json", summary)

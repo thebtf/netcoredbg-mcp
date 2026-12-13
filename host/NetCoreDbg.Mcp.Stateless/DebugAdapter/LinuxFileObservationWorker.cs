@@ -42,15 +42,17 @@ internal static class FileJsonDiagnosticAlias
 }
 
 /// <summary>
-/// A path lookup, metadata read or file read on Linux can block inside the kernel where no
-/// managed deadline reaches it. Potentially blocking observation of one already validated
-/// regular file therefore runs in a child of this same executable: same assembly, private
+/// A path lookup, metadata read or file read on Unix can block inside the kernel where no
+/// managed deadline reaches it. The bounded observation of a single regular file therefore
+/// runs in a child of this same executable: same assembly, private
 /// pipes, one fixed operation. The parent keeps ownership of that child and reports cleanup as
 /// unconfirmed until it observes the exit. A session starts its child on the first probe, so one
 /// runtime smoke run with several file probes pays for one process, not one per expression.
 /// </summary>
 internal static class LinuxFileObservationWire
 {
+    internal static bool Supported => LinuxRegularJsonFile.Supported || DarwinRegularJsonFile.Supported;
+
     internal const string WorkerArgument = "--linux-file-observation-worker";
     internal const int MaximumFileBytes = 16 * 1024 * 1024;
     internal const int MaximumPathBytes = 8192;
@@ -61,26 +63,38 @@ internal static class LinuxFileObservationWire
     internal const byte Missing = 2;
     internal const byte MissingDirectory = 3;
     internal const byte Failed = 4;
+    private const byte InvalidProjectPath = 5;
+    private const int TimestampSize = 16;
 
-    internal static byte[] Request(string path, int maximumBytes)
+    internal static byte[] Request(string path, int maximumBytes) => WriteRequest(path, maximumBytes, null);
+
+    internal static byte[] WriteRequest(string path, int maximumBytes, string? project)
     {
         // The byte count is checked before the frame exists, so a path that cannot fit the wire
         // allocates nothing on either side of the exchange.
+        int projectLength = project is null ? 0 : Encoding.UTF8.GetByteCount(project) + 1;
         int pathLength = Encoding.UTF8.GetByteCount(path);
-        if (pathLength is 0 or > MaximumPathBytes)
+        if (pathLength == 0 || pathLength + projectLength > MaximumPathBytes ||
+            project is not null && (projectLength == 1 || project.Contains('\0') || path.Contains('\0')))
             throw new IOException("The JSON path exceeds the file observation frame bound.");
         // The budget is part of the frame: refusing it here keeps it from becoming a request the
         // worker drops, which would only surface later as an unanswered reply.
         if (maximumBytes is <= 0 or > MaximumFileBytes)
             throw new IOException("The JSON file budget exceeds the file observation frame bound.");
-        var frame = new byte[8 + pathLength];
-        BinaryPrimitives.WriteInt32LittleEndian(frame, pathLength);
+        int total = pathLength + projectLength;
+        var frame = new byte[8 + total];
+        // Negative length tags the scoped operation. It never falls back to the absolute-path reader.
+        BinaryPrimitives.WriteInt32LittleEndian(frame, project is null ? total : -total);
         BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(4), maximumBytes);
-        Encoding.UTF8.GetBytes(path, frame.AsSpan(8));
+        if (project is not null) Encoding.UTF8.GetBytes(project, frame.AsSpan(8, projectLength - 1));
+        Encoding.UTF8.GetBytes(path, frame.AsSpan(8 + projectLength));
         return frame;
     }
 
-    internal static async Task<Reply> ReadReplyAsync(Stream replies, int maximumBytes, CancellationToken cancellationToken)
+    internal static Task<Reply> ReadReplyAsync(Stream replies, int maximumBytes, CancellationToken cancellationToken) =>
+        ReadResponseAsync(replies, maximumBytes, scoped: false, cancellationToken);
+
+    internal static async Task<Reply> ReadResponseAsync(Stream replies, int maximumBytes, bool scoped, CancellationToken cancellationToken)
     {
         var header = new byte[5];
         await replies.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
@@ -98,15 +112,16 @@ internal static class LinuxFileObservationWire
             if (length != 0) await replies.ReadExactlyAsync(message, cancellationToken).ConfigureAwait(false);
             return new Reply(status, [], message);
         }
-        if (length < 4 + 1 || length > 4 + MaximumPathBytes + maximumBytes)
+        int prefixSize = 4 + (scoped ? TimestampSize : 0);
+        if (length < prefixSize + 1 || length > prefixSize + MaximumPathBytes + maximumBytes)
             throw new IOException("The file observation reply exceeded its bound.");
         // Sized from the declared lengths before allocation: one array per piece, no body copy.
-        var pathLength = new byte[4];
-        await replies.ReadExactlyAsync(pathLength, cancellationToken).ConfigureAwait(false);
-        int resolvedLength = BinaryPrimitives.ReadInt32LittleEndian(pathLength);
-        if (resolvedLength is <= 0 or > MaximumPathBytes || resolvedLength > length - 4)
+        var prefix = new byte[prefixSize];
+        await replies.ReadExactlyAsync(prefix, cancellationToken).ConfigureAwait(false);
+        int resolvedLength = BinaryPrimitives.ReadInt32LittleEndian(prefix);
+        if (resolvedLength is <= 0 or > MaximumPathBytes || resolvedLength > length - prefixSize)
             throw new IOException("The file observation reply carried an invalid path.");
-        int contentLength = length - 4 - resolvedLength;
+        int contentLength = length - prefixSize - resolvedLength;
         // The content is bounded on its own, not only through its sum with the path, so a file of
         // exactly maximumBytes passes both checks and one byte above it fails the second.
         if (contentLength > maximumBytes)
@@ -115,7 +130,12 @@ internal static class LinuxFileObservationWire
         await replies.ReadExactlyAsync(resolved, cancellationToken).ConfigureAwait(false);
         var content = new byte[contentLength];
         if (content.Length != 0) await replies.ReadExactlyAsync(content, cancellationToken).ConfigureAwait(false);
-        return new Reply(status, resolved, content);
+        if (!scoped) return new Reply(status, resolved, content);
+        var modified = new DarwinRegularJsonFile.DiagnosticTimestamp(BinaryPrimitives.ReadInt64LittleEndian(prefix.AsSpan(4)),
+            BinaryPrimitives.ReadInt64LittleEndian(prefix.AsSpan(12)));
+        if (modified.Nanoseconds is < 0 or >= 1_000_000_000)
+            throw new IOException("The diagnostic observation reply carried an invalid modification time.");
+        return new Reply(status, resolved, content) { Modified = modified };
     }
 
     internal static Exception Failure(Reply reply, string path) => reply.Status switch
@@ -123,6 +143,7 @@ internal static class LinuxFileObservationWire
         NotRegular => new NotRegularJsonFileException(),
         Missing => new FileNotFoundException("JSON file not found.", path),
         MissingDirectory => new DirectoryNotFoundException("JSON input directory not found."),
+        InvalidProjectPath => new ArgumentException("The diagnostic path or project root is not available for a scoped read."),
         _ => new IOException(reply.Message.Length is > 0 and <= MaximumMessageBytes
             ? Encoding.UTF8.GetString(reply.Message)
             : "Could not open the JSON file."),
@@ -140,30 +161,44 @@ internal static class LinuxFileObservationWire
     internal static async Task RunWorkerBodyAsync(Stream input, Stream output)
     {
         var header = new byte[8];
-        while (true)
+        PinnedFrameSourceRoot? diagnosticRoot = null;
+        string? diagnosticProject = null;
+        try
         {
-            if (!await TryReadAsync(input, header).ConfigureAwait(false)) return;
-            int pathLength = BinaryPrimitives.ReadInt32LittleEndian(header);
-            int maximumBytes = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
-            if (pathLength is <= 0 or > MaximumPathBytes || maximumBytes is <= 0 or > MaximumFileBytes) return;
-            var pathBytes = new byte[pathLength];
-            await input.ReadExactlyAsync(pathBytes).ConfigureAwait(false);
-            var (status, resolved, content) = Observe(Encoding.UTF8.GetString(pathBytes), maximumBytes);
-            int bodyLength = resolved.Length == 0 ? content.Length : 4 + resolved.Length + content.Length;
-            var reply = new byte[5];
-            reply[0] = status;
-            BinaryPrimitives.WriteInt32LittleEndian(reply.AsSpan(1), bodyLength);
-            await output.WriteAsync(reply).ConfigureAwait(false);
-            if (resolved.Length != 0)
+            while (true)
             {
-                var length = new byte[4];
-                BinaryPrimitives.WriteInt32LittleEndian(length, resolved.Length);
-                await output.WriteAsync(length).ConfigureAwait(false);
-                await output.WriteAsync(resolved).ConfigureAwait(false);
+                if (!await TryReadAsync(input, header).ConfigureAwait(false)) return;
+                int length = BinaryPrimitives.ReadInt32LittleEndian(header);
+                int maximumBytes = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
+                if (length == 0 || length < -MaximumPathBytes || length > MaximumPathBytes || maximumBytes is <= 0 or > MaximumFileBytes) return;
+                var pathBytes = new byte[Math.Abs(length)];
+                await input.ReadExactlyAsync(pathBytes).ConfigureAwait(false);
+                string target = Encoding.UTF8.GetString(pathBytes);
+                var observed = length < 0 ? ObserveScoped(target, maximumBytes, ref diagnosticProject, ref diagnosticRoot)
+                    : Observe(target, maximumBytes);
+                int prefixSize = observed.Resolved.Length == 0 ? 0 : 4 + (length < 0 ? TimestampSize : 0);
+                int bodyLength = prefixSize + observed.Resolved.Length + observed.Content.Length;
+                var reply = new byte[5];
+                reply[0] = observed.Status;
+                BinaryPrimitives.WriteInt32LittleEndian(reply.AsSpan(1), bodyLength);
+                await output.WriteAsync(reply).ConfigureAwait(false);
+                if (prefixSize != 0)
+                {
+                    var prefix = new byte[prefixSize];
+                    BinaryPrimitives.WriteInt32LittleEndian(prefix, observed.Resolved.Length);
+                    if (length < 0)
+                    {
+                        BinaryPrimitives.WriteInt64LittleEndian(prefix.AsSpan(4), observed.Modified.Seconds);
+                        BinaryPrimitives.WriteInt64LittleEndian(prefix.AsSpan(12), observed.Modified.Nanoseconds);
+                    }
+                    await output.WriteAsync(prefix).ConfigureAwait(false);
+                    await output.WriteAsync(observed.Resolved).ConfigureAwait(false);
+                }
+                if (observed.Content.Length != 0) await output.WriteAsync(observed.Content).ConfigureAwait(false);
+                await output.FlushAsync().ConfigureAwait(false);
             }
-            if (content.Length != 0) await output.WriteAsync(content).ConfigureAwait(false);
-            await output.FlushAsync().ConfigureAwait(false);
         }
+        finally { diagnosticRoot?.Dispose(); }
     }
 
     private static async Task<bool> TryReadAsync(Stream input, byte[] buffer)
@@ -174,30 +209,62 @@ internal static class LinuxFileObservationWire
         return true;
     }
 
-    private static (byte Status, byte[] Resolved, byte[] Content) Observe(string path, int maximumBytes)
+    private static Reply ObserveScoped(string target, int maximumBytes, ref string? diagnosticProject,
+        ref PinnedFrameSourceRoot? diagnosticRoot)
+    {
+        if (!DarwinRegularJsonFile.Supported) return FailedReply("Darwin scoped diagnostics are not supported on this platform.");
+        int separator = target.IndexOf('\0');
+        if (separator <= 0 || separator == target.Length - 1 || target.AsSpan(separator + 1).Contains('\0'))
+            return new Reply(InvalidProjectPath, [], []);
+        string project = target[..separator];
+        string path = target[(separator + 1)..];
+        if (diagnosticProject is not null && diagnosticProject != project) return new Reply(InvalidProjectPath, [], []);
+        try
+        {
+            diagnosticRoot ??= PinnedFrameSourceRoot.TryOpen(project);
+            if (diagnosticRoot is null) return new Reply(InvalidProjectPath, [], []);
+            diagnosticProject = project;
+            var (content, modified) = diagnosticRoot.ReadDarwinDiagnostic(path, maximumBytes);
+            return new Reply(Ok, Encoding.UTF8.GetBytes(path), content) { Modified = modified };
+        }
+        catch (NotRegularJsonFileException) { return new Reply(NotRegular, [], []); }
+        catch (FileNotFoundException) { return new Reply(Missing, [], []); }
+        catch (DirectoryNotFoundException) { return new Reply(MissingDirectory, [], []); }
+        catch (ArgumentException) { return new Reply(InvalidProjectPath, [], []); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException or EntryPointNotFoundException)
+        {
+            return FailedReply(exception.Message);
+        }
+    }
+
+    private static Reply Observe(string path, int maximumBytes)
     {
         // The parent validates the path form before it writes the frame; this is the worker's
         // own guard against observing anything but one absolute local path name.
         if (path.Length is 0 or > MaximumPathBytes || path[0] != '/' || path.StartsWith("//", StringComparison.Ordinal)
             || path.Contains('\0'))
             return FailedReply("The file observation path is not an absolute local Linux path.");
+        if (!Supported) return FailedReply("Regular file observation is not supported on this platform.");
         try
         {
-            using var stream = FileJsonDiagnosticAlias.Matches(path)
-                ? FileJsonDiagnosticAlias.Open(path, maximumBytes, CancellationToken.None, out var resolved)
-                : LinuxRegularJsonFile.Open(path, maximumBytes, out resolved);
+            string resolved;
+            using var stream = OperatingSystem.IsMacOS()
+                ? DarwinRegularJsonFile.Open(path, out resolved)
+                : FileJsonDiagnosticAlias.Matches(path)
+                    ? FileJsonDiagnosticAlias.Open(path, maximumBytes, CancellationToken.None, out resolved)
+                    : LinuxRegularJsonFile.Open(path, maximumBytes, out resolved);
             var resolvedBytes = Encoding.UTF8.GetBytes(resolved);
             if (resolvedBytes.Length > MaximumPathBytes)
                 return FailedReply("The resolved JSON path exceeded its bound.");
             if (!TryReadBounded(stream, maximumBytes, out var content, out var refusal))
                 return FailedReply(refusal);
-            return (Ok, resolvedBytes, content);
+            return new Reply(Ok, resolvedBytes, content);
         }
-        catch (NotRegularJsonFileException) { return (NotRegular, [], []); }
-        catch (FileNotFoundException) { return (Missing, [], []); }
-        catch (DirectoryNotFoundException) { return (MissingDirectory, [], []); }
+        catch (NotRegularJsonFileException) { return new Reply(NotRegular, [], []); }
+        catch (FileNotFoundException) { return new Reply(Missing, [], []); }
+        catch (DirectoryNotFoundException) { return new Reply(MissingDirectory, [], []); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException
-            or NotSupportedException or InvalidOperationException or DecoderFallbackException)
+            or NotSupportedException or InvalidOperationException or DecoderFallbackException or EntryPointNotFoundException)
         {
             return FailedReply(exception.Message);
         }
@@ -209,7 +276,7 @@ internal static class LinuxFileObservationWire
     /// really holds: appending bytes below the budget is content, and only a real length above
     /// the budget is an oversized file.
     /// </summary>
-    private static bool TryReadBounded(Stream stream, int maximumBytes, out byte[] content, out string refusal)
+    internal static bool TryReadBounded(Stream stream, int maximumBytes, out byte[] content, out string refusal)
     {
         content = [];
         refusal = string.Empty;
@@ -283,14 +350,15 @@ internal static class LinuxFileObservationWire
         return read;
     }
 
-    private static (byte Status, byte[] Resolved, byte[] Content) FailedReply(string message)
+    private static Reply FailedReply(string message)
     {
         var bytes = Encoding.UTF8.GetBytes(message);
-        return (Failed, [], bytes.Length <= MaximumMessageBytes ? bytes : bytes[..MaximumMessageBytes]);
+        return new Reply(Failed, [], bytes.Length <= MaximumMessageBytes ? bytes : bytes[..MaximumMessageBytes]);
     }
 
     internal readonly record struct Reply(byte Status, byte[] Resolved, byte[] Content)
     {
+        internal DarwinRegularJsonFile.DiagnosticTimestamp Modified { get; init; }
         /// <summary>The bounded failure text; empty for a successful reply.</summary>
         internal byte[] Message => Resolved.Length == 0 ? Content : [];
     }
@@ -362,6 +430,8 @@ internal sealed class LinuxFileObservationOwnership
 
 internal sealed class LinuxFileObservationSession : IAsyncDisposable
 {
+    private static string WorkerName => OperatingSystem.IsMacOS() ? "Darwin file observation worker" : "Linux file observation worker";
+
     // An explicit plan deadline wins if it arrives first; an unbudgeted plan still bounds each file read.
     private static readonly TimeSpan DefaultObservationDeadline = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan DefaultCleanupDeadline = TimeSpan.FromMilliseconds(500);
@@ -413,28 +483,51 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
 
     internal async Task<(byte[] Bytes, string ResolvedPath)> ObserveAsync(string path, int maximumBytes, CancellationToken cancellationToken)
     {
+        var reply = await ObserveCoreAsync(path, maximumBytes, null, null, cancellationToken).ConfigureAwait(false);
+        return (reply.Content, Encoding.UTF8.GetString(reply.Resolved));
+    }
+
+    internal async Task<(byte[] Bytes, decimal Modified)> ObserveDiagnosticAsync(string path, int maximumBytes,
+        string project, TimeSpan? remaining, CancellationToken cancellationToken)
+    {
+        var reply = await ObserveCoreAsync(path, maximumBytes, project, remaining, cancellationToken).ConfigureAwait(false);
+        return (reply.Content, reply.Modified.TotalNanoseconds);
+    }
+
+    private async Task<LinuxFileObservationWire.Reply> ObserveCoreAsync(string path, int maximumBytes, string? project,
+        TimeSpan? remaining, CancellationToken cancellationToken)
+    {
         // The caller's cancellation is checked before any path work is dispatched.
         cancellationToken.ThrowIfCancellationRequested();
+        long started = remaining is null ? 0 : Stopwatch.GetTimestamp();
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_ownership.UnresolvedReason is string unresolved)
                 throw new LinuxFileObservationUnavailableException(
-                    $"No Linux file observation worker can be created while an earlier one is still owned: {unresolved}");
+                    $"No {WorkerName} can be created while an earlier one is still owned: {unresolved}");
             if (_unavailable) throw Unavailable(_startFailure);
             // The frame is settled before any worker exists and outside the transport handler
             // below: a path that cannot be a request must not abandon a worker that is still able
             // to serve the next, ordinary probe.
-            var request = LinuxFileObservationWire.Request(path, maximumBytes);
+            var request = LinuxFileObservationWire.WriteRequest(path, maximumBytes, project);
             if (_replies is null) StartChild();
             cancellationToken.ThrowIfCancellationRequested();
+            var deadline = _observationDeadline;
+            if (remaining is { } time)
+            {
+                time -= Stopwatch.GetElapsedTime(started);
+                if (time <= TimeSpan.Zero)
+                    throw new LinuxFileObservationTimeoutException("The diagnostic observation deadline expired before a request was sent.");
+                if (time < deadline) deadline = time;
+            }
             // The wait for the reply is bounded by racing it, not by asking a blocked pipe read
             // to notice a token: a kernel-side wait cannot be interrupted from managed code.
-            var exchange = ExchangeAsync(request, maximumBytes);
+            var exchange = ExchangeAsync(request, maximumBytes, project is not null);
             try
             {
-                await exchange.WaitAsync(_observationDeadline, cancellationToken).ConfigureAwait(false);
+                await exchange.WaitAsync(deadline, cancellationToken).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -453,12 +546,12 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
             catch (Exception exception) when (exception is IOException or ObjectDisposedException)
             {
                 await AbandonAsync().ConfigureAwait(false);
-                throw new LinuxFileObservationUnavailableException($"The Linux file observation worker failed: {exception.Message}");
+                throw new LinuxFileObservationUnavailableException($"The {WorkerName} failed: {exception.Message}");
             }
             var reply = await exchange.ConfigureAwait(false);
             if (reply.Status != LinuxFileObservationWire.Ok)
                 throw LinuxFileObservationWire.Failure(reply, path);
-            return (reply.Content, Encoding.UTF8.GetString(reply.Resolved));
+            return reply;
         }
         finally
         {
@@ -466,11 +559,11 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
         }
     }
 
-    private async Task<LinuxFileObservationWire.Reply> ExchangeAsync(byte[] request, int maximumBytes)
+    private async Task<LinuxFileObservationWire.Reply> ExchangeAsync(byte[] request, int maximumBytes, bool scoped)
     {
         await _requests!.WriteAsync(request).ConfigureAwait(false);
         await _requests.FlushAsync().ConfigureAwait(false);
-        return await LinuxFileObservationWire.ReadReplyAsync(_replies!, maximumBytes, CancellationToken.None).ConfigureAwait(false);
+        return await LinuxFileObservationWire.ReadResponseAsync(_replies!, maximumBytes, scoped, CancellationToken.None).ConfigureAwait(false);
     }
 
     // An abandoned exchange can still fault when the pipe closes; its result is discarded here.
@@ -495,7 +588,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
             }
             // Unconfirmed: the exact process and its streams stay owned by the host until the
             // exit settles. They are never released early and never looked up again by identity.
-            const string reason = "the Linux file observation worker did not report exit after it was signalled";
+            string reason = $"the {WorkerName} did not report exit after it was signalled";
             _cleanupFailure = _ownership.Retain(reason, _exit, ReleaseOwned)
                 ? reason
                 : reason + "; an earlier unconfirmed worker is still owned";
@@ -510,7 +603,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     {
         if (_ownership.UnresolvedReason is string unresolved)
             throw new LinuxFileObservationUnavailableException(
-                $"No Linux file observation worker can be created while an earlier one is still owned: {unresolved}");
+                $"No {WorkerName} can be created while an earlier one is still owned: {unresolved}");
         var assemblyPath = typeof(LinuxFileObservationSession).Assembly.Location;
         if (string.IsNullOrWhiteSpace(assemblyPath))
             throw SetUnavailable(new InvalidOperationException("The stateless worker assembly path is unavailable."));
@@ -532,7 +625,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
         try
         {
             worker = Process.Start(startInfo)
-                ?? throw new InvalidOperationException("Could not start the Linux file observation worker.");
+                ?? throw new InvalidOperationException($"Could not start the {WorkerName}.");
         }
         catch (Exception exception) when (exception is InvalidOperationException or Win32Exception or IOException or UnauthorizedAccessException)
         {
@@ -549,12 +642,12 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     {
         _unavailable = true;
         _startFailure = cause;
-        return new LinuxFileObservationUnavailableException($"Could not start the Linux file observation worker: {cause.Message}");
+        return new LinuxFileObservationUnavailableException($"Could not start the {WorkerName}: {cause.Message}");
     }
 
     private static LinuxFileObservationUnavailableException Unavailable(Exception? cause) => new(cause is null
-        ? "The Linux file observation worker is not available."
-        : $"Could not use the Linux file observation worker: {cause.Message}");
+        ? $"The {WorkerName} is not available."
+        : $"Could not use the {WorkerName}: {cause.Message}");
 
     private async Task AbandonAsync()
     {
@@ -566,7 +659,7 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
             ReleaseOwned();
             return;
         }
-        const string reason = "the Linux file observation worker did not report exit after it was signalled";
+        string reason = $"the {WorkerName} did not report exit after it was signalled";
         if (_ownership.Retain(reason, _exit, ReleaseOwned))
             _cleanupFailure = reason;
         else

@@ -59,6 +59,7 @@ STOCK_FIRST_SCOPE = "stock-first"
 LOOSE_STOCK_SCOPE = "stock-first-loose"
 STOCK_FIRST_SCOPES = (STOCK_FIRST_SCOPE, LOOSE_STOCK_SCOPE)
 GUEST_PAIRED_SCOPE = "guest-paired"
+ASSEMBLED_SCOPE = "candidate-windows"
 GUEST_FIXTURE = "fixture/CleanWindowsReceiver.exe"
 GUEST_FILES = Path(__file__).resolve().parent / "fixtures" / "CleanWindowsGuest"
 GUEST_SCRIPTS = (
@@ -450,10 +451,27 @@ def retain_failed_boot_markers(scratch, output, evidence):
         evidence["setup_markers_failure"] = {"type": type(error).__name__, "status": "not-retained"}
 
 
+def require_registered_package(record, identity, files, executables):
+    observer = record['observer']
+    require(record['card'] == observer['card'] == 'NCD-047'
+            and record['platform'] == observer['platform'] == 'windows-x64'
+            and observer['sourceSha'] == identity['GITHUB_SHA']
+            and observer['runId'] == int(identity['GITHUB_RUN_ID'])
+            and observer['attempt'] == int(identity['GITHUB_RUN_ATTEMPT'])
+            and record['packageSha256'] == files['candidate.zip']['sha256']
+            and record['hostSha256'] == executables['host']
+            and record['packageMembers']['bridge/FlaUIBridge.exe'] == executables['bridge']
+            and record['packageMembers']['NetCoreDbg.Mcp.Stateless.dll'] == executables['server'],
+            'The registered Windows package differs from the guest input or observing job')
+    if identity.get('BOOT_MODE') == 'qualification':
+        require(all(record.get(key) == observer.get(key) for key in ('sourceSha', 'runId', 'attempt')),
+                'Qualification may not substitute a prior registered package')
+
+
 def prepare_guest_media(payload, scratch, output, evidence, *, scope="preflight"):
     input_tree = scratch / "input"
     account = "ncd051" + secrets.token_hex(5)
-    guest_paired = scope == GUEST_PAIRED_SCOPE
+    guest_paired = scope in (GUEST_PAIRED_SCOPE, ASSEMBLED_SCOPE)
     files = stage_payload(payload, input_tree / "payload", guest_paired=guest_paired)
     if not guest_paired and files["candidate.zip"]["sha256"] != CANDIDATE_SHA256:
         raise ValueError("Staged archive does not match the authenticated historical package")
@@ -461,6 +479,9 @@ def prepare_guest_media(payload, scratch, output, evidence, *, scope="preflight"
         require(all(files.get(f"fixture/{name}", {}).get("sha256") == digest for name, digest in LOOSE_PROFILE.items())
                 and files[PAYLOAD_FILES[2]]["sha256"] == "23fc802866a03c5aa02484937d61ecbccf0ca731718d1840b0871f153340a823",
                 "The staged loose profile or original Samsung stock adapter differs from the authenticated files")
+    if scope == ASSEMBLED_SCOPE:
+        require(all(files.get(name, {}).get("bytes") for name in ("client/CleanWindowsMcpProbe.dll", "client/coreclr.dll")),
+                "The assembled guest requires the self-contained SDK probe and private CLR on its input ISO")
     if guest_paired:
         require(files[PAYLOAD_FILES[2]]["sha256"] == "23fc802866a03c5aa02484937d61ecbccf0ca731718d1840b0871f153340a823",
                 "Paired guest input is not the authenticated Samsung stock adapter")
@@ -470,12 +491,18 @@ def prepare_guest_media(payload, scratch, output, evidence, *, scope="preflight"
                 and "framework" not in runtime and "frameworks" not in runtime,
                 "Paired guest fixture is not the intended self-contained Windows Desktop runtime")
     executables = installed_executable_hashes(input_tree / "payload" / "candidate.zip", guest_paired=guest_paired)
+    if scope == ASSEMBLED_SCOPE:
+        record = read_observation(payload.parent / "ncd-051-host-inputs/candidate.json")
+        require_registered_package(record, evidence["identity"], files, executables)
+        evidence["candidate"] = record
     scripts = input_tree / "guest"
     scripts.mkdir()
     if scope in STOCK_FIRST_SCOPES:
         (scripts / STOCK_FIRST_SCOPE).touch()
     if guest_paired:
         (scripts / GUEST_PAIRED_SCOPE).touch()
+    if scope == ASSEMBLED_SCOPE:
+        (scripts / "guest-product").touch()
     for name in GUEST_SCRIPTS:
         shutil.copyfile(GUEST_FILES / name, scripts / name)
     answer = render_answer(
@@ -694,27 +721,31 @@ def receiver_environment_matches(environment, paths, oracle):
             and observed_path(environment["NATIVE_DISCOVERY_ORACLE_DIR"]) == oracle)
 
 
-def require_sdk_journey(receipts, paths):
-    outgoing = read_sdk_wire(receipts / "client/stdio.client-to-server.jsonl")
-    incoming = read_sdk_wire(receipts / "client/stdio.server-to-client.jsonl")
+def require_sdk_journey(receipts, paths, *, wire=None, completed=True):
+    if wire is None:
+        outgoing = read_sdk_wire(receipts / "client/stdio.client-to-server.jsonl")
+        incoming = read_sdk_wire(receipts / "client/stdio.server-to-client.jsonl")
+    else:
+        outgoing, incoming = wire
     require([frame.get("method") for frame in outgoing] == [
-        "initialize", "notifications/initialized", "tools/list", "tools/call", "tools/call", "tools/call"],
-        "Expected one original SDK sequence with initialize, tools/list, and three scoped tool calls")
-    initialize, initialized, catalog, launch, invoke, stop = outgoing
+        "initialize", "notifications/initialized", "tools/list", *["tools/call"] * (3 if completed else 2)],
+        "Expected the original SDK initialization and scoped tool calls")
+    initialize, initialized, catalog, launch, invoke, *stop = outgoing
     require("id" not in initialized and initialize["params"]["protocolVersion"] == "2025-11-25"
             and initialize["params"]["clientInfo"]["name"] == "CleanWindowsMcpProbe",
             "Original SDK initialization does not identify the expected client and protocol")
     tool_names = ("start_debug", "ui_invoke", "stop_debug")
-    launch_params, invoke_params, stop_params = (frame["params"] for frame in (launch, invoke, stop))
-    require(tuple(params.get("name") for params in (launch_params, invoke_params, stop_params)) == tool_names
-            and invoke_params["arguments"] == {"automation_id": "PatternInvoke"}
-            and stop_params.get("arguments") in (None, {}), "Missing the one exact original PatternInvoke request")
+    launch_params, invoke_params, *stop_params = (frame["params"] for frame in (launch, invoke, *stop))
+    require(tuple(params.get("name") for params in (launch_params, invoke_params, *stop_params)) ==
+            (tool_names if completed else tool_names[:2]) and invoke_params["arguments"] == {"automation_id": "PatternInvoke"}
+            and all(params.get("arguments") in (None, {}) for params in stop_params),
+            "Missing the one exact original PatternInvoke request")
     arguments = launch_params["arguments"]
     require(observed_path(arguments["program"]) == paths["fixture"] and observed_path(arguments["cwd"]) == paths["fixture"].parent
             and arguments.get("pre_build") is False and arguments.get("stop_at_entry") is False
             and receiver_environment_matches(arguments["env"], paths, paths["workspace"] / "oracle"),
             "Original SDK launch does not target the admitted receiver and private oracle")
-    request_ids = [frame["id"] for frame in (initialize, catalog, launch, invoke, stop)]
+    request_ids = [frame["id"] for frame in (initialize, catalog, launch, invoke, *stop)]
     require(all(type(cid) in (int, str) for cid in request_ids) and len(set(request_ids)) == len(request_ids),
             "Original SDK requests do not have distinct correlation IDs")
     replies = []
@@ -727,36 +758,44 @@ def require_sdk_journey(receipts, paths):
     seen_ids = [frame["id"] for frame in replies]
     require(all(type(cid) in (int, str) for cid in seen_ids) and seen_ids == request_ids,
             "Original SDK replies do not match the request correlation IDs")
-    ready, tools, launched, invoked, stopped = (frame["result"] for frame in replies)
+    ready, tools, launched, invoked, *stopped = (frame["result"] for frame in replies)
     catalog_names = [tool["name"] for tool in tools["tools"]]
     require(ready["protocolVersion"] == "2025-11-25" and tools.get("nextCursor") is None
             and all(catalog_names.count(name) == 1 for name in tool_names),
             "Original SDK initialize and tools/list replies do not admit the journey")
     start = content_envelope(launched)["data"]
     result = content_envelope(invoked)["data"]
-    end = content_envelope(stopped)
     require(start["success"] is True and observed_path(start["program"]) == paths["fixture"],
             "Original SDK start_debug reply does not identify the receiver")
     require(result.get("invoked") is True and result.get("automationId") == "PatternInvoke"
             and result.get("name") == "Pattern action" and result.get("controlType") == "Button"
             and result.get("method") == "InvokePattern", "Original SDK Invoke reply does not confirm the scoped button")
-    require(end.get("state") == "idle" and end["data"].get("success") is True,
-            "Original SDK stop_debug reply did not confirm a clean stop")
+    if completed:
+        end = content_envelope(stopped[0])
+        require(end.get("state") == "idle" and end["data"].get("success") is True,
+                "Original SDK stop_debug reply did not confirm a clean stop")
 
 
-def require_receiver(directory, fixture, hwnd, *, direct=False):
+def require_receiver(directory, fixture, hwnd, *, direct=False, product=False, attach=False):
     require(positive_int(hwnd), "Terminal receipt did not identify a live receiver HWND")
     counters = None
     prefix = "direct-" if direct else ""
-    names = ("ready", "exit") if direct else ("ready", "before", "after", "exit")
-    for seq, name in enumerate(names):
+    steps = [("ready", None)]
+    if attach:
+        steps += [("attached", "pattern-sample"), ("detached", "pattern-sample")]
+    elif not direct:
+        steps += [("before", "pattern-sample"), ("after", "pattern-sample")]
+    if product:
+        steps += [("effect-armed", "smoke-arm"), ("effect-settled", "pattern-sample")]
+    steps.append(("exit", "exit"))
+    for seq, (name, action) in enumerate(steps):
         original = read_observation(directory / f"{prefix}receiver-{name}.json")
         require(original["pid"] == fixture["pid"] and original["processStartTicks"] == fixture["startTicks"]
                 and original["schemaVersion"] == 1 and original["seq"] == seq and original["rejections"] == [],
                 f"Raw receiver {name} does not match the owned fixture PID, lifetime and sequence")
         if seq:
             command = read_observation(directory / f"{prefix}receiver-command-{seq}.json")
-            require(command == {"seq": seq, "action": "exit" if name == "exit" else "pattern-sample"},
+            require(command == {"seq": seq, "action": action},
                     f"Raw receiver {name} is not paired to the original command")
         if name == "exit":
             require(original["phase"] == "exited" and original["exitRequested"] is True and original["windows"] == []
@@ -770,7 +809,7 @@ def require_receiver(directory, fixture, hwnd, *, direct=False):
                     and window["visible"] is True and window["identityKind"] == "hwnd"
                     and window["root"]["automationId"] == "ScopedRoot", f"Raw receiver {name} HWND or root changed")
         controls = original["patternControls"]
-        invoke_count = int(not direct and seq >= 2)
+        invoke_count = int(not direct and not attach and seq >= 2)
         require(all(type(controls[key]) is int and controls[key] == expected for key, expected in (
             ("invokeCount", invoke_count), ("buttonPointerCount", 0), ("replacementInvokeCount", 0))),
             f"Raw receiver {name} does not show one original Invoke and zero pointer presses")
@@ -1170,6 +1209,15 @@ def require_guest_completion(media, output, evidence, *, stock_first=False, gues
         require(not (guest_paired and stock_first)
                 and guest_paired == (evidence["media"].get("fixture_profile") == GUEST_PAIRED_SCOPE),
                 "Guest completion cannot substitute another fixture profile")
+        if (guest.get("status") != expected and evidence.get("identity", {}).get("BOOT_SCOPE") == ASSEMBLED_SCOPE
+                and (receipts / "client/failed-terminal.json").is_file()
+                and not (receipts / "client/attach").is_dir()):
+            from tests.native_clean_windows_product import inspect_failed_effect
+
+            try:
+                evidence["windows_effect_failure"] = inspect_failed_effect(receipts / "client")
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+                evidence["windows_effect_failure"] = {"status": "unverified", "error": str(error)}
         require(guest.get("status") == expected and guest.get("taskLogonType") == "Interactive"
                 and guest.get("taskRunLevel") == "Limited" and zero_exit(guest.get("lastTaskResult")),
                 f"Guest did not complete the admitted journey: {guest.get('phase', 'no receipt')}")
@@ -1230,12 +1278,18 @@ def require_guest_completion(media, output, evidence, *, stock_first=False, gues
                     and re.fullmatch(r"[1-9][0-9]{17}", process["startTicks"])
                     and observed_path(process["imagePath"]) == paths["host" if role == "peer" else role],
                     f"Original {role} lifetime is not bound to the terminal receipt and admitted image")
-        require_sdk_journey(receipts, paths)
-        require_receiver(receipts / "client", processes["fixture"], terminal["receiverHwnd"])
+        assembled = evidence.get("identity", {}).get("BOOT_SCOPE") == ASSEMBLED_SCOPE
+        if not assembled:
+            require_sdk_journey(receipts, paths)
+        require_receiver(receipts / "client", processes["fixture"], terminal["receiverHwnd"], product=assembled)
         require_process_audit(receipts, guest, session, consumer, processes, rejected_pid, paths, evidence["media"])
         require(terminal["stdinClosed"] is True and terminal["stdoutEof"] is True and terminal["forcedCleanup"] is False
                 and zero_exit(terminal["peerExitCode"]) and zero_exit(terminal["fixtureExitCode"]),
                 "Original consumer evidence does not establish natural EOF and fixture retirement")
+        if assembled:
+            from tests.native_clean_windows_product import require_product_journey
+
+            require_product_journey(receipts, paths, processes, evidence)
         if direct is not None:
             return {"directControl": direct, "ordinaryReceiver": processes["fixture"], "receiverHwnd": terminal["receiverHwnd"]}
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
@@ -1449,10 +1503,11 @@ def host_admission(env, system, machine, interactive):
     scope = env.get("BOOT_SCOPE", "")
     stock_first = interactive and scope in STOCK_FIRST_SCOPES
     paired = interactive and scope == GUEST_PAIRED_SCOPE
+    registered = interactive and scope == ASSEMBLED_SCOPE
     mode = "diagnostic"
-    if interactive and not (stock_first or paired):
+    if interactive and not (stock_first or paired or registered):
         mode = "preflight"
-    elif paired and env.get("BOOT_MODE") == "qualification":
+    elif (paired or registered) and env.get("BOOT_MODE") == "qualification":
         mode = "qualification"
     required = {
         "GITHUB_ACTIONS": "true",
@@ -1460,8 +1515,8 @@ def host_admission(env, system, machine, interactive):
         "GITHUB_EVENT_NAME": "workflow_dispatch",
         "GITHUB_JOB": "clean-windows-interactive" if interactive else "clean-windows-boot",
         "GITHUB_RUN_ATTEMPT": "1",
-        "BOOT_CARD": "NCD-051",
-        "BOOT_SCOPE": scope if stock_first or paired else "preflight",
+        "BOOT_CARD": "NCD-047" if registered else "NCD-051",
+        "BOOT_SCOPE": scope if stock_first or paired or registered else "preflight",
         "BOOT_MODE": mode,
         "BOOT_PLATFORM": "windows-x64",
     }
@@ -1494,7 +1549,7 @@ def main():
     required = host_admission(os.environ, platform.system(), platform.machine(), interactive)
     scope = required["BOOT_SCOPE"]
     stock_first = scope in STOCK_FIRST_SCOPES
-    guest_paired = scope == GUEST_PAIRED_SCOPE
+    guest_paired = scope in (GUEST_PAIRED_SCOPE, ASSEMBLED_SCOPE)
 
     def interrupted(signum, _frame):
         signal.signal(signal.SIGINT, signal.SIG_IGN)

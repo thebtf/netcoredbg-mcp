@@ -11,7 +11,9 @@ from .native_physical_click_consumer import DesktopWitness, SIGNATURE
 from .native_pointer_scroll_consumer import require_stationary_pointer
 from .native_pointer_witness_check import command, delta
 from .native_provider_evidence import original_tool_pairs, require_single_lifetime
-from .native_window_discovery_consumer import Call, DecoyOracle, Oracle, Recorder, call, require, require_fresh_pair, state, wait_for_phase, witness_log
+from .native_window_discovery_consumer import (
+    Call, DecoyOracle, ObservationError, Oracle, Recorder, call, require, require_fresh_pair, state, wait_for_phase, witness_log,
+)
 
 CASE = 'fallback-pointer-comparison'
 BUTTON = {'automation_id': 'PointerTarget'}
@@ -163,6 +165,13 @@ def observe(case, reply, first, last, foreign):
     return {**facts, 'outcome': 'physical-delivery', 'point': point}
 
 
+def checked_observation(case, reply, before, after, decoy):
+    try:
+        return observe(case, reply, before, after, decoy)
+    except ObservationError as error:
+        raise ObservationError(f'{case[0]} request {reply.request["id"]}: {error}') from error
+
+
 def replay(frames, fixture_journal, decoy_journal, cases=CASES):
     pairs = original_tool_pairs(frames)
     tools = {tool for _, tool, _, _ in cases}
@@ -194,7 +203,8 @@ def replay(frames, fixture_journal, decoy_journal, cases=CASES):
         require((receiver['pid'], receiver['processStartTicks'], receiver['hwnd']) ==
                 (bound['pid'], bound['started'], bound['windows']['main']['hwnd']), 'original receiver lifetime changed')
         require_fresh_pair((d0['sampledSeq'], d0), (d1['sampledSeq'], d1), bound)
-        restored[label] = {'case': label, **observe(case, Call(tool, action_args, req, res), before, after, (d0, d1))}
+        reply = Call(tool, action_args, req, res)
+        restored[label] = {'case': label, **checked_observation(case, reply, before, after, (d0, d1))}
         origins[label] = {'firstRequest': request_id, 'nextStageRequest': after_id}
     require_single_lifetime(pairs, origins)
     return restored
@@ -303,7 +313,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, cases
             last_decoy = await foreign(label + '/after')
             last = await sample(label + '/after', point_key)
             other_after = require_fresh_pair(first_decoy, last_decoy, bound)
-            facts = observe(case, reply, first, last, (first_decoy[1], other_after))
+            facts = checked_observation(case, reply, first, last, (first_decoy[1], other_after))
             results[tool][0].append({'case': label, **facts})
             results[tool][1].append(reply)
     for tool, (facts, calls) in results.items():

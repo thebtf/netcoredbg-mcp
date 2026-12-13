@@ -77,7 +77,7 @@ internal static partial class Program
         /// bridge profile publishes XPath, so its own resolution answers that call.
         /// </summary>
         private static CallToolResult? LegacyActionInputResult(string name, Dictionary<string, JsonElement> args,
-            string state, bool bridgeRoute)
+            string state, bool bridgeRoute, bool desktopAvailable)
         {
             if (!NativeUiActionContract.TryParseKind(ActionKindName(name), out var kind))
                 return LegacyError("The action is not one of the released pattern actions.", state);
@@ -88,16 +88,22 @@ internal static partial class Program
 
             if (kind == UiActionKind.FileDialog)
             {
-                if (NativeUiActionContract.FileDialogInputError(request) is { } error)
-                    return LegacyError(error, state, FileDialogNotDispatched());
-                return bridgeRoute ? null : LegacyError("The packaged provider is required for an owned file dialog.", state, FileDialogNotDispatched());
+                if (desktopAvailable || !IsAbsolutePosixFilePath(request.DialogPath!))
+                {
+                    if (NativeUiActionContract.FileDialogInputError(request) is { } error)
+                        return LegacyError(error, state, FileDialogNotDispatched());
+                }
+                else if (string.IsNullOrWhiteSpace(request.AcceptButton))
+                    return LegacyError("accept_button is required", state, FileDialogNotDispatched());
+                return !desktopAvailable || bridgeRoute ? null :
+                    LegacyError("The packaged provider is required for an owned file dialog.", state, FileDialogNotDispatched());
             }
 
             if (kind == UiActionKind.Realize)
             {
                 if (NativeUiActionContract.RealizationInputError(request) is { } error)
                     return LegacyError(error, state);
-                return bridgeRoute ? null : LegacyError(NativeUiActionContract.RealizationUnsupportedReason, state);
+                return !desktopAvailable || bridgeRoute ? null : LegacyError(NativeUiActionContract.RealizationUnsupportedReason, state);
             }
 
             if (kind == UiActionKind.SelectItems && bridgeRoute && NativeUiActionContract.CanonicalSelectionMode(request.Mode) is null)
@@ -109,7 +115,7 @@ internal static partial class Program
                     : null;
             }
 
-            if (!bridgeRoute && !string.IsNullOrEmpty(request.XPath))
+            if (desktopAvailable && !bridgeRoute && !string.IsNullOrEmpty(request.XPath))
                 return LegacyError(NativeUiActionContract.FallbackXPathToggleReason, state);
             if (!NativeUiActionContract.HasCriterion(request))
             {

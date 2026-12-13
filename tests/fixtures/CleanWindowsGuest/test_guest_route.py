@@ -1258,6 +1258,28 @@ class GuestRouteTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 boot.require_guest_completion(media, output, evidence)
             self.assertEqual(evidence["desktop_experience"], "observed-in-standard-user-console-session")
+    def test_registered_package_must_bind_the_actual_guest_executables(self):
+        identity = dict(GITHUB_SHA='e' * 40, GITHUB_RUN_ID='400', GITHUB_RUN_ATTEMPT='1')
+        record = dict(card='NCD-047', platform='windows-x64', packageSha256='a' * 64, hostSha256='b' * 64,
+                      observer=dict(card='NCD-047', platform='windows-x64', sourceSha='e' * 40, runId=400, attempt=1),
+                      packageMembers={'bridge/FlaUIBridge.exe': 'c' * 64, 'NetCoreDbg.Mcp.Stateless.dll': 'd' * 64})
+        files = {'candidate.zip': {'sha256': 'a' * 64}}
+        actual = dict(host='b' * 64, bridge='c' * 64, server='d' * 64)
+        boot.require_registered_package(record, identity, files, actual)
+        qualification = {**identity, 'BOOT_MODE': 'qualification'}
+        current = {**record, 'sourceSha': 'e' * 40, 'runId': 400, 'attempt': 1}
+        boot.require_registered_package(current, qualification, files, actual)
+        for changed in ({'runId': 399}, {'attempt': 2}, {'sourceSha': 'a' * 40}):
+            with self.subTest(changed=changed), self.assertRaisesRegex(RuntimeError, 'prior registered package'):
+                boot.require_registered_package({**current, **changed}, qualification, files, actual)
+        for member in actual:
+            with self.subTest(member=member), self.assertRaisesRegex(RuntimeError, 'registered Windows package'):
+                boot.require_registered_package(record, identity, files, {**actual, member: '0' * 64})
+        for changed in ({**record, 'packageSha256': '0' * 64},
+                        {**record, 'observer': {**record['observer'], 'runId': 399}}):
+            with self.assertRaisesRegex(RuntimeError, 'registered Windows package'):
+                boot.require_registered_package(changed, identity, files, actual)
+
     def test_wrong_attempt_or_job_cannot_enter_kvm_route(self):
         env = {
             "GITHUB_ACTIONS": "true",
@@ -1287,7 +1309,13 @@ class GuestRouteTests(unittest.TestCase):
         self.assertEqual(boot.host_admission(paired, "Linux", "x86_64", True)["BOOT_SCOPE"], boot.GUEST_PAIRED_SCOPE)
         qualification = {**paired, "BOOT_MODE": "qualification"}
         self.assertEqual(boot.host_admission(qualification, "Linux", "x86_64", True)["BOOT_MODE"], "qualification")
-        for wrong in ({**paired, "BOOT_MODE": "preflight"},
+        registered = {**stock_first, "BOOT_CARD": "NCD-047", "BOOT_SCOPE": "candidate-windows"}
+        self.assertEqual(boot.host_admission(registered, "Linux", "x86_64", True)["BOOT_CARD"], "NCD-047")
+        candidate = {**registered, "BOOT_MODE": "qualification"}
+        self.assertEqual(boot.host_admission(candidate, "Linux", "x86_64", True)["BOOT_MODE"], "qualification")
+        for wrong in ({**registered, "BOOT_CARD": "NCD-051"}, {**candidate, "BOOT_MODE": "preflight"},
+                      {**registered, "GITHUB_JOB": "candidate-install"}, {**paired, "BOOT_CARD": "NCD-047"},
+                      {**paired, "BOOT_MODE": "preflight"},
                       {**qualification, "GITHUB_RUN_ATTEMPT": "2"},
                       {**qualification, "BOOT_SCOPE": "stock-first"},
                       {**stock_first, "BOOT_MODE": "preflight"},
@@ -1521,6 +1549,26 @@ class GuestRouteTests(unittest.TestCase):
         self.assertEqual(observed["boundWer"]["pid"], 92)
         for name in ("late", "reusedFault", "unboundWer", "runtime"):
             self.assertIs(observed[name], True, name)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell headless check")
+    def test_guest_launch_selects_the_product_session_without_changing_the_other_modes(self):
+        mode = r"""
+$ErrorActionPreference='Stop'
+$script = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'Invoke-GuestProbe.ps1'),[ref]$null,[ref]$null)
+$fn = $script.Find({param($item) $item -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $item.Name -eq 'Get-ProbeArguments'}, $false)
+. ([scriptblock]::Create($fn.Extent.Text))
+foreach ($variant in 0..7) {
+    try { Get-ProbeArguments 'E:payload' 'C:work area' 'C:out' ([bool]($variant -band 1)) ([bool]($variant -band 2)) ([bool]($variant -band 4)) }
+    catch { if ($_.Exception.Message -notmatch 'Conflicting') { throw }; 'refused' }
+}
+"""
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', mode],
+                                cwd=boot.GUEST_FILES, capture_output=True, text=True, timeout=10,
+                                creationflags=subprocess.CREATE_NO_WINDOW, check=True)
+        base = r'"E:payload" "C:work area" "C:out"'
+        self.assertEqual(result.stdout.splitlines(), [base, base + ' --stock-first', base + ' --guest-ordinary',
+                                                     'refused', 'refused', 'refused', base + ' --guest-product', 'refused'])
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell headless check")
     def test_windows_powershell_parses_the_guest_files_and_observes_a_native_launch_failure(self):

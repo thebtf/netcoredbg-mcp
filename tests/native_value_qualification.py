@@ -27,9 +27,9 @@ from .native_value_memory import (
     require_current_after_step,
     require_explicit_evaluation,
 )
+from .native_debugger_platforms import replay_platform
 from .native_value_runner import (
     FIXTURE,
-    PLATFORMS,
     fixture_rows,
     observe,
     only,
@@ -291,9 +291,9 @@ def _record(key, details, peers, labels):
 
 
 def _pair_platform(origin):
-    require(origin.get("card") == PAIR_CARD and origin.get("scope") == "qualification"
-            and origin.get("platform") in PLATFORMS, "Expected the NCD-007 value origin")
-    return origin["platform"]
+    require(origin.get("card") == PAIR_CARD and origin.get("scope") == "qualification",
+            "Expected the NCD-007 value origin")
+    return replay_platform(origin)
 
 
 def replay(output: Path, *, origin: dict, controlled_adapter: dict) -> dict:

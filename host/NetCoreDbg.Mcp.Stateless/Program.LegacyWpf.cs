@@ -21,6 +21,8 @@ internal static partial class Program
 
     private sealed partial class DebugSessionRegistry
     {
+        private const string AnnotationMissing = "No annotation data. Call ui_take_annotated_screenshot first.";
+        private const string DragCacheMissing = "Drag endpoints are not verified. For AutomationIds, refresh the selected window tree first.";
         private LegacyWpfScope? _legacyWpfScope;
 
         private NativeHeldModifiers.Failure? RetireLegacyWpfScope() => RetireLegacyWpfScope(out _);
@@ -965,12 +967,15 @@ internal static partial class Program
             return LegacyError($"Element not found within {seconds.ToString("0.0################", CultureInfo.InvariantCulture)}s. Last error: {lastError}", state);
         }
 
+        private static bool TryReadLegacyInvokeSelector(JsonObject selectors, out UiActionRequest request) =>
+            NativeUiActionContract.TryReadSelector(UiActionKind.Invoke, selectors, out request) &&
+            NativeUiActionContract.HasCriterion(request);
+
         private static async Task<CallToolResult> InvokeLegacySelectorAsync(Dictionary<string, JsonElement> args, string state,
             LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
         {
             var selectors = JsonSerializer.SerializeToNode(args)!.AsObject();
-            if (!FlaUIBridge.Commands.NativeUiActionContract.TryReadSelector(FlaUIBridge.Commands.UiActionKind.Invoke, selectors, out var request) ||
-                !FlaUIBridge.Commands.NativeUiActionContract.HasCriterion(request))
+            if (!TryReadLegacyInvokeSelector(selectors, out var request))
                 return LegacyError("At least one search criterion must be provided.", state);
             if (scope.FindRequested && scope.Selection is null && scope.NamedObservation is null && scope.ObservedElement is not { Length: > 0 })
                 return LegacyError("The previous find did not establish a current invokable element.", state);
@@ -1172,6 +1177,18 @@ internal static partial class Program
             _nativeSceneBindings.TryGetValue(scope.SessionId, out var active) && ReferenceEquals(active, binding) &&
             _slots.TryGetValue(scope.SessionId, out var currentSlot) && ReferenceEquals(currentSlot, slot) && !slot.IsClosing;
 
+        private static string? LegacyTextKeyInputError(string name, JsonObject input, bool bridgeRoute, TimeSpan deadline,
+            out TimeSpan scheduledWait)
+        {
+            scheduledWait = default;
+            try
+            {
+                return NativeTextKeys.Parse(name, bridgeRoute, input).TryGetScheduledWait(deadline, out scheduledWait)
+                    ? null : NativeTextKeys.TimerRefusal;
+            }
+            catch (ArgumentException error) { return error.Message; }
+        }
+
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId,
             CancellationToken cancellationToken, JsonObject? gridRead, JsonObject? scopedKeys, ushort[]? heldModifiers)
@@ -1214,12 +1231,15 @@ internal static partial class Program
                 if (scopedLease is not null && (existingInputRoute || heldInput && name != NativeHeldModifiers.Read ||
                     name is "ui_switch_window" or "ui_close_window" or "ui_minimize_window"))
                     return LegacyUncertainError(scopedLease.Release.Pending + " " + scopedLease.Release.RecoveryGuidance, state);
-                if (ownsWindowSample && !Current()) return LegacyError("The selected window is no longer observable.", state);
+                if ((ownsWindowSample || !_desktopUiAvailable) && !Current())
+                    return LegacyError("The selected window is no longer observable.", state);
+                if (name is ("ui_switch_window" or "ui_close_window" or "ui_minimize_window") && HasHeldInput(scope))
+                    return LegacyError("Release the selected window's held modifiers before changing that window.", state);
+                if (!_desktopUiAvailable)
+                    return RefuseUnavailableDesktop(name, args, state, scope, deadline);
                 if (heldInput)
                     return await CallHeldModifiersAsync(name, heldModifiers, state, scope, binding, slot.LegacyStealthEffective, Current,
                         cancellation.Token).ConfigureAwait(false);
-                if (name is ("ui_switch_window" or "ui_close_window" or "ui_minimize_window") && HasHeldInput(scope))
-                    return LegacyError("Release the selected window's held modifiers before changing that window.", state);
                 if (name == "ui_send_system_event")
                 {
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
@@ -1233,7 +1253,7 @@ internal static partial class Program
                     // The action route needs no prior find: each action publishes its own
                     // selector and binds the element it resolves, once.
                     var bridgeRoute = binding.ActionsUseConfiguredBridge;
-                    if (LegacyActionInputResult(name, args, state, bridgeRoute) is { } invalid)
+                    if (LegacyActionInputResult(name, args, state, bridgeRoute, desktopAvailable: true) is { } invalid)
                         return invalid;
                     return await CallLegacyActionAsync(name, args, state, binding, Current, bridgeRoute, scope.Window,
                         cancellation.Token).ConfigureAwait(false);
@@ -1269,14 +1289,8 @@ internal static partial class Program
                 {
                     if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
                     var keyInput = NativeTextKeys.Arguments(name, args, slot.LegacyStealthEffective);
-                    TimeSpan scheduledWait;
-                    try
-                    {
-                        var plan = NativeTextKeys.Parse(name, binding.ActionsUseConfiguredBridge, keyInput);
-                        if (!plan.TryGetScheduledWait(deadline, out scheduledWait))
-                            return LegacyError(NativeTextKeys.TimerRefusal, state);
-                    }
-                    catch (ArgumentException error) { return LegacyError(error.Message, state); }
+                    if (LegacyTextKeyInputError(name, keyInput, binding.ActionsUseConfiguredBridge, deadline, out var scheduledWait) is { } invalidKeys)
+                        return LegacyError(invalidKeys, state);
                     var remaining = deadline - Stopwatch.GetElapsedTime(started);
                     if (remaining <= TimeSpan.Zero) return LegacyError("The keyboard delivery deadline expired before dispatch.", state);
                     cancellation.CancelAfter(remaining + scheduledWait);
@@ -1331,7 +1345,7 @@ internal static partial class Program
                     var cache = scope.GestureCache is { } dragCache && JsonNode.DeepEquals(chosen, dragCache.Window)
                         ? dragCache.Entries : null;
                     if (NativePhysicalClick.PrepareDragArguments(args, cache) is not { } prepared)
-                        return LegacyError("Drag endpoints are not verified. For AutomationIds, refresh the selected window tree first.", state);
+                        return LegacyError(DragCacheMissing, state);
                     var reply = await binding.ChangeControlAsync(name, prepared,
                         scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
                         handoff: null, cancellation.Token).ConfigureAwait(false);
@@ -1355,7 +1369,7 @@ internal static partial class Program
                         if (!NativePhysicalClick.TryReadAnnotatedArguments(args, out var elementId, out var generation))
                             return LegacyError("Invalid annotated click arguments.", state);
                         if (scope.LatestAnnotation is not { } published)
-                            return LegacyError("No annotation data. Call ui_take_annotated_screenshot first.", state);
+                            return LegacyError(AnnotationMissing, state);
                         if (generation is { } explicitGeneration && explicitGeneration != published.Generation)
                             return LegacyError($"Annotation generation {explicitGeneration} is stale; current is {published.Generation}. Take a new annotated screenshot before clicking.", state);
                         if (elementId < 1 || elementId > published.Frame.Marks.Length)
@@ -1441,9 +1455,7 @@ internal static partial class Program
                             _ => LegacyError(message ?? "The click was not dispatched.", state),
                         };
                     }
-                    var selectors = JsonSerializer.SerializeToNode(args)!.AsObject();
-                    if (!NativeUiActionContract.TryReadSelector(UiActionKind.Invoke, selectors, out var request) ||
-                        !NativeUiActionContract.HasCriterion(request))
+                    if (!TryReadLegacyInvokeSelector(JsonSerializer.SerializeToNode(args)!.AsObject(), out var request))
                         return LegacyError("Pass an exact control selector for the owned click.", state);
                     if (!string.IsNullOrEmpty(request.XPath))
                         return LegacyError("XPath click requires the FlaUI bridge. Use an exact AutomationId, name, control type, or root instead.", state);

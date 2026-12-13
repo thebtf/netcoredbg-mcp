@@ -64,7 +64,21 @@ internal static class Program
         button.Click += (_, _) => ++invokeCount;
         button.PreviewMouseDown += (_, _) => ++buttonPointerCount;
 
-        var root = new GroupBox { Header = "main", Content = button, Margin = new Thickness(12) };
+        var effects = new StackPanel();
+        effects.Children.Add(button);
+        var smokeButton = new Button { Content = "Smoke action", Padding = new Thickness(4) };
+        AutomationProperties.SetAutomationId(smokeButton, "SmokeInvoke");
+        var smokeInvokes = 0;
+        var smokePointerDown = 0;
+        var smokeEffect = Path.Combine(oracle, "smoke-effect.json");
+        string? arm = null;
+        var publication = "unarmed";
+        string? writeError = null;
+        string? callbackUtcTicks = null;
+        string? publicationUtcTicks = null;
+        smokeButton.PreviewMouseDown += (_, _) => ++smokePointerDown;
+        effects.Children.Add(smokeButton);
+        var root = new GroupBox { Header = "main", Content = effects, Margin = new Thickness(12) };
         AutomationProperties.SetAutomationId(root, "ScopedRoot");
         var window = new Window { Title = "Discovery Main", Width = 320, Height = 180, Content = root };
 
@@ -73,12 +87,42 @@ internal static class Program
         var stagingPath = observationPath + ".tmp";
         var sequence = 0;
         int? exitSequence = null;
+        smokeButton.Click += (_, _) =>
+        {
+            if (++smokeInvokes == 1 && arm is not null)
+            {
+                callbackUtcTicks = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
+                try
+                {
+                    var body = JsonSerializer.Serialize(new { pid, processStartTicks, arm,
+                        invokeCount = smokeInvokes, pointerCount = smokePointerDown });
+                    File.WriteAllText(smokeEffect + ".tmp", body);
+                    File.Move(smokeEffect + ".tmp", smokeEffect);
+                    publicationUtcTicks = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
+                    publication = "published";
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    publication = "write-failed";
+                    writeError = error.Message;
+                }
+            }
+            Publish(sequence, window);
+        };
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         timer.Tick += (_, _) =>
         {
             var action = ReadCommand(commandPath, sequence + 1);
             switch (action)
             {
+                case "smoke-arm":
+                    if (arm is null && smokeInvokes == 0 && smokePointerDown == 0 && !File.Exists(smokeEffect))
+                    {
+                        arm = Guid.NewGuid().ToString("N");
+                        publication = "armed";
+                    }
+                    Publish(++sequence, window);
+                    break;
                 case "pattern-sample":
                     Publish(++sequence, window);
                     break;
@@ -128,6 +172,8 @@ internal static class Program
                 ["seq"] = seq,
                 ["pid"] = pid,
                 ["processStartTicks"] = processStartTicks,
+                ["observedUtcTicks"] = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture),
+                ["debuggerAttached"] = Debugger.IsAttached,
                 ["phase"] = liveWindow is null ? "exited" : "main",
                 ["exitRequested"] = liveWindow is null,
                 ["windows"] = windows,
@@ -138,6 +184,18 @@ internal static class Program
                     ["buttonPointerCount"] = buttonPointerCount,
                     ["replacementInvokeCount"] = 0,
                 },
+            };
+            observation["smokeControls"] = new JsonObject
+            {
+                ["path"] = smokeEffect,
+                ["automationId"] = AutomationProperties.GetAutomationId(smokeButton),
+                ["arm"] = arm,
+                ["invokeCount"] = smokeInvokes,
+                ["pointerCount"] = smokePointerDown,
+                ["publication"] = publication,
+                ["writeError"] = writeError,
+                ["callbackUtcTicks"] = callbackUtcTicks,
+                ["publicationUtcTicks"] = publicationUtcTicks,
             };
             if (liveWindow is null)
                 observation["cleanup"] = "closed-all";

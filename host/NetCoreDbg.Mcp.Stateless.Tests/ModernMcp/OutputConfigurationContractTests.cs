@@ -248,10 +248,43 @@ public sealed class OutputConfigurationContractTests
         await process.StandardInput.FlushAsync(cancellationToken);
     }
 
+    [Fact]
+    public async Task LegacyDuplicateFields_RejectAmbiguousRequestsAndKeepTheConnectionUsable()
+    {
+        await WithHostAsync("100000", "10000000", async (process, _, token) =>
+        {
+            async Task<JsonObject> Exchange(string request)
+            {
+                await process.StandardInput.WriteLineAsync(request.AsMemory(), token);
+                await process.StandardInput.FlushAsync(token);
+                var line = await process.StandardOutput.ReadLineAsync(token);
+                Assert.NotNull(line);
+                return Assert.IsType<JsonObject>(JsonNode.Parse(line));
+            }
+
+            var hello = await Exchange("""{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"boundary","version":"1"}},"id":1}""");
+            Assert.Equal("2025-11-25", hello["result"]?["protocolVersion"]?.GetValue<string>());
+            await process.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""".AsMemory(), token);
+            var mutation = await Exchange("""{"jsonrpc":"2.0","method":"tools/call","params":{"name":"set_variable","arguments":{"variables_reference":1,"name":"x","name":"y","value":"2"}},"id":2}""");
+            var text = Assert.IsType<string>(mutation["result"]?["content"]?[0]?["text"]?.GetValue<string>());
+            Assert.Equal("Unsupported or invalid argument.", JsonNode.Parse(text)?["error"]?.GetValue<string>());
+            var query = await Exchange("""{"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_output_tail","arguments":{"lines":1,"lines":2}},"id":4}""");
+            Assert.Equal(-32602, query["error"]?["code"]?.GetValue<int>());
+            var expression = await Exchange("""{"jsonrpc":"2.0","method":"tools/call","params":{"name":"evaluate_expression","arguments":{"expression":"6 * 7","expression":"tupleVar"}},"id":6}""");
+            Assert.Equal(-32602, expression["error"]?["code"]?.GetValue<int>());
+            var snapshot = await Exchange("""{"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_snapshots","arguments":{"debugSessionId":"first","debugSessionId":"second"}},"id":7}""");
+            Assert.Equal(-32602, snapshot["error"]?["code"]?.GetValue<int>());
+            var valid = await Exchange("""{"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_output_tail","arguments":{"lines":"2"}},"id":5}""");
+            var tail = Assert.IsType<string>(valid["result"]?["content"]?[0]?["text"]?.GetValue<string>());
+            Assert.Equal(0, JsonNode.Parse(tail)?["data"]?["returned_lines"]?.GetValue<int>());
+        }, legacyCompat: true);
+    }
+
     private static async Task WithHostAsync(
         string entryLimit,
         string totalLimit,
-        Func<Process, Task<string>, CancellationToken, Task> assertContract)
+        Func<Process, Task<string>, CancellationToken, Task> assertContract,
+        bool legacyCompat = false)
     {
         var candidate = TestOutputPathResolver.ResolveProcess(
             Path.Combine(RepositoryLayout.Root, "host", "NetCoreDbg.Mcp.Stateless"),
@@ -273,6 +306,7 @@ public sealed class OutputConfigurationContractTests
         {
             process.StartInfo.ArgumentList.Add(argument);
         }
+        if (legacyCompat) process.StartInfo.ArgumentList.Add("--legacy-compat");
 
         // Override both limits only on this child so unrelated inherited configuration cannot mask the key under test.
         process.StartInfo.Environment[EntryLimit] = entryLimit;

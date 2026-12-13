@@ -205,6 +205,31 @@ def test_signed_release_rejects_a_different_hwnd_with_the_same_pid():
         composed.check_packets(before, after, [composed.held.CTRL_UP])
 
 
+@pytest.mark.parametrize('mutation', [None, 'last-packet', 'stale', 'foreign', 'live', 'incremented'])
+def test_terminal_snapshot_stays_bound_to_last_live_keyboard_sample(mutation):
+    owner = (10, 'first', '100')
+    other = dict(pid=15, processStartTicks='second', handle='200', role='decoy', seq=13, sampledSeq=13,
+                 keyboard={'packets': []}, events=dict(key=0, mouse=0, invoke=0, activated=1, focus=1),
+                 childEvents=dict(mouse=0, focus=0))
+    terminal = {k: v for k, v in other.items() if k != 'keyboard'}
+    terminal.update(seq=2147483648, exitRequested=True, visible=False,
+                    events={**other['events'], 'activated': 2, 'focus': 2})
+    target = dict(pid=10, processStartTicks='first', windows=[{'role': 'main', 'handle': '100'}])
+    desktop = dict(receiverOwner=0, decoyOwner=0, pressed=[], files={})
+    if mutation is None:
+        composed.check_retirement(owner, other, target, terminal, desktop)
+        return
+    if mutation == 'last-packet':
+        other['keyboard']['packets'].append({'vk': 17})
+    elif mutation == 'incremented':
+        terminal['events']['key'] = 1
+    else:
+        terminal.update({'stale': {'sampledSeq': 12}, 'foreign': {'handle': '201'},
+                         'live': {'exitRequested': False}}[mutation])
+    with pytest.raises(ValueError, match='input effect|foreign lifetime'):
+        composed.check_retirement(owner, other, target, terminal, desktop)
+
+
 def test_decoy_child_focus_cannot_be_claimed_as_owned_focus():
     owner = (55, 'owner-birth', '333')
     foreign = {'pid': 56, 'processStartTicks': 'decoy-birth', 'handle': '334', 'events': {}, 'childEvents': {'focus': 0}}
@@ -451,6 +476,7 @@ def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tm
         await replay.finish()
         assert owner == (55, target['fixture']['processStartTicks'], '333')
         assert foreign['pid'] == 56 and final['desktop']['affinity'] == 0x11
+        assert foreign['sampledSeq'] == final['fixture']['seq'] == len(receiver)
         assert len(replay.origins[composed.keys.TOOL]) == (2 if framework == 'wpf' else 1)
 
     if input_at:

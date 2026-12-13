@@ -44,6 +44,7 @@ def receipt(
     platform = origin.get("platform")
     require(
         origin.get("card") == CARD
+        and "assembly" not in origin
         and origin.get("scope") == "qualification"
         and platform in PLATFORMS,
         "Wrong installed debugger qualification",

@@ -35,7 +35,8 @@ def family_empty(platform: str, row: dict) -> bool:
             return False
         return (len({entry['pid'] for entry in members}) == len(members)
                 and [entry['pid'] for entry in members if entry['state'] == 'running'] == [row['observerPid']])
-    return platform == 'linux-x64' and row.get('kind') == 'child-subreaper' and row.get('waitStatus') == 'ECHILD'
+    return (platform in ('linux-x64', 'linux-arm64') and row.get('kind') == 'child-subreaper'
+            and row.get('waitStatus') == 'ECHILD')
 
 
 async def wait_for_family(platform: str, observe: Callable[[], dict], initial: dict) -> dict:

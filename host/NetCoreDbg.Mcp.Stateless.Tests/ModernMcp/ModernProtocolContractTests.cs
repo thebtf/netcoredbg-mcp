@@ -310,6 +310,8 @@ public sealed class ModernProtocolContractTests
                 Assert.Equal(2, references["data"]?["count"]?.GetValue<int>());
                 var context = await SearchAsync("get_source_context", new JsonObject { ["file"] = "Alpha.cs", ["line"] = 2, ["radius"] = 1 }, state);
                 Assert.Equal(3, Assert.IsType<JsonArray>(context["data"]?["lines"]).Count);
+                var coerced = await SearchAsync("get_source_context", new JsonObject { ["file"] = "Alpha.cs", ["line"] = "2.0", ["radius"] = true }, state);
+                Assert.True(JsonNode.DeepEquals(context["data"], coerced["data"]));
                 var search = await SearchAsync("search_source", new JsonObject { ["pattern"] = "SearchNeedle[0-9]+" }, state);
                 var searchData = Assert.IsType<JsonObject>(search["data"]);
                 Assert.Equal(root, searchData["project_root"]?.GetValue<string>());
@@ -771,6 +773,90 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_InventoryQueriesIgnoreExtraFieldsButDoNotForwardThem()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var response = await driver.SendRawRequestAsync("tools/list", new JsonObject(), new RequestId("inventory-catalog"));
+        var tools = Assert.IsType<JsonArray>(ModernMcpProcessDriver.RequireResult(response)["tools"]);
+        var schemas = tools.ToDictionary(tool => tool!["name"]!.GetValue<string>(), tool => tool!["inputSchema"]!);
+        foreach (var name in new[] { "get_debug_state", "get_threads", "get_progress", "get_modules",
+            "get_loaded_sources", "get_output_tail", "get_build_diagnostics" })
+        {
+            Assert.True(schemas[name]["additionalProperties"]!.GetValue<bool>());
+            var args = name == "get_output_tail" ? new JsonObject { ["lines"] = 1 } : new JsonObject();
+            var expected = await LegacyConsoleCallAsync(driver, name, args.DeepClone().AsObject(), new JsonObject());
+            args["unexpected"] = 1;
+            args["__invalid_legacy_arguments"] = true;
+            args["debugSessionId"] = "not-a-selected-session";
+            var observed = await LegacyConsoleCallAsync(driver, name, args, new JsonObject());
+            Assert.True(JsonNode.DeepEquals(expected, observed), name);
+        }
+        Assert.False(schemas["clear_breakpoints"]["additionalProperties"]!.GetValue<bool>());
+        var refused = await LegacyConsoleCallAsync(driver, "clear_breakpoints",
+            new JsonObject { ["unexpected"] = 1 }, new JsonObject());
+        Assert.Equal("Unsupported or invalid argument.", refused["error"]?.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task LegacyCompat_ProjectedInputsRejectMalformedArguments()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        foreach (var name in new[] { "get_debug_state", "get_threads", "get_progress", "get_modules",
+            "get_loaded_sources", "get_output_tail", "get_build_diagnostics", "get_call_stack", "get_scopes",
+            "get_variables", "evaluate_expression", "list_snapshots" })
+        {
+            var error = await Assert.ThrowsAsync<McpProtocolException>(async () => await driver.SendRawRequestAsync(
+                "tools/call", new JsonObject { ["name"] = name, ["arguments"] = new JsonArray() }, new RequestId($"malformed-{name}")));
+            Assert.Equal(McpErrorCode.InvalidParams, error.ErrorCode);
+        }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_IntegerFieldsApplyToBreakpointIntentWithoutCoercingText()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var file = BreakpointSourcePath;
+        var added = await LegacyConsoleCallAsync(driver, "add_breakpoint",
+            new JsonObject { ["file"] = file, ["line"] = " +02.0 ", ["condition"] = "01" }, new JsonObject());
+        Assert.Equal(2, added["data"]?["line"]?.GetValue<int>());
+        Assert.Equal("01", added["data"]?["condition"]?.GetValue<string>());
+        var rejected = await LegacyConsoleCallAsync(driver, "remove_breakpoint",
+            new JsonObject { ["file"] = file, ["line"] = "2\0" }, new JsonObject());
+        Assert.Equal("Invalid breakpoint line.", rejected["error"]?.GetValue<string>());
+        var removed = await LegacyConsoleCallAsync(driver, "remove_breakpoint",
+            new JsonObject { ["file"] = file, ["line"] = "2" }, new JsonObject());
+        Assert.True(removed["data"]?["removed"]?.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task LegacyCompat_InventoryPreservesIdleAndValidationErrors()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var threads = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), new JsonObject());
+        Assert.Equal("DAP client not running", threads["error"]?.GetValue<string>());
+        var sources = await LegacyConsoleCallAsync(driver, "get_loaded_sources", new JsonObject(), new JsonObject());
+        Assert.Equal("Adapter does not support loadedSources. This feature requires supportsLoadedSourcesRequest: true at initialize. Current netcoredbg builds usually do not advertise it.", sources["error"]?.GetValue<string>());
+        foreach (var lines in new JsonNode[] { -1, 0, 1, "0", true, " +1_0.00 ", "-01.0", "9223372036854775808", new string('9', 4300) })
+        {
+            var tail = await LegacyConsoleCallAsync(driver, "get_output_tail",
+                new JsonObject { ["lines"] = lines, ["unexpected"] = 1 }, new JsonObject());
+            Assert.Equal(0, tail["data"]?["returned_lines"]?.GetValue<int>());
+        }
+        foreach (var lines in new[] { "invalid", "1\0", "2\0a", "1__0", "1_", "_1", "1.", "1.1", "1e3", new string('9', 4301) })
+        {
+            var invalid = ModernMcpProcessDriver.RequireResult(await driver.CallToolRawAsync("get_output_tail",
+                new JsonObject { ["lines"] = lines }, new JsonObject(), new RequestId("invalid-lines")));
+            Assert.True(invalid["isError"]?.GetValue<bool>());
+            Assert.Contains("lines\n  Input should be a valid integer", invalid["content"]?[0]?["text"]?.GetValue<string>());
+            Assert.Null(invalid["structuredContent"]);
+        }
+    }
+
+    [Fact]
     public async Task LegacyCompat_IdleDebugState_ContainsTheIdleResourceStateAndAvailableActions()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
@@ -1038,10 +1124,13 @@ public sealed class ModernProtocolContractTests
         var other = new JsonObject { ["muxSessionId"] = "restart-other" };
         Assert.NotNull((await LegacyConsoleCallAsync(driver, "add_function_breakpoint", new JsonObject { ["function_name"] = "Example.Restart" }, owner))["data"]);
         var cwd = Path.GetDirectoryName(driver.InertProgramPath)!;
+        var savedProject = Path.Combine(cwd, $"{Guid.NewGuid():N}.csproj");
+        await File.WriteAllTextAsync(savedProject, "<Project />");
         var launch = new JsonObject
         {
             ["program"] = driver.InertProgramPath,
             ["cwd"] = cwd,
+            ["build_project"] = savedProject,
             ["args"] = new JsonArray("first argument", "second"),
             ["env"] = new JsonObject { ["RESTART_MARKER"] = "retained" },
             ["pre_build"] = false,
@@ -1055,6 +1144,7 @@ public sealed class ModernProtocolContractTests
         var denied = await LegacyConsoleCallAsync(driver, "restart_debug", new JsonObject { ["rebuild"] = false }, other);
         Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
         Assert.Equal(before, (await driver.ReadNativeActionsAsync()).Count);
+        File.Delete(savedProject);
         if (stopFirst)
             Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>());
 
@@ -1082,6 +1172,79 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_BuildDiagnostics_RestoreAndMissingProjectsRetainOnlyTheCurrentAttempt()
+    {
+        var scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            var project = Path.Combine(scratch, "Probe.csproj");
+            await File.WriteAllTextAsync(project, "<Project>");
+            await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+                ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat", "--project", scratch],
+                StartupDirectory: scratch), startupTimeout: TimeSpan.FromSeconds(10));
+            var owner = new JsonObject { ["muxSessionId"] = "failed-project" };
+            var launch = new JsonObject
+            {
+                ["program"] = Path.Combine(scratch, "Probe.dll"), ["build_project"] = project, ["pre_build"] = true,
+                ["build_configuration"] = "Release",
+            };
+            var failure = await LegacyConsoleCallAsync(driver, "start_debug", launch, owner, TimeSpan.FromSeconds(90));
+            Assert.Equal("Restore failed: 1 errors", failure["error"]?.GetValue<string>());
+            var data = Assert.IsType<JsonObject>(failure["data"]);
+            Assert.Equal("restore", data["command"]?.GetValue<string>());
+            Assert.Equal("Debug", data["configuration"]?.GetValue<string>());
+            Assert.Equal(1, data["errorCount"]?.GetValue<int>());
+            Assert.Equal("MSB4025", data["diagnostics"]?[0]?["code"]?.GetValue<string>());
+            var retained = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject { ["include_warnings"] = false }, owner);
+            Assert.True(JsonNode.DeepEquals(data, retained["data"]));
+
+            var disabled = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+            {
+                ["program"] = driver.InertProgramPath, ["pre_build"] = false, ["build_project"] = "missing.csproj",
+            }, owner);
+            Assert.Equal("Path does not exist: missing.csproj", disabled["error"]?.GetValue<string>());
+            var unchanged = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject { ["include_warnings"] = false }, owner);
+            Assert.True(JsonNode.DeepEquals(data, unchanged["data"]));
+
+            foreach (var path in new[] { Path.Combine(scratch, "missing.csproj"), "unknown folder/missing.csproj", null })
+            {
+                var request = launch.DeepClone().AsObject();
+                if (path is null) request.Remove("build_project");
+                else request["build_project"] = path;
+                var rejected = await LegacyConsoleCallAsync(driver, "start_debug", request, owner);
+                Assert.Equal(path is null
+                    ? "pre_build=True requires build_project path to .csproj file. Either provide build_project or set pre_build=False."
+                    : $"Path does not exist: {path}", rejected["error"]?.GetValue<string>());
+                Assert.Equal("idle", rejected["state"]?.GetValue<string>());
+                Assert.False(rejected.ContainsKey("data"));
+                var current = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
+                Assert.True(JsonNode.DeepEquals(new JsonObject { ["message"] = "No build has been performed yet." }, current["data"]));
+            }
+            Assert.Empty(await driver.ReadNativeActionsAsync());
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_BuildConfiguration_RefusesPathsAndCommandOptionsBeforeLaunch()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var owner = new JsonObject { ["muxSessionId"] = "configuration-owner" };
+        foreach (var configuration in new[] { "", "  ", "..", "../Debug", @"bin\Debug", "-c", "@settings", "Debug;Other=1", "Debug\0" })
+        {
+            var result = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+            {
+                ["program"] = driver.InertProgramPath,
+                ["build_configuration"] = configuration,
+                ["pre_build"] = false,
+            }, owner);
+            Assert.Equal("INVALID_TOOL_ARGUMENTS", result["error"]?.GetValue<string>());
+        }
+        Assert.Empty(await driver.ReadNativeActionsAsync());
+    }
+
+    [Fact]
     public async Task LegacyCompat_BuildDiagnostics_BeforeBuildReportsNoBuild()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
@@ -1099,7 +1262,7 @@ public sealed class ModernProtocolContractTests
         try
         {
             var project = Path.Combine(scratch, "BuildProbe.csproj");
-            var source = Path.Combine(scratch, "Program.cs");
+            var source = Path.Combine(scratch, "Program (legacy).cs");
             var output = Path.Combine(scratch, "bin", "Debug", "net8.0", "BuildProbe.dll");
             await File.WriteAllTextAsync(project, """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>""");
             await File.WriteAllTextAsync(Path.Combine(scratch, "NuGet.Config"), """<configuration><packageSources><clear /></packageSources></configuration>""");
@@ -1146,7 +1309,7 @@ public sealed class ModernProtocolContractTests
                 Assert.NotNull(filteredData["warningHint"]);
                 Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>());
 
-                await File.WriteAllTextAsync(source, "#error diagnostic-failure-probe\nSystem.Console.WriteLine(\"build-probe\");\n");
+                await File.WriteAllTextAsync(source, "#error diagnostic-failure-probe\n#warning hidden-by-default\nSystem.Console.WriteLine(\"build-probe\");\n");
                 var failed = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
                 {
                     ["program"] = output,
@@ -1155,10 +1318,14 @@ public sealed class ModernProtocolContractTests
                     ["build_configuration"] = "Release",
                     ["stop_at_entry"] = true,
                 }, owner, TimeSpan.FromSeconds(90));
-                Assert.NotNull(failed["error"]);
-                var latest = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
+                var failure = Assert.IsType<JsonObject>(failed["data"]);
+                Assert.Equal($"Build failed: {failure["errorCount"]} errors", failed["error"]?.GetValue<string>());
+                Assert.Equal("idle", failed["state"]?.GetValue<string>());
+                Assert.True(failure["warningCount"]?.GetValue<int>() > 0);
+                Assert.NotNull(failure["warningHint"]);
+                var latest = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject { ["include_warnings"] = false }, owner);
                 Assert.Null(latest["error"]);
-                var failure = Assert.IsType<JsonObject>(latest["data"]);
+                Assert.True(JsonNode.DeepEquals(failure, latest["data"]));
                 Assert.False(failure["success"]?.GetValue<bool>() ?? true);
                 Assert.Equal("failed", failure["state"]?.GetValue<string>());
                 Assert.Equal("build", failure["command"]?.GetValue<string>());
@@ -1166,17 +1333,54 @@ public sealed class ModernProtocolContractTests
                 Assert.Equal("Release", failure["configuration"]?.GetValue<string>());
                 Assert.NotEqual(0, Assert.IsType<int>(failure["exitCode"]?.GetValue<int>()));
                 Assert.True(failure["errorCount"]?.GetValue<int>() > 0);
-                Assert.Equal(0, failure["warningCount"]?.GetValue<int>());
                 var diagnostics = Assert.IsType<JsonArray>(failure["diagnostics"]);
                 Assert.Contains(diagnostics, item => item?["severity"]?.GetValue<string>() == "error"
                     && item?["code"]?.GetValue<string>() == "CS1029" && item?["file"]?.GetValue<string>() == source
                     && item?["line"]?.GetValue<int>() == 1);
                 Assert.DoesNotContain(diagnostics, item => item?["code"]?.GetValue<string>() == "CS1030");
+                var unfiltered = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
+                Assert.Contains(Assert.IsType<JsonArray>(unfiltered["data"]?["diagnostics"]), item => item?["code"]?.GetValue<string>() == "CS1030");
             }
             finally
             {
                 await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner, TimeSpan.FromSeconds(15)));
             }
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Theory]
+    [InlineData(1200, 256, false)]
+    [InlineData(600, 9000, true)]
+    public async Task LegacyCompat_BuildDiagnostics_LargeFailureKeepsLaunchReasonWithoutPartialOutput(
+        int lines, int width, bool truncated)
+    {
+        var scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            var project = Path.Combine(scratch, "Probe.csproj");
+            await File.WriteAllTextAsync(project, """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>""");
+            await File.WriteAllTextAsync(Path.Combine(scratch, "NuGet.Config"), """<configuration><packageSources><clear /></packageSources></configuration>""");
+            var warnings = string.Concat(Enumerable.Repeat($"#warning {new string('w', width)}\n", lines));
+            await File.WriteAllTextAsync(Path.Combine(scratch, "Program.cs"), warnings + "#error refused-launch\nSystem.Console.WriteLine(17);\n");
+            await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+                ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat", "--project", scratch],
+                StartupDirectory: scratch), startupTimeout: TimeSpan.FromSeconds(10));
+            var owner = new JsonObject { ["muxSessionId"] = "failed-large-build" };
+            var failure = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+            {
+                ["program"] = Path.Combine(scratch, "bin", "Release", "net8.0", "Probe.dll"),
+                ["build_project"] = project, ["build_configuration"] = "Release", ["pre_build"] = true,
+            }, owner, TimeSpan.FromSeconds(90));
+            var error = Assert.IsType<string>(failure["error"]?.GetValue<string>());
+            if (truncated) Assert.Equal("Build failed: diagnostic counts are unavailable.", error);
+            else Assert.Matches(@"^Build failed: [1-9][0-9]* errors$", error);
+            Assert.Equal("idle", failure["state"]?.GetValue<string>());
+            Assert.False(failure.ContainsKey("data"));
+            var details = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
+            Assert.Equal("Build diagnostics exceed the native 256 KiB response limit.", details["error"]?.GetValue<string>());
+            Assert.False(details.ContainsKey("data"));
+            Assert.Empty(await driver.ReadNativeActionsAsync());
         }
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
@@ -1225,15 +1429,20 @@ public sealed class ModernProtocolContractTests
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
 
-    [Fact]
-    public async Task LegacyCompat_RestartWithoutRebuild_PreservesSavedPreBuildAndRefusesCompilerFailure()
+    [Theory]
+    [InlineData(0, 0, false, "Debug")]
+    [InlineData(0, 0, false, "Staging-x64")]
+    [InlineData(1200, 256, false, "Debug")]
+    [InlineData(600, 9000, true, "Debug")]
+    public async Task LegacyCompat_RestartWithoutRebuild_PreservesSavedPreBuildAndRefusesCompilerFailure(
+        int warningLines, int warningWidth, bool truncated, string configuration)
     {
         var scratch = ModernMcpScratchDirectory.Create();
         try
         {
             var project = Path.Combine(scratch, "BuildProbe.csproj");
             var source = Path.Combine(scratch, "Program.cs");
-            var output = Path.Combine(scratch, "bin", "Debug", "net8.0", "BuildProbe.dll");
+            var output = Path.Combine(scratch, "bin", configuration, "net8.0", "BuildProbe.dll");
             await File.WriteAllTextAsync(project, """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>""");
             await File.WriteAllTextAsync(Path.Combine(scratch, "NuGet.Config"), """<configuration><packageSources><clear /></packageSources></configuration>""");
             await File.WriteAllTextAsync(source, "System.Console.WriteLine(\"build-probe\");\n");
@@ -1250,14 +1459,29 @@ public sealed class ModernProtocolContractTests
                     ["program"] = output,
                     ["pre_build"] = true,
                     ["build_project"] = project,
-                    ["build_configuration"] = "Debug",
+                    ["build_configuration"] = configuration,
                     ["stop_at_entry"] = true,
                 }, owner, TimeSpan.FromSeconds(90));
                 Assert.True(started["data"]?["success"]?.GetValue<bool>());
                 Assert.True(File.Exists(output));
-                await File.WriteAllTextAsync(source, "public static class Program { public static void Main() { int value = ; } }\n");
+                var warnings = string.Concat(Enumerable.Repeat($"#warning {new string('w', warningWidth)}\n", warningLines));
+                await File.WriteAllTextAsync(source, warnings + "#error refused-restart\nSystem.Console.WriteLine(17);\n");
                 var restarted = await LegacyConsoleCallAsync(driver, "restart_debug", new JsonObject { ["rebuild"] = false }, owner, TimeSpan.FromSeconds(90));
-                Assert.Equal("START_DEBUG_BUILD_FAILED", restarted["error"]?.GetValue<string>());
+                var build = await LegacyConsoleCallAsync(driver, "get_build_diagnostics", new JsonObject(), owner);
+                var error = Assert.IsType<string>(restarted["error"]?.GetValue<string>());
+                if (truncated) Assert.Equal("Build failed: diagnostic counts are unavailable.", error);
+                else Assert.Matches(@"^Build failed: [1-9][0-9]* errors$", error);
+                if (warningLines > 0)
+                {
+                    Assert.Equal("Build diagnostics exceed the native 256 KiB response limit.", build["error"]?.GetValue<string>());
+                    Assert.False(build.ContainsKey("data"));
+                }
+                else
+                {
+                    Assert.Equal(configuration, build["data"]?["configuration"]?.GetValue<string>());
+                    Assert.Equal($"Build failed: {build["data"]?["errorCount"]} errors", error);
+                }
+                Assert.False(restarted.ContainsKey("data"));
                 Assert.Equal("idle", restarted["state"]?.GetValue<string>());
                 Assert.Single(await driver.ReadNativeActionsAsync(), static action => action.Command == "launch");
             }
@@ -6654,6 +6878,88 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_StoppedInspectionProjectsExtrasWithoutChangingExecutionAuthority()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", SupportsSetVariable: true)),
+            startupTimeout: TimeSpan.FromSeconds(10));
+        var owner = new JsonObject { ["muxSessionId"] = "inspection-owner" };
+        var other = new JsonObject { ["muxSessionId"] = "inspection-other" };
+        const string extras = "unrecognized-session";
+        const string expression = " \t6 * 7\r\n";
+        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("inspection-catalog")));
+        var tools = Assert.IsType<JsonArray>(catalog["tools"]).ToDictionary(static tool => tool!["name"]!.GetValue<string>());
+        foreach (var name in new[] { "get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "list_snapshots" })
+        {
+            var schema = tools[name]!["inputSchema"]!;
+            Assert.True(schema["additionalProperties"]?.GetValue<bool>());
+            Assert.False(schema["properties"]!.AsObject().ContainsKey("debugSessionId"));
+        }
+        var evaluation = tools["evaluate_expression"]!;
+        Assert.Contains("expression", Assert.IsType<JsonArray>(evaluation["inputSchema"]?["required"]).Select(static field => field!.GetValue<string>()));
+        Assert.True(evaluation["annotations"]?["destructiveHint"]?.GetValue<bool>());
+        Assert.False(tools["set_variable"]?["inputSchema"]?["additionalProperties"]?.GetValue<bool>() ?? true);
+
+        var started = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner);
+        Assert.True(started["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var stack = await LegacyConsoleCallAsync(driver, "get_call_stack",
+                new JsonObject { ["levels"] = 1, ["debugSessionId"] = extras }, owner);
+            var frame = Assert.Single(Assert.IsType<JsonArray>(stack["data"]?["frames"]))!["id"]!.GetValue<int>();
+            var scopes = await LegacyConsoleCallAsync(driver, "get_scopes", new JsonObject { ["debugSessionId"] = extras }, owner);
+            var local = Assert.Single(Assert.IsType<JsonArray>(scopes["data"]), item => item?["name"]?.GetValue<string>() == "Locals");
+            var reference = local!["variablesReference"]!.GetValue<int>();
+            var variables = await LegacyConsoleCallAsync(driver, "get_variables",
+                new JsonObject { ["variables_reference"] = reference, ["debugSessionId"] = extras }, owner);
+            var variable = Assert.Single(Assert.IsType<JsonArray>(variables["data"]), item => item?["name"]?.GetValue<string>() == "intVar");
+            Assert.Equal("42", variable?["value"]?.GetValue<string>());
+
+            var args = new JsonObject { ["expression"] = expression, ["frame_id"] = frame, ["debugSessionId"] = extras };
+            var denied = await LegacyConsoleCallAsync(driver, "evaluate_expression", args, other);
+            Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+            foreach (var invalid in new[]
+            {
+                new JsonObject { ["debugSessionId"] = extras },
+                new JsonObject { ["expression"] = 42, ["debugSessionId"] = extras },
+                new JsonObject { ["expression"] = expression, ["frame_id"] = "not-a-frame", ["debugSessionId"] = extras },
+            })
+            {
+                var refused = await LegacyConsoleCallAsync(driver, "evaluate_expression", invalid, owner);
+                Assert.NotNull(refused["error"]);
+            }
+            var mutation = await LegacyConsoleCallAsync(driver, "set_variable", new JsonObject
+            {
+                ["variables_reference"] = reference, ["name"] = "intVar", ["value"] = "77", ["debugSessionId"] = extras,
+            }, owner);
+            Assert.Equal("Unsupported or invalid argument.", mutation["error"]?.GetValue<string>());
+
+            var evaluated = await LegacyConsoleCallAsync(driver, "evaluate_expression", args, owner);
+            Assert.Equal("42", evaluated["data"]?["result"]?.GetValue<string>());
+            var actions = await driver.ReadNativeActionsAsync();
+            var native = JsonNode.Parse(Assert.Single(actions, static action => action.Command == "evaluate").Detail!)?["arguments"];
+            Assert.True(JsonNode.DeepEquals(new JsonObject { ["expression"] = expression, ["frameId"] = frame, ["context"] = "watch" }, native));
+            Assert.DoesNotContain(actions, static action => action.Command == "setVariable");
+
+            var saved = await LegacyConsoleCallAsync(driver, "create_snapshot", new JsonObject { ["name"] = "before" }, owner);
+            Assert.Equal("before", saved["data"]?["name"]?.GetValue<string>());
+            var listed = await LegacyConsoleCallAsync(driver, "list_snapshots", new JsonObject { ["debugSessionId"] = extras }, owner);
+            var snapshot = Assert.Single(Assert.IsType<JsonArray>(listed["data"]?["snapshots"]));
+            Assert.Equal("before", snapshot?["name"]?.GetValue<string>());
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
+    }
+
+    [Fact]
     public async Task LegacyCompat_InspectionReadsAreShared_BreakpointAndEvaluationMutationsAreOwnerBound()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
@@ -7208,6 +7514,45 @@ public sealed class ModernProtocolContractTests
             }
         }
         Assert.Empty(differences);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("null")]
+    [InlineData("0")]
+    public async Task LegacyCompat_InitialScopes_ReadLocalsWithoutStackSelection(string? requestedFrame)
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", SupportsDelayedStackTraceLoading: true)),
+            startupTimeout: TimeSpan.FromSeconds(10));
+        var owner = new JsonObject { ["muxSessionId"] = "initial-scope-owner" };
+        var other = new JsonObject { ["muxSessionId"] = "other-reader" };
+        var start = await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, owner);
+        Assert.True(start["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+            var stale = await LegacyConsoleCallAsync(driver, "get_scopes", new JsonObject { ["frame_id"] = 999 }, owner);
+            Assert.NotNull(stale["error"]);
+            var args = new JsonObject();
+            if (requestedFrame is not null) args["frame_id"] = JsonNode.Parse(requestedFrame);
+            var response = await LegacyConsoleCallAsync(driver, "get_scopes", args, owner);
+            var locals = Assert.Single(Assert.IsType<JsonArray>(response["data"]), item => item?["name"]?.GetValue<string>() == "Locals");
+            var foreign = await LegacyConsoleCallAsync(driver, "get_scopes", new JsonObject(), other);
+            Assert.NotNull(foreign["error"]);
+            var variables = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
+            {
+                ["variables_reference"] = locals!["variablesReference"]!.GetValue<int>(),
+            }, owner);
+            Assert.Contains(Assert.IsType<JsonArray>(variables["data"]), item =>
+                item?["name"]?.GetValue<string>() == "intVar" && item["value"]?.GetValue<string>() == "42");
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
     }
 
     [Fact]
@@ -8190,10 +8535,16 @@ public sealed class ModernProtocolContractTests
         {
             var list = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/list", new JsonObject(), new RequestId("legacy-resources-list")));
             var resources = Assert.IsType<JsonArray>(list["resources"]);
-            var output = Assert.Single(resources, item => item?["uri"]?.GetValue<string>() == "debug://output");
-            var threads = Assert.Single(resources, item => item?["uri"]?.GetValue<string>() == "debug://threads");
-            Assert.Equal("text/plain", output?["mimeType"]?.GetValue<string>());
-            Assert.Equal("application/json", threads?["mimeType"]?.GetValue<string>());
+            var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
+            var released = JsonNode.Parse(await File.ReadAllTextAsync(baseline))!["catalog"]!["resources"]!.AsObject();
+            Assert.Equal(released.Count, resources.Count);
+            foreach (var (uri, expected) in released)
+            {
+                var resource = Assert.Single(resources, item => item?["uri"]?.GetValue<string>() == uri);
+                Assert.Equal(expected!["name"]?.GetValue<string>(), resource!["name"]?.GetValue<string>());
+                Assert.Equal(expected["mimeType"]?.GetValue<string>(), resource["mimeType"]?.GetValue<string>());
+                Assert.Equal(expected["description"]?.GetValue<string>(), resource["description"]?.GetValue<string>());
+            }
             Assert.True(driver.Client.ServerCapabilities?.Resources?.Subscribe);
             foreach (var uri in new[] { "debug://output", "debug://output", "debug://threads", "debug://threads" })
                 _ = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/subscribe", new JsonObject { ["uri"] = uri }, new RequestId(Guid.NewGuid().ToString("N"))));
@@ -8235,6 +8586,35 @@ public sealed class ModernProtocolContractTests
             Assert.Equal("initial\nsubscribed\nafter-unsubscribe\n", after["contents"]?[0]?["text"]?.GetValue<string>());
         }
         finally { Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>()); }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_IdleStop_NotifiesSubscribedResetResources()
+    {
+        var updates = new ConcurrentQueue<string>();
+        using var signal = new SemaphoreSlim(0);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            NotificationHandler: (notification, _) =>
+            {
+                if (notification.Params?["uri"]?.GetValue<string>() is { } uri)
+                {
+                    updates.Enqueue(uri);
+                    signal.Release();
+                }
+                return ValueTask.CompletedTask;
+            }), startupTimeout: TimeSpan.FromSeconds(10));
+        string[] reset = ["debug://output", "debug://state", "debug://threads"];
+        foreach (var uri in reset.Append("debug://breakpoints"))
+            _ = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/subscribe",
+                new JsonObject { ["uri"] = uri }, new RequestId(uri)));
+
+        var stopped = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), new JsonObject());
+        Assert.True(stopped["data"]?["success"]?.GetValue<bool>());
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        foreach (var _ in reset) await signal.WaitAsync(timeout.Token);
+        Assert.Equal(reset, updates.Order(StringComparer.Ordinal));
+        Assert.Empty(await driver.ReadNativeActionsAsync());
     }
 
     [Fact]

@@ -1,4 +1,4 @@
-"""Observe the released stock-adapter EnC boundary on both installed Linux peers."""
+"""Observe the stock-adapter EnC boundary on both installed POSIX peers."""
 
 import asyncio
 import re

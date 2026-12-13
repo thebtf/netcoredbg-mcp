@@ -19,8 +19,14 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -n
             ($env:GITHUB_JOB -ceq 'raster-qualification' -and $env:PARITY_CARD -ceq 'NCD-036' -and
             $env:PARITY_MODE -ceq 'qualification' -and $env:RASTER_JOB_ID -cmatch '^[1-9][0-9]*$' -and $env:RASTER_ROOT))) -or
         ($env:GITHUB_JOB -ceq 'parity' -and $env:PARITY_CARD -ceq 'NCD-006' -and
-        (($env:PARITY_MODE -ceq 'qualification' -and $env:PARITY_DISPATCH_MODE -ceq 'qualification' -and
-            $env:PARITY_RUN_TITLE -ceq 'Native replacement / NCD-006') -or
+        (($env:CANDIDATE_SCOPE -ceq 'candidate-assembled' -and
+            $(python -I -S -B (Join-Path $PSScriptRoot 'native_ui_assembly_admission.py')) -ceq 'ADMITTED') -or
+        (!$env:CANDIDATE_SCOPE -and $env:PARITY_MODE -ceq 'qualification' -and $env:PARITY_DISPATCH_MODE -ceq 'qualification' -and
+        $env:PARITY_RUN_TITLE -ceq 'Native replacement / NCD-006') -or
+        ($env:PARITY_MODE -ceq 'qualification' -and $env:PARITY_DISPATCH_MODE -ceq 'diagnostic' -and
+        $env:CANDIDATE_SCOPE -ceq 'candidate-ui' -and $env:CANDIDATE_MODE -ceq 'diagnostic' -and
+        $env:CANDIDATE_RUN -cmatch '\A[1-9][0-9]*/[1-9][0-9]*\z' -and
+        $env:PARITY_RUN_TITLE -ceq 'Candidate diagnostic / candidate-ui / windows-x64') -or
         ($env:PARITY_MODE -ceq 'ui-downstream' -and $env:PARITY_DISPATCH_MODE -ceq 'diagnostic' -and
         $env:PARITY_RUN_TITLE -ceq 'Native diagnostic / NCD-006 / ui-downstream')) -and
         $env:PARITY_INSTALL_PLATFORM -ceq 'windows-x64' -and $env:PARITY_READ_PROFILE -ceq 'both' -and
@@ -40,9 +46,12 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -n
 $integrated = $env:PARITY_CARD -ceq 'NCD-006'
 $raster = $env:GITHUB_JOB -ceq 'raster-qualification'
 $observedStatus = if ($integrated)
-{ 'DISPLAY_LIFETIME_COMPLETED' } elseif ($raster)
-{ 'INSTALLED_RASTER_OBSERVED' } else
-{ 'INSTALLED_CLICK_OBSERVED' }
+{ 'DISPLAY_LIFETIME_COMPLETED' 
+} elseif ($raster)
+{ 'INSTALLED_RASTER_OBSERVED' 
+} else
+{ 'INSTALLED_CLICK_OBSERVED' 
+}
 $runnerEnvironment = $env:NCD031_RUNNER_ENVIRONMENT
 $evidencePath = Join-Path $env:RUNNER_TEMP 'ncd-031-display-topology.json'
 if ($integrated)
@@ -53,13 +62,15 @@ if ($integrated)
     {
         $directory = Get-Item -LiteralPath $path -Force
         if (!$directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint))
-        { throw 'NO_TOPOLOGY: the integrated display scratch must be an owned directory.' }
+        { throw 'NO_TOPOLOGY: the integrated display scratch must be an owned directory.' 
+        }
     }
     $evidencePath = Join-Path $displayRoot 'display-topology.json'
     $readyPath = Join-Path $displayRoot 'ready.json'
     $releasePath = Join-Path $displayRoot 'release.json'
     if ((Test-Path -LiteralPath $evidencePath) -or (Test-Path -LiteralPath $readyPath))
-    { throw 'NO_TOPOLOGY: the integrated display scratch already contains a controller receipt.' }
+    { throw 'NO_TOPOLOGY: the integrated display scratch already contains a controller receipt.' 
+    }
     [IO.File]::Open((Join-Path $displayRoot 'controller.lock'), [IO.FileMode]::CreateNew).Dispose()
 }
 $cleanupStarted = $false
@@ -114,14 +125,17 @@ function Read-LiveDisplayRelease([string] $Json, $Identity)
     $message = ConvertFrom-Json -InputObject $Json -AsHashtable -NoEnumerate
     if ($message -isnot [Collections.IDictionary] -or $message.Count -ne 2 -or
         $message.identity -isnot [Collections.IDictionary] -or $message.identity.Count -ne $Identity.Count)
-    { throw 'Malformed display release signal.' }
+    { throw 'Malformed display release signal.' 
+    }
     foreach ($key in $Identity.Keys)
     {
         if ($message.identity[$key] -isnot [string] -or $message.identity[$key] -cne $Identity[$key])
-        { throw 'The display release signal belongs to another controller or run.' }
+        { throw 'The display release signal belongs to another controller or run.' 
+        }
     }
     if ($message.state -isnot [string] -or $message.state -cnotin @('completed', 'aborted'))
-    { throw 'Invalid display release state.' }
+    { throw 'Invalid display release state.' 
+    }
     return $message.state
 }
 
@@ -133,7 +147,8 @@ function Wait-LiveDisplayRelease([long] $Deadline)
         {
             $signal = Get-Item -LiteralPath $releasePath -Force
             if ($signal.PSIsContainer -or ($signal.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $signal.Length -gt 4096)
-            { throw 'Invalid file for the display release signal.' }
+            { throw 'Invalid file for the display release signal.' 
+            }
             return Read-LiveDisplayRelease ([IO.File]::ReadAllText($releasePath)) $evidence.lifetime.identity
         }
         Start-Sleep -Milliseconds 200
@@ -650,12 +665,15 @@ function Find-ExtendedPair([object[]] $Inventory)
 function Get-LayoutKey([object[]] $Inventory, [switch] $IncludeMonitor)
 {
     $fields = @('Name', 'Primary', 'Left', 'Top', 'Right', 'Bottom')
-    if ($IncludeMonitor) { $fields += 'Monitor' }
+    if ($IncludeMonitor)
+    { $fields += 'Monitor' 
+    }
     if ($null -ne $evidence.before[0].Dpi)
     { $fields += 'Dpi'
     }
     if ($integrated)
-    { $fields += 'Interfaces' }
+    { $fields += 'Interfaces' 
+    }
     ($Inventory | Sort-Object Name | Select-Object -Property $fields | ConvertTo-Json -Compress -AsArray)
 }
 
@@ -1006,7 +1024,8 @@ try
             $observedPair = @(Find-ExtendedPair $afterRelease)
             if ((Test-ObservedHiDpi $evidence.before[0] $observedPair $afterRelease.Count) -cne 'ADMITTED' -or
                 (Get-LayoutKey $afterRelease -IncludeMonitor) -cne (Get-LayoutKey $evidence.during -IncludeMonitor))
-            { throw 'The owned live topology changed before the caller released it.' }
+            { throw 'The owned live topology changed before the caller released it.' 
+            }
         }
         if ($evidence.lifetime.release -ceq 'aborted')
         {

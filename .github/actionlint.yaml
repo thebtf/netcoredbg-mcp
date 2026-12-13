@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - ncd047-clean-intel
+    - ncd047-clean-apple-silicon

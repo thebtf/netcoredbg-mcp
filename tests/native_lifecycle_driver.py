@@ -33,7 +33,9 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from . import native_installed_pair as pair
@@ -48,6 +50,7 @@ from .installed_python_reference import (
     release_dependencies,
 )
 from .installed_reference_consumer import require
+from .native_debugger_platforms import ADDITIONAL, linux_attach_retry, replay_platform
 from .native_lifecycle_launch import (
     ATTACH_CASE_MEMORY,
     ATTACH_METRIC,
@@ -546,7 +549,10 @@ def observe_side(
     timed_out = False
     failure = None
     code: int | None = None
-    with stdout.open("wb") as out, stderr.open("wb") as diagnostics:
+    with ExitStack() as stack, stdout.open("wb") as out, stderr.open("wb") as diagnostics:
+        if platform_key in ADDITIONAL and plan["journey"] == "attach":
+            directory = stack.enter_context(TemporaryDirectory(prefix="n47-", dir="/tmp"))
+            argv[3:3] = ["--attach-temp", str(Path(directory).resolve(strict=True))]
         try:
             completed = subprocess.run(
                 argv,
@@ -729,7 +735,7 @@ def retain_compound_capture(scope: str, plan: dict, archive: Path, record: dict)
                 require(f"witnesses/{witness}/allocated-memory.json" in record["evidence"] and
                         observed["attach"]["caseMemory"] == cleanup["stages"]["attach"]["caseMemory"],
                         "The original allocation and threshold evidence were not retained")
-            if scope == "attach" and record["label"] == "candidate" and record["identity"]["platform"] == "linux-x64":
+            if scope == "attach" and record["label"] == "candidate" and linux_attach_retry(record["identity"]["platform"]):
                 require(all(f"witnesses/{witness}/{name}" in record["evidence"]
                             for name in ("sample-4.json", ATTACH_RETRY_WITNESS)),
                         "the retained attach retry witnesses are incomplete")
@@ -1090,13 +1096,30 @@ def run_compound(
         try:
             if role == "stock" and staged_stock is not None:
                 adapter, archive_path = staged_stock
-                asset, digest, _ = pair.STOCK[stamp["platform"]]
+                platform = stamp["platform"]
+                if platform in ADDITIONAL:
+                    from .native_install_runner import archive_member
+                    from .native_posix_provision_choice import HOSTS, recorded_release
+
+                    replay_platform(stamp)
+                    _, release, asset, _ = HOSTS[platform]
+                    recorded, = (item for item in recorded_release(release)["assets"] if item["name"] == asset)
+                    digest = recorded["digest"].removeprefix("sha256:")
+                    asset = f"{release}-{asset}"
+                else:
+                    asset, digest, _ = pair.STOCK[platform]
+                    release = pair.STOCK_RELEASE
                 require(archive_path.name == asset and pair.sha256(archive_path) == digest,
                         "The staged stock archive changed")
                 adapter_digest = pair.sha256(adapter)
                 require(stamp["stockAdapter"] == {"path": str(adapter), "sha256": adapter_digest},
                         "The staged stock adapter changed")
-                hashes.update(stockRelease=pair.STOCK_RELEASE, stockAdapter=adapter.name,
+                if platform in ADDITIONAL:
+                    member = adapter.relative_to(archive_path.parent / "stock").as_posix()
+                    require(stamp["stockAsset"]["member"] == member
+                            and stamp["stockAsset"]["memberSha256"] == adapter_digest == archive_member(archive_path, member),
+                            "The staged adapter is not the pinned archive member")
+                hashes.update(stockRelease=release, stockAdapter=adapter.name,
                               stockAdapterSha256=adapter_digest)
                 adapters[role] = adapter
             else:
