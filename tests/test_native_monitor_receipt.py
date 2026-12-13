@@ -266,7 +266,7 @@ def missing_buffer(call, available):
     return body
 
 
-def witness(label, seq, controls, next_request):
+def witness(label, seq, controls, next_request, focused=None):
     return json.dumps({
         "label": label,
         "observation": {
@@ -277,6 +277,7 @@ def witness(label, seq, controls, next_request):
             "processStartTicks": "639318997335128735",
             "exitRequested": False,
             "snapshotControls": controls,
+            "snapshotFocusedId": focused,
         },
         "nextRequest": next_request,
     })
@@ -361,20 +362,22 @@ def primary_journey(side="reference"):
         wire.frames[-1]["monotonicNs"] = (1 + number) * 1_000_000_000
     wire.call("ui_snapshot", {"snapshot": "again", "fields": FIELDS, "root_id": ROOT}, snapshot("again", BASE))
     wire.frames[-1]["monotonicNs"] = 4_000_000_000
-    # The retained focus pair: two captures of one unchanged scene and the diff between them.
-    # It is appended so the witness boundaries above keep the ids this fixture fixes.
+    # Enabled stays constant while keyboard focus moves between the two buttons.
     focus_fields = ["enabled", "focus"]
-    for name in ("focus-a", "focus-b"):
+    for name, focused in (("focus-a", CHANGED), ("focus-b", KEPT)):
         body = snapshot(name, BASE, fields=focus_fields)
         for row in body["elements"]:
-            row["focus"] = False
+            row["focus"] = row["element_id"] == focused
         body["evidence_refs"][0]["summary"] = f"returned={len(BASE)} omitted=0 fields=enabled,focus"
         wire.call("ui_snapshot", {"snapshot": name, "fields": focus_fields, "root_id": ROOT}, body)
     wire.call("ui_diff", {"before": "focus-a", "after": "focus-b", "fields": ["focus"]}, {
         "status": "PASS", "before": "focus-a", "after": "focus-b", "fields": ["focus"],
-        "added": [], "removed": [], "changed": [],
+        "added": [], "removed": [], "changed": [
+            {"element_id": CHANGED, "changes": {"focus": {"before": True, "after": False}}},
+            {"element_id": KEPT, "changes": {"focus": {"before": False, "after": True}}},
+        ],
         "evidence_refs": [{"kind": "ui_diff", "ref": "ui_diff:focus-a->focus-b",
-                           "summary": "added=0 removed=0 changed=0"}],
+                           "summary": "added=0 removed=0 changed=2"}],
     })
     for tool in TOOLS:
         satisfy_properties(wire, tool)
@@ -578,7 +581,13 @@ def journey_capture(tmp_path, *, keys):
             wire = _peer_journey(cell, side)
             label = ("fallback-" if cell == "fallback" else "") + "wpf-" + side
             (write / f"{label}-wire.json").write_text(json.dumps(wire.frames), encoding="utf-8")
-            (write / f"{label}-fixture-witnesses.jsonl").write_text(witnesses, encoding="utf-8")
+            scene = witnesses
+            if cell == "primary":
+                for seq, name, action, focused in ((5, "focus-a", "snapshot-focus-changed", CHANGED),
+                                                   (6, "focus-b", "snapshot-focus-kept", KEPT)):
+                    request = next(call["id"] for call in wire.calls if call["arguments"].get("snapshot") == name)
+                    scene += witness(action, seq, BASE, request, focused) + "\n"
+            (write / f"{label}-fixture-witnesses.jsonl").write_text(scene, encoding="utf-8")
             (write / f"{label}-decoy-witnesses.jsonl").write_text(decoys, encoding="utf-8")
             (write / f"{label}-processes.json").write_text(json.dumps({
                 "peer": {"exit_code": 0, "forced": False, "remaining_observed_processes": 0,
@@ -748,12 +757,57 @@ def test_the_primary_case_requires_the_original_focus_only_diff(tmp_path):
         _case_effects(damaged, "primary", "candidate")
 
 
+@pytest.mark.parametrize("damage", ["enabled-only", "unchanged", "foreign", "late", "numeric"])
+def test_focus_requires_both_real_controls_at_the_capture_boundaries(tmp_path, damage):
+    write, stamp = journey_capture(tmp_path, keys=list(CASES))
+    if damage in {"foreign", "late"}:
+        path = write / "wpf-candidate-fixture-witnesses.jsonl"
+        marks = [json.loads(line) for line in path.read_text().splitlines()]
+        if damage == "foreign":
+            marks[-1]["observation"]["snapshotFocusedId"] = CHANGED
+        else:
+            marks[-1]["nextRequest"] += 1
+        path.write_text("".join(json.dumps(mark) + "\n" for mark in marks), encoding="utf-8")
+    else:
+        path = write / "wpf-candidate-wire.json"
+        frames = load(path)
+        for frame in frames:
+            message = json.loads(frame["text"])
+            body = message.get("result", {}).get("structuredContent", {}).get("data", {})
+            if body.get("snapshot") == "focus-b" and damage == "unchanged":
+                for row in body["elements"]:
+                    row["focus"] = row["element_id"] == CHANGED
+            if body.get("before") == "focus-a":
+                if damage in {"enabled-only", "unchanged"}:
+                    body["changed"] = []
+                else:
+                    body["changed"][0]["changes"]["focus"]["before"] = 1
+            frame["text"] = json.dumps(message)
+        path.write_bytes(encoded(frames))
+    with pytest.raises(ValueError, match="focus|transition|fixture's own states"):
+        _case_effects(Capture(write, stamp), "primary", "candidate")
+
+
 def test_the_bridge_less_peer_is_not_asked_for_a_focus_diff(tmp_path):
     write, stamp = journey_capture(tmp_path, keys=list(CASES))
     capture = Capture(write, stamp)
     assert not [call for call in capture.peer_calls("fallback", "candidate")
                 if call.arguments.get("fields") == ["focus"]]
     assert _case_effects(capture, "fallback", "candidate")["kind"] == "refused"
+
+
+def test_a_fallback_refusal_cannot_stand_in_for_a_focus_comparison(tmp_path):
+    write, stamp = journey_capture(tmp_path, keys=list(CASES))
+    path = write / "fallback-wpf-candidate-wire.json"
+    frames = load(path)
+    for frame in frames:
+        message = json.loads(frame["text"])
+        if message.get("params", {}).get("name") == "ui_diff":
+            message["params"]["arguments"]["fields"] = ["focus"]
+            frame["text"] = json.dumps(message)
+    path.write_bytes(encoded(frames))
+    with pytest.raises(ValueError, match="unsupported fallback diff fields"):
+        _case_effects(Capture(write, stamp), "fallback", "candidate")
 
 
 def test_diff_must_follow_both_source_responses(tmp_path):

@@ -53,7 +53,8 @@ SNAPSHOT_SELECTORS = (
 
 
 class SnapshotOracle(Oracle):
-    commands = ("snapshot-sample", "snapshot-change", "snapshot-restore")
+    commands = ("snapshot-sample", "snapshot-change", "snapshot-restore",
+                "snapshot-focus-changed", "snapshot-focus-kept")
 
     def send(self, action: str) -> int:
         """Continue the published sequence, so a prior observer cannot make this one stale."""
@@ -81,6 +82,9 @@ class SnapshotOracle(Oracle):
                                 "the owned UI field does not contain the expected text")
                         witness_log(self.directory, action, raw, next_request=next_request)
                         return fixture, {"length": observed["length"], "sha256": observed["sha256"]}
+                    if action in ("snapshot-focus-changed", "snapshot-focus-kept"):
+                        target = MUTABLE if action == "snapshot-focus-changed" else KEPT
+                        require(raw.get("snapshotFocusedId") == target, "fixture did not transfer focus")
                     values = raw.get("snapshotControls")
                     if (
                         not isinstance(values, dict)
@@ -142,21 +146,20 @@ def check_duplicate(duplicate: Call, prior: list[Call]) -> None:
             "duplicate capture did not preserve the names")
 
 
-def unchanged_focus(first: Call, second: Call, diff: Call) -> None:
-    def sample(capture, name):
+def focus_transfer(first: Call, second: Call, diff: Call) -> None:
+    for capture, name, target in ((first, "focus-a", MUTABLE), (second, "focus-b", KEPT)):
         data = checked(capture, "PASS")
-        require(data.get("snapshot") == name and data.get("fields") == ["enabled", "focus"],
-                "wrong focus capture")
-        return {row["element_id"]: row["focus"] for row in data["elements"]}
-
-    before = sample(first, "focus-a")
-    after = sample(second, "focus-b")
+        rows = data.get("elements", [])
+        require(data.get("snapshot") == name and data.get("fields") == ["enabled", "focus"]
+                and len(rows) == 3 and {row["element_id"] for row in rows} == {ROOT, MUTABLE, KEPT}
+                and all(row.get("focus") is (row["element_id"] == target) and row.get("enabled") is True
+                        for row in rows), "snapshot did not reflect the fixture's keyboard focus")
     data = checked(diff, "PASS")
-    require(before and all(type(value) is bool for value in (*before.values(), *after.values()))
-            and before == after and data.get("fields") == ["focus"]
-            and data.get("before") == "focus-a" and data.get("after") == "focus-b"
-            and all(data.get(key) == [] for key in ("added", "removed", "changed")),
-            "focus diff did not match the unchanged snapshots")
+    require(data.get("fields") == ["focus"] and data.get("before") == "focus-a" and data.get("after") == "focus-b"
+            and data.get("added") == data.get("removed") == [] and data.get("changed") == [
+                {"element_id": MUTABLE, "changes": {"focus": {"before": True, "after": False}}},
+                {"element_id": KEPT, "changes": {"focus": {"before": False, "after": True}}},
+            ], "diff did not report both ends of the focus transfer")
 
 
 def changes(result: Call, baseline: str, later: str, *, changed: bool) -> None:
@@ -276,12 +279,14 @@ class Session:
         changes(unchanged, "initial", "same", changed=False)
 
         focus_fields = {"root_id": ROOT, "fields": ["enabled", "focus"]}
+        await self.oracle.observe("snapshot-focus-changed", self.wire.next_id)
         left = await self.capture("focus-a", focus_fields)
+        await self.oracle.observe("snapshot-focus-kept", self.wire.next_id)
         right = await self.capture("focus-b", focus_fields)
         focus_diff = await call(self.wire, "ui_diff", {
             "before": "focus-a", "after": "focus-b", "fields": ["focus"],
         })
-        unchanged_focus(left, right, focus_diff)
+        focus_transfer(left, right, focus_diff)
         calls.extend((left, right, focus_diff))
 
         # The one change this peer performs; both cases and every buffer refer to it.

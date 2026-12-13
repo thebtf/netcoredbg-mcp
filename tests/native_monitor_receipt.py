@@ -46,7 +46,8 @@ WAIT_TIMEOUT = "ui monitor wait timed out"
 MISSING_BUFFER = "event buffer not found"
 MISSING_SNAPSHOT = "snapshot not found"
 BLOCKED_BACKEND = "pywinauto"
-SCENES = frozenset({"main", "snapshot-sample", "snapshot-change", "snapshot-restore"})
+FOCUS_TARGETS = {"snapshot-focus-changed": CHANGED, "snapshot-focus-kept": KEPT}
+SCENES = frozenset({"main", "snapshot-sample", "snapshot-change", "snapshot-restore", *FOCUS_TARGETS})
 
 
 def profiles():
@@ -213,6 +214,7 @@ class Capture:
                     "pid": raw["pid"],
                     "started": raw["processStartTicks"],
                     "controls": controls,
+                    "focused": raw.get("snapshotFocusedId"),
                 }
             )
         require(marks, f"{cell}/{side}: the capture retained no fixture witness")
@@ -436,6 +438,7 @@ def _diff(call):
             require(
                 isinstance(delta, dict)
                 and set(delta) == {"before", "after"}
+                and all(type(value) is bool for value in delta.values())
                 and delta["before"] != delta["after"],
                 "a change row reports no transition",
             )
@@ -860,6 +863,8 @@ def _case_effects(capture, cell, side):
     calls = capture.peer_calls(cell, side)
     require(calls, f"{cell}/{side}: the case recorded no reply")
     if cell == "fallback":
+        require(all(call.arguments.get("fields") == [SCENE_FIELD] for call in calls if call.name == "ui_diff"),
+                f"{cell}/{side}: unsupported fallback diff fields")
         require(
             all(shape(call, cell)["kind"] in REFUSALS for call in calls),
             f"{cell}/{side}: the bridge-less peer claimed an observation it cannot make",
@@ -936,15 +941,12 @@ def _case_effects(capture, cell, side):
                     for name in (before, after)), f"{cell}/{side}: diff requested before its source capture returned")
         left = _state_at(base, states, captures[before]["request"])
         right = _state_at(base, states, captures[after]["request"])
-        expected = _expected_diff(left, right)
-        if call.arguments.get("fields") == ["focus"]:
-            earlier = captures[before]["rows"]
-            later = captures[after]["rows"]
-            require(before != after and earlier and earlier.keys() == later.keys()
-                    and all("focus" in row and row["focus"] is later[key].get("focus")
-                            for key, row in earlier.items()),
-                    f"{cell}/{side}: the focus diff lacks the unchanged original focus values")
+        fields = call.arguments.get("fields")
+        require(fields in ([SCENE_FIELD], ["focus"]), f"{cell}/{side}: unsupported diff fields")
+        if fields == ["focus"]:
+            left, right = _focus_states(capture, cell, side, captures[before], captures[after])
             focus += 1
+        expected = _expected_diff(left, right, fields[0])
         require(
             item["added"] == expected["added"]
             and item["removed"] == expected["removed"]
@@ -984,12 +986,29 @@ def _case_effects(capture, cell, side):
     }
 
 
-def _expected_diff(left, right):
+def _focus_states(capture, cell, side, before, after):
+    marks = [mark for mark in capture.scene(cell, side) if mark["label"] in FOCUS_TARGETS]
+    require([mark["label"] for mark in marks] == list(FOCUS_TARGETS) and marks[0]["seq"] < marks[1]["seq"]
+            and before["request"] < after["request"], f"{cell}/{side}: missing or reordered focus transfer")
+    states = []
+    for mark, sample in zip(marks, (before, after)):
+        target = FOCUS_TARGETS[mark["label"]]
+        require(mark["request"] == sample["request"] and mark["focused"] == target
+                and mark["controls"] == _controls(sample["rows"]) == {ROOT: True, CHANGED: True, KEPT: True},
+                f"{cell}/{side}: focus witness does not belong to the captured scene")
+        state = {key: key == target for key in mark["controls"]}
+        require(all(sample["rows"][key].get("focus") is value for key, value in state.items()),
+                f"{cell}/{side}: capture disagrees with fixture focus")
+        states.append(state)
+    return states
+
+
+def _expected_diff(left, right, field=SCENE_FIELD):
     """The difference the released projection must report between two scene states."""
     added = sorted(set(right) - set(left))
     removed = sorted(set(left) - set(right))
     changed = {
-        name: {SCENE_FIELD: {"before": left[name], "after": right[name]}}
+        name: {field: {"before": left[name], "after": right[name]}}
         for name in set(left) & set(right)
         if left[name] != right[name]
     }

@@ -14,6 +14,7 @@ internal sealed class SnapshotScene
 
     private readonly StackPanel _panel = new();
     private readonly Button _changed = Item("SnapshotChanged");
+    private readonly Button _kept = Item("SnapshotKept");
     private string? _lastLargeText;
     private string? _lastLargeDigest;
     internal GroupBox Root { get; } = new();
@@ -25,7 +26,7 @@ internal sealed class SnapshotScene
         AutomationProperties.SetAutomationId(Root, "SnapshotGroup");
         Root.Content = _panel;
         _panel.Children.Add(_changed);
-        _panel.Children.Add(Item("SnapshotKept"));
+        _panel.Children.Add(_kept);
 
         if (largeCase is not ("1" or "selection")) return;
         var selection = largeCase == "selection";
@@ -54,6 +55,15 @@ internal sealed class SnapshotScene
         // instead of depending on how WPF derives a button's accessible name from its content.
         AutomationProperties.SetName(item, id);
         return item;
+    }
+
+    internal string? FocusedId => _changed.IsKeyboardFocused ? AutomationProperties.GetAutomationId(_changed)
+        : _kept.IsKeyboardFocused ? AutomationProperties.GetAutomationId(_kept) : null;
+
+    internal bool FocusButton(bool kept)
+    {
+        var target = kept ? _kept : _changed;
+        return target.Focus() && target.IsKeyboardFocused;
     }
 
     internal bool Change()
