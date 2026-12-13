@@ -817,7 +817,7 @@ public sealed class ModernProtocolContractTests
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
-        var file = Path.ChangeExtension(driver.InertProgramPath, ".cs");
+        var file = BreakpointSourcePath;
         var added = await LegacyConsoleCallAsync(driver, "add_breakpoint",
             new JsonObject { ["file"] = file, ["line"] = " +02.0 ", ["condition"] = "01" }, new JsonObject());
         Assert.Equal(2, added["data"]?["line"]?.GetValue<int>());
