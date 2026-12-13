@@ -257,7 +257,10 @@ internal static class NativeControlFocus
                     if (!HoldsClick()) return Deny(NativePhysicalClick.Refused);
                     IUIAutomationElement? ResolveTarget() => endpointAutomationId is null
                         ? Resolve(root) : Find(root, endpointAutomationId, null, null);
-                    var target = ResolveTarget();
+                    var exactId = primary ? endpointAutomationId ?? (criteria is { Name: null, ControlType: null, RootId: null, XPath: null } ? autoId : null) : null;
+                    var target = endpointAutomationId is not null && exactId is not null && cache is not null
+                        ? root.FindFirst(TreeScope.TreeScope_Descendants, automation.CreatePropertyCondition(30011, exactId))
+                        : ResolveTarget();
                     if (target is null) return Deny(refused ?? "No matching control.");
                     var idAtPrepare = target.GetRuntimeId();
                     if (idAtPrepare is not { Length: > 0 and <= 64 } || !InPinnedRoot(target) ||
@@ -287,13 +290,14 @@ internal static class NativeControlFocus
                     var firstHit = HitInTarget();
                     if (firstHit?.GetRuntimeId() is not { Length: > 0 and <= 64 } hitId)
                         return Deny("The physical point does not hit the original control.");
-                    bool StillReceives()
+                    bool Receives(bool resolveSelector)
                     {
                         try
                         {
-                            var fresh = ResolveTarget();
+                            var fresh = resolveSelector ? ResolveTarget() : target;
                             if (fresh is null || !idAtPrepare.AsSpan().SequenceEqual(fresh.GetRuntimeId()) ||
                                 automation.CompareElements(target, fresh) == 0 || !InPinnedRoot(fresh) ||
+                                exactId is not null && fresh.CurrentAutomationId != exactId ||
                                 fresh.CurrentIsOffscreen != 0 || fresh.CurrentIsEnabled == 0) return false;
                             var live = fresh.CurrentBoundingRectangle;
                             return new FlaUIBridge.Commands.NativeGestureObservation.Bounds(live.left, live.top, live.right, live.bottom) == bounds &&
@@ -301,7 +305,9 @@ internal static class NativeControlFocus
                         }
                         catch (COMException) { return false; }
                     }
-                    return new NativePhysicalClick.PinnedElement(point, idAtPrepare, StillReceives);
+                    bool StillReceives() => Receives(resolveSelector: exactId is null);
+                    bool ConfirmSelector() => Receives(resolveSelector: true);
+                    return new NativePhysicalClick.PinnedElement(point, idAtPrepare, StillReceives, exactId is null ? null : ConfirmSelector);
                 }
                 NativePhysicalClick.PinnedElement? PinAt(NativePhysicalClick.PhysicalClick point, NativePhysicalClick.WindowRect bounds,
                     Func<int[], bool> matchesRuntimeId, Func<bool> currentCoordinates, string refusal)
@@ -506,18 +512,8 @@ internal static class NativeControlFocus
             {
                 if (preparedWindow) return Fail("The prepared window lost foreground before focus dispatch.");
                 if (!PrepareActivation()) return Fail("The original window anchor changed before activation.");
-                // The FlaUI route requests ordinary activation once. Across input queues its visible effect may be asynchronous.
-                _ = SetForegroundWindow(hwnd);
-                var wait = Stopwatch.StartNew();
-                while (GetForegroundWindow() != hwnd && wait.ElapsedMilliseconds < 750)
-                {
-                    if (!SessionHolds()) return Fail("The original windows changed during foreground activation.");
-                    Thread.Sleep(15);
-                }
-                if (GetForegroundWindow() != hwnd) return Fail("Foreground was requested, but the selected window was not confirmed in front; control focus was not dispatched.");
-                live = Resolve(liveRoot);
             }
-            if (live is null || !SessionHolds() || !HoldsRoot(liveRoot) || !rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId()) ||
+            if (!SessionHolds() || !HoldsRoot(liveRoot) || !rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId()) ||
                 !InPinnedRoot(live) || !eid.AsSpan().SequenceEqual(live.GetRuntimeId())) return Fail("The control changed before focus dispatch.");
             live.SetFocus();
             var settled = Stopwatch.StartNew();

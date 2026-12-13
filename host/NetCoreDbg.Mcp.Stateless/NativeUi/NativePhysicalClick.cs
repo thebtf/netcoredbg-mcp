@@ -29,7 +29,8 @@ internal static partial class NativePhysicalClick
     internal sealed record ElementGesture(Gesture Kind, Selector Criteria, CachePin? Cache) : Intent;
     internal sealed record CachePin(NativeGestureObservation.Bounds Bounds, int[] RuntimeId);
     internal sealed record Selector(string? AutomationId, string? Name, string? ControlType, string? RootId, string? XPath);
-    internal sealed record PinnedElement(PhysicalClick Point, int[] RuntimeId, Func<bool> StillReceives);
+    internal sealed record PinnedElement(PhysicalClick Point, int[] RuntimeId, Func<bool> StillReceives,
+        Func<bool>? ConfirmSelector = null);
 
     internal static bool IsTool(string? tool) => tool is Tool or AnnotatedTool or DragTool or HoverTool || IsGesture(tool);
     internal static bool IsGesture(string? tool) => tool is RightTool or DoubleTool;
@@ -342,6 +343,7 @@ internal static partial class NativePhysicalClick
             if (readCommit() is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
                 !JsonNode.DeepEquals(commit["window"], window) || !JsonNode.DeepEquals(commit[key], permit)) return 1;
 
+            if (pinned?.ConfirmSelector?.Invoke() == false) return Fail(Refused);
             var restoredStealth = stealth ? restoredForeground : null;
             var foreground = restoredStealth is null ? GetForegroundWindow() : 0;
             bool flash = restoredStealth is not null || stealth && foreground != hwnd;
