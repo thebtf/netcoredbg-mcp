@@ -7,8 +7,9 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
 public sealed class NativeApplicationWindowTests
 {
     private const uint Pid = 41;
-    private static readonly Window Application = new(Pid, 7, Visible: true, IsRoot: true, Owned: false, Titled: true);
-    private static readonly Window Overlay = Application with { Titled = false };
+    private static readonly Window Application = new(Pid, 7, Visible: true, IsRoot: true, Owned: false, ExtendedStyle: 0x00040100);
+    private static readonly Window Overlay = Application with { ThreadId = 9, ExtendedStyle = 0x08200008 };
+    private static readonly Window SecondOverlay = Overlay with { ExtendedStyle = 0x08080028 };
 
     private static IntPtr Select(params Window[] windows) =>
         NativeApplicationWindow.Select(1, Pid, (hwnd, _) => windows[(int)hwnd - 1], (visit, parameter) =>
@@ -19,29 +20,40 @@ public sealed class NativeApplicationWindowTests
         });
 
     [Fact]
-    public void UntitledOverlayYieldsToTheOnlyTitledApplicationRoot()
+    public void TwoNonActivatingOverlaysYieldToTheApplicationRoot()
     {
-        Assert.Equal((IntPtr)3, Select(Overlay, Application with { ProcessId = 42 }, Application,
-            Application with { Visible = false }, Application with { Owned = true }, Application with { IsRoot = false }));
+        Assert.Equal((IntPtr)3, Select(Overlay, SecondOverlay, Application));
+        Assert.Equal((IntPtr)2, Select(SecondOverlay, Application, Overlay));
     }
 
     [Fact]
-    public void TitledMainDoesNotEnumerateSiblings()
+    public void OrdinaryMainDoesNotEnumerateSiblings()
     {
         Assert.Equal((IntPtr)1, NativeApplicationWindow.Select(1, Pid, (_, _) => Application,
             (_, _) => throw new InvalidOperationException()));
     }
 
     [Fact]
-    public void TitlelessApplicationKeepsItsOriginalHandle()
+    public void ZeroStyleEditorKeepsItsHandleEvenWithToolsWindows()
     {
-        Assert.Equal((IntPtr)1, Select(Overlay, Overlay, Application with { ProcessId = 42 }));
+        var editor = Application with { ExtendedStyle = 0 };
+        Assert.Equal((IntPtr)1, Select(editor, Application));
+        Assert.Equal((IntPtr)1, Select(editor, Application, Application));
+        Assert.Equal((IntPtr)2, Select(Overlay with { ExtendedStyle = 0x08000000 }, editor));
     }
 
     [Fact]
-    public void MultipleTitledSiblingsDoNotAuthorizeAnyRoot()
+    public void NonActivatingMainWithoutAnEligibleAlternativeReturnsNoHandle()
     {
-        Assert.Equal(IntPtr.Zero, Select(Overlay, Application, Application));
+        Assert.Equal(IntPtr.Zero, Select(Overlay));
+        Assert.Equal(IntPtr.Zero, Select(Overlay, SecondOverlay, Application with { ProcessId = 42 },
+            Application with { Visible = false }, Application with { Owned = true }, Application with { IsRoot = false }));
+    }
+
+    [Fact]
+    public void MultipleActivatableSiblingsDoNotAuthorizeAnyRoot()
+    {
+        Assert.Equal(IntPtr.Zero, Select(Overlay, Application, Application with { ExtendedStyle = 0 }));
     }
 
     [Fact]
@@ -54,19 +66,43 @@ public sealed class NativeApplicationWindowTests
     }
 
     [Fact]
-    public void UnreadableTitlesAndIncompleteEnumerationCannotEstablishUniqueness()
+    public void UnreadableStylesOfEligibleWindowsPreventSelection()
     {
-        var unreadable = Application with { Titled = null };
+        var unreadable = Application with { ExtendedStyle = null };
         Assert.Equal(IntPtr.Zero, Select(unreadable, Application));
         Assert.Equal(IntPtr.Zero, Select(Overlay, Application, unreadable));
-        Assert.Equal(IntPtr.Zero, NativeApplicationWindow.Select(1, Pid, (_, _) => Overlay, (_, _) => false));
+        Assert.Equal((IntPtr)2, Select(Overlay, Application, unreadable with { ProcessId = 42 }));
     }
 
     [Fact]
-    public void StaleOrReassignedSiblingDoesNotFallBackToTheOverlay()
+    public void IncompleteEnumerationCannotEstablishUniqueness()
+    {
+        Assert.Equal(IntPtr.Zero, NativeApplicationWindow.Select(1, Pid, (hwnd, _) => hwnd == 1 ? Overlay : Application,
+            (visit, parameter) =>
+            {
+                visit(2, parameter);
+                return false;
+            }));
+    }
+
+    [Fact]
+    public void OrdinaryMainMustStillMatchOnReinspection()
+    {
+        var first = true;
+        Assert.Equal(IntPtr.Zero, NativeApplicationWindow.Select(1, Pid, (_, _) =>
+        {
+            var current = first ? Application : Application with { ExtendedStyle = 0 };
+            first = false;
+            return current;
+        }, (_, _) => throw new InvalidOperationException()));
+    }
+
+    [Fact]
+    public void StaleOrChangedSiblingDoesNotFallBackToTheOverlay()
     {
         foreach (var stale in new[] { default(Window), Application with { ThreadId = 8 },
-            Application with { ProcessId = 42 }, Application with { Owned = true }, Application with { Visible = false } })
+            Application with { ProcessId = 42 }, Application with { Owned = true }, Application with { Visible = false },
+            Application with { ExtendedStyle = 0 }, Application with { ExtendedStyle = 0x08000000 } })
         {
             var sibling = Application;
             var result = NativeApplicationWindow.Select(1, Pid, (hwnd, _) => hwnd == 1 ? Overlay : sibling,
@@ -81,13 +117,19 @@ public sealed class NativeApplicationWindowTests
     }
 
     [Fact]
-    public void ATitlelessOriginalThatDisappearsDuringEnumerationIsNotRetained()
+    public void StaleOrChangedMainCannotAuthorizeTheSelectedSibling()
     {
-        var main = Overlay;
-        Assert.Equal(IntPtr.Zero, NativeApplicationWindow.Select(1, Pid, (_, _) => main, (_, _) =>
+        foreach (var stale in new[] { default(Window), SecondOverlay, Overlay with { Owned = true } })
         {
-            main = default;
-            return true;
-        }));
+            var main = Overlay;
+            var result = NativeApplicationWindow.Select(1, Pid, (hwnd, _) => hwnd == 1 ? main : Application,
+                (visit, parameter) =>
+                {
+                    var complete = visit(2, parameter);
+                    main = stale;
+                    return complete;
+                });
+            Assert.Equal(IntPtr.Zero, result);
+        }
     }
 }

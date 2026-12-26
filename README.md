@@ -1249,6 +1249,11 @@ subsequent `ui_find_element` and `ui_query` calls to the same live window. The
 provider-only `ui_text` replacement described below uses a separate helper and
 does not inherit that selected-window state.
 
+The .NET server keeps the application's main window even if it has no title.
+If Windows reports a non-activating overlay (`WS_EX_NOACTIVATE`) as the main
+window, the server uses the same process's only visible, unowned top-level
+window that allows activation. It refuses to guess if there is no unique match.
+
 On the Windows FlaUI backend, unrooted element searches stay inside the selected
 window while it remains live. If that window closes, searches can use the sole
 remaining live top-level window of the connected process without reconnecting or

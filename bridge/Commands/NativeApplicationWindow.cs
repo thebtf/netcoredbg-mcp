@@ -5,7 +5,9 @@ namespace FlaUIBridge.Commands;
 
 internal static class NativeApplicationWindow
 {
-    internal readonly record struct Window(uint ProcessId, uint ThreadId, bool Visible, bool IsRoot, bool Owned, bool? Titled)
+    private const int WsExNoActivate = 0x08000000;
+
+    internal readonly record struct Window(uint ProcessId, uint ThreadId, bool Visible, bool IsRoot, bool Owned, int? ExtendedStyle)
     {
         internal bool Eligible(uint pid) => ProcessId == pid && ThreadId != 0 && Visible && IsRoot && !Owned;
     }
@@ -20,31 +22,32 @@ internal static class NativeApplicationWindow
     {
         if (main == IntPtr.Zero) return IntPtr.Zero;
         var original = inspect(main, pid);
-        if (!original.Eligible(pid) || original.Titled is null) return IntPtr.Zero;
-        if (original.Titled.Value) return inspect(main, pid) == original ? main : IntPtr.Zero;
+        if (!original.Eligible(pid) || original.ExtendedStyle is not int style) return IntPtr.Zero;
+        if ((style & WsExNoActivate) == 0) return inspect(main, pid) == original ? main : IntPtr.Zero;
 
-        // An untitled overlay can precede the application in desktop order.
         return SelectSibling(main, pid, original, inspect, enumerate);
     }
 
     private static IntPtr SelectSibling(IntPtr main, uint pid, Window original, Func<IntPtr, uint, Window> inspect,
         Func<EnumWindowsCallback, IntPtr, bool> enumerate)
     {
-        var selected = main;
-        var snapshot = original;
+        var selected = IntPtr.Zero;
+        var snapshot = default(Window);
         var complete = enumerate((hwnd, _) =>
         {
             if (hwnd == main) return true;
             var candidate = inspect(hwnd, pid);
-            if (!candidate.Eligible(pid) || candidate.Titled == false) return true;
-            if (candidate.Titled is null || selected != main) return false;
+            if (!candidate.Eligible(pid)) return true;
+            if (candidate.ExtendedStyle is not int style) return false;
+            if ((style & WsExNoActivate) != 0) return true;
+            if (selected != IntPtr.Zero) return false;
             selected = hwnd;
             snapshot = candidate;
             return true;
         }, IntPtr.Zero);
 
-        if (!complete || inspect(main, pid) != original) return IntPtr.Zero;
-        return selected == main || inspect(selected, pid) == snapshot ? selected : IntPtr.Zero;
+        if (!complete || selected == IntPtr.Zero || inspect(main, pid) != original) return IntPtr.Zero;
+        return inspect(selected, pid) == snapshot ? selected : IntPtr.Zero;
     }
 
     private static Window Inspect(IntPtr hwnd, uint pid)
@@ -55,9 +58,10 @@ internal static class NativeApplicationWindow
         var window = new Window(ownerPid, thread, IsWindowVisible(hwnd), GetAncestor(hwnd, gaRoot) == hwnd,
             GetWindow(hwnd, gwOwner) != IntPtr.Zero, null);
         if (!window.Eligible(pid)) return window;
-        var length = GetWindowTextLengthW(hwnd);
-        if (length == 0 && Marshal.GetLastWin32Error() != 0) return window;
-        return window with { Titled = length > 0 };
+        const int gwlExStyle = -20;
+        var style = GetWindowLongW(hwnd, gwlExStyle);
+        if (style == 0 && Marshal.GetLastWin32Error() != 0) return window;
+        return window with { ExtendedStyle = style };
     }
 
     [DllImport("user32.dll")]
@@ -71,5 +75,5 @@ internal static class NativeApplicationWindow
     [DllImport("user32.dll")]
     private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
-    private static extern int GetWindowTextLengthW(IntPtr hwnd);
+    private static extern int GetWindowLongW(IntPtr hwnd, int index);
 }
