@@ -1144,7 +1144,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
-          --filter 'FullyQualifiedName~LegacyCompat_InstrumentationCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_ReplaceFullSetAndPersistAcrossStops|FullyQualifiedName~LegacyCompat_BreakpointInspection_StartupVerificationAndRestart|FullyQualifiedName~LegacyCompat_InstrumentationGroups_ConfirmedStopOrRestartClearsOnlyGroupOwners|FullyQualifiedName~LegacyCompat_TraceCursor_EmptyMarkPaginationFilterOverrideAndClear|FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves|FullyQualifiedName~LegacyCompat_Continue_ReportsUserStopAfterInternalTrace|FullyQualifiedName~LegacyCompat_Continue_WaitsForTheExactHitObservationBeforeTraceResume|FullyQualifiedName~LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes|FullyQualifiedName~LegacyCompat_Tracepoint_PauseBeforeBreakpointStopPreventsContinue|FullyQualifiedName~LegacyCompat_Tracepoint_PauseDuringEvaluationPreventsContinue|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession'
+          --filter 'FullyQualifiedName~LegacyCompat_Catalog_PreservesReleasedParameterChoicesAndDefaults|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_ReplaceFullSetAndPersistAcrossStops|FullyQualifiedName~LegacyCompat_BreakpointInspection_StartupVerificationAndRestart|FullyQualifiedName~LegacyCompat_InstrumentationGroups_ConfirmedStopOrRestartClearsOnlyGroupOwners|FullyQualifiedName~LegacyCompat_TraceCursor_EmptyMarkPaginationFilterOverrideAndClear|FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves|FullyQualifiedName~LegacyCompat_Continue_ReportsUserStopAfterInternalTrace|FullyQualifiedName~LegacyCompat_Continue_WaitsForTheExactHitObservationBeforeTraceResume|FullyQualifiedName~LegacyCompat_Continue_CancelledTraceEvaluationNeverResumes|FullyQualifiedName~LegacyCompat_Tracepoint_PauseBeforeBreakpointStopPreventsContinue|FullyQualifiedName~LegacyCompat_Tracepoint_PauseDuringEvaluationPreventsContinue|FullyQualifiedName~LegacyCompat_Continue_UsesImplicitSession'
 
       - name: Check ownership, partial adapter outcomes and breakpoint capabilities
         if: inputs.scope == 'instrumentation-ownership'
@@ -1387,7 +1387,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
-          --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~GetOutputTail_Catalog_PublishesClosedArgumentsWithUnboundedIntegerLinesAndDefault50'
+          --filter 'FullyQualifiedName~LegacyCompat_Catalog_PreservesReleasedParameterChoicesAndDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~GetOutputTail_Catalog_PublishesClosedArgumentsWithUnboundedIntegerLinesAndDefault50'
 
   raster-qualification:
     name: NCD-036 / windows-x64
@@ -1748,7 +1748,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
-          --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults'
+          --filter 'FullyQualifiedName~LegacyCompat_Catalog_PreservesReleasedParameterChoicesAndDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults'
           --results-directory "$env:RUNNER_TEMP/install-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT/evidence/managed"
           --logger 'trx;LogFileName=output.trx'
       - name: Rebuild qualification from raw MCP and controlled case observations
@@ -1809,7 +1809,7 @@ jobs:
             10.0.x
       - name: Observe released value defaults and filtered paging
         if: inputs.scope == 'preflight'
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging|FullyQualifiedName~LegacyCompat_ValueCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~VariablesPaging_|FullyQualifiedName~LegacyCompat_BreakpointsLocalsAndEvaluation_UseCurrentStoppedEpoch|FullyQualifiedName~LegacyCompat_InspectionUtilities_SnapshotDiffCollectionAndRetention'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging|FullyQualifiedName~LegacyCompat_Catalog_PreservesReleasedParameterChoicesAndDefaults|FullyQualifiedName~VariablesPaging_|FullyQualifiedName~LegacyCompat_BreakpointsLocalsAndEvaluation_UseCurrentStoppedEpoch|FullyQualifiedName~LegacyCompat_InspectionUtilities_SnapshotDiffCollectionAndRetention'
 
       - name: Check evaluation custody and refused artificial-buffer operations without a desktop
         if: inputs.scope != 'preflight'
@@ -1949,7 +1949,7 @@ jobs:
             10.0.x
       - name: Check the published inspection catalog and Windows casing guard
         if: inputs.scope == 'preflight' || inputs.scope == 'qualification'
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_InspectionCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_FrameSource_WindowsOrdinaryCasingUsesSameDirectory'
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_Catalog_PreservesReleasedParameterChoicesAndDefaults|FullyQualifiedName~LegacyCompat_FrameSource_WindowsOrdinaryCasingUsesSameDirectory'
       - name: Observe an admitted held step and cancellation over MCP with a controlled console adapter
         if: inputs.scope == 'inspection-cancellation'
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_InspectionCancellation_RetiresTheCurrentFrameWithoutReplayingTheStep'

@@ -3081,8 +3081,7 @@ internal sealed class ControlledDapAdapter
             {
                 "named" => named,
                 "indexed" => indexed,
-                null => [.. named, .. indexed],
-                _ => throw new InvalidDataException("Invalid variable fixture filter."),
+                _ => [.. named, .. indexed],
             };
             var start = arguments.TryGetProperty("start", out var startElement) ? startElement.GetInt32() : 0;
             var count = arguments.TryGetProperty("count", out var countElement) ? countElement.GetInt32() : 0;

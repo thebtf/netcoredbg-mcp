@@ -7437,26 +7437,6 @@ public sealed class ModernProtocolContractTests
         Assert.True(stopped["data"]?["success"]?.GetValue<bool>());
     }
 
-    [Fact]
-    public Task LegacyCompat_InspectionCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
-        "get_call_stack", "get_stop_context", "get_exception_context", "get_exception_info", "configure_exceptions",
-        "get_step_in_targets", "step_over", "step_into", "step_out", "pause_execution", "continue_execution");
-
-    [Fact]
-    public Task LegacyCompat_ValueCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
-        "get_scopes", "get_variables", "set_variable", "evaluate_expression", "quick_evaluate", "summarize_object",
-        "analyze_collection", "create_snapshot", "list_snapshots", "diff_snapshots", "read_memory", "write_memory", "disassemble");
-
-    [Fact]
-    public Task LegacyCompat_InstrumentationCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
-        "add_breakpoint", "remove_breakpoint", "clear_breakpoints", "list_breakpoints", "add_function_breakpoint",
-        "remove_function_breakpoint", "add_tracepoint", "remove_tracepoint", "instrumentation_group_create",
-        "instrumentation_group_inspect", "instrumentation_group_clear", "mark_trace_cursor", "get_trace_delta",
-        "get_trace_log", "clear_trace_log");
-
-    [Fact]
-    public Task LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
-        "get_output", "get_output_tail", "search_output", "output_checkpoint", "output_assert_since");
 
     [Fact]
     public async Task LegacyCompat_AnnotatedScreenshotCatalog_PreservesReleasedInputs()
@@ -7488,32 +7468,41 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
-    public Task LegacyCompat_LaunchAndSmokeCatalog_PreserveReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
-        "start_debug", "verify_debug_freshness", "debug_hygiene_preflight",
-        "runtime_smoke_validate_plan", "runtime_smoke_run_plan", "runtime_smoke_validate_probe", "runtime_smoke_run_probe");
-
-    private static async Task AssertLegacyCatalogDefaultsAsync(params string[] names)
+    public async Task LegacyCompat_Catalog_PreservesReleasedParameterChoicesAndDefaults()
     {
         var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
         var released = Assert.IsType<JsonObject>(JsonNode.Parse(await File.ReadAllTextAsync(baseline))?["catalog"]?["tools"]);
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
-        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("inspection-catalog")));
+        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("legacy-catalog")));
         var native = Assert.IsType<JsonArray>(catalog["tools"]).Select(static item => Assert.IsType<JsonObject>(item))
             .ToDictionary(static item => item["name"]!.GetValue<string>(), StringComparer.Ordinal);
         var differences = new List<string>();
-        foreach (var name in names)
+        foreach (var (name, tool) in released)
         {
-            var actual = Assert.IsType<JsonObject>(native[name]["inputSchema"]?["properties"]);
-            foreach (var (field, property) in Assert.IsType<JsonObject>(released[name]?["inputSchema"]?["properties"]))
+            var expected = Assert.IsType<JsonObject>(tool?["inputSchema"]);
+            var actual = Assert.IsType<JsonObject>(native[name]["inputSchema"]);
+            if (!Required(expected).SequenceEqual(Required(actual))) differences.Add($"{name}: required inputs");
+            foreach (var (field, property) in Assert.IsType<JsonObject>(expected["properties"]))
             {
-                if (property is not JsonObject expected || !expected.ContainsKey("default")) continue;
-                if (actual[field] is not JsonObject schema || !schema.ContainsKey("default")
-                    || !JsonNode.DeepEquals(expected["default"], schema["default"]))
-                    differences.Add($"{name}.{field}");
+                if (actual["properties"]?[field] is not JsonObject schema)
+                {
+                    differences.Add($"{name}.{field}: missing");
+                    continue;
+                }
+                var original = Assert.IsType<JsonObject>(property);
+                if (original.ContainsKey("default") != schema.ContainsKey("default")
+                    || !JsonNode.DeepEquals(original["default"], schema["default"]))
+                    differences.Add($"{name}.{field}: default");
+                if (schema.ContainsKey("enum") && !original.ContainsKey("enum")
+                    || schema.ContainsKey("const") && !original.ContainsKey("const"))
+                    differences.Add($"{name}.{field}: new restriction");
             }
         }
         Assert.Empty(differences);
+
+        static IEnumerable<string> Required(JsonObject schema) =>
+            schema["required"] is JsonArray fields ? fields.Select(field => field!.GetValue<string>()).Order(StringComparer.Ordinal) : [];
     }
 
     [Theory]
@@ -7579,7 +7568,7 @@ public sealed class ModernProtocolContractTests
             var scopes = await LegacyConsoleCallAsync(driver, "get_scopes", new JsonObject(), owner);
             var locals = Assert.Single(Assert.IsType<JsonArray>(scopes["data"]), item => item?["name"]?.GetValue<string>() == "Locals");
             var reference = Assert.IsAssignableFrom<JsonValue>(locals?["variablesReference"]).GetValue<int>();
-            foreach (var (filter, expected) in new[] { ("indexed", "[1]"), ("named", "Count"), (null, "Count") })
+            foreach (var (filter, expected) in new[] { ("indexed", "[1]"), ("named", "Count"), (null, "Count"), ("all", "Count"), ("", "Count") })
             {
                 var result = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
                 {
@@ -7594,12 +7583,12 @@ public sealed class ModernProtocolContractTests
             var rejected = await LegacyConsoleCallAsync(driver, "get_variables", new JsonObject
             {
                 ["variables_reference"] = reference,
-                ["filter"] = "anything-else",
+                ["filter"] = false,
             }, owner);
             Assert.NotNull(rejected["error"]);
             var requests = (await driver.ReadNativeActionsAsync()).Where(action => action.Command == "variables")
                 .Select(action => JsonNode.Parse(action.Detail!)!["arguments"]!.AsObject()).ToArray();
-            Assert.Equal(new[] { "indexed", "named", null }, requests.Select(args => args["filter"]?.GetValue<string>()));
+            Assert.Equal(new[] { "indexed", "named", null, "all", "" }, requests.Select(args => args["filter"]?.GetValue<string>()));
             Assert.False(requests[2].ContainsKey("filter"));
             Assert.All(requests, args => Assert.Equal((reference, 1, 1),
                 (args["variablesReference"]!.GetValue<int>(), args["start"]!.GetValue<int>(), args["count"]!.GetValue<int>())));
