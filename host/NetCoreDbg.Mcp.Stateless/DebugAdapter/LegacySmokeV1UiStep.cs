@@ -10,6 +10,7 @@ internal abstract record LegacySmokeV1UiStep(string Phase, string Name) : Legacy
 {
     private sealed record Local(string Phase, string Name, string? Refusal = null) : LegacySmokeV1UiStep(Phase, Name);
     private sealed record Bound(string Phase, string Name, LegacySmokeUiWork Work) : LegacySmokeV1UiStep(Phase, Name);
+    private sealed record ProviderText(string Phase, JsonObject Input) : LegacySmokeV1UiStep(Phase, "ui.text.set_text");
 
     internal static bool Supports(string name) => name is "ui.ensure_connected" or "ui.disconnect" or "ui_key_sequence" or "ui_grid" or "ui.key_sequence" or
         "ui.grid.get_state" or "ui.grid.snapshot" or "ui.grid.viewport" or "ui.grid.ensure_visible" or "ui.grid.select_indices" or
@@ -19,9 +20,9 @@ internal abstract record LegacySmokeV1UiStep(string Phase, string Name) : Legacy
         "ui.text.assert_selection" or "ui.text.set_text" or "ui.get_property" or "ui.click" or "ui.right_click" or
         "ui.double_click" or "ui.find_element" or "ui.hover" or "ui.set_focus" or "ui.send_keys_focused" or "ui.invoke" or "ui.drag";
 
-    internal static bool UsesUi(JsonObject step) => (Text(step["name"]) ?? Text(step["op"])) switch
+    internal static bool UsesUi(JsonObject step) => (Text(step["op"]) ?? Text(step["name"])) switch
     {
-        null => false,
+        null or "ui.text.set_text" => false,
         var name => name is "ui_key_sequence" or "ui_grid" || name.StartsWith("ui.", StringComparison.Ordinal),
     };
 
@@ -30,6 +31,7 @@ internal abstract record LegacySmokeV1UiStep(string Phase, string Name) : Legacy
         if (name is "ui_key_sequence" or "ui_grid") return new Local(phase, name, "ui backend unsupported");
         if (name == "ui.key_sequence") return new Local(phase, name, "unsupported runtime smoke operation");
         if (name is "ui.ensure_connected" or "ui.disconnect") return new Local(phase, name);
+        if (name == "ui.text.set_text") return new ProviderText(phase, input);
         if (name == "ui.drag") return Action(name, input);
         if (name == "ui.send_keys_focused")
         {
@@ -70,7 +72,6 @@ internal abstract record LegacySmokeV1UiStep(string Phase, string Name) : Legacy
                 });
             case "ui.text.read": return Command(TextRead, selector);
             case "ui.text.get_state": return Command(TextState, selector);
-            case "ui.text.set_text": return Action("ui.text.type_replace_selection", input);
             case "ui.text.assert":
                 return new Bound(phase, name, async (dispatch, token) =>
                 {
@@ -165,6 +166,8 @@ internal abstract record LegacySmokeV1UiStep(string Phase, string Name) : Legacy
 
     internal async Task<JsonObject> RunAsync(LegacyRuntimeSmokeEffect? effect, CancellationToken token)
     {
+        if (this is ProviderText write)
+            return await ReplaceTextAsync(write.Input, effect, token).ConfigureAwait(false);
         LegacySmokeUiReply reply;
         if (this is Local { Refusal: { } refusal }) reply = LegacySmokeUiReply.Refused(refusal);
         else if (Name == "ui.disconnect")
@@ -182,6 +185,27 @@ internal abstract record LegacySmokeV1UiStep(string Phase, string Name) : Legacy
             (command, args, ct2, drag) => dispatch(command == LegacySmokeUiCommand.Grid ? LegacyGrid : command, args, ct2, drag), ct) : ConnectAsync,
             token).ConfigureAwait(false);
         return Project(reply);
+    }
+
+    private static async Task<JsonObject> ReplaceTextAsync(JsonObject input, LegacyRuntimeSmokeEffect? effect, CancellationToken token)
+    {
+        if (Text(input["replacement_mode"]) != "provider_value") return ProviderTextWire.Blocked("replacement_mode_required");
+        if (Text(input["text"]) is not { } text) return ProviderTextWire.Blocked("invalid_text");
+        if (input["selector"] is not JsonObject selector) return ProviderTextWire.Blocked("invalid_selector");
+        if (!Normalize("automationId", "automation_id") || !Normalize("controlType", "control_type"))
+            return ProviderTextWire.Blocked("invalid_selector");
+        if (ProviderTextWire.Refusal(selector, text) is { } reason) return ProviderTextWire.Blocked(reason);
+        if (effect?.V1ProviderText is not { } replace) return ProviderTextWire.Blocked("provider_session_unavailable");
+        return await replace(selector, text, token).ConfigureAwait(false);
+
+        bool Normalize(string alias, string canonical)
+        {
+            if (!selector.TryGetPropertyValue(alias, out var value)) return true;
+            selector.Remove(alias);
+            if (selector.TryGetPropertyValue(canonical, out var existing)) return JsonNode.DeepEquals(existing, value);
+            selector[canonical] = value;
+            return true;
+        }
     }
 
     private static Task<LegacySmokeUiReply> ConnectAsync(LegacySmokeUiDispatch _, CancellationToken token)

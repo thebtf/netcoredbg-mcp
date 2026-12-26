@@ -77,6 +77,7 @@ internal sealed class LegacyRuntimeSmokeEffect
     internal LegacySmokeUiBinding? Ui { get; init; }
     internal Func<Task<string?>>? DisconnectUi { get; set; }
     internal Func<Task<JsonObject?>>? V1DisconnectUi { get; init; }
+    internal Func<JsonObject, string, CancellationToken, Task<JsonObject>>? V1ProviderText { get; init; }
     internal Func<JsonObject, LegacyRuntimeSmokeEffect, CancellationToken, Task<(JsonObject? Data, string? Error)>>? BaselineLaunch { get; init; }
     internal Func<LegacySmokeHygiene, CancellationToken, Task<JsonObject>>? BaselineHygiene { get; init; }
     internal bool BaselineCleanupUnconfirmed { get; set; }

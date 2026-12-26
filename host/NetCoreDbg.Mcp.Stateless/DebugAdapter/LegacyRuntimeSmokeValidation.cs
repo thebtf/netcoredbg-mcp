@@ -41,7 +41,7 @@ internal static class LegacyRuntimeSmokeValidation
         ["ui.text.assert"] = ["selector"],
         ["ui.text.read"] = ["selector"],
         ["ui.text.get_state"] = ["selector"],
-        ["ui.text.set_text"] = ["selector", "text"],
+        ["ui.text.set_text"] = ["selector", "text", "replacement_mode"],
         ["ui.text.assert_selection"] = ["selector"],
         ["ui.get_property"] = ["selector"],
         ["ui.invoke"] = ["selector"],
@@ -225,7 +225,11 @@ internal static class LegacyRuntimeSmokeValidation
             errors.Add($"{prefix}.args must be an object");
             if (native) return;
         }
-        if (!raw.ContainsKey("op")) return;
+        if (!raw.ContainsKey("op"))
+        {
+            if (Str(raw["name"]) == "ui.text.set_text" && raw["args"] is JsonObject named) ValidateMode(named);
+            return;
+        }
         if (Str(raw["op"]) is not string op) { errors.Add($"{prefix}.op must be a string"); return; }
         if (!Operations.TryGetValue(op, out var fields)) { errors.Add($"{prefix}.op is not accepted: {op}"); return; }
         var args = OperationArgs(raw["args"]);
@@ -263,13 +267,23 @@ internal static class LegacyRuntimeSmokeValidation
         }
         else if (op == "ui.key_sequence") Shape("keys", args["keys"] is JsonArray, "a list");
         else if (op == "ui.text.assert_selection") { if (args["selection_start"] is null || args["selection_end"] is null) errors.Add($"{prefix}.selection_start and selection_end are required for op {op}"); Integer("selection_start"); Integer("selection_end"); }
-        else if (op == "ui.text.set_text") Shape("text", Str(args["text"]) is not null, "a string");
+        else if (op == "ui.text.set_text")
+        {
+            Shape("text", Str(args["text"]) is not null, "a string");
+            ValidateMode(args);
+        }
         else if (op == "ui.get_property")
         {
             if (args["property"] is null && args["property_name"] is null) errors.Add($"{prefix}.property or property_name is required for op {op}");
             foreach (var key in new[] { "property", "property_name" }) if (args[key] is not null) { if (Str(args[key]) is not string s) errors.Add($"{prefix}.{key} must be a string for op {op}"); else if (PythonBlank(s)) errors.Add($"{prefix}.{key} must be a non-empty string for op {op}"); }
         }
         if (op == "fixture.restore") Restore(prefix, args, errors);
+
+        void ValidateMode(JsonObject input)
+        {
+            if (input["replacement_mode"] is { } mode && Str(mode) != "provider_value")
+                errors.Add($"{prefix}.replacement_mode must be \"provider_value\" for op ui.text.set_text");
+        }
     }
 
     private const string DefaultDiagnosticDirectory = ".agent/runtime-smoke/app-diagnostics";

@@ -8433,6 +8433,60 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
+    public async Task LegacyRuntimeSmoke_V1ProviderTextCannotFollowTheOwnerToAnotherTarget()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(SupportsTerminate: true, SuppressLifecycleEvents: true));
+        harness.EnableLegacyCompat();
+        harness.SetProjectRoot(Path.GetDirectoryName(harness.ProgramPath)!);
+        const string owner = "v1-provider-owner";
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(TimeSpan.FromSeconds(20)));
+
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v1","steps":[{"op":"ui.text.set_text",
+             "selector":{"controlType":"NotARealControlType"},"replacement_mode":"provider_value","text":""}]}
+            """)!.AsObject();
+        var launch = plan.DeepClone().AsObject();
+        launch["launch"] = new JsonObject { ["program"] = harness.ProgramPath };
+        var launched = await Call("run_runtime_smoke", new JsonObject { ["plan"] = launch }, "provider-launch");
+        var steps = Assert.IsType<JsonArray>(launched["data"]?["completed_steps"]);
+        Assert.Equal(new[] { "launch", "ui.text.set_text" }, steps.Select(step => (string?)step?["name"]));
+        Assert.Equal("PASS", (string?)steps[0]?["status"]);
+        Assert.Equal("process_identity_unavailable", (string?)steps[1]?["result"]?["reason"]);
+        var original = harness.CaptureSmokeEffect(plan, owner, "provider-original");
+        var stopped = await Call("stop_debug", new JsonObject(), "provider-stop");
+        Assert.Null(stopped["error"]);
+
+        using var target = harness.Fixture.StartOwnedTarget();
+        try
+        {
+            var attached = await Call("attach_debug", new JsonObject { ["process_id"] = target.Id }, "provider-attach");
+            Assert.True((bool?)attached["data"]?["success"], attached.ToJsonString());
+            var run = original.GetType().Assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeV1", true)!
+                .GetMethod("RunAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var stale = await ((Task<JsonObject>)run.Invoke(null, [plan, original, CancellationToken.None])!).WaitAsync(ObservationTimeout);
+            var refused = Assert.Single(stale["completed_steps"]!.AsArray())?["result"];
+            Assert.Equal("provider_session_changed", (string?)refused?["reason"]);
+            Assert.Equal("not_started", (string?)refused?["effect_state"]);
+
+            var current = await Call("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "provider-current");
+            var receipt = Assert.Single(current["data"]!["completed_steps"]!.AsArray())?["result"];
+            var packaged = File.Exists(Path.Combine(AppContext.BaseDirectory, "bridge", "FlaUIBridge.exe"));
+            Assert.Equal(packaged ? "invalid_request" : "provider_helper_unavailable", (string?)receipt?["reason"]);
+            Assert.Equal("BLOCKED", (string?)receipt?["status"]);
+            Assert.Equal("not_started", (string?)receipt?["effect_state"]);
+            Assert.False((bool?)receipt?["verified"]);
+            Assert.False(target.HasExited);
+        }
+        finally
+        {
+            await Record.ExceptionAsync(async () => await Call("stop_debug", new JsonObject(), "provider-detach"));
+            await FixtureProcess.StopOwnedTargetAsync(target);
+        }
+    }
+
+    [Fact]
     public async Task ProviderTextTarget_AttachIsProvisionalUntilAcknowledgedAndDisconnectDoesNotClaimExit()
     {
         if (!OperatingSystem.IsWindows()) return;

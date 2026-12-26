@@ -111,12 +111,92 @@ public sealed class LegacySmokeV1UiTests
         Assert.Equal("ui backend unsupported", (string?)record?["result"]?["reason"]);
     }
 
+    [Theory]
+    [InlineData("""{"op":"ui.text.set_text","args":{"selector":{"name":"Editor"},"text":"","replacement_mode":"provider_value"},"replacement_mode":"keys"}""")]
+    [InlineData("""{"name":"ui.text.set_text","args":{"selector":{"name":"Editor"},"text":"","replacement_mode":false}}""")]
+    public void InvalidReplacementModeRejectsThePlan(string step)
+    {
+        var plan = Plan("\"steps\":[" + step + "]");
+        var validation = (JsonObject)Runner.GetMethod("Validate", Any)!.Invoke(null, [plan])!;
+        Assert.Equal("INVALID_SETUP", (string?)validation["status"]);
+        Assert.False((bool?)validation["can_run"]);
+        Assert.Equal("steps[0].replacement_mode must be \"provider_value\" for op ui.text.set_text",
+            (string?)Assert.Single(validation["validation_errors"]!.AsArray()));
+    }
+
+    [Theory]
+    [InlineData("""{"op":"ui.text.set_text","selector":{"name":"Editor"},"text":"new"}""")]
+    [InlineData("""{"op":"ui.text.set_text","args":{"selector":{"name":"Editor"},"text":"new","replacement_mode":"provider_value"},"replacement_mode":null}""")]
+    public async Task PublicReplacementRequiresModeBeforeLaunching(string step)
+    {
+        var plan = Plan("\"launch\":{\"program\":\"Smoke.dll\"},\"steps\":[" + step + "]");
+        var validation = (JsonObject)Runner.GetMethod("Validate", Any)!.Invoke(null, [plan])!;
+        Assert.Equal("INVALID_SETUP", (string?)validation["status"]);
+        Assert.False((bool?)validation["can_run"]);
+        Assert.Equal("steps[0].replacement_mode is required for op ui.text.set_text",
+            (string?)Assert.Single(validation["validation_errors"]!.AsArray()));
+        var result = await Run(plan, (_, _) => throw new InvalidOperationException("Unexpected UI dispatch"));
+        Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+        Assert.Empty(result["completed_steps"]!.AsArray());
+    }
+
+    [Theory]
+    [InlineData("""{"name":"ui.text.set_text","args":{"selector":{"automation_id":"Editor"},"text":"new"}}""", "replacement_mode_required")]
+    [InlineData("""{"name":"ui.text.set_text","args":{"selector":{"automationId":"Editor"},"text":"new","replacement_mode":null}}""", "replacement_mode_required")]
+    [InlineData("""{"op":"ui.text.set_text","selector":{"automationId":"A","automation_id":"B"},"text":"new","replacement_mode":"provider_value"}""", "invalid_selector")]
+    [InlineData("""{"op":"ui.text.set_text","selector":{"controlType":"Edit","control_type":"Button"},"text":"new","replacement_mode":"provider_value"}""", "invalid_selector")]
+    [InlineData("""{"op":"ui.text.set_text","selector":{"name":"Editor","root_id":null},"text":"new","replacement_mode":"provider_value"}""", "invalid_selector")]
+    [InlineData("""{"op":"ui.text.set_text","selector":{"automationId":"A","rootAutomationId":"Root"},"text":"new","replacement_mode":"provider_value"}""", "invalid_selector")]
+    [InlineData("""{"op":"ui.text.set_text","selector":{"automationId":"A","xpath":""},"text":"new","replacement_mode":"provider_value"}""", "invalid_selector")]
+    [InlineData("""{"op":"ui.text.set_text","selector":{"name":"Editor"},"text":"\u0000","replacement_mode":"provider_value"}""", "invalid_text")]
+    public async Task RefusedReplacementNeverDispatches(string step, string reason)
+    {
+        var result = await Run(Plan("\"actions\":[" + step + "]"),
+            (_, _) => throw new InvalidOperationException("Unexpected UI dispatch"),
+            replace: (_, _, _) => throw new InvalidOperationException("Unexpected provider dispatch"));
+        var record = Assert.Single(result["completed_steps"]!.AsArray());
+        Assert.Equal("BLOCKED", (string?)result["status"]);
+        Assert.True(JsonNode.DeepEquals(record?["result"], new JsonObject
+        {
+            ["status"] = "BLOCKED", ["reason"] = reason, ["effect_state"] = "not_started", ["verified"] = false,
+        }), result.ToJsonString());
+    }
+
+    [Fact]
+    public async Task ProviderReplacementPreservesLiteralValuesAndStopsAfterAnUnknownOutcome()
+    {
+        var plan = Plan("""
+            "actions":[
+              {"op":"ui.text.set_text","selector":{"automationId":"Editor","name":"Body","controlType":"TextBox"},"text":"β+{ENTER}𐐷","replacement_mode":"provider_value"},
+              {"name":"ui.text.set_text","args":{"selector":{"automation_id":"Editor","automationId":"Editor","name":"Body","control_type":"TextBox"},"text":"","replacement_mode":"provider_value"}},
+              {"op":"ui.text.set_text","selector":{"name":"Body"},"text":"unexpected","replacement_mode":"provider_value"}]
+            """);
+        var values = new List<string>();
+        var result = await Run(plan, (_, _) => throw new InvalidOperationException("Unexpected UI dispatch"), replace: (selector, text, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            Assert.True(JsonNode.DeepEquals(selector, JsonNode.Parse("""{"automation_id":"Editor","name":"Body","control_type":"TextBox"}""")));
+            values.Add(text);
+            return Task.FromResult(text.Length != 0
+                ? new JsonObject { ["status"] = "PASS", ["effect_state"] = "completed", ["verified"] = true }
+                : new JsonObject { ["status"] = "FAIL", ["effect_state"] = "unknown", ["verified"] = false, ["reason"] = "provider_outcome_unknown" });
+        });
+        Assert.Equal(new[] { "β+{ENTER}𐐷", "" }, values);
+        Assert.Equal("FAIL", (string?)result["status"]);
+        Assert.Equal("provider_outcome_unknown", (string?)result["reason"]);
+        var steps = result["completed_steps"]!.AsArray();
+        Assert.True(JsonNode.DeepEquals(steps[0]?["result"], JsonNode.Parse("""{"status":"PASS","effect_state":"completed","verified":true}""")));
+        Assert.Equal("unknown", (string?)steps[1]?["result"]?["effect_state"]);
+        Assert.False((bool?)steps[1]?["result"]?["verified"]);
+    }
+
     private static JsonObject Plan(string body) => JsonNode.Parse("{\"schema\":\"netcoredbg.runtime_smoke.v1\"," + body + "}")!.AsObject();
 
     private const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
     private static Type Resolve(string name) => Host.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter." + name, true)!;
 
-    private static Task<JsonObject> Run(JsonObject plan, Func<string, JsonObject, (string Delivery, JsonObject? Data, string? Reason)> observe, bool allowFallback = false)
+    private static Task<JsonObject> Run(JsonObject plan, Func<string, JsonObject, (string Delivery, JsonObject? Data, string? Reason)> observe,
+        bool allowFallback = false, Func<JsonObject, string, CancellationToken, Task<JsonObject>>? replace = null)
     {
         var response = Resolve("LegacySmokeUiReply");
         var delivery = Resolve("LegacySmokeUiDelivery");
@@ -129,6 +209,7 @@ public sealed class LegacySmokeV1UiTests
             return fromResponse.Invoke(null, [observed])!;
         });
         var effect = Activator.CreateInstance(Resolve("LegacyRuntimeSmokeEffect"), nonPublic: true)!;
+        effect.GetType().GetProperty("V1ProviderText", Any)!.SetValue(effect, replace);
         effect.GetType().GetProperty("Ui", Any)!.SetValue(effect,
             Adapt(Resolve("LegacySmokeUiBinding"), args => ((Delegate)args[0]).DynamicInvoke(dispatch, args[1])!));
         var scope = Resolve("LegacySmokeV1Scope").GetConstructors(Any).Single(ctor => ctor.GetParameters().Length == 3);

@@ -4813,6 +4813,7 @@ internal static partial class Program
             }
 
             var hasTracepoints = !v1 && LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
+            var v1Slot = v1 && sessionId is not null ? _slots.GetValueOrDefault(sessionId) : null;
             var v1Points = LegacyRuntimeSmokeV1.UsesTrace(plan) ? AdmitLegacySmokeV1Tracepoints(owner) : null;
             var runV1Trace = v1Points is null ? null : CreateLegacySmokeTracepointScope(generation, sessionId, owner, v1Points).RunV1;
             var (v1Stops, v1UsesTeardownDebugger) = LegacyRuntimeSmokeV1.DescribeDebuggerDrain(plan);
@@ -4828,7 +4829,13 @@ internal static partial class Program
                 Ui = BindUi,
                 DisconnectUi = v1 ? null : DisconnectUi,
                 V1DisconnectUi = v1 ? DisconnectV1Ui : null,
-                V1 = v1 ? new(projectRoot, RunV1Step, (teardown, fixtures) => cleanup.Scope.FinishV1!(teardown, fixtures)) : null,
+                V1ProviderText = v1 ? (selector, text, token) => ReplaceSmokeTextAsync(selector, text, generation, sessionId,
+                    v1Slot, owner, requestId, token) : null,
+                V1 = v1 ? new(projectRoot, RunV1Step, (teardown, fixtures) =>
+                {
+                    v1Slot = null;
+                    return cleanup.Scope.FinishV1!(teardown, fixtures);
+                }) : null,
                 BaselineLaunch = v1 ? null : (launch, runEffect, token) => Launch(launch.Deserialize<Dictionary<string, JsonElement>>()!, runEffect, token),
                 BaselineHygiene = hasHygiene ? RunHygiene : null,
                 FixtureProjectRoot = fixtureProjectRoot,
@@ -4972,6 +4979,7 @@ internal static partial class Program
             {
                 generation = idleGeneration;
                 sessionId = null;
+                v1Slot = null;
             }
 
             void Publish(LegacyRuntimeSmokeEffect runEffect, long publishedGeneration, string publishedSessionId)
@@ -4984,6 +4992,7 @@ internal static partial class Program
                     v1 ? V1Stopped : null, v1 ? DisconnectV1Ui : null);
                 if (v1)
                 {
+                    v1Slot = _slots.GetValueOrDefault(publishedSessionId);
                     if (v1Points is not null)
                         runV1Trace = CreateLegacySmokeTracepointScope(generation, sessionId, owner, v1Points).RunV1;
                     return;
