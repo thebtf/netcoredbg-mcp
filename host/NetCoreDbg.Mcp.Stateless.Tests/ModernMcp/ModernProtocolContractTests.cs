@@ -2720,6 +2720,15 @@ public sealed class ModernProtocolContractTests
             driver.ReleasePauseStoppedEvent();
             var result = await pending.WaitAsync(deadline.Token);
             var probe = result["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            if (!breakpoint)
+            {
+                var suggestions = Assert.IsType<JsonArray>(result["next_actions"]).Select(static item => (string?)item).ToArray();
+                Assert.Contains("pause_execution", suggestions);
+                Assert.Contains("stop_debug", suggestions);
+                Assert.Contains("verify_debug_freshness", suggestions);
+                Assert.Contains("debug_hygiene_preflight", suggestions);
+                Assert.DoesNotContain("get_variables", suggestions);
+            }
             var actions = (await driver.ReadNativeActionsAsync()).Skip(before)
                 .Where(a => a.Command is "pause" or "stackTrace" or "evaluate" or "continue").ToArray();
             if (breakpoint)
@@ -7429,6 +7438,13 @@ public sealed class ModernProtocolContractTests
             _ = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject(), owner);
             var collection = await LegacyConsoleCallAsync(driver, "analyze_collection", new JsonObject { ["variables_reference"] = 1002, ["sample_size"] = 1 }, owner);
             Assert.Equal(2, collection["data"]?["count"]?.GetValue<int>());
+            var suggestions = Assert.IsType<JsonArray>(collection["next_actions"]).Select(static item => (string?)item).ToArray();
+            Assert.Contains("get_exception_info", suggestions);
+            Assert.Contains("set_variable", suggestions);
+            Assert.Contains("add_breakpoint", suggestions);
+            Assert.Contains("list_breakpoints", suggestions);
+            Assert.Contains("continue_execution", suggestions);
+            Assert.DoesNotContain("ui_click", suggestions);
             Assert.Equal(123d, collection["data"]?["sum"]?.GetValue<double>());
             Assert.Single(Assert.IsType<JsonArray>(collection["data"]?["last_items"]));
             foreach (long requested in new[] { 257L, 2_147_483_648L })
@@ -8337,6 +8353,53 @@ public sealed class ModernProtocolContractTests
         }
         Assert.Equal("boolean", properties["require_active_process"]?["type"]?.GetValue<string>());
         Assert.False(properties["require_active_process"]?["default"]?.GetValue<bool>() ?? true);
+    }
+
+    [Fact]
+    public async Task LegacyCompat_Freshness_OversizedModuleEvidenceDoesNotHideTheObservedProcess()
+    {
+        var events = JsonNode.Parse("""
+            {"launch":[{"event":"process","body":{"name":"Observed","isLocalProcess":false}},
+                       {"event":"module","generatedCount":5,"generatedTextLength":60000,
+                        "body":{"reason":"new","module":{"id":1,"name":"Fixture.dll"}}}]}
+            """)!;
+        events["launch"]![0]!["body"]!["systemProcessId"] = Environment.ProcessId;
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop"),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_OUTPUT_SCRIPT"] = events.ToJsonString() }));
+        var owner = new JsonObject { ["muxSessionId"] = "large-inventory" };
+        var start = await LegacyConsoleCallAsync(driver, "start_debug",
+            new JsonObject { ["program"] = driver.InertProgramPath, ["pre_build"] = false }, owner);
+        Assert.True((bool?)start["data"]?["success"]);
+        try
+        {
+            var direct = await LegacyConsoleCallAsync(driver, "verify_debug_freshness", new JsonObject(), owner);
+            Assert.Contains("inventory", (string?)direct["error"], StringComparison.OrdinalIgnoreCase);
+            foreach (bool matches in new[] { true, false })
+            {
+                var plan = JsonNode.Parse("""
+                    {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"check","transitions":[{"id":"read",
+                     "settle":{"idle_ms":0},"probes":[{"kind":"app_diagnostics","phase":"after",
+                     "schema":"netcoredbg.runtime_smoke.diagnostics.v1","app":{"name":"Observed"},"status":"PASS",
+                     "observations":[],"redaction":{"omit_fields":[]},
+                     "limits":{"max_text_length":240,"max_list_items":8,"max_json_bytes":32768}}]}]}]}
+                    """)!;
+                plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!["app"]!["expected_process_id"] =
+                    matches ? Environment.ProcessId : Environment.ProcessId + 1;
+                var result = await LegacyConsoleCallAsync(driver, "run_runtime_smoke", new JsonObject { ["plan"] = plan }, owner);
+                var probe = result["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+                Assert.Equal(matches ? "PASS" : "FAIL", (string?)probe?["status"]);
+                var freshness = Assert.IsType<JsonObject>(probe?["value"]?["freshness"]);
+                Assert.Equal(Environment.ProcessId, (int?)freshness["process"]?["process_id"]);
+                Assert.Equal(matches ? "WARN" : "FAIL", (string?)freshness["status"]);
+                Assert.Equal("modules_unavailable", (string?)freshness["warnings"]?[0]?["kind"]);
+                Assert.Null(freshness["modules"]?["count"]);
+                Assert.Empty(Assert.IsType<JsonArray>(freshness["modules"]?["records"]));
+                if (!matches) Assert.Equal("process_id_mismatch", (string?)freshness["mismatches"]?[0]?["kind"]);
+            }
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
     }
 
     [Fact]

@@ -132,20 +132,25 @@ internal static class LegacyDebugFreshness
         var records = new List<Dictionary<string, object?>>();
         var modulePaths = new List<string>();
         var moduleNames = new SortedSet<string>(ModuleNameComparer);
-        foreach (var module in modules.EnumerateArray())
+        var inventoryAvailable = modules.ValueKind == JsonValueKind.Array;
+        if (inventoryAvailable)
         {
-            var rawPath = module.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
-            var path = string.IsNullOrEmpty(rawPath) ? null : DisplayPath(rawPath);
-            var name = module.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
-            if (string.IsNullOrEmpty(name)) name = path is null ? null : Path.GetFileName(path);
-            var record = new Dictionary<string, object?> { ["name"] = name, ["path"] = path };
-            foreach (var key in new[] { "id", "version", "isOptimized", "symbolStatus" })
-                if (module.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null) record[key] = value.Clone();
-            records.Add(record);
-            if (path is not null) modulePaths.Add(path);
-            moduleNames.Add(Unicode15CaseFold.Fold(name ?? string.Empty));
+            foreach (var module in modules.EnumerateArray())
+            {
+                var rawPath = module.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+                var path = string.IsNullOrEmpty(rawPath) ? null : DisplayPath(rawPath);
+                var name = module.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
+                if (string.IsNullOrEmpty(name)) name = path is null ? null : Path.GetFileName(path);
+                var record = new Dictionary<string, object?> { ["name"] = name, ["path"] = path };
+                foreach (var key in new[] { "id", "version", "isOptimized", "symbolStatus" })
+                    if (module.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null) record[key] = value.Clone();
+                records.Add(record);
+                if (path is not null) modulePaths.Add(path);
+                moduleNames.Add(Unicode15CaseFold.Fold(name ?? string.Empty));
+            }
         }
-        if (expectedModules.Length > 0 && records.Count == 0) warnings.Add(new { kind = "modules_unavailable", expected = expectedModules });
+        if (!inventoryAvailable || expectedModules.Length > 0 && records.Count == 0)
+            warnings.Add(new { kind = "modules_unavailable", expected = expectedModules });
         foreach (var path in expectedModules)
             if (records.Count > 0 && !modulePaths.Any(actual => SamePath(actual, path)) && !moduleNames.Contains(Unicode15CaseFold.Fold(Path.GetFileName(path))))
                 mismatches.Add(new { kind = "expected_module_missing", expected = path });
@@ -164,7 +169,7 @@ internal static class LegacyDebugFreshness
             process = new { process_id = processId, process_name = processName, expected_process_id = args.ProcessId, expected_process_name = args.ProcessName },
             workspace = new { expected = expectedWorkspace, session_project_path = string.IsNullOrEmpty(projectPath) ? null : DisplayPath(projectPath), matched },
             loaded_sources = new { count = sourcePaths.Length, paths = sourcePaths, expected = expectedSources },
-            modules = new { count = records.Count, paths = modulePaths, names = moduleNames, expected = expectedModules, records },
+            modules = new { count = inventoryAvailable ? (int?)records.Count : null, paths = modulePaths, names = moduleNames, expected = expectedModules, records },
             artifacts = new { existing, missing },
             warnings,
             mismatches

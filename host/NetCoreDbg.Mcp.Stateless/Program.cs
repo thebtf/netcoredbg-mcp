@@ -1440,7 +1440,7 @@ internal static partial class Program
                     return Result(new
                     {
                         state,
-                        next_actions = LegacyActions(state).Append(HygienePreflight).Distinct(StringComparer.Ordinal).ToArray(),
+                        next_actions = ExtendLegacyActions(state, [HygienePreflight]),
                         message = (string?)data["status"] == "PASS" ? "Hygiene preflight passed." : "Hygiene preflight failed.",
                         data
                     }, false);
@@ -2166,7 +2166,7 @@ internal static partial class Program
                     var next = data["next_actions"] is JsonArray proposed
                         ? proposed.Select(static item => item!.GetValue<string>()).ToArray()
                         : (name is "runtime_smoke_run_plan" or "runtime_smoke_run_probe") && data["status"]?.GetValue<string>() == "RUNNING"
-                            ? [.. LegacyActions(state), "runtime_smoke_evidence_bundle", "runtime_smoke_wait_for_result",
+                            ? ["runtime_smoke_evidence_bundle", "runtime_smoke_wait_for_result",
                                 "runtime_smoke_tail_events", "runtime_smoke_get_result", "runtime_smoke_stop"]
                         : name == RuntimeSmokeValidatePlan
                             ? data["can_run"]?.GetValue<bool>() != true
@@ -2181,7 +2181,7 @@ internal static partial class Program
                             : data["run_id"] is not null
                                 ? new[] { "runtime_smoke_wait_for_result", "runtime_smoke_get_result", "runtime_smoke_stop" }
                                 : new[] { "runtime_smoke_validate_probe", "runtime_smoke_validate_plan" };
-                    var response = Result(new { state, next_actions = next, message = "Native runtime smoke result.", data }, false);
+                    var response = Result(new { state, next_actions = ExtendLegacyActions(state, next), message = "Native runtime smoke result.", data }, false);
                     return response.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumSerializedInspectionBytes
                         ? response : LegacyError("Runtime smoke result exceeds 256 KiB.", state);
                 }
@@ -2237,7 +2237,8 @@ internal static partial class Program
                     }
                     cancellationToken.ThrowIfCancellationRequested();
                     var state = LegacySnapshot().State;
-                    var response = Result(new { state, next_actions = new[] { RuntimeSmokeValidatePlan }, message = "Native runtime smoke result.", data }, false);
+                    var next = ExtendLegacyActions(state, [VerifyDebugFreshness, HygienePreflight, RuntimeSmokeValidatePlan]);
+                    var response = Result(new { state, next_actions = next, message = "Native runtime smoke result.", data }, false);
                     return response.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumSerializedInspectionBytes
                         ? response : LegacyError("Runtime smoke result exceeds 256 KiB.", state);
                 }
@@ -2279,7 +2280,7 @@ internal static partial class Program
                     await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                     gateHeld = true;
                     var (data, error) = await VerifyLegacyFreshnessUnderGateAsync(freshnessArguments!, projectPath, freshnessGeneration,
-                        freshnessSessionId, muxId, planOwned: false, cancellationToken).ConfigureAwait(false);
+                        freshnessSessionId, muxId, FreshnessUse.Direct, cancellationToken).ConfigureAwait(false);
                     if (error is not null) return LegacyError(error.Reason);
                     cancellationToken.ThrowIfCancellationRequested();
                     return LegacyBoundedUtilityResponse(data!, LegacySnapshot().State);
@@ -4083,7 +4084,7 @@ internal static partial class Program
             var result = Result(new
             {
                 state,
-                next_actions = LegacyActions(state).Concat(actions).Distinct(StringComparer.Ordinal).ToArray(),
+                next_actions = ExtendLegacyActions(state, actions),
                 message = LegacyStateMessage(state),
                 data
             }, false);
@@ -4867,7 +4868,7 @@ internal static partial class Program
                     {
                         var root = sessionId is not null && _legacyAttachSession is null ? _legacyResolvedLaunch?.ProjectRoot ?? projectRoot : projectRoot;
                         var (verified, failure) = await VerifyLegacyFreshnessUnderGateAsync(freshness.Arguments, root, generation, sessionId,
-                            owner, planOwned: true, token).ConfigureAwait(false);
+                            owner, FreshnessUse.Plan, token).ConfigureAwait(false);
                         return failure is null ? JsonSerializer.SerializeToNode(verified)!.AsObject()
                             : new JsonObject { ["status"] = "FAIL", ["reason"] = failure.Reason };
                     }
@@ -5216,10 +5217,11 @@ internal static partial class Program
             }
         }
 
+        private enum FreshnessUse { Direct, Plan, Diagnostic }
         private sealed record FreshnessFailure(string Kind, string Reason);
 
         private async Task<(object? Data, FreshnessFailure? Error)> VerifyLegacyFreshnessUnderGateAsync(LegacyDebugFreshness.Arguments arguments,
-            string? projectPath, long generation, string? sessionId, string? owner, bool planOwned, CancellationToken token)
+            string? projectPath, long generation, string? sessionId, string? owner, FreshnessUse use, CancellationToken token)
         {
             var scopeError = ScopeError();
             if (scopeError is not null) return (null, scopeError);
@@ -5230,9 +5232,9 @@ internal static partial class Program
             if (snapshot is { Complete: false } || snapshot is { DetailsComplete: false })
                 return (null, new("session_incomplete", "Debug session evidence is incomplete."));
             var inventory = session?.GetRuntimeInventory(true, MaximumSerializedInspectionBytes);
-            if (inventory is { } observed && observed.Status != DapRuntimeInventoryStatus.Success)
+            if (use != FreshnessUse.Diagnostic && inventory is { } observed && observed.Status != DapRuntimeInventoryStatus.Success)
                 return (null, new("inventory_unavailable", "Runtime inventory state is unavailable or too large."));
-            var moduleContent = inventory?.SerializedContent ?? "{\"modules\":[]}";
+            var moduleContent = inventory is null ? "{\"modules\":[]}" : inventory.Value.SerializedContent;
             _legacyGate.Release();
             object? data = null;
             FreshnessFailure? error = null;
@@ -5240,9 +5242,9 @@ internal static partial class Program
             {
                 data = await Task.Run(() =>
                 {
-                    using var moduleDocument = JsonDocument.Parse(moduleContent);
+                    using var moduleDocument = moduleContent is null ? null : JsonDocument.Parse(moduleContent);
                     return LegacyDebugFreshness.Verify(arguments, projectPath, snapshot?.ProcessId, snapshot?.ProcessName,
-                        snapshot?.Sources, moduleDocument.RootElement.GetProperty("modules"));
+                        snapshot?.Sources, moduleDocument?.RootElement.GetProperty("modules") ?? default);
                 }, token).ConfigureAwait(false);
             }
             catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException)
@@ -5261,7 +5263,7 @@ internal static partial class Program
             {
                 if (generation != _legacySessionGeneration || sessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing)
                     return Changed();
-                bool ownerMismatch = planOwned && sessionId is not null ? !_legacyHasOwner || _legacyOwner != owner
+                bool ownerMismatch = use != FreshnessUse.Direct && sessionId is not null ? !_legacyHasOwner || _legacyOwner != owner
                     : owner is not null && _legacyHasOwner && _legacyOwner is not null && _legacyOwner != owner;
                 return ownerMismatch ? new("session_changed", "Debug session is owned by another agent.") : null;
             }
@@ -5574,7 +5576,7 @@ internal static partial class Program
                 var project = sessionId is not null && _legacyAttachSession is null
                     ? _legacyResolvedLaunch?.ProjectRoot ?? diagnosticProject : diagnosticProject;
                 var (data, failure) = await VerifyLegacyFreshnessUnderGateAsync(expected, project, generation, sessionId,
-                    owner, planOwned: true, token).ConfigureAwait(false);
+                    owner, FreshnessUse.Diagnostic, token).ConfigureAwait(false);
                 if (failure?.Kind == "session_unavailable" || failure is null && sessionId is null && expected.HasSessionExpectations)
                     return Unavailable("WARN", "session_unavailable", "app diagnostics freshness expectations declared but no session is available");
                 if (failure is not null)
@@ -6684,13 +6686,22 @@ internal static partial class Program
             }, state.CurrentThreadId, state.StopReason, state.ExitCode);
         }
 
+        private static readonly string[] StoppedConsoleActions =
+        [
+            .. ReleasedActions("stopped").Where(static action => !action.StartsWith("ui_", StringComparison.Ordinal)),
+            "get_debug_state", "get_threads", "get_output", "get_output_tail", "search_output",
+        ];
+
         private static string[] LegacyActions(string state) => state switch
         {
-            "idle" => NetCoreDbgSession.SupportsAttach ? ["start_debug", "attach_debug", "get_progress"] : ["start_debug", "get_progress"],
-            "stopped" => ["get_debug_state", "get_threads", "get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "step_over", "step_into", "step_out", "continue_execution", "get_progress", "apply_code_change", "get_output", "get_output_tail", "search_output", "stop_debug"],
-            "running" => ReleasedActions(state),
-            _ => ["get_debug_state", "get_output", "get_output_tail", "stop_debug"],
+            "idle" when !NetCoreDbgSession.SupportsAttach => ["start_debug", "get_progress"],
+            "stopped" => StoppedConsoleActions,
+            "unknown" => ["get_debug_state", "get_output", "get_output_tail", "stop_debug"],
+            _ => ReleasedActions(state),
         };
+
+        private static string[] ExtendLegacyActions(string state, string[] additions) =>
+            LegacyActions(state).Concat(additions).Distinct(StringComparer.Ordinal).ToArray();
 
         private static string LegacyStateMessage(string state) => state switch
         {
@@ -6784,7 +6795,7 @@ internal static partial class Program
             var result = Result(new
             {
                 state,
-                next_actions = LegacyActions(state).Concat(extra).Distinct(StringComparer.Ordinal).ToArray(),
+                next_actions = ExtendLegacyActions(state, extra),
                 message = LegacyStateMessage(state),
                 data
             }, false);

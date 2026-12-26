@@ -5432,7 +5432,10 @@ public sealed class RegistryShutdownContractTests
         Assert.False(File.Exists(marker));
         Assert.True(validation["data"]?["can_run"]?.GetValue<bool>());
         Assert.Equal(inline["data"]?["case_count"]?.GetValue<int>(), validation["data"]?["case_count"]?.GetValue<int>());
-        Assert.Equal("runtime_smoke_run_plan", Assert.Single(validation["next_actions"]!.AsArray())!.GetValue<string>());
+        var fileActions = validation["next_actions"]!.AsArray().Select(static item => (string?)item).ToArray();
+        Assert.Contains("start_debug", fileActions);
+        Assert.Contains("runtime_smoke_run_plan", fileActions);
+        Assert.DoesNotContain("run_runtime_smoke", fileActions);
         Assert.Contains(inline["next_actions"]!.AsArray(), action => action?.GetValue<string>() == "run_runtime_smoke");
         Assert.Null(validation["data"]?["run_id"]);
         Assert.Equal("file", validation["data"]?["plan_source"]?["kind"]?.GetValue<string>());
@@ -5494,7 +5497,8 @@ public sealed class RegistryShutdownContractTests
             var messages = Assert.IsType<JsonArray>(response["data"]?["validation_errors"]);
             Assert.StartsWith(error, Assert.Single(messages)!.GetValue<string>());
             if (tool == "runtime_smoke_validate_plan")
-                Assert.Equal(tool, Assert.Single(response["next_actions"]!.AsArray())!.GetValue<string>());
+                Assert.Equal(tool, Assert.Single(response["next_actions"]!.AsArray(),
+                action => ((string?)action)?.StartsWith("runtime_smoke_", StringComparison.Ordinal) == true)?.GetValue<string>());
         }
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
@@ -5515,7 +5519,8 @@ public sealed class RegistryShutdownContractTests
         };
         var response = Content(await harness.CallLegacyAsync(tool, new JsonObject { ["plan"] = plan }, "smoke-invalid-args"));
         if (tool == "runtime_smoke_validate_plan")
-            Assert.Equal(tool, Assert.Single(response["next_actions"]!.AsArray())!.GetValue<string>());
+            Assert.Equal(tool, Assert.Single(response["next_actions"]!.AsArray(),
+                action => ((string?)action)?.StartsWith("runtime_smoke_", StringComparison.Ordinal) == true)?.GetValue<string>());
         Assert.Equal("INVALID_SETUP", response["data"]?["status"]?.GetValue<string>());
         Assert.False(response["data"]?["can_run"]?.GetValue<bool>());
         Assert.Contains(response["data"]?["validation_errors"]?.AsArray() ?? [], item => item?.GetValue<string>() == $"{phase}[0].args must be an object");
