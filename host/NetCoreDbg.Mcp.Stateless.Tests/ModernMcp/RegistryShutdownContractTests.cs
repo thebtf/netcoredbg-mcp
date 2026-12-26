@@ -1510,6 +1510,20 @@ public sealed class RegistryShutdownContractTests
             var runId = Assert.IsType<string>((string?)reply["data"]?["run_id"]);
             var waited = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "v2-preflight-wait");
             Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+            var preflight = Assert.IsType<JsonObject>(waited["data"]?["result"]?["debug_preflight"]);
+            Assert.Equal("PASS", (string?)preflight["status"]);
+            var outcome = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(preflight["steps"])));
+            Assert.Equal(baselineId, (string?)outcome["id"]);
+            Assert.Equal("debug_hygiene_preflight", (string?)outcome["kind"]);
+            Assert.Equal("PASS", (string?)outcome["status"]);
+            Assert.Equal(1, (int?)outcome["cleared"]?["breakpoints"]);
+            Assert.Equal(0, (int?)outcome["cleared"]?["trace_log_entries"]);
+            Assert.Equal(0, (int?)outcome["cleared"]?["exception_filters"]);
+            Assert.Equal(0, (int?)outcome["tracepoints_removed"]);
+            Assert.Empty(Assert.IsType<JsonArray>(outcome["remaining_breakpoints"]));
+            Assert.Empty(Assert.IsType<JsonArray>(outcome["cleanup_errors"]));
+            var bundle = await Call("runtime_smoke_evidence_bundle", new JsonObject { ["run_id"] = runId }, "v2-preflight-bundle");
+            Assert.True(JsonNode.DeepEquals(preflight, bundle["data"]?["result"]?["debug_preflight"]), bundle.ToJsonString());
             return await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "v2-preflight-result");
         }
         var running = Finish();
@@ -7233,7 +7247,18 @@ public sealed class RegistryShutdownContractTests
         if (durable)
         {
             var runId = Assert.IsType<string>((string?)reply["data"]?["run_id"]);
-            _ = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "baseline-wait");
+            var waited = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "baseline-wait");
+            var evidence = Assert.IsType<JsonObject>(waited["data"]?["result"]);
+            if (hasPreflight)
+            {
+                var preflight = Assert.IsType<JsonObject>(evidence["debug_preflight"]);
+                var outcomes = Assert.IsType<JsonArray>(preflight["steps"]);
+                Assert.Equal(new[] { "baseline-1", "check-launched" }, outcomes.Select(entry => (string?)entry?["id"]));
+                Assert.Equal("PASS", (string?)outcomes[0]?["status"]);
+                Assert.Equal(scenario == "preflight-refusal" ? "FAIL" : "PASS", (string?)outcomes[1]?["status"]);
+                Assert.Equal(scenario == "preflight-refusal" ? "BLOCKED" : "PASS", (string?)preflight["status"]);
+            }
+            else Assert.False(evidence.ContainsKey("debug_preflight"));
             reply = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "baseline-result");
             Assert.True((bool?)reply["data"]?["final"]);
         }

@@ -322,7 +322,9 @@ and evict oldest first. `NETCOREDBG_MAX_SNAPSHOTS` defaults to 20 (supported
 range 1–1024), and `NETCOREDBG_MAX_VARS_PER_SNAPSHOT` defaults to 200 (1–256).
 Instead of Python's partial capture at the variable limit, the native route
 returns an error. Collection and object tools require a current `get_call_stack`
-selection by the same mux caller. They inspect at most 256 variables per DAP
+selection by the same mux caller. A requested sample or property limit larger
+than the collection is allowed. The limits apply to the data inspected, not
+the requested slice. The tools inspect at most 256 variables per DAP
 response, at most 256 object properties and 256 traversal requests; depth is
 clamped to 1–5. A 256 KiB work budget includes per-variable overhead, and the
 serialized response has a separate 256 KiB bound. Limit violations fail rather

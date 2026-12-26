@@ -11,7 +11,11 @@ internal static class LegacyDebugFreshness
     private static readonly IComparer<string> ModuleNameComparer = Comparer<string>.Create(Unicode15CaseFold.CompareCodePoints);
 
     internal sealed record Arguments(int? ProcessId, string? ProcessName, string? Workspace,
-        string[] Sources, string[] Modules, string[] Artifacts, bool RequireActive);
+        string[] Sources, string[] Modules, string[] Artifacts, bool RequireActive)
+    {
+        internal bool HasSessionExpectations => ProcessId is not null || ProcessName is not null || Workspace is not null ||
+            Sources.Length != 0 || Modules.Length != 0 || RequireActive;
+    }
 
     internal static bool TryParse(Dictionary<string, JsonElement> values, out Arguments arguments)
     {

@@ -266,6 +266,114 @@ public sealed class LegacySmokeHeadlessAppDiagnosticsTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LiveFreshness_ReportsModuleSnapshotsWithoutExpectedModules(bool artifactOnly)
+    {
+        if (artifactOnly && !OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        string scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            string artifact = Path.Combine(scratch, "build.json");
+            string modulePath = Path.Combine(scratch, "FixtureApp.dll");
+            await File.WriteAllTextAsync(artifact, "{}");
+            var script = JsonNode.Parse("""
+                {"launch":[
+                  {"event":"process","body":{"name":"FixtureApp","isLocalProcess":false}},
+                  {"event":"module","body":{"reason":"new","module":{"id":7,"name":"FixtureApp.dll",
+                    "version":"1.2.3.0","isOptimized":true,"symbolStatus":"Symbols loaded."}}},
+                  {"event":"module","body":{"reason":"new","module":{"id":8,"name":"Plugin.dll"}}}],
+                 "threads":[{"entries":[{"event":"module","body":{"reason":"removed","module":{"id":8}}}]}]}
+                """)!;
+            script["launch"]![0]!["body"]!["systemProcessId"] = Environment.ProcessId;
+            script["launch"]![1]!["body"]!["module"]!["path"] = modulePath;
+            await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+                ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"], StartupDirectory: scratch,
+                FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop"),
+                AdditionalEnvironment: new Dictionary<string, string?>
+                {
+                    ["NETCOREDBG_PROJECT_ROOT"] = scratch, ["MCP_PROJECT_ROOT"] = null,
+                    ["CONTROLLED_DAP_OUTPUT_SCRIPT"] = script.ToJsonString(),
+                }));
+            int sequence = 0;
+            async Task<JsonNode> Call(string tool, JsonObject args)
+            {
+                var response = ModernMcpProcessDriver.RequireResult(await driver.CallToolRawAsync(tool, args,
+                    new JsonObject { ["muxSessionId"] = "headless-diagnostics" }, new RequestId($"freshness-{++sequence}")));
+                return Assert.IsAssignableFrom<JsonNode>(ModernMcpProcessDriver.LegacyPayload(response)?["data"]);
+            }
+
+            static JsonObject Modules(JsonObject observation)
+            {
+                Assert.Equal("PASS", (string?)observation["status"]);
+                var value = Assert.IsType<JsonObject>(observation["value"]);
+                var manifest = Assert.IsType<JsonObject>(value["manifest"]?["sources"]?[0]);
+                var freshness = Assert.IsType<JsonObject>(value["freshness"]);
+                Assert.True(JsonNode.DeepEquals(freshness, manifest["freshness"]));
+                Assert.True(JsonNode.DeepEquals(value["limits"], manifest["limits"]));
+                return Assert.IsType<JsonObject>(freshness["modules"]);
+            }
+
+            var probe = Diagnostic();
+            var expected = new JsonObject();
+            if (artifactOnly)
+            {
+                probe["artifacts"] = new JsonArray(artifact);
+                expected["expected_artifacts"] = new JsonArray(artifact);
+            }
+            else
+            {
+                probe["app"]!["expected_process_id"] = Environment.ProcessId;
+                expected["expected_process_id"] = Environment.ProcessId;
+            }
+            var started = await Call("start_debug", new JsonObject { ["program"] = driver.InertProgramPath, ["pre_build"] = false });
+            Assert.True((bool?)started["success"]);
+            try
+            {
+                var direct = await Call("verify_debug_freshness", expected);
+                var run = await CallPlanAsync(driver, "runtime_smoke_start", Plan(probe.DeepClone().AsObject()), "snapshot");
+                string runId = Assert.IsType<string>((string?)run["run_id"]);
+                var final = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 });
+                Assert.True((bool?)final["final"]);
+                async Task<JsonObject> OriginalModulesAsync()
+                {
+                    var result = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId });
+                    return Modules(Observation(result.AsObject()));
+                }
+                var original = await OriginalModulesAsync();
+                Assert.Equal(2, (int?)original["count"]);
+                Assert.True(JsonNode.DeepEquals(direct["modules"], original));
+                var records = Assert.IsType<JsonArray>(original["records"]);
+                var app = Assert.Single(records, item => (int?)item?["id"] == 7);
+                Assert.Equal("FixtureApp.dll", (string?)app?["name"]);
+                Assert.Equal(modulePath, (string?)app?["path"]);
+                Assert.Equal("1.2.3.0", (string?)app?["version"]);
+                Assert.True((bool?)app?["isOptimized"]);
+                Assert.Equal("Symbols loaded.", (string?)app?["symbolStatus"]);
+                Assert.Equal("Plugin.dll", (string?)Assert.Single(records, item => (int?)item?["id"] == 8)?["name"]);
+
+                var limited = probe.DeepClone().AsObject();
+                limited["limits"]!["max_list_items"] = 1;
+                var limitedResult = await RunAsync(driver, limited);
+                Assert.Equal(1, (int?)limitedResult["value"]?["limits"]?["max_list_items"]);
+                var bounded = Modules(limitedResult);
+                Assert.Equal(2, (int?)bounded["count"]);
+                Assert.True(JsonNode.DeepEquals(app, bounded["records"]?[0]));
+                Assert.Equal(1, (int?)bounded["records"]?[1]?["omitted_count"]);
+
+                await Call("get_threads", new JsonObject());
+                var later = Modules(await RunAsync(driver, probe));
+                Assert.Equal(1, (int?)later["count"]);
+                Assert.True(JsonNode.DeepEquals(app, Assert.Single(Assert.IsType<JsonArray>(later["records"]))));
+                Assert.True(JsonNode.DeepEquals((await Call("verify_debug_freshness", expected))["modules"], later));
+                Assert.True(JsonNode.DeepEquals(original, await OriginalModulesAsync()));
+            }
+            finally { await Call("stop_debug", new JsonObject()); }
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Theory]
     [InlineData(true, true)]
     [InlineData(false, true)]
     [InlineData(true, false)]

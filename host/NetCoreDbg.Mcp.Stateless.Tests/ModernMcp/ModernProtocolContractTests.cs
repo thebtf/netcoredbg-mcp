@@ -2199,9 +2199,66 @@ public sealed class ModernProtocolContractTests
     }
 
     [Theory]
-    [InlineData(1, true)]
-    [InlineData(2, false)]
-    public async Task LegacyCompat_Continue_ReportsOnlyTheStoppingThreadsException(int queryThread, bool belongsToStop)
+    [InlineData(true, "success")]
+    [InlineData(false, "success")]
+    [InlineData(true, "refused")]
+    [InlineData(true, "invalid-break-mode")]
+    [InlineData(true, "sized:65536")]
+    [InlineData(true, "hold-then-continued-restop")]
+    public async Task LegacyCompat_Continue_ObservesExceptionInfoAtOriginalStop(bool supported, string mode)
+    {
+        var script = """
+            {"continue":{"entries":[{"event":"stopped","body":{"reason":"exception","threadId":1,"allThreadsStopped":true,"text":"throw site"}}]}}
+            """;
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", SupportsExceptionInfoRequest: supported,
+                ExceptionInfoResponseMode: mode),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_OUTPUT_SCRIPT"] = script }));
+        var owner = new JsonObject { ["muxSessionId"] = "exception-stop" };
+        Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, owner))["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            await WaitForLegacyStateAsync(driver, "exception-entry", state => (string?)state["state"] == "stopped");
+            var resume = LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject(), owner);
+            if (mode == "hold-then-continued-restop")
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await driver.WaitForFixtureRecordAsync("exception-info-response-gated", deadline.Token);
+                driver.ReleaseStackTraceResponse();
+            }
+            var stopped = await resume;
+            Assert.Equal("stopped", (string?)stopped["state"]);
+            Assert.Equal("exception", (string?)stopped["reason"]);
+            Assert.Equal(1, (int?)stopped["thread_id"]);
+            if (mode != "hold-then-continued-restop") Assert.Equal("throw site", (string?)stopped["text"]);
+            if (supported && mode == "success")
+            {
+                var info = Assert.IsType<JsonObject>(stopped["exception_info"]);
+                Assert.Equal("System.InvalidOperationException", (string?)info["exceptionId"]);
+                Assert.Equal("always", (string?)info["breakMode"]);
+                Assert.Equal("Root cause", (string?)info["details"]?["innerException"]?[0]?["innerException"]?[0]?["message"]);
+                Assert.Equal(17, (int?)info["adapterExtension"]?["code"]);
+            }
+            else Assert.False(stopped.ContainsKey("exception_info"));
+            var writes = await driver.ReadNativeActionsAsync();
+            Assert.Single(writes, action => action.Command == "continue");
+            Assert.Equal(supported ? 1 : 0, writes.Count(action => action.Command == "exceptionInfo"));
+        }
+        finally
+        {
+            driver.ReleaseStackTraceResponse();
+            await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task LegacyCompat_Continue_ReportsOnlyTheStoppingThreadsException(int queryThread)
     {
         var script = """
             {"continue":{"entries":[{"event":"stopped","body":{"reason":"exception","threadId":1,"allThreadsStopped":true}}]}}
@@ -2228,8 +2285,10 @@ public sealed class ModernProtocolContractTests
             var stopped = await resume;
             Assert.Equal(1, (int?)stopped["thread_id"]);
             Assert.Equal("exception", (string?)stopped["reason"]);
-            Assert.Equal(belongsToStop, stopped.ContainsKey("exception_info"));
-            if (belongsToStop) Assert.True(JsonNode.DeepEquals(info["data"], stopped["exception_info"]));
+            var queries = (await driver.ReadNativeActionsAsync()).Where(action => action.Command == "exceptionInfo")
+                .Select(action => JsonNode.Parse(action.Detail!)!["arguments"]!["threadId"]!.GetValue<int>());
+            Assert.Equal(queryThread == 1 ? new[] { 1 } : new[] { 2, 1 }, queries);
+            Assert.True(JsonNode.DeepEquals(info["data"], stopped["exception_info"]));
             var state = await ReadLegacyStateResourceAsync(driver, "exception-readback");
             Assert.True(JsonNode.DeepEquals(info["data"], state["exceptionInfo"]));
         }
@@ -7371,8 +7430,29 @@ public sealed class ModernProtocolContractTests
             var collection = await LegacyConsoleCallAsync(driver, "analyze_collection", new JsonObject { ["variables_reference"] = 1002, ["sample_size"] = 1 }, owner);
             Assert.Equal(2, collection["data"]?["count"]?.GetValue<int>());
             Assert.Equal(123d, collection["data"]?["sum"]?.GetValue<double>());
+            Assert.Single(Assert.IsType<JsonArray>(collection["data"]?["last_items"]));
+            foreach (long requested in new[] { 257L, 2_147_483_648L })
+            {
+                var expanded = await LegacyConsoleCallAsync(driver, "analyze_collection",
+                    new JsonObject { ["variables_reference"] = 1002, ["sample_size"] = requested }, owner);
+                var first = Assert.IsType<JsonArray>(expanded["data"]?["first_items"]);
+                Assert.Equal(2, first.Count);
+                Assert.True(JsonNode.DeepEquals(collection["data"]?["first_items"]?[0], first[0]));
+                Assert.True(JsonNode.DeepEquals(collection["data"]?["last_items"]?[0], first[1]));
+                Assert.Empty(Assert.IsType<JsonArray>(expanded["data"]?["last_items"]));
+            }
+            var invalid = await LegacyConsoleCallAsync(driver, "analyze_collection",
+                new JsonObject { ["variables_reference"] = 1002, ["sample_size"] = 0 }, owner);
+            Assert.Equal("sample_size must be greater than 0.", (string?)invalid["error"]);
             var summary = await LegacyConsoleCallAsync(driver, "summarize_object", new JsonObject { ["variables_reference"] = 1002 }, owner);
             Assert.Equal("Item1", summary["data"]?["properties"]?[0]?["path"]?.GetValue<string>());
+            var largeLimit = await LegacyConsoleCallAsync(driver, "summarize_object",
+                new JsonObject { ["variables_reference"] = 1002, ["max_properties"] = 257 }, owner);
+            Assert.True(JsonNode.DeepEquals(summary["data"], largeLimit["data"]));
+            var none = await LegacyConsoleCallAsync(driver, "summarize_object",
+                new JsonObject { ["variables_reference"] = 1002, ["max_properties"] = 0 }, owner);
+            Assert.Empty(Assert.IsType<JsonArray>(none["data"]?["properties"]));
+            Assert.True((bool?)none["data"]?["truncated"]);
             var cycle = await LegacyConsoleCallAsync(driver, "summarize_object", new JsonObject { ["variables_reference"] = 1010 }, owner);
             Assert.Equal("self", cycle["data"]?["properties"]?[1]?["path"]?.GetValue<string>());
             Assert.Equal("<circular ref>", cycle["data"]?["properties"]?[1]?["value"]?.GetValue<string>());

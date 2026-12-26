@@ -24,6 +24,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private const int MaximumHeaderBytes = 16 * 1024;
     private const int MaximumPayloadBytes = 16 * 1024 * 1024;
     private const int MaximumLegacyProcessObservations = 256;
+    private const int MaximumLegacyExceptionInfoBytes = 64 * 1024;
     private const int MaximumThreadCount = 256;
     private const int MaximumThreadNameBytes = 1024;
     private const int MaximumStackFrameCount = 256;
@@ -1311,7 +1312,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     internal Task<DapExceptionInfoResult> GetExceptionInfoAsync(int threadId, CancellationToken cancellationToken) =>
         GetExceptionInfoForOptionalThreadAsync(threadId, cancellationToken);
 
-    internal async Task<DapExceptionInfoResult> GetExceptionInfoForOptionalThreadAsync(int? threadId, CancellationToken cancellationToken)
+    internal async Task<DapExceptionInfoResult> GetExceptionInfoForOptionalThreadAsync(
+        int? threadId, CancellationToken cancellationToken, DapExecutionStop? executionStop = null)
     {
         PendingRequest request;
         await _callStackAdmissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1323,6 +1325,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 {
                     return DapExceptionInfoResult.Unsupported;
                 }
+                if (executionStop is { } stop && (threadId != stop.ThreadId || !IsExecutionStopCurrent(stop)
+                    || _legacyStopExceptionInfo is not null || _legacyEventDetailsIncomplete))
+                {
+                    return DapExceptionInfoResult.Refused;
+                }
             }
 
             var target = CaptureOptionalCallStackTarget(threadId, includeInspectionContext: true);
@@ -1332,7 +1339,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
 
             request = await BeginRequestAsync("exceptionInfo", new { threadId = target.Value.ThreadId }, _requestTimeout,
-                cancellationToken, stackTraceTarget: target).ConfigureAwait(false);
+                cancellationToken, stackTraceTarget: target,
+                requestCreated: executionStop is null ? null : static pending => pending.IsStopExceptionObservation = true).ConfigureAwait(false);
         }
         finally
         {
@@ -1362,6 +1370,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 throw new InvalidDataException("DAP exceptionInfo details must be an object.");
             }
 
+            if (executionStop is { } observed && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumLegacyExceptionInfoBytes)
+            {
+                lock (_stateGate)
+                {
+                    if (IsExecutionStopCurrent(observed) && request.InspectionContextId == _inspectionContextId)
+                        _legacyStopExceptionInfo ??= body;
+                }
+            }
             return new DapExceptionInfoResult(DapExceptionInfoOutcome.Success, body);
         }
         finally
@@ -4134,9 +4150,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (request.Command == "applyDeltas"
                 && _legacyEncModuleRevision != (_activityModuleNew, _activityModuleChanged, _activityModuleRemoved))
                 targetCurrent = false;
-            if (_resourceEventObserver is not null && request.Command == "exceptionInfo" && targetCurrent && success.ValueKind == JsonValueKind.True)
+            // Optional stop enrichment must not replace an explicit resource read or invalidate it on overflow.
+            if (_resourceEventObserver is not null && request.Command == "exceptionInfo" && !request.IsStopExceptionObservation
+                && targetCurrent && success.ValueKind == JsonValueKind.True)
             {
-                if (body.ValueKind == JsonValueKind.Object && Encoding.UTF8.GetByteCount(body.GetRawText()) <= 64 * 1024)
+                if (body.ValueKind == JsonValueKind.Object && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumLegacyExceptionInfoBytes)
                 {
                     _legacyExceptionInfo = body.Clone();
                     if (request.StackTraceTarget is { } queried && queried.ThreadId == _state.CurrentThreadId)
@@ -7151,6 +7169,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         public int Sequence { get; } = sequence;
         public string Command { get; } = command;
         public CapturedCallStackTarget? StackTraceTarget { get; } = stackTraceTarget;
+        public bool IsStopExceptionObservation { get; set; }
         public StepOverRecord? StepOver { get; } = stepOver;
         public ContinueRecord? ContinueExecution { get; } = continueExecution;
         public BreakpointUpdate? BreakpointUpdate { get; } = breakpointUpdate;

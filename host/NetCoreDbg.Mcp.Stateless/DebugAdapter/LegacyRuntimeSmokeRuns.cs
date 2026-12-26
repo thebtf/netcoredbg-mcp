@@ -1082,7 +1082,34 @@ internal sealed class LegacyRuntimeSmokeRuns
         result["cleanup"] = (compact?["cleanup"] ?? payload["cleanup"])?.DeepClone();
         result["evidence_refs"] = (compact?["evidence_refs"] ?? payload["evidence_refs"])?.DeepClone();
         if (compact is not null) result["compact"] = compact.DeepClone();
+        if (BoundedDebugPreflight(payload["baseline"]) is { } preflight) result["debug_preflight"] = preflight;
         return result;
+    }
+
+    private static JsonObject? BoundedDebugPreflight(JsonNode? baseline)
+    {
+        if (baseline?["steps"] is not JsonArray steps) return null;
+        var outcomes = new JsonArray();
+        foreach (var step in steps.OfType<JsonObject>())
+        {
+            if (Text(step["kind"]) != "debug_hygiene_preflight") continue;
+            var observed = step["result"]!;
+            outcomes.Add(new JsonObject
+            {
+                ["id"] = step["id"]?.DeepClone(),
+                ["kind"] = "debug_hygiene_preflight",
+                ["status"] = step["status"]?.DeepClone(),
+                ["cleared"] = LegacyRuntimeSmokeFileRunner.Compact(observed["cleared"]) ?? new JsonObject(),
+                ["tracepoints_removed"] = observed["tracepoints_removed"]?.DeepClone() ?? 0,
+                ["remaining_breakpoints"] = LegacyRuntimeSmokeFileRunner.Compact(observed["remaining_breakpoints"]) ?? new JsonArray(),
+                ["cleanup_errors"] = LegacyRuntimeSmokeFileRunner.Compact(observed["cleanup_errors"]) ?? new JsonArray(),
+            });
+        }
+        return outcomes.Count == 0 ? null : new JsonObject
+        {
+            ["status"] = baseline["status"]?.DeepClone(),
+            ["steps"] = LegacyRuntimeSmokeFileRunner.Compact(outcomes),
+        };
     }
 
     private static JsonObject MissingBundle(string runId, int afterCursor, int eventLimit)

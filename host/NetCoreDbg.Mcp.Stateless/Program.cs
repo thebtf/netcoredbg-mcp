@@ -2280,7 +2280,7 @@ internal static partial class Program
                     gateHeld = true;
                     var (data, error) = await VerifyLegacyFreshnessUnderGateAsync(freshnessArguments!, projectPath, freshnessGeneration,
                         freshnessSessionId, muxId, planOwned: false, cancellationToken).ConfigureAwait(false);
-                    if (error is not null) return LegacyError(error);
+                    if (error is not null) return LegacyError(error.Reason);
                     cancellationToken.ThrowIfCancellationRequested();
                     return LegacyBoundedUtilityResponse(data!, LegacySnapshot().State);
                 }
@@ -4869,7 +4869,7 @@ internal static partial class Program
                         var (verified, failure) = await VerifyLegacyFreshnessUnderGateAsync(freshness.Arguments, root, generation, sessionId,
                             owner, planOwned: true, token).ConfigureAwait(false);
                         return failure is null ? JsonSerializer.SerializeToNode(verified)!.AsObject()
-                            : new JsonObject { ["status"] = "FAIL", ["reason"] = failure };
+                            : new JsonObject { ["status"] = "FAIL", ["reason"] = failure.Reason };
                     }
                     finally { _legacyGate.Release(); }
                 }
@@ -5216,24 +5216,26 @@ internal static partial class Program
             }
         }
 
-        private async Task<(object? Data, string? Error)> VerifyLegacyFreshnessUnderGateAsync(LegacyDebugFreshness.Arguments arguments,
+        private sealed record FreshnessFailure(string Kind, string Reason);
+
+        private async Task<(object? Data, FreshnessFailure? Error)> VerifyLegacyFreshnessUnderGateAsync(LegacyDebugFreshness.Arguments arguments,
             string? projectPath, long generation, string? sessionId, string? owner, bool planOwned, CancellationToken token)
         {
             var scopeError = ScopeError();
             if (scopeError is not null) return (null, scopeError);
             NetCoreDbgSession? session = null;
             if (sessionId is not null && (!_sessions.TryGetValue(sessionId, out session) || !_isUsable(session)))
-                return (null, "Debug session state is unavailable.");
+                return (null, new("session_unavailable", "Debug session state is unavailable."));
             var snapshot = session?.GetLegacyResourceState();
             if (snapshot is { Complete: false } || snapshot is { DetailsComplete: false })
-                return (null, "Debug session evidence is incomplete.");
+                return (null, new("session_incomplete", "Debug session evidence is incomplete."));
             var inventory = session?.GetRuntimeInventory(true, MaximumSerializedInspectionBytes);
             if (inventory is { } observed && observed.Status != DapRuntimeInventoryStatus.Success)
-                return (null, "Runtime inventory state is unavailable or too large.");
+                return (null, new("inventory_unavailable", "Runtime inventory state is unavailable or too large."));
             var moduleContent = inventory?.SerializedContent ?? "{\"modules\":[]}";
             _legacyGate.Release();
             object? data = null;
-            string? error = null;
+            FreshnessFailure? error = null;
             try
             {
                 data = await Task.Run(() =>
@@ -5245,21 +5247,23 @@ internal static partial class Program
             }
             catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException)
             {
-                error = "Invalid or unavailable freshness path.";
+                error = new("invalid_path", "Invalid or unavailable freshness path.");
             }
             finally { await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); }
             token.ThrowIfCancellationRequested();
             if (sessionId is not null && (!_sessions.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, session)))
-                return (null, "Debug session changed before freshness observation.");
+                return (null, Changed());
             return (data, ScopeError() ?? error);
 
-            string? ScopeError()
+            static FreshnessFailure Changed() => new("session_changed", "Debug session changed before freshness observation.");
+
+            FreshnessFailure? ScopeError()
             {
                 if (generation != _legacySessionGeneration || sessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing)
-                    return "Debug session changed before freshness observation.";
+                    return Changed();
                 bool ownerMismatch = planOwned && sessionId is not null ? !_legacyHasOwner || _legacyOwner != owner
                     : owner is not null && _legacyHasOwner && _legacyOwner is not null && _legacyOwner != owner;
-                return ownerMismatch ? "Debug session is owned by another agent." : null;
+                return ownerMismatch ? new("session_changed", "Debug session is owned by another agent.") : null;
             }
         }
 
@@ -5556,9 +5560,6 @@ internal static partial class Program
         private async Task<JsonObject> ObserveLegacyDiagnosticFreshnessAsync(LegacyDebugFreshness.Arguments expected,
             string? diagnosticProject, long generation, string? sessionId, string? owner, CancellationToken token)
         {
-            bool SameGeneration() => _legacySessionGeneration == generation && _legacySessionId == sessionId &&
-                !_legacyStarting && !_legacyStopping && !_legacyAttachClosing && (!_legacyHasOwner || _legacyOwner == owner);
-
             static JsonObject Unavailable(string status, string kind, string reason) => new()
             {
                 ["status"] = status,
@@ -5570,22 +5571,16 @@ internal static partial class Program
             await _legacyGate.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                if (!SameGeneration()) return Unavailable("FAIL", "session_changed", "The original diagnostic session is no longer available.");
-                if (sessionId is null || !_sessions.TryGetValue(sessionId, out var session) || !_isUsable(session))
+                var project = sessionId is not null && _legacyAttachSession is null
+                    ? _legacyResolvedLaunch?.ProjectRoot ?? diagnosticProject : diagnosticProject;
+                var (data, failure) = await VerifyLegacyFreshnessUnderGateAsync(expected, project, generation, sessionId,
+                    owner, planOwned: true, token).ConfigureAwait(false);
+                if (failure?.Kind == "session_unavailable" || failure is null && sessionId is null && expected.HasSessionExpectations)
                     return Unavailable("WARN", "session_unavailable", "app diagnostics freshness expectations declared but no session is available");
-                var snapshot = session.GetLegacyResourceState();
-                var inventory = expected.Modules.Length > 0 ? session.GetRuntimeInventory(true, MaximumSerializedInspectionBytes) : default;
-                using var document = JsonDocument.Parse(inventory.SerializedContent ?? """{"modules":[]}""");
-                var project = _legacyAttachSession is null ? _legacyResolvedLaunch?.ProjectRoot ?? diagnosticProject : diagnosticProject;
-                try
-                {
-                    return JsonSerializer.SerializeToNode(LegacyDebugFreshness.Verify(expected, project, snapshot.ProcessId,
-                        snapshot.ProcessName, snapshot.Sources, document.RootElement.GetProperty("modules")))!.AsObject();
-                }
-                catch (Exception exception) when (exception is ArgumentException or NotSupportedException or IOException)
-                {
-                    return Unavailable("FAIL", "invalid_path", "Invalid or unavailable freshness path.");
-                }
+                if (failure is not null)
+                    return Unavailable("FAIL", failure.Kind, failure.Kind == "session_changed"
+                        ? "The original diagnostic session is no longer available." : failure.Reason);
+                return JsonSerializer.SerializeToNode(data)!.AsObject();
             }
             finally { _legacyGate.Release(); }
         }
@@ -6464,13 +6459,10 @@ internal static partial class Program
             return LegacyBoundedUtilityResponse(new { snapshot1 = one, snapshot2 = two, added, removed, changed, unchanged_count = unchanged }, LegacySnapshot().State);
         }
 
-        private static bool UtilityNumber(Dictionary<string, JsonElement> arguments, string key, int fallback, int minimum, int maximum, out int value)
+        private static bool UtilityNumber(Dictionary<string, JsonElement> arguments, string key, long fallback, out long value)
         {
             value = fallback;
-            if (!arguments.TryGetValue(key, out var input)) return true;
-            if (!JsonIntegerInput.TryRead(input, out var number) || number < minimum || number > maximum) return false;
-            value = (int)number;
-            return true;
+            return !arguments.TryGetValue(key, out var input) || JsonIntegerInput.TryRead(input, out value);
         }
 
         private async Task<UtilityResult> ReadLegacyUtilityAsync(string tool, Dictionary<string, JsonElement> arguments,
@@ -6522,13 +6514,16 @@ internal static partial class Program
                     var snapshot = new UtilitySnapshot(name, timestamp, stack.Frames[0].Name, values);
                     return new(new { name, frame = snapshot.Frame, variable_count = values.Count, timestamp }, snapshot);
                 }
-                if (!arguments.ContainsKey("variables_reference") || !UtilityNumber(arguments, "variables_reference", 0, 1, int.MaxValue, out var reference))
+                if (!UtilityNumber(arguments, "variables_reference", 0, out var referenceId) || referenceId is < 1 or > int.MaxValue)
                     return new(Error: "A valid variables_reference is required.");
+                int reference = (int)referenceId;
                 if (tool == "analyze_collection")
                 {
-                    if (!UtilityNumber(arguments, "sample_size", 5, 1, 256, out var sample)) return new(Error: "Invalid sample_size.");
+                    if (!UtilityNumber(arguments, "sample_size", 5, out var requested)) return new(Error: "Invalid sample_size.");
+                    if (requested <= 0) return new(Error: "sample_size must be greater than 0.");
                     var items = await ReadVariables(reference).ConfigureAwait(false);
                     if (items.Count == 0) return new(Error: "No items found. Variable may not be a collection or reference is expired.");
+                    int sample = (int)Math.Min(requested, items.Count);
                     object Project(DapVariable item) => new { name = item.Name, value = item.Value, type = item.Type ?? "" };
                     var result = new Dictionary<string, object?>
                     {
@@ -6554,14 +6549,14 @@ internal static partial class Program
                     }
                     return new(result);
                 }
-                if (!UtilityNumber(arguments, "max_depth", 2, int.MinValue, int.MaxValue, out var depth)
-                    || !UtilityNumber(arguments, "max_properties", 50, 1, 256, out var limit)) return new(Error: "Invalid object summary limits.");
-                depth = Math.Clamp(depth, 1, 5);
+                if (!UtilityNumber(arguments, "max_depth", 2, out var requestedDepth)
+                    || !UtilityNumber(arguments, "max_properties", 50, out var limit)) return new(Error: "Invalid object summary limits.");
+                int depth = (int)Math.Clamp(requestedDepth, 1, 5);
                 var properties = new List<object>(); var ancestors = new HashSet<int>(); var requests = 0;
                 async Task Walk(int referenceId, string prefix, int level)
                 {
                     if (level > depth || properties.Count >= limit) return;
-                    if (!ancestors.Add(referenceId)) { properties.Add(new { path = prefix.Length == 0 ? "<root>" : prefix, value = "<circular ref>", type = "" }); return; }
+                    if (!ancestors.Add(referenceId)) { Add(prefix.Length == 0 ? "<root>" : prefix, "<circular ref>", ""); return; }
                     if (++requests > 256) throw new ArgumentException("Object traversal limit exceeded.");
                     try
                     {
@@ -6569,12 +6564,17 @@ internal static partial class Program
                         {
                             if (properties.Count >= limit) break;
                             var path = prefix.Length == 0 ? variable.Name : prefix + "." + variable.Name;
-                            properties.Add(new { path, value = variable.Value, type = variable.Type ?? "" });
+                            Add(path, variable.Value, variable.Type ?? "");
                             if (variable.VariablesReference > 0 && level < depth)
                                 await Walk(variable.VariablesReference, path, level + 1).ConfigureAwait(false);
                         }
                     }
                     finally { ancestors.Remove(referenceId); }
+                }
+                void Add(string path, string value, string type)
+                {
+                    if (properties.Count == 256) throw new ArgumentException("Object property limit exceeded.");
+                    properties.Add(new { path, value, type });
                 }
                 await Walk(reference, "", 0).ConfigureAwait(false);
                 return new(new { properties, total_properties = properties.Count, truncated = properties.Count >= limit, depth_reached = depth });
@@ -7126,6 +7126,14 @@ internal static partial class Program
                         Location = new LegacyExecutionLocation(frame.Source, frame.Line, frame.Name,
                             ReadLegacyFrameSource(root, frame, deadline.Token, callerToken));
                     }
+                }
+                catch (OperationCanceledException) when (!callerToken.IsCancellationRequested) { }
+                catch (Exception exception) when (exception is IOException or InvalidDataException or TimeoutException) { }
+
+                if (stop.ThreadId is not { } threadId || session.State.StopReason != "exception") return;
+                try
+                {
+                    await session.GetExceptionInfoForOptionalThreadAsync(threadId, deadline.Token, stop).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!callerToken.IsCancellationRequested) { }
                 catch (Exception exception) when (exception is IOException or InvalidDataException or TimeoutException) { }
@@ -11956,8 +11964,8 @@ internal static partial class Program
                 Tool("create_snapshot", "Capture all current-frame scope variables in a process-local snapshot; requires mux ownership. Oversized snapshots are refused.", """{"type":"object","properties":{"name":{"type":"string","maxLength":1024}},"required":["name"],"additionalProperties":false}"""),
                 Tool("list_snapshots", "List process-local snapshots in creation order.", """{"type":"object","properties":{},"additionalProperties":true}""", ClosedRead),
                 Tool("diff_snapshots", "Compare named process-local snapshots in sorted name order.", """{"type":"object","properties":{"name1":{"type":"string"},"name2":{"type":"string"}},"required":["name1","name2"],"additionalProperties":false}""", ClosedRead),
-                Tool("analyze_collection", "Analyze bounded variables in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"sample_size":{"default":5,"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
-                Tool("summarize_object", "Summarize a bounded object graph in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"max_depth":{"default":2,"type":"integer"},"max_properties":{"default":50,"type":"integer","minimum":1,"maximum":256}},"required":["variables_reference"],"additionalProperties":false}"""),
+                Tool("analyze_collection", "Analyze bounded variables in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"sample_size":{"default":5,"type":"integer","minimum":1}},"required":["variables_reference"],"additionalProperties":false}"""),
+                Tool("summarize_object", "Summarize a bounded object graph in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"max_depth":{"default":2,"type":"integer"},"max_properties":{"default":50,"type":"integer"}},"required":["variables_reference"],"additionalProperties":false}"""),
                 Tool("get_modules", "Read the bounded module event inventory for the implicit session.", """{"type":"object","properties":{},"additionalProperties":true}""", ClosedRead),
                 Tool("get_progress", "Read the bounded progress event inventory for the implicit session.", """{"type":"object","properties":{},"additionalProperties":true}""", ClosedRead),
                 Tool("get_loaded_sources", "Query and refresh loaded sources when the debugger supports it.", """{"type":"object","properties":{},"additionalProperties":true}""", ClosedRead),

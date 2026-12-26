@@ -443,15 +443,10 @@ internal static class LegacySmokeAppDiagnostics
         string? project, CancellationToken token)
     {
         var artifacts = expected.Artifacts;
-        var sessionExpectations = expected with { Artifacts = [] };
-        JsonObject? freshness = null;
-        if (expected.ProcessId is not null || expected.ProcessName is not null || expected.Workspace is not null ||
-            expected.Sources.Length != 0 || expected.Modules.Length != 0 || expected.RequireActive)
-            freshness = await freshnessObserver(sessionExpectations, token).ConfigureAwait(false);
+        if (artifacts.Length == 0 && !expected.HasSessionExpectations) return null;
+        var sessionExpectations = artifacts.Length == 0 ? expected : expected with { Artifacts = [] };
+        var freshness = await freshnessObserver(sessionExpectations, token).ConfigureAwait(false);
         if (artifacts.Length == 0) return freshness;
-
-        freshness ??= JsonSerializer.SerializeToNode(LegacyDebugFreshness.Verify(sessionExpectations, null, null, null, null,
-            JsonSerializer.SerializeToElement(Array.Empty<object>())))!.AsObject();
         var existing = new JsonArray();
         var missing = new JsonArray();
         var mismatches = freshness["mismatches"]!.AsArray();
