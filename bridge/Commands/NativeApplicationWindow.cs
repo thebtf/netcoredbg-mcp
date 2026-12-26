@@ -5,6 +5,8 @@ namespace FlaUIBridge.Commands;
 
 internal static class NativeApplicationWindow
 {
+    private const int WsExToolWindow = 0x00000080;
+    private const int WsExAppWindow = 0x00040000;
     private const int WsExNoActivate = 0x08000000;
 
     internal readonly record struct Window(uint ProcessId, uint ThreadId, bool Visible, bool IsRoot, bool Owned, int? ExtendedStyle)
@@ -23,7 +25,8 @@ internal static class NativeApplicationWindow
         if (main == IntPtr.Zero) return IntPtr.Zero;
         var original = inspect(main, pid);
         if (!original.Eligible(pid) || original.ExtendedStyle is not int style) return IntPtr.Zero;
-        if ((style & WsExNoActivate) == 0) return inspect(main, pid) == original ? main : IntPtr.Zero;
+        if ((style & WsExNoActivate) == 0 || (style & WsExAppWindow) != 0)
+            return inspect(main, pid) == original ? main : IntPtr.Zero;
 
         return SelectSibling(main, pid, original, inspect, enumerate);
     }
@@ -31,6 +34,7 @@ internal static class NativeApplicationWindow
     private static IntPtr SelectSibling(IntPtr main, uint pid, Window original, Func<IntPtr, uint, Window> inspect,
         Func<EnumWindowsCallback, IntPtr, bool> enumerate)
     {
+        var matches = 0;
         var selected = IntPtr.Zero;
         var snapshot = default(Window);
         var complete = enumerate((hwnd, _) =>
@@ -39,14 +43,17 @@ internal static class NativeApplicationWindow
             var candidate = inspect(hwnd, pid);
             if (!candidate.Eligible(pid)) return true;
             if (candidate.ExtendedStyle is not int style) return false;
-            if ((style & WsExNoActivate) != 0) return true;
-            if (selected != IntPtr.Zero) return false;
-            selected = hwnd;
-            snapshot = candidate;
+            if ((style & WsExAppWindow) == 0 || (style & (WsExNoActivate | WsExToolWindow)) != 0) return true;
+            if (++matches == 1)
+            {
+                selected = hwnd;
+                snapshot = candidate;
+            }
             return true;
         }, IntPtr.Zero);
 
-        if (!complete || selected == IntPtr.Zero || inspect(main, pid) != original) return IntPtr.Zero;
+        if (!complete || inspect(main, pid) != original) return IntPtr.Zero;
+        if (matches != 1) return main;
         return inspect(selected, pid) == snapshot ? selected : IntPtr.Zero;
     }
 

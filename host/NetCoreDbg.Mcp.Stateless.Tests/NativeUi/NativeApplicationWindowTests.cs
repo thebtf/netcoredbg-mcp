@@ -34,26 +34,59 @@ public sealed class NativeApplicationWindowTests
     }
 
     [Fact]
-    public void ZeroStyleEditorKeepsItsHandleEvenWithToolsWindows()
+    public void ZeroStyleEditorKeepsItsHandleEvenWithApplicationSiblings()
     {
         var editor = Application with { ExtendedStyle = 0 };
         Assert.Equal((IntPtr)1, Select(editor, Application));
         Assert.Equal((IntPtr)1, Select(editor, Application, Application));
-        Assert.Equal((IntPtr)2, Select(Overlay with { ExtendedStyle = 0x08000000 }, editor));
     }
 
     [Fact]
-    public void NonActivatingMainWithoutAnEligibleAlternativeReturnsNoHandle()
+    public void NonActivatingApplicationKeepsItsHandleEvenWithAnotherApplication()
     {
-        Assert.Equal(IntPtr.Zero, Select(Overlay));
-        Assert.Equal(IntPtr.Zero, Select(Overlay, SecondOverlay, Application with { ProcessId = 42 },
-            Application with { Visible = false }, Application with { Owned = true }, Application with { IsRoot = false }));
+        var main = Application with { ExtendedStyle = 0x08040000 };
+        Assert.Equal((IntPtr)1, Select(main, Application));
     }
 
     [Fact]
-    public void MultipleActivatableSiblingsDoNotAuthorizeAnyRoot()
+    public void OrdinaryAndToolSiblingsCannotReplaceANonActivatingMain()
     {
-        Assert.Equal(IntPtr.Zero, Select(Overlay, Application, Application with { ExtendedStyle = 0 }));
+        var main = Application with { ExtendedStyle = 0x08000000 };
+        var ordinary = Application with { ExtendedStyle = 0 };
+        var tool = Application with { ExtendedStyle = 0x00000080 };
+        var appTool = Application with { ExtendedStyle = 0x00040080 };
+        Assert.Equal((IntPtr)1, Select(main));
+        Assert.Equal((IntPtr)1, Select(main, ordinary));
+        Assert.Equal((IntPtr)1, Select(main, tool));
+        Assert.Equal((IntPtr)1, Select(main, appTool));
+        Assert.Equal((IntPtr)3, Select(main, ordinary, Application, tool, appTool));
+    }
+
+    [Fact]
+    public void OnlyVisibleUnownedActivatableApplicationRootsOfTheProcessCanReplaceTheMain()
+    {
+        Assert.Equal((IntPtr)2, Select(Overlay, Application, SecondOverlay, Application with { ProcessId = 42 },
+            Application with { Visible = false }, Application with { Owned = true }, Application with { IsRoot = false },
+            Application with { ThreadId = 0 }, Application with { ExtendedStyle = 0x08040000 },
+            Application with { ExtendedStyle = 0x00000100 }));
+    }
+
+    [Fact]
+    public void MultipleApplicationCandidatesPreserveTheOriginalHandle()
+    {
+        Assert.Equal((IntPtr)1, Select(Overlay, Application, Application with { ExtendedStyle = 0x00040000 }));
+    }
+
+    [Fact]
+    public void NonActivatingMainMustStillMatchWhenNoReplacementExists()
+    {
+        var main = Overlay;
+        var result = NativeApplicationWindow.Select(1, Pid, (_, _) => main, (_, _) =>
+        {
+            main = main with { Owned = true };
+            return true;
+        });
+        Assert.Equal(IntPtr.Zero, result);
     }
 
     [Fact]
@@ -71,6 +104,7 @@ public sealed class NativeApplicationWindowTests
         var unreadable = Application with { ExtendedStyle = null };
         Assert.Equal(IntPtr.Zero, Select(unreadable, Application));
         Assert.Equal(IntPtr.Zero, Select(Overlay, Application, unreadable));
+        Assert.Equal(IntPtr.Zero, Select(Overlay, Application, Application, unreadable));
         Assert.Equal((IntPtr)2, Select(Overlay, Application, unreadable with { ProcessId = 42 }));
     }
 
