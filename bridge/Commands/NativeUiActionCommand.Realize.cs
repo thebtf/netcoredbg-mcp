@@ -92,22 +92,26 @@ internal sealed partial class NativeUiActionCommand
     private static AutomationElement? ReachableItem(AutomationElement container, int pid, int[] identity,
         NativeRootBoundary boundary)
     {
-        var walker = container.Automation.TreeWalkerFactory.GetRawViewWalker();
+        using var activation = NativeUiLegacyDiscoveryCommand.SelectorCache(container).Activate();
+        var pending = new Queue<(AutomationElement Parent, int Depth)>();
+        pending.Enqueue((container, 0));
         var remaining = MaximumNodes;
-        return Visit(container, 0);
-
-        AutomationElement? Visit(AutomationElement parent, int depth)
+        while (pending.TryDequeue(out var level))
         {
-            for (var child = walker.GetFirstChild(parent); child is not null; child = walker.GetNextSibling(child))
+            var children = level.Parent.FindAllChildren();
+            if (children.Length > remaining || level.Depth >= 128 && children.Length != 0)
+                throw new InvalidOperationException("The realized item's container membership could not be established.");
+            remaining -= children.Length;
+            foreach (var child in children)
             {
-                if (depth >= 128 || --remaining < 0 || !child.Properties.ProcessId.TryGetValue(out var owner) || owner != pid)
-                    throw new InvalidOperationException("The realized item's container membership could not be established.");
+                if (!child.Properties.ProcessId.TryGetValue(out var owner) || owner != pid)
+                    throw new InvalidOperationException("The realized item is outside the bound process.");
                 if (!boundary.IsContentOfRoot(child)) continue;
                 if (NativeUiInvokeCommand.ReadRuntimeId(child).AsSpan().SequenceEqual(identity)) return child;
-                if (Visit(child, depth + 1) is { } match) return match;
+                pending.Enqueue((child, level.Depth + 1));
             }
-            return null;
         }
+        return null;
     }
 
     private static JsonObject NotRealized(string reason) => Succeeded(new JsonObject

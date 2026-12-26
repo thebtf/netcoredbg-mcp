@@ -590,9 +590,24 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         AutomationElement? element;
         int? matchCount = null;
         string? warning = null;
+        (string Id, int[] RuntimeId)? exact = null;
+        var exactId = uniqueForInvoke && rootId is null && selector.Count == 1 ? AutomationIdOf(selector) : null;
         try
         {
-            if (selector.Count != 0)
+            if (exactId is not null)
+            {
+                var resolution = ResolveOwnedInvokeId(scope.Root, pid, windows, exactId);
+                if (resolution.Outcome == GuardedSelectorOutcome.Unobservable) return ToolOutcome.Refused(RefusedUnreadable);
+                if (resolution.Outcome == GuardedSelectorOutcome.Ambiguous) return ToolOutcome.Failed("The invocation selector is ambiguous.");
+                element = resolution.Element;
+                if (element is not null)
+                {
+                    var runtimeId = NativeUiInvokeCommand.ReadRuntimeId(element);
+                    if (runtimeId.AsSpan().SequenceEqual(scope.RuntimeId)) element = null;
+                    else exact = (exactId, runtimeId);
+                }
+            }
+            else if (selector.Count != 0)
             {
                 element = FirstBoundMatch(searchRoot, AutomationIdOf(selector), NameOf(selector),
                     ControlTypeOf(selector), pid, boundary, walk, requireUnique: uniqueForInvoke);
@@ -665,7 +680,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
         // Authority for an action is admitted only by an exact AutomationId-only
         // resolution that is unique across the entire selected root.
-        var target = originalWindow && TryBuildTarget(pid, identity, scope, windows, element, out var proven) ? proven : null;
+        var target = originalWindow && TryBuildTarget(pid, identity, scope, windows, element, exact, out var proven) ? proven : null;
         var comparison = originalWindow && target is null && !string.IsNullOrWhiteSpace(Text(info, "name")) && Text(info, "automationId") == ""
             ? ObserveEmptyId(identity, scope, element) : null;
         return ToolOutcome.Success(info, target, null) with { Window = scope, NamedObservation = comparison };
@@ -687,7 +702,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         catch (Exception) { return null; } // The read still succeeds without an identity for later comparison.
     }
 
-    private static FlaUI.Core.CacheRequest SelectorCache(AutomationElement root)
+    internal static FlaUI.Core.CacheRequest SelectorCache(AutomationElement root)
     {
         var properties = root.Automation.PropertyLibrary.Element;
         return new FlaUI.Core.CacheRequest
@@ -717,7 +732,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         var pending = new Stack<AutomationElement>();
         if (!walk.TryAdmit())
             throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
-        var cache = requireUnique ? SelectorCache(root) : null;
+        var cache = onMiss is null ? SelectorCache(root) : null;
         if (name is not null) cache?.Add(root.Automation.PropertyLibrary.Element.Name);
         if (controlType.HasValue) cache?.Add(root.Automation.PropertyLibrary.Element.ControlType);
         using var activation = cache?.Activate();
@@ -1487,7 +1502,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
     private static bool TryBuildTarget(
         int pid, string identity, WindowScope scope, List<AutomationElement> windows, AutomationElement element,
-        out JsonObject target)
+        (string Id, int[] RuntimeId)? exact, out JsonObject target)
     {
         target = new JsonObject();
         try
@@ -1505,17 +1520,18 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 return false;
             }
 
-            // Action authority under #501: one exact readable AutomationId, unique
-            // across the whole selected root, and the same element observed now.
-            var proof = ResolveOwnedInvokeId(scope.Root, pid, windows, automationId);
-            if (proof.Outcome != GuardedSelectorOutcome.Unique ||
-                !NativeUiInvokeCommand.ReadRuntimeId(proof.Element!).AsSpan()
-                    .SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(element)))
-            {
-                return false;
-            }
-
             var elementRuntimeId = NativeUiInvokeCommand.ReadRuntimeId(element);
+            if (exact is { } resolved)
+            {
+                if (resolved.Id != automationId || !resolved.RuntimeId.AsSpan().SequenceEqual(elementRuntimeId)) return false;
+            }
+            else
+            {
+                var proof = ResolveOwnedInvokeId(scope.Root, pid, windows, automationId);
+                if (proof.Outcome != GuardedSelectorOutcome.Unique ||
+                    !NativeUiInvokeCommand.ReadRuntimeId(proof.Element!).AsSpan().SequenceEqual(elementRuntimeId))
+                    return false;
+            }
             if (!NativeUiInvokeCommand.IsRootBound(scope.Root, pid, handle) ||
                 !NativeUiInvokeCommand.ReadRuntimeId(scope.Root).AsSpan().SequenceEqual(scope.RuntimeId))
             {

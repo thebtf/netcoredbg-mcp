@@ -422,7 +422,7 @@ public sealed class LegacyWindowStateContractTests
             return Task.FromResult(scenario != "stale-after-restore");
         };
         var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .Invoke(client, ["minimized-click-nonce", request, authorize, helper, canceled.Token])!;
+            .Invoke(client, ["minimized-click-nonce", request, authorize, helper, canceled.Token, false, null, null])!;
         await server.WaitForConnectionAsync(deadline.Token);
         var frame = await ReadFrameAsync(server, deadline.Token);
         var prepare = new JsonObject { ["status"] = "click_restore_required", ["window"] = Window(scenario == "wrong-root" ? 8 : 7),
@@ -512,7 +512,7 @@ public sealed class LegacyWindowStateContractTests
             return Task.FromResult(JsonNode.DeepEquals(window, Window(7)));
         };
         var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .Invoke(client, ["physical-click-nonce", request, authorize, helper, aborted.Token])!;
+            .Invoke(client, ["physical-click-nonce", request, authorize, helper, aborted.Token, false, null, null])!;
         await server.WaitForConnectionAsync(deadline.Token);
         var prepared = await ReadFrameAsync(server, deadline.Token);
         if (scenario == "altered-point") permit["x"] = 300;
@@ -728,7 +728,7 @@ public sealed class LegacyWindowStateContractTests
             ["selectedWindow"] = Window(7), ["selector"] = selector.DeepClone(), ["stealth"] = false };
         Func<JsonObject, CancellationToken, Task<bool>> authorize = (window, _) => Task.FromResult(JsonNode.DeepEquals(window, Window(7)));
         var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .Invoke(client, ["owned-click-nonce", request, authorize, helper, deadline.Token])!;
+            .Invoke(client, ["owned-click-nonce", request, authorize, helper, deadline.Token, false, null, null])!;
         await server.WaitForConnectionAsync(deadline.Token);
         var prepared = await ReadFrameAsync(server, deadline.Token);
         var permit = new JsonObject { ["selector"] = selector, ["scopeRuntimeId"] = new JsonArray(7),
@@ -788,7 +788,7 @@ public sealed class LegacyWindowStateContractTests
             ["selectedWindow"] = Window(7), ["selector"] = selector.DeepClone(), ["stealth"] = true };
         Func<JsonObject, CancellationToken, Task<bool>> authorize = (window, _) => Task.FromResult(JsonNode.DeepEquals(window, Window(7)));
         var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .Invoke(client, ["selector-trace-nonce", request, authorize, helper, deadline.Token])!;
+            .Invoke(client, ["selector-trace-nonce", request, authorize, helper, deadline.Token, false, null, null])!;
         await server.WaitForConnectionAsync(deadline.Token);
         var prepare = await ReadFrameAsync(server, deadline.Token);
         await SendFrameAsync(server, prepare, new JsonObject { ["status"] = "ready", ["window"] = Window(7),
@@ -884,7 +884,7 @@ public sealed class LegacyWindowStateContractTests
         Func<JsonObject, CancellationToken, Task<bool>> authorize = (actual, _) => Task.FromResult(
             (admit || revokeAfterPreparation && ++authorizations == 1) && JsonNode.DeepEquals(actual, Window(7)));
         var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .Invoke(client, ["test-nonce", prepare, authorize, expectedHelper, deadline.Token])!;
+            .Invoke(client, ["test-nonce", prepare, authorize, expectedHelper, deadline.Token, false, null, null])!;
         await server.WaitForConnectionAsync(deadline.Token);
         var frame = await Read();
         if (revokeAfterPreparation)
@@ -962,7 +962,7 @@ public sealed class LegacyWindowStateContractTests
             return joined.Task.WaitAsync(token);
         };
         var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .Invoke(client, ["handoff-nonce", request, authorize, helper, deadline.Token])!;
+            .Invoke(client, ["handoff-nonce", request, authorize, helper, deadline.Token, false, null, null])!;
         await server.WaitForConnectionAsync(deadline.Token);
         var prepare = await ReadFrameAsync(server, deadline.Token);
         JsonObject response;
@@ -1021,7 +1021,7 @@ public sealed class LegacyWindowStateContractTests
             return Task.FromResult(JsonNode.DeepEquals(window, candidate));
         };
         var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .Invoke(client, ["key-nonce", request, authorize, helper, deadline.Token])!;
+            .Invoke(client, ["key-nonce", request, authorize, helper, deadline.Token, false, null, null])!;
         await server.WaitForConnectionAsync(deadline.Token);
         var prepare = await ReadFrameAsync(server, deadline.Token);
         var ready = new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["elementRuntimeId"] = new JsonArray(7) };
