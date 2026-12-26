@@ -27,7 +27,7 @@ internal static class LegacySmokeAppDiagnostics
     private static FileAcquisition? FileSource(JsonObject probe) => probe["wait_json"] is JsonObject wait
         ? new(AcquisitionKind.Wait, wait) : probe["poll"] is JsonObject poll ? new(AcquisitionKind.Poll, poll) : null;
 
-    internal static bool UsesDarwinWorker(JsonObject probe) => DarwinRegularJsonFile.Supported &&
+    internal static bool UsesScopedWorker(JsonObject probe) => LinuxFileObservationWire.Supported &&
         FileSource(probe) is { Kind: AcquisitionKind.Wait, Options: var options } && options["pattern"] is null;
 
     internal static string? Unsupported(JsonObject probe, bool allowLaunchSource = false, bool media = false)
@@ -40,7 +40,7 @@ internal static class LegacySmokeAppDiagnostics
         {
             if (!OperatingSystem.IsMacOS()) return "native diagnostic files require Windows or 64-bit Linux";
             if (!DarwinRegularJsonFile.Supported) return "Darwin diagnostic files require macOS 15.5 or later on x64 or arm64";
-            if (!UsesDarwinWorker(probe) || allowLaunchSource || media || probe["artifacts"] is not null)
+            if (!UsesScopedWorker(probe) || allowLaunchSource || media || probe["artifacts"] is not null)
                 return "Darwin diagnostic files support only an explicit wait_json file without a pattern, launch source, media correlation or artifact checks";
         }
         if (probe.Any(item => item.Key is not ("kind" or "phase" or "phases" or "name" or "schema" or "app" or "process" or "workspace"
@@ -283,14 +283,14 @@ internal static class LegacySmokeAppDiagnostics
         Func<LegacyDebugFreshness.Arguments, CancellationToken, Task<JsonObject>> freshnessObserver, CancellationToken token,
         LaunchSource? launch = null, Action<string, JsonObject>? progress = null,
         MediaBoundary? media = null, Action<JsonObject?, bool>? observeMedia = null,
-        LinuxFileObservationSession? darwinObservation = null)
+        LinuxFileObservationSession? fileObservation = null)
     {
         bool selectedMedia = media is not null || observeMedia is not null;
         bool requireMediaBoundary = selectedMedia && media != MediaBoundary.BeforeAction;
         launch ??= DeclaredLaunch(probe);
         var acquisition = FileSource(probe);
-        bool darwinWait = UsesDarwinWorker(probe);
-        using var root = !darwinWait && project is not null && (acquisition is not null || launch is not null || probe["artifacts"] is not null)
+        bool workerWait = !selectedMedia && UsesScopedWorker(probe);
+        using var root = !workerWait && project is not null && (acquisition is not null || launch is not null || probe["artifacts"] is not null)
             ? PinnedFrameSourceRoot.TryOpen(project) : null;
         string? launchDirectory = null;
         (decimal Modified, string Name)? directBoundary = null;
@@ -305,7 +305,7 @@ internal static class LegacySmokeAppDiagnostics
         JsonObject? payload = null, acquisitionEvidence = null;
         if (acquisition is not null)
             (payload, acquisitionEvidence) = await ReadAsync(acquisition, root, launchDirectory, directBoundary, token, progress,
-                selectedMedia, requireMediaBoundary, media as MediaFileBoundary, darwinWait ? darwinObservation : null, project).ConfigureAwait(false);
+                selectedMedia, requireMediaBoundary, media as MediaFileBoundary, workerWait ? fileObservation : null, project).ConfigureAwait(false);
         if (selectedMedia && acquisitionEvidence is not null) acquisitionEvidence = ProjectMediaAcquisition(acquisitionEvidence);
         var declaration = payload is null ? probe : Merge(probe, payload, selectedMedia);
         bool reported = acquisition is null || payload is not null;
@@ -317,10 +317,14 @@ internal static class LegacySmokeAppDiagnostics
             errors = [];
             LegacyRuntimeSmokeValidation.ValidateDiagnostic(declaration, Kind, errors);
             if (!LegacyDebugFreshness.TryParse(FreshnessInputs(declaration), out var expected)) errors.Add("invalid diagnostic freshness expectation");
-            if (darwinWait && expected.Artifacts.Length != 0) errors.Add("Darwin app_diagnostics does not support diagnostic artifact checks");
+            if (workerWait && DarwinRegularJsonFile.Supported && expected.Artifacts.Length != 0) errors.Add("Darwin app_diagnostics does not support diagnostic artifact checks");
             invalid = errors.Count > 0;
             if (!invalid)
-                freshness = await ObserveFreshnessAsync(expected, freshnessObserver, root, launchDirectory, token).ConfigureAwait(false);
+            {
+                using var artifactRoot = workerWait && expected.Artifacts.Length != 0 && project is not null
+                    ? PinnedFrameSourceRoot.TryOpen(project) : null;
+                freshness = await ObserveFreshnessAsync(expected, freshnessObserver, root ?? artifactRoot, launchDirectory, token).ConfigureAwait(false);
+            }
         }
 
         var rawCorrelation = payload?["correlation"] as JsonObject;
@@ -486,7 +490,7 @@ internal static class LegacySmokeAppDiagnostics
 
     private static async Task<(JsonObject? Payload, JsonObject Evidence)> ReadAsync(FileAcquisition acquisition, PinnedFrameSourceRoot? root,
         string? launchDirectory, (decimal Modified, string Name)? directBoundary, CancellationToken token, Action<string, JsonObject>? progress,
-        bool selectedMedia, bool requireMediaBoundary, MediaFileBoundary? media, LinuxFileObservationSession? darwinObservation, string? project)
+        bool selectedMedia, bool requireMediaBoundary, MediaFileBoundary? media, LinuxFileObservationSession? fileObservation, string? project)
     {
         var wait = acquisition.Options;
         bool poll = acquisition.Kind == AcquisitionKind.Poll;
@@ -513,7 +517,7 @@ internal static class LegacySmokeAppDiagnostics
         try { path = ResolveFilePath(raw, launchDirectory); }
         catch (Exception exception) when (exception is ArgumentException or IOException or NotSupportedException)
         { evidence["reason"] = "diagnostic JSON path is invalid"; return (null, evidence); }
-        if (root is null && (darwinObservation is null || project is null))
+        if (root is null && (fileObservation is null || project is null))
         {
             evidence["reason"] = "diagnostic JSON path is invalid";
             evidence["validation_error"] = "The current project root is not available for a scoped read.";
@@ -540,7 +544,7 @@ internal static class LegacySmokeAppDiagnostics
             try
             {
                 byte[] content;
-                if (darwinObservation is not null)
+                if (fileObservation is not null)
                 {
                     TimeSpan? acquisitionBudget = timeout == 0 ? null : TimeSpan.FromMilliseconds(timeout) - Stopwatch.GetElapsedTime(started);
                     if (acquisitionBudget is { } time && time <= TimeSpan.Zero)
@@ -548,7 +552,7 @@ internal static class LegacySmokeAppDiagnostics
                         evidence["reason"] ??= missing;
                         return (null, evidence);
                     }
-                    var observed = await darwinObservation.ObserveDiagnosticAsync(path, MaximumBytes, project!, acquisitionBudget, token)
+                    var observed = await fileObservation.ObserveDiagnosticAsync(path, MaximumBytes, project!, acquisitionBudget, token)
                         .ConfigureAwait(false);
                     content = observed.Bytes;
                     token.ThrowIfCancellationRequested();

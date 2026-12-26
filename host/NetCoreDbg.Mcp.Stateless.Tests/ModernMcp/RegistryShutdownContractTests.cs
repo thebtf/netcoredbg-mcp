@@ -3937,9 +3937,8 @@ public sealed class RegistryShutdownContractTests
             var originalId = Assert.IsType<string>((string?)original["data"]?["id"]);
             var guarded = new JsonObject { ["kind"] = "debug.tracepoint", ["file"] = source, ["line"] = 8, ["expression"] = "6 * 7" };
             var scope = harness.CaptureTracepointScope(owner);
-            var observe = Assert.IsAssignableFrom<Func<JsonObject, bool, bool, CancellationToken, Task<JsonObject>>>(
-                scope.GetType().GetProperty("Observe")!.GetValue(scope));
-            var armed = await observe(guarded, true, true, deadline.Token);
+            var observe = Assert.IsAssignableFrom<Delegate>(scope.GetType().GetProperty("Observe")!.GetValue(scope));
+            var armed = await Assert.IsAssignableFrom<Task<JsonObject>>(observe.DynamicInvoke(guarded, true, true, deadline.Token, null));
             Assert.Equal("PASS", (string?)armed["status"]);
             var afterArm = (await harness.Fixture.ReadTranscriptAsync()).Count;
             async Task<FixtureTranscriptEntry[]> Updates() => (await harness.Fixture.ReadTranscriptAsync()).Skip(afterArm)

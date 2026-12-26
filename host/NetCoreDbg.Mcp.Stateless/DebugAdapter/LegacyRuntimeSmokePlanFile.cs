@@ -10,6 +10,7 @@ internal sealed record LegacyRuntimeSmokePlanFile(JsonObject? Plan, JsonObject S
     private const int MaximumBytes = 16 * 1024 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly SemaphoreSlim PlanReader = new(1, 1);
+    private static readonly LinuxFileObservationOwnership PlanOwnership = new();
 
     internal static async Task<LegacyRuntimeSmokePlanFile> ReadAsync(string? project, string requested, CancellationToken token)
     {
@@ -31,7 +32,7 @@ internal sealed record LegacyRuntimeSmokePlanFile(JsonObject? Plan, JsonObject S
                 await PlanReader.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
-                    var worker = new LinuxFileObservationSession();
+                    var worker = new LinuxFileObservationSession(PlanOwnership);
                     await using (worker)
                         content = await worker.ObservePlanAsync(path, MaximumBytes, project, token).ConfigureAwait(false);
                     if (worker.CleanupFailure is { } reason) return Failure(path, $"plan_path read failed: {reason}");

@@ -1548,7 +1548,8 @@ The source-built opt-in `--legacy-compat` host runs declared and generated v2
 cases in order. Each case supports multiple transitions and up to 16 probe
 entries in total. Omit the action or use `noop`, `ui.noop`, or `wait`. Submit an
 inline plan or use `plan_path` with `runtime_smoke_run_plan` for an in-project
-JSON or YAML file. In Linux containers the plan itself may live on OverlayFS.
+JSON or YAML file. In Linux containers the plan and an explicit
+`app_diagnostics.wait_json` file may live on OverlayFS.
 This does not extend the filesystems allowed for `file.json` probes.
 
 Supported probes are `file.json`, `output.since`, `output.field`,

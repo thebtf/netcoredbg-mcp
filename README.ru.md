@@ -988,7 +988,8 @@ output checkpoint, выполните validated plan и завершите за�
 `verify_debug_freshness` подтверждает, что live process соответствует ожидаемым
 workspace и artifacts.
 В контейнере Linux `runtime_smoke_run_plan` читает план JSON или YAML
-из файла проекта на OverlayFS. Файлы данных для `file.json` по-прежнему
+из файла проекта на OverlayFS. Там же можно разместить файл диагностики,
+если указать его путь в `app_diagnostics.wait_json`. Файлы данных для `file.json` по-прежнему
 должны находиться на поддерживаемой файловой системе, например ext4, XFS или tmpfs.
 
 Для длительной проверки запустите `runtime_smoke_start`. Итоговое событие

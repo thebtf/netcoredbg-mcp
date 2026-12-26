@@ -5034,7 +5034,7 @@ public sealed class ModernProtocolContractTests
             Assert.Equal(3, writes.Length);
             AssertBreakpointRequest(writes[0], source, []);
             AssertBreakpointRequest(writes[1], otherSource, [4]);
-            AssertBreakpointRequest(writes[2], otherSource, [6, 4]);
+            AssertBreakpointRequest(writes[2], otherSource, [4, 6]);
             var stillUnknown = await LegacyConsoleCallAsync(driver, "instrumentation_group_inspect", new JsonObject { ["name"] = "uncertain" }, owner);
             Assert.Equal("FAIL", stillUnknown["data"]?["status"]?.GetValue<string>());
         }
@@ -5313,6 +5313,78 @@ public sealed class ModernProtocolContractTests
             driver.ReleaseContinueResponse();
             await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner));
         }
+    }
+
+    [Fact]
+    [Trait("Origin", "NCD-039")]
+    public async Task LegacyCompat_InstrumentationGroups_RestoreSurvivingConditions_OmittedAndEmptyHitKeepCommonPredicate()
+    {
+        var source = Path.GetFullPath(BreakpointSourcePath);
+        await using var driver = await StartSharedBreakpointDriverAsync();
+        var owner = new JsonObject { ["muxSessionId"] = "group-empty-hit-owner" };
+        foreach (var name in new[] { "omitted", "empty" })
+        {
+            var point = new JsonObject { ["file"] = source, ["line"] = 2, ["condition"] = "value > 0" };
+            if (name == "empty") point["hit_condition"] = "";
+            var created = await LegacyConsoleCallAsync(driver, "instrumentation_group_create", new JsonObject
+            {
+                ["name"] = name,
+                ["breakpoints"] = new JsonArray(point),
+            }, owner);
+            Assert.Equal("PASS", created["data"]?["status"]?.GetValue<string>());
+        }
+
+        Assert.True((await LegacyConsoleCallAsync(driver, "start_debug",
+            new JsonObject { ["program"] = driver.InertProgramPath, ["pre_build"] = false }, owner))["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            await AssertSharedBreakpointAsync(driver, source, owner, "value > 0", "value > 0", null);
+        }
+        finally { await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner)); }
+    }
+
+    [Fact]
+    [Trait("Origin", "NCD-039")]
+    public async Task LegacyCompat_InstrumentationGroups_RestoreSurvivingConditions_UnsupportedDirectTraceRemovalKeepsBothOwners()
+    {
+        var source = Path.GetFullPath(BreakpointSourcePath);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(SuppressLifecycleEvents: true)));
+        var owner = new JsonObject { ["muxSessionId"] = "unsupported-direct-trace-owner" };
+        Assert.True((await LegacyConsoleCallAsync(driver, "start_debug",
+            new JsonObject { ["program"] = driver.InertProgramPath, ["pre_build"] = false }, owner))["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            var trace = await LegacyConsoleCallAsync(driver, "add_tracepoint",
+                new JsonObject { ["file"] = source, ["line"] = 2, ["expression"] = "6 * 7" }, owner);
+            var id = Assert.IsType<string>(trace["data"]?["id"]?.GetValue<string>());
+            var created = await LegacyConsoleCallAsync(driver, "instrumentation_group_create", new JsonObject
+            {
+                ["name"] = "conditional",
+                ["breakpoints"] = new JsonArray(new JsonObject { ["file"] = source, ["line"] = 2, ["condition"] = "value > 0" }),
+            }, owner);
+            Assert.Equal("PASS", created["data"]?["status"]?.GetValue<string>());
+
+            var remove = new JsonObject { ["tracepoint_id"] = id };
+            var before = (await driver.ReadNativeActionsAsync()).Count;
+            var refused = await LegacyConsoleCallAsync(driver, "remove_tracepoint", remove, owner);
+            Assert.Contains("support", refused["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+            Assert.NotEqual("unknown", refused["state"]?.GetValue<string>());
+            Assert.DoesNotContain((await driver.ReadNativeActionsAsync()).Skip(before), static action => action.Command == "setBreakpoints");
+            await AssertSharedBreakpointAsync(driver, source, owner, "value > 0", null, null);
+
+            var group = new JsonObject { ["name"] = "conditional" };
+            var inspected = await LegacyConsoleCallAsync(driver, "instrumentation_group_inspect", group, owner);
+            Assert.Equal("acknowledged", inspected["data"]?["application"]?.GetValue<string>());
+            var cleared = await LegacyConsoleCallAsync(driver, "instrumentation_group_clear", group, owner);
+            Assert.Equal("PASS", cleared["data"]?["status"]?.GetValue<string>());
+            await AssertSharedBreakpointAsync(driver, source, owner, null, null, null);
+            var removed = await LegacyConsoleCallAsync(driver, "remove_tracepoint", remove, owner);
+            Assert.Equal(id, removed["data"]?["removed"]?.GetValue<string>());
+            AssertBreakpointRequest((await driver.ReadNativeActionsAsync()).Last(action => action.Command == "setBreakpoints"), source, []);
+        }
+        finally { await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner)); }
     }
 
     [Fact]

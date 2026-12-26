@@ -145,7 +145,9 @@ internal static class LinuxFileObservationWire
         Missing => new FileNotFoundException("JSON file not found.", path),
         MissingDirectory => new DirectoryNotFoundException("JSON input directory not found."),
         InvalidPlanPath => new ArgumentException(Encoding.UTF8.GetString(reply.Message)),
-        InvalidProjectPath => new ArgumentException("The diagnostic path or project root is not available for a scoped read."),
+        InvalidProjectPath => new ArgumentException(LinuxRegularJsonFile.Supported
+            ? "project root is not available for scoped reads"
+            : "The diagnostic path or project root is not available for a scoped read."),
         _ => new IOException(reply.Message.Length is > 0 and <= MaximumMessageBytes
             ? Encoding.UTF8.GetString(reply.Message)
             : "Could not open the JSON file."),
@@ -223,21 +225,21 @@ internal static class LinuxFileObservationWire
         if (diagnosticProject is not null && diagnosticProject != project) return new Reply(InvalidProjectPath, [], []);
         try
         {
-            if (LinuxRegularJsonFile.Supported)
-            {
-                using var root = PinnedFrameSourceRoot.TryOpen(project, allowOverlay: true);
-                if (root is null) return new Reply(InvalidPlanPath, [], "project root is not available for scoped reads"u8.ToArray());
-                using var source = root.OpenFile(Path.GetFullPath(path, project), maximumBytes);
-                var length = source.Length;
-                if (length > maximumBytes) return FailedReply("Plan file exceeds the read limit.");
-                var bytes = new byte[(int)length];
-                source.ReadExactly(bytes);
-                if (source.ReadByte() != -1) return FailedReply("Plan file changed during the read.");
-                return new Reply(Ok, Encoding.UTF8.GetBytes(path), bytes);
-            }
-            diagnosticRoot ??= PinnedFrameSourceRoot.TryOpen(project);
+            diagnosticRoot ??= PinnedFrameSourceRoot.TryOpen(project, allowOverlay: LinuxRegularJsonFile.Supported);
             if (diagnosticRoot is null) return new Reply(InvalidProjectPath, [], []);
             diagnosticProject = project;
+            if (LinuxRegularJsonFile.Supported)
+            {
+                using var source = diagnosticRoot.OpenFile(Path.GetFullPath(path, project), maximumBytes);
+                var length = source.Length;
+                if (length > maximumBytes) return FailedReply("Scoped file exceeds the read limit.");
+                var (seconds, nanos) = LinuxRegularJsonFile.ReadModificationTime(source.SafeFileHandle);
+                var bytes = new byte[(int)length];
+                source.ReadExactly(bytes);
+                if (source.ReadByte() != -1 || LinuxRegularJsonFile.ReadModificationTime(source.SafeFileHandle) != (seconds, nanos))
+                    return FailedReply("Scoped file changed during the read.");
+                return new Reply(Ok, Encoding.UTF8.GetBytes(path), bytes) { Modified = new(seconds, nanos) };
+            }
             var (content, modified) = diagnosticRoot.ReadDarwinDiagnostic(path, maximumBytes);
             return new Reply(Ok, Encoding.UTF8.GetBytes(path), content) { Modified = modified };
         }
@@ -469,11 +471,10 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     private bool _disposed;
     private int _released;
 
-    internal LinuxFileObservationSession() : this(DefaultObservationDeadline) { }
+    internal LinuxFileObservationSession() : this(LinuxFileObservationOwnership.Shared) { }
 
-    private LinuxFileObservationSession(TimeSpan observationDeadline)
-        : this(null, null, null, null, null, LinuxFileObservationOwnership.Shared,
-            observationDeadline, DefaultCleanupDeadline)
+    internal LinuxFileObservationSession(LinuxFileObservationOwnership ownership)
+        : this(null, null, null, null, null, ownership, DefaultObservationDeadline, DefaultCleanupDeadline)
     { }
 
     /// <summary>
@@ -514,7 +515,9 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     internal async Task<(byte[] Bytes, decimal Modified)> ObserveDiagnosticAsync(string path, int maximumBytes,
         string project, TimeSpan? remaining, CancellationToken cancellationToken)
     {
-        var reply = await ObserveCoreAsync(path, maximumBytes, project, remaining, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var target = LinuxRegularJsonFile.Supported ? Path.GetRelativePath(project, path) : path;
+        var reply = await ObserveCoreAsync(target, maximumBytes, project, remaining, cancellationToken).ConfigureAwait(false);
         return (reply.Content, reply.Modified.TotalNanoseconds);
     }
 

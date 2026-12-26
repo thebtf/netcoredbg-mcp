@@ -105,10 +105,16 @@ internal static class LinuxRegularJsonFile
 
     internal static decimal DiagnosticWriteNanoseconds(SafeFileHandle file)
     {
+        var (seconds, nanos) = ReadModificationTime(file);
+        return (decimal)seconds * 1_000_000_000 + nanos;
+    }
+
+    internal static (long Seconds, uint Nanoseconds) ReadModificationTime(SafeFileHandle file)
+    {
         const uint statMtime = 0x40;
         if (Stat(file, "", 0x1000, statMtime, out var info) != 0) throw Error("diagnostic artifact");
         if ((info.Mask & statMtime) == 0) throw new IOException("Diagnostic modification time is unavailable.");
-        return (decimal)info.MtimeSeconds * 1_000_000_000 + info.MtimeNanoseconds;
+        return (info.MtimeSeconds, info.MtimeNanoseconds);
     }
 
     internal static FileStream CreateFixtureSpool()

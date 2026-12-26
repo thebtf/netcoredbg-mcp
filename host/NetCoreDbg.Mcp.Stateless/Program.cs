@@ -1515,7 +1515,7 @@ internal static partial class Program
                         if (!arguments.TryGetValue("tracepoint_id", out var idValue) || idValue.ValueKind != JsonValueKind.String
                             || _legacyTracepoints.FirstOrDefault(item => item.Id == idValue.GetString()) is not { } existing)
                             return LegacyError("Tracepoint not found.");
-                        if (_legacyGroups.Values.Any(group => group.Tracepoints.Contains(existing)))
+                        if (IsLegacyGroupTracepoint(existing))
                             return LegacyError("Tracepoint belongs to an instrumentation group.");
                         point = existing;
                         if (!point.Armed)
@@ -1536,6 +1536,13 @@ internal static partial class Program
                         breakpointBatchHeld = true;
                     }
                     cancellationToken.ThrowIfCancellationRequested();
+                    LegacyRequestedLine[]? requested = null;
+                    if (name == RemoveTracepoint && _legacySessionId is { } removalSession)
+                    {
+                        requested = SnapshotLegacyBreakpointLines(point.File, excludingPoint: point);
+                        if (_sessions.TryGetValue(removalSession, out var adapter) && !adapter.SupportsLegacyBreakpointOptions(requested))
+                            return LegacyError("DAP breakpoint options are unsupported.");
+                    }
                     _legacyTraceRevision++;
                     if (name == AddTracepoint)
                     {
@@ -1548,9 +1555,9 @@ internal static partial class Program
                         ResetLegacyObservationFailureIfEmpty();
                     }
                     _legacyResources.SignalBreakpoints();
-                    var requested = SnapshotLegacyBreakpointLines(point.File);
                     if (_legacySessionId is { } traceSession)
                     {
+                        requested ??= SnapshotLegacyBreakpointLines(point.File);
                         MarkLegacyBreakpointUnconfirmed(point.File);
                         var traceRequest = LegacyRequest(name == AddTracepoint ? AddBreakpoint : RemoveBreakpoint, traceSession, new Dictionary<string, JsonElement>
                         {
@@ -1655,7 +1662,7 @@ internal static partial class Program
                     var admission = WithLegacyBreakpointState<CallToolResult?>(() =>
                     {
                         var directTraces = _legacyTracepoints.Where(point => point.Armed && InScope(point.File)
-                            && !_legacyGroups.Values.Any(group => group.Tracepoints.Contains(point))).ToArray();
+                            && !IsLegacyGroupTracepoint(point)).ToArray();
                         var sources = _legacyBreakpoints.Where(point => InScope(point.File)).Select(static point => (point.File, point.Line))
                             .Concat(directTraces.Select(static point => (point.File, point.Line)))
                             .GroupBy(static point => point.File, _legacyBreakpointPathComparer)
@@ -1678,6 +1685,14 @@ internal static partial class Program
                             breakpointBatchHeld = true;
                         }
                         cancellationToken.ThrowIfCancellationRequested();
+                        if (_legacySessionId is { } clearSession)
+                        {
+                            clearFiles = sources.Select(source => (source.File, SnapshotLegacyBreakpointLines(source.File,
+                                excludeUserBreakpoints: true, excludeDirectTraces: true))).ToArray();
+                            if (_sessions.TryGetValue(clearSession, out var adapter)
+                                && !adapter.SupportsLegacyBreakpointOptions(clearFiles.SelectMany(static item => item.Lines)))
+                                return LegacyError("DAP breakpoint options are unsupported.");
+                        }
                         _legacyTraceRevision++;
                         for (var index = _legacyBreakpoints.Count - 1; index >= 0; index--)
                         {
@@ -1687,11 +1702,7 @@ internal static partial class Program
                             _legacyBreakpoints.RemoveAt(index);
                         }
                         foreach (var point in directTraces) point.Disarm();
-                        if (_legacySessionId is not null)
-                        {
-                            clearFiles = sources.Select(source => (source.File, SnapshotLegacyBreakpointLines(source.File))).ToArray();
-                            foreach (var (file, _) in clearFiles) MarkLegacyBreakpointUnconfirmed(file);
-                        }
+                        foreach (var (file, _) in clearFiles) MarkLegacyBreakpointUnconfirmed(file);
                         if (breakpointFile is null && _legacySessionId is null) _legacyFunctionBreakpoints.Clear();
                         ResetLegacyObservationFailureIfEmpty();
                         if (sources.Length != 0) _legacyResources.SignalBreakpoints();
@@ -1798,6 +1809,13 @@ internal static partial class Program
                         _legacyResources.BeginBreakpointBatch();
                         breakpointBatchHeld = true;
                         cancellationToken.ThrowIfCancellationRequested();
+                        if (index >= 0 && _legacyGroups.Count != 0 && _sessions.TryGetValue(_legacySessionId, out var adapter))
+                        {
+                            var survivors = SnapshotLegacyBreakpointLines(breakpointFile!, excludeUserBreakpoints: true);
+                            if (!adapter.SupportsLegacyBreakpointOptions(survivors.Where(candidate => candidate.Line == breakpointLine
+                                && (name == RemoveBreakpoint || SameLegacyBreakpointOptions(candidate, breakpointCondition, breakpointHitCondition)))))
+                                return LegacyError("DAP breakpoint options are unsupported.");
+                        }
                         if (name == AddBreakpoint || index >= 0) _legacyTraceRevision++;
                         breakpointRemoved = ApplyLegacyBreakpoint(breakpointFile!, breakpointLine, name == RemoveBreakpoint, breakpointCondition, breakpointHitCondition);
                         if (name == AddBreakpoint || breakpointRemoved) _legacyResources.SignalBreakpoints();
@@ -3701,6 +3719,17 @@ internal static partial class Program
         }
 
 
+        private bool IsLegacyGroupTracepoint(LegacyTracepoint point)
+        {
+            foreach (var group in _legacyGroups.Values)
+                if (group.Tracepoints.Contains(point)) return true;
+            return false;
+        }
+
+        private static bool SameLegacyBreakpointOptions(LegacyRequestedLine request, string? condition, string? hitCondition) =>
+            (request.Condition ?? string.Empty) == (condition ?? string.Empty)
+            && (request.HitCondition ?? string.Empty) == (hitCondition ?? string.Empty);
+
         private sealed class LegacyBreakpointSite(string file, LegacyRequestedLine request, int? dapLine, bool verified, bool userOwned = false)
         {
             internal string File { get; } = file;
@@ -3720,7 +3749,7 @@ internal static partial class Program
                     ListedCondition = null;
                     ConditionAmbiguous = true;
                 }
-                if (Request.Condition != point.Condition || Request.HitCondition != point.HitCondition)
+                if (!SameLegacyBreakpointOptions(Request, point.Condition, point.HitCondition))
                     MakeUnconditional();
             }
 
@@ -3728,7 +3757,8 @@ internal static partial class Program
         }
 
         private IEnumerable<LegacyBreakpointSite> LegacySourceLocations(string? file, LegacyInstrumentationGroup? excluding = null,
-            LegacyTracepoint? excludingPoint = null, LegacyInstrumentationGroup? adding = null)
+            LegacyTracepoint? excludingPoint = null, LegacyInstrumentationGroup? adding = null,
+            bool excludeUserBreakpoints = false, bool excludeDirectTraces = false)
         {
             var sites = new Dictionary<long, LegacyBreakpointSite>();
             bool InScope(string path) => file is null || _legacyBreakpointPathComparer.Equals(file, path);
@@ -3740,12 +3770,15 @@ internal static partial class Program
                 groups = groups.Concat([adding]);
                 traces = traces.Concat(adding.Tracepoints);
             }
-            foreach (var point in _legacyBreakpoints)
+            if (!excludeUserBreakpoints)
             {
-                if (!InScope(point.File)) continue;
-                _legacyBreakpointObservations.TryGetValue(point.Incarnation, out var observed);
-                var request = new LegacyRequestedLine(point.Line, point.Incarnation, point.Condition, point.HitCondition, point.Identity);
-                sites.Add(point.Identity, new(point.File, request, observed?.DapLine, observed?.Verified ?? false, userOwned: true));
+                foreach (var point in _legacyBreakpoints)
+                {
+                    if (!InScope(point.File)) continue;
+                    _legacyBreakpointObservations.TryGetValue(point.Incarnation, out var observed);
+                    var request = new LegacyRequestedLine(point.Line, point.Incarnation, point.Condition, point.HitCondition, point.Identity);
+                    sites.Add(point.Identity, new(point.File, request, observed?.DapLine, observed?.Verified ?? false, userOwned: true));
+                }
             }
             foreach (var group in groups)
             {
@@ -3764,6 +3797,7 @@ internal static partial class Program
             foreach (var point in traces)
             {
                 if (!point.Armed || !InScope(point.File) || ReferenceEquals(point, excludingPoint) || excluding?.Tracepoints.Contains(point) == true) continue;
+                if (excludeDirectTraces && !IsLegacyGroupTracepoint(point)) continue;
                 if (sites.TryGetValue(point.Identity, out var site)) site.MakeUnconditional();
                 else
                 {
@@ -3879,8 +3913,10 @@ internal static partial class Program
         }
 
         private LegacyRequestedLine[] SnapshotLegacyBreakpointLines(string file, LegacyInstrumentationGroup? excluding = null,
-            LegacyTracepoint? excludingPoint = null, LegacyInstrumentationGroup? adding = null) =>
-            LegacySourceLocations(file, excluding, excludingPoint, adding).Select(static site => site.Request).ToArray();
+            LegacyTracepoint? excludingPoint = null, LegacyInstrumentationGroup? adding = null,
+            bool excludeUserBreakpoints = false, bool excludeDirectTraces = false) =>
+            LegacySourceLocations(file, excluding, excludingPoint, adding, excludeUserBreakpoints, excludeDirectTraces)
+                .Select(static site => site.Request).ToArray();
 
         private int LegacyOwnedBreakpointCount() => _legacyBreakpoints.Count + _legacyTracepoints.Count
             + _legacyFunctionBreakpoints.Count + _legacyGroups.Values.Sum(static group => group.Breakpoints.Count);
@@ -5059,7 +5095,26 @@ internal static partial class Program
                         return true;
                     }
                     var directTraces = _legacyTracepoints.Where(point => InScope(point.File)
-                        && !_legacyGroups.Values.Any(group => group.Tracepoints.Contains(point))).ToArray();
+                        && !IsLegacyGroupTracepoint(point)).ToArray();
+                    var files = _legacyBreakpoints.Where(point => InScope(point.File)).Select(static point => point.File).Distinct(_legacyBreakpointPathComparer);
+                    if (breakpointHeld && session is not null && _sessions.TryGetValue(session, out var adapter))
+                    {
+                        // Hygiene removes traces before user breakpoints, so either stage can expose a predicate.
+                        var traceFiles = directTraces.Where(static point => point.Armed).Select(static point => point.File)
+                            .Distinct(_legacyBreakpointPathComparer);
+                        if (!adapter.SupportsLegacyBreakpointOptions(traceFiles.Where(IsLegacyTraceSourceConfirmed)
+                            .SelectMany(file => SnapshotLegacyBreakpointLines(file, excludeDirectTraces: true))))
+                        {
+                            errors.Add(new { operation = "clear_tracepoints", error = "DAP breakpoint options are unsupported." });
+                            stoppedOnFailure = true;
+                        }
+                        else if (_legacyGroups.Count != 0 && !adapter.SupportsLegacyBreakpointOptions(files.Where(IsLegacyTraceSourceConfirmed)
+                            .SelectMany(file => SnapshotLegacyBreakpointLines(file, excludeUserBreakpoints: true, excludeDirectTraces: true))))
+                        {
+                            errors.Add(new { operation = "clear_breakpoints", error = "DAP breakpoint options are unsupported." });
+                            stoppedOnFailure = true;
+                        }
+                    }
                     foreach (var point in directTraces)
                     {
                         if (stoppedOnFailure) break;
@@ -5082,8 +5137,7 @@ internal static partial class Program
                         clearedTraces++;
                         if (LegacyPhysicalBinding(point.File, point.Line) is null) clearedPoints++;
                     }
-                    var files = _legacyBreakpoints.Where(point => InScope(point.File)).Select(static point => point.File).Distinct(_legacyBreakpointPathComparer).ToArray();
-                    foreach (var file in files)
+                    foreach (var file in files.ToArray())
                     {
                         if (stoppedOnFailure) break;
                         if (!IsLegacyTraceSourceConfirmed(file))
@@ -5489,7 +5543,7 @@ internal static partial class Program
                 "app_diagnostics" => LegacySmokeAppDiagnostics.ObserveAsync(probe, diagnosticProject,
                     (expected, observationToken) => ObserveLegacyDiagnosticFreshnessAsync(expected, diagnosticProject, generation, sessionId, owner, observationToken),
                     token, effect?.DiagnosticLaunch, effect?.DiagnosticAcquisitionProgress,
-                    darwinObservation: effect?.DiagnosticFileObservation),
+                    fileObservation: effect?.DiagnosticFileObservation),
                 "debug.evaluate" when effect?.Media is not null && LegacySmokeMediaTransition.Label(probe) is not null =>
                     ObserveLegacySmokeMediaEvaluationAsync(probe, generation, sessionId, owner, effect, token),
                 "debug.evaluate" when effect is not null => ObserveLegacySmokeEvaluationAsync(probe["expression"]!.GetValue<string>(),

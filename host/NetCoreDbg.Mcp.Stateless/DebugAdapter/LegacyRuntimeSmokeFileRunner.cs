@@ -1085,7 +1085,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                             {
                                 if (kind == "app_diagnostics" && effect is not null)
                                 {
-                                    if (LegacySmokeAppDiagnostics.UsesDarwinWorker(request))
+                                    if (!mediaSource && LegacySmokeAppDiagnostics.UsesScopedWorker(request))
                                         effect.DiagnosticFileObservation = fileObservation ??= new LinuxFileObservationSession();
                                     if (effect.DiagnosticProgress is { } publish) effect.DiagnosticAcquisitionProgress = (field, metadata) =>
                                     {
