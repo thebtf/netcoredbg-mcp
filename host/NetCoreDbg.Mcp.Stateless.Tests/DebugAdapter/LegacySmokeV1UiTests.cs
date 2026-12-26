@@ -182,12 +182,42 @@ public sealed class LegacySmokeV1UiTests
                 : new JsonObject { ["status"] = "FAIL", ["effect_state"] = "unknown", ["verified"] = false, ["reason"] = "provider_outcome_unknown" });
         });
         Assert.Equal(new[] { "β+{ENTER}𐐷", "" }, values);
-        Assert.Equal("FAIL", (string?)result["status"]);
+        Assert.Equal("IMPASSE", (string?)result["status"]);
         Assert.Equal("provider_outcome_unknown", (string?)result["reason"]);
         var steps = result["completed_steps"]!.AsArray();
+        Assert.Equal(2, steps.Count);
         Assert.True(JsonNode.DeepEquals(steps[0]?["result"], JsonNode.Parse("""{"status":"PASS","effect_state":"completed","verified":true}""")));
-        Assert.Equal("unknown", (string?)steps[1]?["result"]?["effect_state"]);
-        Assert.False((bool?)steps[1]?["result"]?["verified"]);
+        Assert.True(JsonNode.DeepEquals(steps[1]?["result"], JsonNode.Parse("""
+            {"status":"FAIL","effect_state":"unknown","verified":false,"reason":"provider_outcome_unknown","outcome_unknown":true}
+            """)), result.ToJsonString());
+    }
+
+    [Theory]
+    [InlineData("unknown", "readback_unavailable", "IMPASSE")]
+    [InlineData("completed", "readback_mismatch", "FAIL")]
+    public async Task ProviderReplacementAssertionContinuesToEvidenceOnlyForKnownFailures(string state, string reason, string expectedStatus)
+    {
+        var plan = Plan("""
+            "stop_on_first_failed_assertion":false,
+            "assertions":[{"op":"ui.text.set_text","selector":{"name":"Editor"},"text":"assertion","replacement_mode":"provider_value"}],
+            "evidence":[{"op":"ui.text.set_text","selector":{"name":"Editor"},"text":"evidence","replacement_mode":"provider_value"}]
+            """);
+        var values = new List<string>();
+        var result = await Run(plan, (_, _) => throw new InvalidOperationException("Unexpected UI dispatch"), replace: (_, text, _) =>
+        {
+            values.Add(text);
+            return Task.FromResult(text == "assertion"
+                ? new JsonObject { ["status"] = "FAIL", ["effect_state"] = state, ["verified"] = false, ["reason"] = reason }
+                : new JsonObject { ["status"] = "PASS", ["effect_state"] = "completed", ["verified"] = true });
+        });
+        Assert.Equal(state == "unknown" ? new[] { "assertion" } : new[] { "assertion", "evidence" }, values);
+        Assert.Equal(expectedStatus, (string?)result["status"]);
+        var receipt = Assert.Single(result["failed_assertions"]!.AsArray())!["result"]!;
+        Assert.Equal("FAIL", (string?)receipt["status"]);
+        Assert.Equal(state, (string?)receipt["effect_state"]);
+        Assert.Equal(reason, (string?)receipt["reason"]);
+        Assert.False((bool?)receipt["verified"]);
+        Assert.Equal(state == "unknown" ? true : (bool?)null, (bool?)receipt["outcome_unknown"]);
     }
 
     private static JsonObject Plan(string body) => JsonNode.Parse("{\"schema\":\"netcoredbg.runtime_smoke.v1\"," + body + "}")!.AsObject();

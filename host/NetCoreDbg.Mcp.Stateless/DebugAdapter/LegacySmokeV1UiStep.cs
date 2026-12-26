@@ -196,7 +196,9 @@ internal abstract record LegacySmokeV1UiStep(string Phase, string Name) : Legacy
             return ProviderTextWire.Blocked("invalid_selector");
         if (ProviderTextWire.Refusal(selector, text) is { } reason) return ProviderTextWire.Blocked(reason);
         if (effect?.V1ProviderText is not { } replace) return ProviderTextWire.Blocked("provider_session_unavailable");
-        return await replace(selector, text, token).ConfigureAwait(false);
+        var receipt = await replace(selector, text, token).ConfigureAwait(false);
+        if (Text(receipt["effect_state"]) == "unknown") receipt["outcome_unknown"] = true;
+        return receipt;
 
         bool Normalize(string alias, string canonical)
         {
