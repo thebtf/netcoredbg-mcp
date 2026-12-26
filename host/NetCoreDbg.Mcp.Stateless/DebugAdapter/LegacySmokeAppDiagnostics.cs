@@ -320,11 +320,8 @@ internal static class LegacySmokeAppDiagnostics
             if (workerWait && DarwinRegularJsonFile.Supported && expected.Artifacts.Length != 0) errors.Add("Darwin app_diagnostics does not support diagnostic artifact checks");
             invalid = errors.Count > 0;
             if (!invalid)
-            {
-                using var artifactRoot = workerWait && expected.Artifacts.Length != 0 && project is not null
-                    ? PinnedFrameSourceRoot.TryOpen(project) : null;
-                freshness = await ObserveFreshnessAsync(expected, freshnessObserver, root ?? artifactRoot, launchDirectory, token).ConfigureAwait(false);
-            }
+                freshness = await ObserveFreshnessAsync(expected, freshnessObserver, root, launchDirectory,
+                    workerWait ? fileObservation : null, project, token).ConfigureAwait(false);
         }
 
         var rawCorrelation = payload?["correlation"] as JsonObject;
@@ -442,7 +439,8 @@ internal static class LegacySmokeAppDiagnostics
 
     private static async Task<JsonObject?> ObserveFreshnessAsync(LegacyDebugFreshness.Arguments expected,
         Func<LegacyDebugFreshness.Arguments, CancellationToken, Task<JsonObject>> freshnessObserver,
-        PinnedFrameSourceRoot? root, string? launchDirectory, CancellationToken token)
+        PinnedFrameSourceRoot? root, string? launchDirectory, LinuxFileObservationSession? fileObservation,
+        string? project, CancellationToken token)
     {
         var artifacts = expected.Artifacts;
         var sessionExpectations = expected with { Artifacts = [] };
@@ -468,7 +466,9 @@ internal static class LegacySmokeAppDiagnostics
                 {
                     string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(artifact, directory));
                     display = Path.IsPathRooted(artifact) ? full : Path.GetRelativePath(directory, full);
-                    if (root?.HasDiagnosticArtifact(full) == true)
+                    if (fileObservation is not null)
+                        await fileObservation.RequireDiagnosticArtifactAsync(full, project!, token).ConfigureAwait(false);
+                    if (fileObservation is not null || root?.HasDiagnosticArtifact(full) == true)
                     {
                         existing.Add(display);
                         continue;

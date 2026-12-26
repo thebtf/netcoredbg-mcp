@@ -198,6 +198,73 @@ public sealed class LegacySmokeHeadlessAppDiagnosticsTests
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
 
+    [Fact]
+    public async Task LinuxWaitJson_ChecksArtifactsInTheOriginalProjectAfterReplacement()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        string scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            string project = Directory.CreateDirectory(Path.Combine(scratch, "project")).FullName;
+            string retained = Path.Combine(scratch, "retained");
+            string originalOnly = Path.Combine(project, "original.json");
+            string replacementOnly = Path.Combine(project, "replacement.json");
+            string report = Path.Combine(project, "diagnostic.json");
+            await File.WriteAllTextAsync(originalOnly, "{}");
+            await WriteReportAsync(report, "pending");
+            var probe = Diagnostic();
+            probe["artifacts"] = new JsonObject { ["expected"] = new JsonArray(originalOnly, replacementOnly) };
+            probe["wait_json"] = new JsonObject
+            {
+                ["path"] = report, ["timeout_ms"] = 8000, ["poll_interval_ms"] = 25,
+                ["condition"] = new JsonObject { ["jsonpath"] = "$.observations[0].value.marker", ["expected"] = "ready" },
+            };
+
+            await using var driver = await StartAsync(project, scratch);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            var started = await CallPlanAsync(driver, "runtime_smoke_start", Plan(probe), "artifact-start").WaitAsync(deadline.Token);
+            string runId = Assert.IsType<string>((string?)started["run_id"]);
+            int sequence = 0;
+            async Task<JsonObject> Call(string tool, JsonObject args)
+            {
+                var response = ModernMcpProcessDriver.RequireResult(await driver.CallToolRawAsync(tool, args,
+                    new JsonObject { ["muxSessionId"] = "headless-diagnostics" }, new RequestId($"artifact-{++sequence}")).WaitAsync(deadline.Token));
+                return Assert.IsType<JsonObject>(ModernMcpProcessDriver.LegacyPayload(response)?["data"]);
+            }
+            Task<JsonObject> Result() => Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId });
+            while (true)
+            {
+                var active = await Result();
+                var history = Assert.IsType<JsonArray>(active["app_diagnostics_history"]);
+                if (history.Count == 0) continue;
+                var progress = Assert.Single(history)?["progress"];
+                Assert.Equal("wait_json", (string?)progress?["field"]);
+                Assert.False((bool?)progress?["metadata"]?["condition"]?["matched"]);
+                break;
+            }
+
+            Directory.Move(project, retained);
+            Directory.CreateDirectory(project);
+            await File.WriteAllTextAsync(replacementOnly, "{}");
+            string publication = Path.Combine(retained, "diagnostic.json");
+            await WriteReportAsync(publication + ".pending", "ready");
+            File.Move(publication + ".pending", publication, overwrite: true);
+
+            var waited = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 });
+            Assert.True((bool?)waited["final"]);
+            var result = Observation(await Result());
+            var value = Assert.IsType<JsonObject>(result["value"]);
+            Assert.True((bool?)value["wait_json"]?["observed"]);
+            Assert.Equal("ready", (string?)value["observations"]?[0]?["value"]?["marker"]);
+            var artifacts = Assert.IsType<JsonObject>(value["freshness"]?["artifacts"]);
+            Assert.Equal(originalOnly, (string?)Assert.Single(Assert.IsType<JsonArray>(artifacts["existing"])));
+            Assert.Equal(replacementOnly, (string?)Assert.Single(Assert.IsType<JsonArray>(artifacts["missing"])));
+            Assert.Equal("FAIL", (string?)result["status"]);
+            Assert.Equal("app diagnostics freshness mismatch", (string?)result["reason"]);
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
     [Theory]
     [InlineData(true, true)]
     [InlineData(false, true)]

@@ -121,19 +121,38 @@ class GuestFileWorkerTraceControls(TestCase):
     def test_worker_must_be_owned_by_the_original_host_and_exit_naturally(self):
         host = plans.GUEST_HOST
         worker = plans.WORKER_ARGUMENT
-        trace = (f'41 execve("{host}", ["{host}", "--legacy-compat"], 0x10) = 0\n'
-                 '41 clone(flags=CLONE_THREAD|CLONE_VM) = 42\n'
-                 '42 vfork( <unfinished ...>\n'
-                 f'43 execve("{host}", ["{host}", "{worker}"], 0x11) = 0\n'
-                 '42 <... vfork resumed>) = 43\n'
-                 '43 +++ exited with 0 +++\n42 +++ exited with 0 +++\n41 +++ exited with 0 +++\n')
-        argv = (host, '--legacy-compat')
-        self.assertEqual(plans.verify_worker_family(verify_exec(trace, host, family=True, argv=argv)), 43)
-        for change, message in ((trace.replace(worker, '--legacy-compat'), 'exact installed file worker'),
-                                (trace.replace('CLONE_THREAD|CLONE_VM', 'SIGCHLD'), 'only child process'),
-                                (trace.replace('43 +++ exited with 0', '43 +++ exited with 1'), 'retire naturally')):
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                plans.verify_worker_family(verify_exec(change, host, family=True, argv=argv))
+        start = (f'41 execve("{host}", ["{host}", "--legacy-compat"], 0x10) = 0\n'
+                 '41 clone(flags=CLONE_THREAD|CLONE_VM) = 42\n')
+        first = ('42 vfork( <unfinished ...>\n'
+                 f'47 execve("{host}", ["{host}", "{worker}"], 0x11) = 0\n'
+                 '42 <... vfork resumed>) = 47\n')
+        command = f'43 execve("{host}", ["{host}", "{worker}"], 0x12) = 0\n'
+        second = '41 vfork() = 43\n' + command + '43 +++ exited with 0 +++\n'
+        retired = '47 +++ exited with 0 +++\n'
+        end = '42 +++ exited with 0 +++\n41 +++ exited with 0 +++\n'
+
+        def verify(raw):
+            trace = verify_exec(raw, host, family=True, argv=(host, "--legacy-compat"))
+            return plans.verify_worker_family(trace)
+
+        self.assertEqual(verify(start + first + retired + end), [47])
+        self.assertEqual(verify(start + first + second + retired + end), [47, 43])
+        with self.assertRaises(ValueError):
+            verify(start + end)
+        with self.assertRaises(ValueError):
+            verify(start.replace("CLONE_THREAD|CLONE_VM", "SIGCHLD") + first + retired + end)
+        for fault, changed in {
+            "substituted argument": second.replace(worker, "--legacy-compat"),
+            "substituted image": second.replace(host, "/bin/true", 1),
+            "worker-spawned child": second.replace("41 vfork", "47 vfork"),
+            "missing exec": second.replace(command, ""),
+            "repeated exec": second.replace(command, command * 2),
+            "failed exec": second.replace("0x12) = 0", "0x12) = -1 ENOENT"),
+            "nonzero exit": second.replace("exited with 0", "exited with 1"),
+            "signal death": second.replace("exited with 0", "killed by SIGKILL"),
+        }.items():
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                verify(start + first + changed + retired + end)
 
 
 class GuestFilePlanControls(IsolatedAsyncioTestCase):

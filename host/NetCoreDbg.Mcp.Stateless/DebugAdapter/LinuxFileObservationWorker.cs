@@ -66,6 +66,7 @@ internal static class LinuxFileObservationWire
     private const byte InvalidProjectPath = 5;
     private const byte InvalidPlanPath = 6;
     private const int TimestampSize = 16;
+    internal const int ArtifactPresence = 0;
 
     internal static byte[] Request(string path, int maximumBytes) => WriteRequest(path, maximumBytes, null);
 
@@ -80,7 +81,7 @@ internal static class LinuxFileObservationWire
             throw new IOException("The JSON path exceeds the file observation frame bound.");
         // The budget is part of the frame: refusing it here keeps it from becoming a request the
         // worker drops, which would only surface later as an unanswered reply.
-        if (maximumBytes is <= 0 or > MaximumFileBytes)
+        if (maximumBytes is < 0 or > MaximumFileBytes || maximumBytes == ArtifactPresence && project is null)
             throw new IOException("The JSON file budget exceeds the file observation frame bound.");
         int total = pathLength + projectLength;
         var frame = new byte[8 + total];
@@ -174,7 +175,8 @@ internal static class LinuxFileObservationWire
                 if (!await TryReadAsync(input, header).ConfigureAwait(false)) return;
                 int length = BinaryPrimitives.ReadInt32LittleEndian(header);
                 int maximumBytes = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
-                if (length == 0 || length < -MaximumPathBytes || length > MaximumPathBytes || maximumBytes is <= 0 or > MaximumFileBytes) return;
+                if (length == 0 || length < -MaximumPathBytes || length > MaximumPathBytes ||
+                    maximumBytes is < 0 or > MaximumFileBytes || maximumBytes == ArtifactPresence && length > 0) return;
                 var pathBytes = new byte[Math.Abs(length)];
                 await input.ReadExactlyAsync(pathBytes).ConfigureAwait(false);
                 string target = Encoding.UTF8.GetString(pathBytes);
@@ -225,6 +227,12 @@ internal static class LinuxFileObservationWire
         if (diagnosticProject is not null && diagnosticProject != project) return new Reply(InvalidProjectPath, [], []);
         try
         {
+            if (maximumBytes == ArtifactPresence)
+            {
+                if (diagnosticRoot is null || !LinuxRegularJsonFile.Supported) return new Reply(InvalidProjectPath, [], []);
+                return diagnosticRoot.HasDiagnosticArtifact(Path.GetFullPath(path, project))
+                    ? new Reply(Ok, Encoding.UTF8.GetBytes(path), []) : new Reply(Missing, [], []);
+            }
             diagnosticRoot ??= PinnedFrameSourceRoot.TryOpen(project, allowOverlay: LinuxRegularJsonFile.Supported);
             if (diagnosticRoot is null) return new Reply(InvalidProjectPath, [], []);
             diagnosticProject = project;
@@ -520,6 +528,9 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
         var reply = await ObserveCoreAsync(target, maximumBytes, project, remaining, cancellationToken).ConfigureAwait(false);
         return (reply.Content, reply.Modified.TotalNanoseconds);
     }
+
+    internal Task RequireDiagnosticArtifactAsync(string path, string project, CancellationToken token) =>
+        ObserveCoreAsync(Path.GetRelativePath(project, path), LinuxFileObservationWire.ArtifactPresence, project, null, token);
 
     private async Task<LinuxFileObservationWire.Reply> ObserveCoreAsync(string path, int maximumBytes, string? project,
         TimeSpan? remaining, CancellationToken cancellationToken)

@@ -254,20 +254,21 @@ async def _session(command, output, root, inputs, snapshot, record):
         record["cancelReplyObserved"] = _cancel_reply(wire, record["cancelledRequest"])
 
 
-def verify_worker_family(observed):
-    start = observed.execs[0]
+def verify_worker_family(observed) -> list[int]:
     workers = [event for event in observed.execs[1:]
                if event.path == GUEST_HOST and event.argv == (GUEST_HOST, WORKER_ARGUMENT)]
-    if len(workers) != 1:
-        raise ValueError("Trace did not show one exact installed file worker command")
-    worker, = workers
-    if (worker.pid == observed.root or observed.thread_groups.get(observed.parents.get(worker.pid)) != observed.root
-            or set(observed.thread_groups.values()) != {observed.root, worker.pid}):
-        raise ValueError("Trace did not show the file worker as the original host's only child process")
-    require_execs(observed, [start, worker])
+    if not workers:
+        raise ValueError("Trace did not show an exact installed file worker command")
+    require_execs(observed, [observed.execs[0], *workers])
+    worker_pids = [worker.pid for worker in workers]
+    children = set(observed.thread_groups.values()) - {observed.root}
+    if len(worker_pids) != len(children) or set(worker_pids) != children:
+        raise ValueError("Expected one installed file worker exec per child process")
+    if any(observed.thread_groups[observed.parents[pid]] != observed.root for pid in worker_pids):
+        raise ValueError("File workers must be direct children of the original host")
     if any(status != 0 for status in observed.exits.values()):
         raise ValueError(f"File-plan host or worker did not retire naturally: {observed.exits}")
-    return worker.pid
+    return worker_pids
 
 
 def observe(container: str, output: Path) -> dict:
@@ -314,7 +315,7 @@ def observe(container: str, output: Path) -> dict:
             with collect_after(record, "installed.exec"):
                 raw = evidence(container, remote_trace, output / "installed.exec")
                 trace = verify_exec(raw, GUEST_HOST, family=True, argv=entry, record=record)
-                record["fileWorkerPid"] = verify_worker_family(trace)
+                record["fileWorkerPids"] = verify_worker_family(trace)
         asyncio.run(await_guest(lambda: guest_quiet(container, output), "file-plan guest process retirement"))
         observed = True
     except Exception as error:

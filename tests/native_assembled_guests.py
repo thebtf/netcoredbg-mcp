@@ -703,16 +703,16 @@ def linux_files(directory, container):
         family=True,
         argv=LINUX_ENTRY[:2],
     )
-    worker = plans.verify_worker_family(trace)
+    result["fileWorkerPids"] = plans.verify_worker_family(trace)
     require(
         record["stdoutEof"] is True
         and record["workspaceRemoved"] is True
         and record["peerExit"] == 0
-        and record["fileWorkerPid"] == worker,
-        "Linux plan worker, peer EOF or workspace removal is unresolved",
+        and record.get("fileWorkerPids") == result["fileWorkerPids"],
+        "Linux plan workers, peer EOF or workspace removal are unresolved",
     )
     guest_idle(directory / "guest-processes.final")
-    return {**result, "fileWorkerPid": worker}
+    return result
 
 
 def verify_linux(registration, evidence):
