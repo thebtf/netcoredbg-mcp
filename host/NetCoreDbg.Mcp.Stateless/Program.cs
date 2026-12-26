@@ -5229,12 +5229,12 @@ internal static partial class Program
             if (sessionId is not null && (!_sessions.TryGetValue(sessionId, out session) || !_isUsable(session)))
                 return (null, new("session_unavailable", "Debug session state is unavailable."));
             var snapshot = session?.GetLegacyResourceState();
-            if (snapshot is { Complete: false } || snapshot is { DetailsComplete: false })
+            bool diagnostic = use == FreshnessUse.Diagnostic;
+            if (!diagnostic && (snapshot is { Complete: false } or { DetailsComplete: false }))
                 return (null, new("session_incomplete", "Debug session evidence is incomplete."));
-            bool checkModules = use == FreshnessUse.Diagnostic && arguments.Modules.Length != 0;
-            var inventory = session?.GetRuntimeInventory(true, MaximumSerializedInspectionBytes, checkModules);
-            if (inventory is { Status: not DapRuntimeInventoryStatus.Success } observed &&
-                (use != FreshnessUse.Diagnostic || checkModules && observed.Status == DapRuntimeInventoryStatus.Incomplete))
+            var inventory = session?.GetRuntimeInventory(true, MaximumSerializedInspectionBytes,
+                retainModuleKeys: diagnostic && arguments.Modules.Length != 0);
+            if (!diagnostic && inventory is { Status: not DapRuntimeInventoryStatus.Success })
                 return (null, new("inventory_unavailable", "Runtime inventory state is unavailable or too large."));
             var moduleContent = inventory is null ? "{\"modules\":[]}" : inventory.Value.SerializedContent;
             _legacyGate.Release();

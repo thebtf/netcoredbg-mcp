@@ -8364,16 +8364,19 @@ public sealed class ModernProtocolContractTests
         Assert.False(properties["require_active_process"]?["default"]?.GetValue<bool>() ?? true);
     }
 
-    [Fact]
-    public async Task LegacyCompat_Freshness_OversizedModuleEvidenceDoesNotHideTheObservedProcess()
+    [Theory]
+    [InlineData(5, true)]
+    [InlineData(300, false)]
+    public async Task LegacyCompat_Freshness_SeparatesProcessAndModuleEvidence(int moduleCount, bool retained)
     {
         var events = JsonNode.Parse("""
             {"launch":[{"event":"process","body":{"name":"Observed","isLocalProcess":false}},
                        {"event":"module","body":{"reason":"new","module":{"id":12,"name":"Main.dll","path":"bin/renamed.dll"}}},
-                       {"event":"module","generatedCount":5,"generatedTextLength":60000,
+                       {"event":"module","generatedIdOffset":100,"generatedTextLength":60000,
                         "body":{"reason":"new","module":{"id":1,"name":"Fixture.dll"}}}]}
             """)!;
         events["launch"]![0]!["body"]!["systemProcessId"] = Environment.ProcessId;
+        events["launch"]![2]!["generatedCount"] = moduleCount;
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
             FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop"),
@@ -8389,7 +8392,8 @@ public sealed class ModernProtocolContractTests
             foreach (var (pidMatches, module, mismatch) in new (bool, string?, string?)[]
             {
                 (true, null, null), (false, null, "process_id_mismatch"),
-                (true, "MAIN.dll", null), (true, "bin/renamed.dll", null), (true, "Absent.dll", "expected_module_missing"),
+                (true, "MAIN.dll", null), (true, "bin/renamed.dll", null), (true, "Absent.dll", retained ? "expected_module_missing" : null),
+                (false, "MAIN.dll", "process_id_mismatch"),
             })
             {
                 var plan = JsonNode.Parse("""
