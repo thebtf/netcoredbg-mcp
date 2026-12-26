@@ -2300,6 +2300,7 @@ public sealed class RegistryShutdownContractTests
         {
             var started = await Call("runtime_smoke_start", new JsonObject { ["plan"] = plan }, "wait-start");
             string runId = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            Assert.False(started["data"]!.AsObject().ContainsKey("app_diagnostics_history"));
             await harness.Fixture.WaitForTranscriptKindAsync("output-disconnect-gated", deadline.Token);
             JsonObject WaitArgs(int milliseconds) => new()
             {
@@ -2335,6 +2336,8 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal(runId, (string?)complete?["run_id"]);
             Assert.Equal(2, (int?)complete?["cursor"]);
             Assert.Equal("completed", (string?)complete?["kind"]);
+            Assert.Equal("PASS", (string?)complete?["result_compact"]?["cleanup"]?["status"]);
+            Assert.True(JsonNode.DeepEquals(final["result"]?["compact"], complete?["result_compact"]));
             if (agentMode)
                 Assert.Equal("runtime_smoke_get_event_delta", (string?)final["agent_mode"]?["primary_next_action"]);
             Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
@@ -4889,6 +4892,87 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
+    public async Task LegacyRuntimeSmoke_HeldDiagnosticsReplayFromWaitButMarkStartsAfterProgress()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2","name":"held-control",
+             "cases":[{"id":"pending","transitions":[{"id":"hold","probes":[{
+               "kind":"app_diagnostics","name":"pending","phase":"after",
+               "schema":"netcoredbg.runtime_smoke.diagnostics.v1","app":{"name":"ReportingFixture"},
+               "status":"PASS","observations":[],"redaction":{"omit_fields":[]},
+               "limits":{"max_text_length":240,"max_list_items":8,"max_json_bytes":32768},
+               "wait_json":{"timeout_ms":14000,"poll_interval_ms":40}
+             }]}]}]}
+            """)!;
+        plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!["wait_json"]!["path"] = Path.Combine(root, "unwritten.json");
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        int sequence = 0;
+        async Task<JsonObject> Call(string tool, JsonObject args)
+        {
+            var response = Content(await harness.CallLegacyAsync(tool, args, $"held-{++sequence}", deadline.Token));
+            return Assert.IsType<JsonObject>(response["data"]);
+        }
+        var started = await Call("runtime_smoke_start", new JsonObject { ["plan"] = plan });
+        var id = Assert.IsType<string>((string?)started["run_id"]);
+        Assert.Empty(Assert.IsType<JsonArray>(started["app_diagnostics_history"]));
+        JsonObject ById() => new() { ["run_id"] = id };
+        Task<JsonObject> Delta(JsonNode cursor) => Call("runtime_smoke_get_event_delta",
+            new JsonObject { ["cursor"] = cursor.DeepClone(), ["event_limit"] = 1 });
+        JsonObject mark;
+        while (true)
+        {
+            mark = await Call("runtime_smoke_mark_event_cursor", new JsonObject { ["run_id"] = id, ["include_app_diagnostics"] = true });
+            Assert.False((bool?)mark["final"]);
+            if ((int?)mark["cursor"]?["sources"]?["app_diagnostics"]?["entry_count"] == 1) break;
+            await Task.Delay(25, deadline.Token);
+        }
+        Assert.Equal(1, (int?)mark["cursor"]?["sources"]?["app_diagnostics"]?["after_index"]);
+        var active = await Call("runtime_smoke_get_result", ById());
+        var progress = Assert.Single(Assert.IsType<JsonArray>(active["app_diagnostics_history"]));
+        Assert.Equal("pending", (string?)progress?["case_id"]);
+        Assert.Equal("RUNNING", (string?)progress?["status"]);
+        Assert.Equal("wait_json", (string?)progress?["progress"]?["field"]);
+        Assert.False((bool?)progress?["progress"]?["metadata"]?["observed"]);
+        foreach (int timeout in new[] { 0, 25 })
+        {
+            var wait = await Call("runtime_smoke_wait_for_result", new JsonObject
+            {
+                ["run_id"] = id, ["timeout_ms"] = timeout, ["agent_mode"] = true,
+            });
+            Assert.Equal("BLOCKED", (string?)wait["status"]);
+            Assert.Null(wait["result"]);
+            Assert.Equal("held-control", (string?)wait["events"]?[0]?["plan_name"]);
+            Assert.Equal(0, (int?)wait["event_cursor"]?["sources"]?["app_diagnostics"]?["after_index"]);
+            Assert.Equal(1, (int?)wait["event_cursor"]?["sources"]?["app_diagnostics"]?["entry_count"]);
+            var replay = await Delta(wait["agent_mode"]!["next_request"]!["arguments"]!["cursor"]!);
+            Assert.True(JsonNode.DeepEquals(progress, Assert.Single(Assert.IsType<JsonArray>(replay["source_deltas"]?["app_diagnostics"]?["entries"]))));
+            Assert.True(JsonNode.DeepEquals(mark["cursor"], replay["cursor"]));
+        }
+        var stopped = await Call("runtime_smoke_stop", ById());
+        Assert.Equal("IMPASSE", (string?)stopped["status"]);
+        Assert.Equal("PASS", (string?)stopped["cleanup"]?["status"]);
+        Assert.False(stopped.ContainsKey("app_diagnostics_history"));
+        var request = await Delta(mark["cursor"]!);
+        var requested = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(request["events"])));
+        Assert.Equal("stop_requested", (string?)requested["kind"]);
+        Assert.False(requested.ContainsKey("result_compact"));
+        var last = await Delta(request["cursor"]!);
+        var terminal = Assert.Single(Assert.IsType<JsonArray>(last["events"]));
+        Assert.Equal("stopped", (string?)terminal?["kind"]);
+        Assert.Equal("STOPPED", (string?)terminal?["status"]);
+        Assert.Equal("IMPASSE", (string?)terminal?["result_compact"]?["status"]);
+        Assert.True(JsonNode.DeepEquals(stopped["compact"], terminal?["result_compact"]));
+        var tail = await Call("runtime_smoke_tail_events", new JsonObject { ["run_id"] = id, ["after_cursor"] = (int?)requested["cursor"], ["limit"] = 1 });
+        Assert.True(JsonNode.DeepEquals(terminal, Assert.Single(Assert.IsType<JsonArray>(tail["events"]))));
+        Assert.True(JsonNode.DeepEquals(stopped, await Call("runtime_smoke_get_result", ById())));
+    }
+
+    [Fact]
     public async Task LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition()
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
@@ -5060,8 +5144,12 @@ public sealed class RegistryShutdownContractTests
         var started = Content(await harness.CallLegacyAsync("runtime_smoke_run_plan",
             new JsonObject { ["plan"] = plan.DeepClone() }, "selection-budget-start"));
         var runId = Assert.IsType<string>(started["data"]?["run_id"]?.GetValue<string>());
-        await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
-            new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "selection-budget-wait").WaitAsync(TimeSpan.FromSeconds(10));
+        var wait = Content(await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+            new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000, ["after_cursor"] = 1 }, "selection-budget-wait").WaitAsync(TimeSpan.FromSeconds(10)));
+        var failed = Assert.Single(Assert.IsType<JsonArray>(wait["data"]?["events"]));
+        Assert.Equal("failed", (string?)failed?["kind"]);
+        Assert.Equal(index.Length, (int?)failed?["result_compact"]?["exception"]?["message_length"]);
+        Assert.DoesNotContain(index, wait.ToJsonString(), StringComparison.Ordinal);
         var final = Content(await harness.CallLegacyAsync("runtime_smoke_get_result",
             new JsonObject { ["run_id"] = runId }, "selection-budget-result"));
         var data = Assert.IsType<JsonObject>(final["data"]);
@@ -7492,6 +7580,7 @@ public sealed class RegistryShutdownContractTests
             new JsonObject { ["run_id"] = runId, ["after_cursor"] = 0, ["limit"] = 1 }, "events-first", "events-owner"));
         var firstEvent = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(first["data"]?["events"])));
         Assert.Equal("started", firstEvent["kind"]?.GetValue<string>());
+        Assert.False(firstEvent.ContainsKey("result_compact"));
         var firstCursor = firstEvent["cursor"]!.GetValue<int>();
         var highWater = first["data"]!["next_cursor"]!.GetValue<int>();
         Assert.True(highWater > firstCursor);
@@ -7500,6 +7589,13 @@ public sealed class RegistryShutdownContractTests
         var secondEvent = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(second["data"]?["events"])));
         Assert.Equal("completed", secondEvent["kind"]?.GetValue<string>());
         Assert.Equal(highWater, secondEvent["cursor"]?.GetValue<int>());
+        var summary = Assert.IsType<JsonObject>(secondEvent["result_compact"]);
+        Assert.Equal("PASS", (string?)summary["status"]);
+        Assert.Equal(1, (int?)summary["case_count"]);
+        Assert.Equal("state-only", (string?)summary["evidence_refs"]?[0]?["case_id"]);
+        Assert.False(summary.ContainsKey("cases"));
+        Assert.True(JsonNode.DeepEquals(summary, waited["data"]?["events"]?[1]?["result_compact"]));
+        Assert.True(JsonNode.DeepEquals(summary, bundle["data"]?["result"]?["compact"]));
 
         var mark = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_mark_event_cursor",
             new JsonObject { ["run_id"] = runId }, "events-mark", "events-owner"));
@@ -7527,6 +7623,7 @@ public sealed class RegistryShutdownContractTests
             new JsonObject { ["cursor"] = next.DeepClone(), ["event_limit"] = 1 }, "events-delta-second", "events-owner"));
         var deltaEvent2 = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(delta2["data"]?["events"])));
         Assert.Equal("completed", deltaEvent2["kind"]?.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(summary, deltaEvent2["result_compact"]));
         Assert.Equal(deltaEvent2["cursor"]?.GetValue<int>(), delta2["data"]?["cursor"]?["after_cursor"]?.GetValue<int>());
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
