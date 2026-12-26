@@ -430,12 +430,14 @@ does not retry automatically.
 
 Instrumentation groups own their breakpoints and tracepoints separately from
 directly added points. Clearing a group leaves independent owners in place;
-confirmed stop or restart clears groups but retains independent requests. Shared
-stopping points with identical conditions retain those conditions. If an
-unconditional stopping point shares the line, the physical breakpoint is
-unconditional. The native route rejects differing non-empty predicates, even when
-an unconditional owner also exists, and rejects a conditional group breakpoint
-sharing a line with a tracepoint. This is not full Python parity. If a group file
+confirmed stop or restart clears groups but retains independent requests.
+The debugger receives one breakpoint per line. It uses a condition and hit
+count only when all stopping owners agree and there is no tracepoint. Otherwise
+the breakpoint is unconditional, so execution can stop earlier than any one
+owner requested. Removing an owner restores the remaining owners' conditions
+when they agree. `list_breakpoints` shows the user's condition first. With only
+group owners, it shows their common condition or, if they disagree, `null`
+with `condition_ambiguous: true`. If a group file
 replacement is refused or unconfirmed, the group is retained and source
 mutations for that normalized file are refused until confirmed stop. Trace
 observation remains conservative when filenames are ambiguous. Inspection
@@ -1546,7 +1548,8 @@ The source-built opt-in `--legacy-compat` host runs declared and generated v2
 cases in order. Each case supports multiple transitions and up to 16 probe
 entries in total. Omit the action or use `noop`, `ui.noop`, or `wait`. Submit an
 inline plan or use `plan_path` with `runtime_smoke_run_plan` for an in-project
-JSON or YAML file.
+JSON or YAML file. In Linux containers the plan itself may live on OverlayFS.
+This does not extend the filesystems allowed for `file.json` probes.
 
 Supported probes are `file.json`, `output.since`, `output.field`,
 `debug.evaluate`, `debug.tracepoint`, `process.metric`, and `oracle_pack` with

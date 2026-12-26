@@ -67,9 +67,8 @@ internal static partial class Program
                     var group = _legacyGroups.Values.FirstOrDefault(group => group.Tracepoints.Contains(point));
                     if (group is not null && (!guardedGroups.Contains(group) || uncertainRemovals.ContainsKey(group)))
                         return LegacyRuntimeSmokeTraceHit.None;
-                    var physical = SnapshotLegacyBreakpointLines(point.File).FirstOrDefault(line => line.Line == point.Line);
-                    return physical.Incarnation == point.ObservedIncarnation
-                        && session.HasVerifiedLegacyBreakpoint(point.File, point.Line, physical.Incarnation, point.BreakpointId, point.DapLine)
+                    return LegacyPhysicalBinding(point.File, point.Line)?.Incarnation == point.ObservedIncarnation
+                        && session.HasVerifiedLegacyBreakpoint(point.File, point.Line, point.ObservedIncarnation, point.BreakpointId, point.DapLine)
                         ? point.SmokeHits.Outcome : LegacyRuntimeSmokeTraceHit.None;
                 }
                 finally { _legacyGate.Release(); }
@@ -200,16 +199,17 @@ internal static partial class Program
                         return Block("The tracepoint is owned by this case's guard.");
                     if (point is null)
                     {
-                        if (!LegacyOwnersCompatible(file, line, addTrace: true))
-                            return Block("Tracepoint conflicts with an existing breakpoint predicate.");
                         var direct = FindLegacyBreakpoint(file, line);
                         if (direct >= 0 && (!string.IsNullOrEmpty(_legacyBreakpoints[direct].Condition)
-                            || !string.IsNullOrEmpty(_legacyBreakpoints[direct].HitCondition)))
+                                || !string.IsNullOrEmpty(_legacyBreakpoints[direct].HitCondition))
+                            || _legacyGroups.Values.SelectMany(static group => group.Breakpoints).Any(candidate =>
+                                candidate.Line == line && _legacyBreakpointPathComparer.Equals(candidate.File, file)
+                                && (!string.IsNullOrEmpty(candidate.Condition) || !string.IsNullOrEmpty(candidate.HitCondition))))
                             return Block("Tracepoint would change an existing breakpoint predicate.");
                         if (LegacyOwnedBreakpointCount() >= MaximumBreakpointCount || _legacyGroups.Count >= MaximumBreakpointCount)
                             return Block("Breakpoint limit reached.");
                         var incarnation = ++_legacyBreakpointIncarnation;
-                        var identity = LegacyPhysicalIdentity(file, line) ?? incarnation;
+                        var identity = LegacyPhysicalBinding(file, line)?.Identity ?? incarnation;
                         point = new LegacyTracepoint($"tp-{++_legacyTraceCounter}", file, line, expression, incarnation, identity)
                         { Caller = owner };
                         var group = new LegacyInstrumentationGroup(LegacySmokeTraceGroupPrefix + point.Id);

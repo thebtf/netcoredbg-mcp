@@ -64,6 +64,7 @@ internal static class LinuxFileObservationWire
     internal const byte MissingDirectory = 3;
     internal const byte Failed = 4;
     private const byte InvalidProjectPath = 5;
+    private const byte InvalidPlanPath = 6;
     private const int TimestampSize = 16;
 
     internal static byte[] Request(string path, int maximumBytes) => WriteRequest(path, maximumBytes, null);
@@ -143,6 +144,7 @@ internal static class LinuxFileObservationWire
         NotRegular => new NotRegularJsonFileException(),
         Missing => new FileNotFoundException("JSON file not found.", path),
         MissingDirectory => new DirectoryNotFoundException("JSON input directory not found."),
+        InvalidPlanPath => new ArgumentException(Encoding.UTF8.GetString(reply.Message)),
         InvalidProjectPath => new ArgumentException("The diagnostic path or project root is not available for a scoped read."),
         _ => new IOException(reply.Message.Length is > 0 and <= MaximumMessageBytes
             ? Encoding.UTF8.GetString(reply.Message)
@@ -212,7 +214,7 @@ internal static class LinuxFileObservationWire
     private static Reply ObserveScoped(string target, int maximumBytes, ref string? diagnosticProject,
         ref PinnedFrameSourceRoot? diagnosticRoot)
     {
-        if (!DarwinRegularJsonFile.Supported) return FailedReply("Darwin scoped diagnostics are not supported on this platform.");
+        if (!Supported) return FailedReply("Scoped file observation is not supported on this platform.");
         int separator = target.IndexOf('\0');
         if (separator <= 0 || separator == target.Length - 1 || target.AsSpan(separator + 1).Contains('\0'))
             return new Reply(InvalidProjectPath, [], []);
@@ -221,6 +223,18 @@ internal static class LinuxFileObservationWire
         if (diagnosticProject is not null && diagnosticProject != project) return new Reply(InvalidProjectPath, [], []);
         try
         {
+            if (LinuxRegularJsonFile.Supported)
+            {
+                using var root = PinnedFrameSourceRoot.TryOpen(project, allowOverlay: true);
+                if (root is null) return new Reply(InvalidPlanPath, [], "project root is not available for scoped reads"u8.ToArray());
+                using var source = root.OpenFile(Path.GetFullPath(path, project), maximumBytes);
+                var length = source.Length;
+                if (length > maximumBytes) return FailedReply("Plan file exceeds the read limit.");
+                var bytes = new byte[(int)length];
+                source.ReadExactly(bytes);
+                if (source.ReadByte() != -1) return FailedReply("Plan file changed during the read.");
+                return new Reply(Ok, Encoding.UTF8.GetBytes(path), bytes);
+            }
             diagnosticRoot ??= PinnedFrameSourceRoot.TryOpen(project);
             if (diagnosticRoot is null) return new Reply(InvalidProjectPath, [], []);
             diagnosticProject = project;
@@ -230,6 +244,8 @@ internal static class LinuxFileObservationWire
         catch (NotRegularJsonFileException) { return new Reply(NotRegular, [], []); }
         catch (FileNotFoundException) { return new Reply(Missing, [], []); }
         catch (DirectoryNotFoundException) { return new Reply(MissingDirectory, [], []); }
+        catch (ArgumentException error) when (LinuxRegularJsonFile.Supported)
+        { return new Reply(InvalidPlanPath, [], Encoding.UTF8.GetBytes(error.Message)); }
         catch (ArgumentException) { return new Reply(InvalidProjectPath, [], []); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException or EntryPointNotFoundException)
         {
@@ -485,6 +501,14 @@ internal sealed class LinuxFileObservationSession : IAsyncDisposable
     {
         var reply = await ObserveCoreAsync(path, maximumBytes, null, null, cancellationToken).ConfigureAwait(false);
         return (reply.Content, Encoding.UTF8.GetString(reply.Resolved));
+    }
+
+    internal async Task<byte[]> ObservePlanAsync(string path, int maximumBytes, string project, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var relative = Path.GetRelativePath(project, path);
+        var reply = await ObserveCoreAsync(relative, maximumBytes, project, null, token).ConfigureAwait(false);
+        return reply.Content;
     }
 
     internal async Task<(byte[] Bytes, decimal Modified)> ObserveDiagnosticAsync(string path, int maximumBytes,

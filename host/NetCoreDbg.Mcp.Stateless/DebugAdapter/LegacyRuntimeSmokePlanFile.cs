@@ -9,6 +9,7 @@ internal sealed record LegacyRuntimeSmokePlanFile(JsonObject? Plan, JsonObject S
 {
     private const int MaximumBytes = 16 * 1024 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly SemaphoreSlim PlanReader = new(1, 1);
 
     internal static async Task<LegacyRuntimeSmokePlanFile> ReadAsync(string? project, string requested, CancellationToken token)
     {
@@ -21,20 +22,38 @@ internal sealed record LegacyRuntimeSmokePlanFile(JsonObject? Plan, JsonObject S
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or IOException)
         { return Failure(requested, "plan_path validation failed: path is not an ordinary workspace file"); }
 
-        using var root = PinnedFrameSourceRoot.TryOpen(project);
-        if (root is null) return Failure(requested, "plan_path validation failed: project root is not available for scoped reads");
         string text;
         try
         {
-            using var source = root.OpenFile(path, MaximumBytes);
-            var length = source.Length;
-            if (length > MaximumBytes) return Failure(path, "plan_path read failed: file exceeds the read limit");
-            var content = new byte[(int)length];
-            await source.ReadExactlyAsync(content, token).ConfigureAwait(false);
+            byte[] content;
+            if (LinuxRegularJsonFile.Supported)
+            {
+                await PlanReader.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    var worker = new LinuxFileObservationSession();
+                    await using (worker)
+                        content = await worker.ObservePlanAsync(path, MaximumBytes, project, token).ConfigureAwait(false);
+                    if (worker.CleanupFailure is { } reason) return Failure(path, $"plan_path read failed: {reason}");
+                }
+                finally { PlanReader.Release(); }
+            }
+            else
+            {
+                using var root = PinnedFrameSourceRoot.TryOpen(project);
+                if (root is null) return Failure(requested, "plan_path validation failed: project root is not available for scoped reads");
+                using var source = root.OpenFile(path, MaximumBytes);
+                var length = source.Length;
+                if (length > MaximumBytes) return Failure(path, "plan_path read failed: file exceeds the read limit");
+                content = new byte[(int)length];
+                await source.ReadExactlyAsync(content, token).ConfigureAwait(false);
+                if (source.ReadByte() != -1) return Failure(path, "plan_path read failed: file changed during the read");
+            }
             token.ThrowIfCancellationRequested();
-            if (source.ReadByte() != -1) return Failure(path, "plan_path read failed: file changed during the read");
             text = StrictUtf8.GetString(content);
         }
+        catch (LinuxFileObservationTimeoutException timeout)
+        { return Failure(path, $"plan_path read failed: {timeout.Message}"); }
         catch (DecoderFallbackException)
         { return Failure(path, "plan_path UTF-8 decode failed: invalid UTF-8 bytes"); }
         catch (ArgumentException exception)

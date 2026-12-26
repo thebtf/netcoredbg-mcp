@@ -5356,6 +5356,33 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [Trait("Origin", "NCD-044")]
+    [InlineData("json", """{"schema":"netcoredbg.runtime_smoke.v1","steps":[{"op":"debug.output_checkpoint","name":"begin"}]}""")]
+    [InlineData("yaml", "schema: netcoredbg.runtime_smoke.v1\nsteps:\n- op: debug.output_checkpoint\n  name: begin")]
+    public async Task LegacyRuntimeSmoke_PlanPathAdmitsWorkspaceWithoutFileProbes(string format, string text)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var root = Directory.CreateDirectory(Path.Combine(OperatingSystem.IsMacOS() ? "/private/tmp" : Path.GetTempPath(),
+            $"workspace-plan-{Guid.NewGuid():N}"));
+        try
+        {
+            harness.SetProjectRoot(root.FullName);
+            var path = Path.Combine(root.FullName, $"checkpoint.{format}");
+            await File.WriteAllTextAsync(path, text);
+            var result = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+                new JsonObject { ["plan_path"] = path }, "validate-workspace-plan"));
+            var data = result["data"];
+            Assert.True((bool?)data?["can_run"], result.ToJsonString());
+            Assert.Equal(format, (string?)data?["plan_source"]?["format"]);
+            Assert.Equal(path, (string?)data?["plan_source"]?["path"]);
+            Assert.Null(data?["run_id"]);
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Theory]
     [InlineData("json")]
     [InlineData("duplicate.json")]
     [InlineData("YML")]

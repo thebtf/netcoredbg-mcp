@@ -1486,9 +1486,6 @@ internal static partial class Program
                         if (!TryCreateLegacyGroup(groupName, arguments, out group))
                             return LegacyGroupFailure(groupName, "invalid or empty instrumentation group");
                         foreach (var point in group.Tracepoints) point.Caller = muxId;
-                        if (group.Breakpoints.Any(point => !LegacyOwnersCompatible(point.File, point.Line, group))
-                            || group.Tracepoints.Any(point => !LegacyOwnersCompatible(point.File, point.Line, group)))
-                            return LegacyGroupFailure(groupName, "unsupported overlapping breakpoint predicates or tracepoint");
                     }
                     else group = _legacyGroups[groupName];
                     return await ApplyLegacyGroupUnderGateAsync(group, name == GroupClear, context.JsonRpcRequest.Id, cancellationToken)
@@ -1506,12 +1503,10 @@ internal static partial class Program
                             || !arguments.TryGetValue("expression", out var expression) || expression.ValueKind != JsonValueKind.String
                             || expression.GetString() is not { } expressionText || Encoding.UTF8.GetByteCount(expressionText) > 4096)
                             return LegacyError("Invalid tracepoint source, line or expression.");
-                        if (!LegacyOwnersCompatible(breakpointFile!, (int)lineNumber, addTrace: true))
-                            return LegacyError("Unsupported overlapping group predicate and tracepoint.");
                         if (LegacyOwnedBreakpointCount() >= MaximumBreakpointCount)
                             return LegacyError("Breakpoint limit reached.");
                         var incarnation = ++_legacyBreakpointIncarnation;
-                        var identity = LegacyPhysicalIdentity(breakpointFile!, (int)lineNumber) ?? incarnation;
+                        var identity = LegacyPhysicalBinding(breakpointFile!, (int)lineNumber)?.Identity ?? incarnation;
                         point = new LegacyTracepoint($"tp-{++_legacyTraceCounter}", breakpointFile!, (int)lineNumber, expressionText, incarnation, identity)
                         { Caller = muxId };
                     }
@@ -1772,9 +1767,6 @@ internal static partial class Program
                     breakpointLine = (int)lineNumber;
                     if (IsLegacyGroupSourceQuarantined(breakpointFile!))
                         return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before changing this source.", "unknown");
-                    if (name == AddBreakpoint && !LegacyOwnersCompatible(breakpointFile!, breakpointLine,
-                        overrideDirect: true, directCondition: breakpointCondition, directHitCondition: breakpointHitCondition))
-                        return LegacyError("Unsupported overlapping breakpoint predicates.");
                     arguments.Remove("condition");
                     arguments.Remove("hit_condition");
                     arguments["file"] = JsonSerializer.SerializeToElement(breakpointFile);
@@ -3325,7 +3317,7 @@ internal static partial class Program
             if (index < 0)
             {
                 var incarnation = ++_legacyBreakpointIncarnation;
-                var sharedIdentity = LegacyPhysicalIdentity(file, line) ?? incarnation;
+                var sharedIdentity = LegacyPhysicalBinding(file, line)?.Identity ?? incarnation;
                 _legacyBreakpoints.Add((file, line, incarnation, sharedIdentity, condition, hitCondition));
             }
             else
@@ -3452,13 +3444,13 @@ internal static partial class Program
                 {
                     if (!IsLegacyTraceCurrent(generation, sessionId, session, threadId, context) || revision != _legacyTraceRevision) return default;
                     if (!IsLegacyTraceSourceConfirmed(file)) return default;
-                    mayContinue = !_legacyTracePauseVeto;
                     points = WithLegacyBreakpointState(() =>
                     {
                         observationRevision = session.LegacyBreakpointRevision;
                         return _legacyTracepoints.Where(point => LegacyTraceObservationCurrent(point) && _legacyBreakpointPathComparer.Equals(point.File, file)
                             && (point.DapLine ?? point.Line) == frame.Line).ToArray();
                     });
+                    mayContinue = !_legacyTracePauseVeto && stopEvidence?.BreakpointRevision == observationRevision;
                     if (points.Length == 0) return default;
                     var physicalLine = points[0].Line;
                     if (points.Any(point => point.Line != physicalLine) || !session.LegacyBreakpointEventsComplete
@@ -3669,26 +3661,29 @@ internal static partial class Program
         {
             foreach (var observation in session.CaptureLegacyBreakpoints())
             {
-                var index = FindLegacyBreakpoint(observation.File, observation.Line);
-                var physical = SnapshotLegacyBreakpointLines(observation.File).FirstOrDefault(line => line.Line == observation.Line);
-                if (physical.Incarnation != observation.Incarnation) continue;
+                if (LegacyPhysicalBinding(observation.File, observation.Line)?.Incarnation != observation.Incarnation) continue;
+                var shared = false;
                 foreach (var point in _legacyTracepoints)
                 {
                     if (!point.Armed || point.Line != observation.Line || !_legacyBreakpointPathComparer.Equals(point.File, observation.File)) continue;
+                    shared = true;
                     point.SetObservation(observation.Incarnation, observation.Verified && !observation.Removed, observation.DapLine, observation.Id);
                 }
                 foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
                 {
                     if (point.Line != observation.Line || !_legacyBreakpointPathComparer.Equals(point.File, observation.File)) continue;
+                    shared = true;
                     point.ObservedIncarnation = observation.Incarnation;
                     point.Verified = observation.Verified && !observation.Removed;
                     point.DapLine = observation.DapLine;
                     point.Id = observation.Id;
                 }
+                var index = FindLegacyBreakpoint(observation.File, observation.Line);
                 if (index < 0 || _legacyBreakpoints[index].Incarnation != observation.Incarnation) continue;
                 if (observation.Removed)
                 {
-                    _legacyBreakpoints.RemoveAt(index);
+                    if (!shared && !_legacyUnconfirmedBreakpointOverflow && !_legacyUnconfirmedBreakpointFiles.Contains(observation.File))
+                        _legacyBreakpoints.RemoveAt(index);
                     _legacyBreakpointObservations.Remove(observation.Incarnation);
                 }
                 else _legacyBreakpointObservations[observation.Incarnation] = observation;
@@ -3706,42 +3701,102 @@ internal static partial class Program
         }
 
 
-        private IEnumerable<(string File, int Line, string? Condition, int? DapLine, bool Verified)> LegacySourceLocations(string? file)
+        private sealed class LegacyBreakpointSite(string file, LegacyRequestedLine request, int? dapLine, bool verified, bool userOwned = false)
         {
-            var locations = new HashSet<long>();
-            bool Include(string path, long identity) =>
-                (file is null || _legacyBreakpointPathComparer.Equals(file, path)) && locations.Add(identity);
+            internal string File { get; } = file;
+            internal LegacyRequestedLine Request { get; private set; } = request;
+            internal int? DapLine { get; } = dapLine;
+            internal bool Verified { get; } = verified;
+            internal string? UserCondition => userOwned ? ListedCondition : null;
+            internal string? ListedCondition { get; private set; } = request.Condition;
+            internal bool ConditionAmbiguous { get; private set; }
 
-            // Co-owners share a physical identity. Prefer the stopping owner's condition over a trace's unconditional binding.
+            internal void AddGroupOwner(LegacyGroupBreakpoint point)
+            {
+                if (!userOwned && point.Incarnation < Request.Incarnation)
+                    Request = Request with { Incarnation = point.Incarnation };
+                if (!userOwned && ListedCondition != point.Condition)
+                {
+                    ListedCondition = null;
+                    ConditionAmbiguous = true;
+                }
+                if (Request.Condition != point.Condition || Request.HitCondition != point.HitCondition)
+                    MakeUnconditional();
+            }
+
+            internal void MakeUnconditional() => Request = Request with { Condition = null, HitCondition = null };
+        }
+
+        private IEnumerable<LegacyBreakpointSite> LegacySourceLocations(string? file, LegacyInstrumentationGroup? excluding = null,
+            LegacyTracepoint? excludingPoint = null, LegacyInstrumentationGroup? adding = null)
+        {
+            var sites = new Dictionary<long, LegacyBreakpointSite>();
+            bool InScope(string path) => file is null || _legacyBreakpointPathComparer.Equals(file, path);
+
+            IEnumerable<LegacyInstrumentationGroup> groups = _legacyGroups.Values;
+            IEnumerable<LegacyTracepoint> traces = _legacyTracepoints;
+            if (adding is not null)
+            {
+                groups = groups.Concat([adding]);
+                traces = traces.Concat(adding.Tracepoints);
+            }
             foreach (var point in _legacyBreakpoints)
             {
-                if (!Include(point.File, point.Identity)) continue;
+                if (!InScope(point.File)) continue;
                 _legacyBreakpointObservations.TryGetValue(point.Incarnation, out var observed);
-                yield return (point.File, point.Line, point.Condition, observed?.DapLine, observed?.Verified ?? false);
+                var request = new LegacyRequestedLine(point.Line, point.Incarnation, point.Condition, point.HitCondition, point.Identity);
+                sites.Add(point.Identity, new(point.File, request, observed?.DapLine, observed?.Verified ?? false, userOwned: true));
             }
-            foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
-                if (Include(point.File, point.Identity))
-                    yield return (point.File, point.Line, point.Condition, point.DapLine, point.Verified);
-            foreach (var point in _legacyTracepoints)
-                if (point.Armed && Include(point.File, point.Identity))
-                    yield return (point.File, point.Line, null, point.DapLine, point.Verified);
+            foreach (var group in groups)
+            {
+                if (ReferenceEquals(group, excluding)) continue;
+                foreach (var point in group.Breakpoints)
+                {
+                    if (!InScope(point.File)) continue;
+                    if (sites.TryGetValue(point.Identity, out var site)) site.AddGroupOwner(point);
+                    else
+                    {
+                        var request = new LegacyRequestedLine(point.Line, point.Incarnation, point.Condition, point.HitCondition, point.Identity);
+                        sites.Add(point.Identity, new(point.File, request, point.DapLine, point.Verified));
+                    }
+                }
+            }
+            foreach (var point in traces)
+            {
+                if (!point.Armed || !InScope(point.File) || ReferenceEquals(point, excludingPoint) || excluding?.Tracepoints.Contains(point) == true) continue;
+                if (sites.TryGetValue(point.Identity, out var site)) site.MakeUnconditional();
+                else
+                {
+                    var request = new LegacyRequestedLine(point.Line, point.Incarnation, Identity: point.Identity);
+                    sites.Add(point.Identity, new(point.File, request, point.DapLine, point.Verified));
+                }
+            }
+            return sites.Values.OrderBy(static site => site.Request.Identity);
         }
 
         private Dictionary<string, List<object>> LegacyBreakpointSnapshot(string? file, bool includeHits)
         {
             var result = new Dictionary<string, List<object>>(_legacyBreakpointPathComparer);
             if (file is not null) result[file] = [];
-            foreach (var (path, line, condition, dapLine, verified) in LegacySourceLocations(file))
+            foreach (var site in LegacySourceLocations(file))
             {
+                var path = site.File;
+                var line = site.Request.Line;
                 if (!result.TryGetValue(path, out var entries))
                 {
                     // The released breakpoint resource publishes registry keys, lowercased on Windows.
                     var key = !includeHits && OperatingSystem.IsWindows() ? path.ToLowerInvariant() : path;
                     result[key] = entries = [];
                 }
-                entries.Add(includeHits
-                    ? new { line, dap_line = dapLine, condition, verified, hit_count = _legacyBreakpointObserverSession?.GetLegacyHitCount(path, line) ?? 0 }
-                    : new { line, dap_line = dapLine, condition, verified });
+                if (!includeHits)
+                {
+                    entries.Add(new { line, dap_line = site.DapLine, condition = site.UserCondition, verified = site.Verified });
+                    continue;
+                }
+                var hit_count = _legacyBreakpointObserverSession?.GetLegacyHitCount(path, line) ?? 0;
+                entries.Add(site.ConditionAmbiguous
+                    ? new { line, dap_line = site.DapLine, condition = site.ListedCondition, verified = site.Verified, hit_count, condition_ambiguous = true }
+                    : new { line, dap_line = site.DapLine, condition = site.ListedCondition, verified = site.Verified, hit_count });
             }
             if (includeHits && file is null && _legacyFunctionBreakpoints.Count > 0)
             {
@@ -3754,8 +3809,7 @@ internal static partial class Program
         private bool LegacyTraceObservationCurrent(LegacyTracepoint point)
         {
             if (!point.Armed || !point.Verified) return false;
-            var physical = SnapshotLegacyBreakpointLines(point.File).FirstOrDefault(line => line.Line == point.Line);
-            return point.ObservedIncarnation == physical.Incarnation;
+            return point.ObservedIncarnation == LegacyPhysicalBinding(point.File, point.Line)?.Incarnation;
         }
 
         private void MarkLegacyBreakpointUnconfirmed(string file)
@@ -3777,39 +3831,6 @@ internal static partial class Program
                     || _legacyBreakpointPathComparer.Equals(Path.GetFileName(pending), Path.GetFileName(file))) return false;
             }
             return true;
-        }
-
-        private bool LegacyOwnersCompatible(string file, int line, LegacyInstrumentationGroup? candidate = null,
-            bool overrideDirect = false, string? directCondition = null, string? directHitCondition = null, bool addTrace = false)
-        {
-            string? predicate = null;
-            string? hitPredicate = null;
-            var havePredicate = false;
-            var conflict = false;
-            var conditionalGroup = false;
-            void AddStopping(string? condition, string? hit, bool groupOwner)
-            {
-                condition = string.IsNullOrEmpty(condition) ? null : condition;
-                hit = string.IsNullOrEmpty(hit) ? null : hit;
-                if (condition is null && hit is null) return;
-                if (groupOwner) conditionalGroup = true;
-                if (havePredicate && (predicate != condition || hitPredicate != hit)) conflict = true;
-                else { havePredicate = true; predicate = condition; hitPredicate = hit; }
-            }
-            var direct = FindLegacyBreakpoint(file, line);
-            if (overrideDirect) AddStopping(directCondition, directHitCondition, false);
-            else if (direct >= 0) AddStopping(_legacyBreakpoints[direct].Condition, _legacyBreakpoints[direct].HitCondition, false);
-            foreach (var group in _legacyGroups.Values)
-                foreach (var point in group.Breakpoints)
-                    if (point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))
-                        AddStopping(point.Condition, point.HitCondition, true);
-            if (candidate is not null)
-                foreach (var point in candidate.Breakpoints)
-                    if (point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))
-                        AddStopping(point.Condition, point.HitCondition, true);
-            var hasTrace = addTrace || _legacyTracepoints.Any(point => point.Armed && point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))
-                || (candidate is not null && candidate.Tracepoints.Any(point => point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file)));
-            return !conflict && !(conditionalGroup && hasTrace);
         }
 
         private bool IsLegacyTraceSourceConfirmed(string file)
@@ -3840,46 +3861,26 @@ internal static partial class Program
             _legacyUnconfirmedBreakpointOverflow = false;
         }
 
-        private long? LegacyPhysicalIdentity(string file, int line)
+        private (long Identity, long Incarnation)? LegacyPhysicalBinding(string file, int line)
         {
             var direct = FindLegacyBreakpoint(file, line);
-            if (direct >= 0) return _legacyBreakpoints[direct].Identity;
-            var grouped = _legacyGroups.Values.SelectMany(static group => group.Breakpoints)
-                .FirstOrDefault(point => point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file));
-            if (grouped is not null) return grouped.Identity;
-            return _legacyTracepoints.FirstOrDefault(point => point.Armed && point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))?.Identity;
+            if (direct >= 0) return (_legacyBreakpoints[direct].Identity, _legacyBreakpoints[direct].Incarnation);
+            LegacyGroupBreakpoint? first = null;
+            foreach (var group in _legacyGroups.Values)
+                foreach (var point in group.Breakpoints)
+                    if (point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file)
+                        && (first is null || point.Incarnation < first.Incarnation))
+                        first = point;
+            if (first is not null) return (first.Identity, first.Incarnation);
+            foreach (var point in _legacyTracepoints)
+                if (point.Armed && point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))
+                    return (point.Identity, point.Incarnation);
+            return null;
         }
 
         private LegacyRequestedLine[] SnapshotLegacyBreakpointLines(string file, LegacyInstrumentationGroup? excluding = null,
-            LegacyTracepoint? excludingPoint = null)
-        {
-            var lines = new List<LegacyRequestedLine>();
-            var grouped = _legacyGroups.Values.Where(group => !ReferenceEquals(group, excluding))
-                .SelectMany(static group => group.Breakpoints).Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)).ToArray();
-            var excludedTraces = excluding?.Tracepoints;
-            var traces = _legacyTracepoints.Where(point => point.Armed && _legacyBreakpointPathComparer.Equals(point.File, file)
-                && !ReferenceEquals(point, excludingPoint) && (excludedTraces is null || !excludedTraces.Contains(point))).ToArray();
-            foreach (var breakpoint in _legacyBreakpoints)
-            {
-                if (!_legacyBreakpointPathComparer.Equals(breakpoint.File, file)) continue;
-                var unconditional = traces.Any(point => point.Line == breakpoint.Line)
-                    || grouped.Any(point => point.Line == breakpoint.Line && string.IsNullOrEmpty(point.Condition) && string.IsNullOrEmpty(point.HitCondition));
-                lines.Add(new LegacyRequestedLine(breakpoint.Line, breakpoint.Incarnation,
-                    unconditional ? null : breakpoint.Condition, unconditional ? null : breakpoint.HitCondition, breakpoint.Identity));
-            }
-            foreach (var point in grouped)
-            {
-                if (lines.Any(line => line.Line == point.Line)) continue;
-                var unconditional = traces.Any(trace => trace.Line == point.Line)
-                    || grouped.Any(other => other.Line == point.Line && string.IsNullOrEmpty(other.Condition) && string.IsNullOrEmpty(other.HitCondition));
-                lines.Add(new LegacyRequestedLine(point.Line, point.Incarnation,
-                    unconditional ? null : point.Condition, unconditional ? null : point.HitCondition, point.Identity));
-            }
-            foreach (var point in traces)
-                if (!lines.Any(line => line.Line == point.Line))
-                    lines.Add(new LegacyRequestedLine(point.Line, point.Incarnation, Identity: point.Identity));
-            return lines.ToArray();
-        }
+            LegacyTracepoint? excludingPoint = null, LegacyInstrumentationGroup? adding = null) =>
+            LegacySourceLocations(file, excluding, excludingPoint, adding).Select(static site => site.Request).ToArray();
 
         private int LegacyOwnedBreakpointCount() => _legacyBreakpoints.Count + _legacyTracepoints.Count
             + _legacyFunctionBreakpoints.Count + _legacyGroups.Values.Sum(static group => group.Breakpoints.Count);
@@ -3924,7 +3925,7 @@ internal static partial class Program
             foreach (var spec in specs)
             {
                 var incarnation = ++_legacyBreakpointIncarnation;
-                var identity = LegacyPhysicalIdentity(spec.File, spec.Line)
+                var identity = LegacyPhysicalBinding(spec.File, spec.Line)?.Identity
                     ?? group.Breakpoints.FirstOrDefault(point => point.Line == spec.Line && _legacyBreakpointPathComparer.Equals(point.File, spec.File))?.Identity
                     ?? group.Tracepoints.FirstOrDefault(point => point.Line == spec.Line && _legacyBreakpointPathComparer.Equals(point.File, spec.File))?.Identity
                     ?? incarnation;
@@ -3948,15 +3949,22 @@ internal static partial class Program
             if (files.Any(file => !IsLegacyGroupMutationSourceConfirmed(file)))
                 return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before changing this group.", "unknown");
             var groupSession = _legacySessionId;
-            if (groupSession is not null)
-            {
-                if (!_legacyBreakpointGate.Wait(0)) return LegacyError("A breakpoint update is already in progress.");
-                _legacyBreakpointSessionId = groupSession;
-            }
+            if (groupSession is not null && !_legacyBreakpointGate.Wait(0))
+                return LegacyError("A breakpoint update is already in progress.");
             bool gateHeld = true;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                (string File, LegacyRequestedLine[] Lines)[] replacements = [];
+                if (groupSession is not null)
+                {
+                    replacements = files.Select(file => (File: file, Lines: SnapshotLegacyBreakpointLines(file,
+                        excluding: clear ? group : null, adding: clear ? null : group))).ToArray();
+                    if (_sessions.TryGetValue(groupSession, out var session)
+                        && !session.SupportsLegacyBreakpointOptions(replacements.SelectMany(static item => item.Lines)))
+                        return LegacyGroupFailure(group.Name, "DAP breakpoint options are unsupported.");
+                    _legacyBreakpointSessionId = groupSession;
+                }
                 _legacyTraceRevision++;
                 if (!clear)
                 {
@@ -3966,8 +3974,6 @@ internal static partial class Program
                 }
                 if (groupSession is not null)
                 {
-                    var replacements = files.Select(file => (File: file,
-                        Lines: SnapshotLegacyBreakpointLines(file, clear ? group : null))).ToArray();
                     foreach (var file in files)
                     {
                         MarkLegacyBreakpointUnconfirmed(file);
@@ -5074,7 +5080,7 @@ internal static partial class Program
                         _legacyResources.SignalBreakpoints();
                         if (!await ApplyFileAsync(point.File, "clear_tracepoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
                         clearedTraces++;
-                        if (LegacyPhysicalIdentity(point.File, point.Line) is null) clearedPoints++;
+                        if (LegacyPhysicalBinding(point.File, point.Line) is null) clearedPoints++;
                     }
                     var files = _legacyBreakpoints.Where(point => InScope(point.File)).Select(static point => point.File).Distinct(_legacyBreakpointPathComparer).ToArray();
                     foreach (var file in files)
@@ -5091,7 +5097,7 @@ internal static partial class Program
                             var matches = _legacyBreakpoints.Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)).ToArray();
                             foreach (var point in matches) { _legacyBreakpointObservations.Remove(point.Incarnation); _legacyBreakpoints.Remove(point); }
                             if (matches.Length != 0) { _legacyTraceRevision++; _legacyResources.SignalBreakpoints(); }
-                            return matches.Count(point => LegacyPhysicalIdentity(file, point.Line) is null);
+                            return matches.Count(point => LegacyPhysicalBinding(file, point.Line) is null);
                         });
                         if (!await ApplyFileAsync(file, "clear_breakpoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
                         clearedPoints += removed;
@@ -5131,8 +5137,8 @@ internal static partial class Program
                     errors.Add(new { operation = "clear_breakpoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
                 WithLegacyBreakpointState(() =>
                 {
-                    foreach (var (file, line, condition, dapLine, verified) in LegacySourceLocations(breakpointFile))
-                        remaining.Add(new { file, line, dap_line = dapLine, condition, verified });
+                    foreach (var site in LegacySourceLocations(breakpointFile))
+                        remaining.Add(new { file = site.File, line = site.Request.Line, dap_line = site.DapLine, condition = site.UserCondition, verified = site.Verified });
                     if (breakpointFile is null)
                     {
                         ReconcileLegacyFunctionBreakpoints();

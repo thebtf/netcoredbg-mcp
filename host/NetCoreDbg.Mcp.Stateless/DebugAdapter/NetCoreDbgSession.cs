@@ -2658,8 +2658,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 {
                     lock (_stateGate)
                     {
-                        if (requested.Any(bp => (!string.IsNullOrEmpty(bp.Condition) && !_supportsConditionalBreakpoints)
-                            || (!string.IsNullOrEmpty(bp.HitCondition) && !_supportsHitConditionalBreakpoints)))
+                        if (requested.Any(bp => !SupportsBreakpointOptions(bp.Condition, bp.HitCondition)))
                             throw new DapBreakpointOptionsUnsupportedException();
                     }
                     request = await BeginRequestAsync("setBreakpoints", new DapSetBreakpointsArguments(new DapBreakpointSource(file), requested),
@@ -2774,6 +2773,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
             else if (_legacyBreakpointIds.Count >= 4096) MarkLegacyBreakpointEventsIncomplete();
             else _legacyBreakpointIds[observedId] = requested[index - 1].Identity;
+            _legacyRemovedBreakpoints.Remove(incarnation);
             next.Add(new LegacyBreakpointObservation(file, line, incarnation, observation.Verified,
                 observation.ActualLine == line ? null : observation.ActualLine, id, count, false));
         }
@@ -3017,6 +3017,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     internal Task<DapBreakpointUpdateResult> ReplaceBreakpointsAsync(string file, int line, bool remove, LegacyRequestedLine[] requestedLines, CancellationToken cancellationToken) =>
         UpdateBreakpointAsync(file, line, remove, cancellationToken, requestedLines);
 
+    private bool SupportsBreakpointOptions(string? condition, string? hitCondition) =>
+        (string.IsNullOrEmpty(condition) || _supportsConditionalBreakpoints)
+        && (string.IsNullOrEmpty(hitCondition) || _supportsHitConditionalBreakpoints);
+
+    internal bool SupportsLegacyBreakpointOptions(IEnumerable<LegacyRequestedLine> lines)
+    {
+        lock (_stateGate) return lines.All(line => SupportsBreakpointOptions(line.Condition, line.HitCondition));
+    }
+
     internal bool SupportsFunctionBreakpoints { get { lock (_stateGate) return _supportsFunctionBreakpoints; } }
 
     internal LegacyFunctionBreakpoint[] CaptureLegacyFunctionBreakpoints()
@@ -3232,8 +3241,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                                 string.IsNullOrEmpty(entry.HitCondition) ? null : entry.HitCondition, entry.Identity);
                             if (!remove && requestedLines[index].Line == line) targetIndex = index;
                         }
-                        if (requested.Any(bp => (!string.IsNullOrEmpty(bp.Condition) && !_supportsConditionalBreakpoints)
-                            || (!string.IsNullOrEmpty(bp.HitCondition) && !_supportsHitConditionalBreakpoints)))
+                        if (requested.Any(bp => !SupportsBreakpointOptions(bp.Condition, bp.HitCondition)))
                             return new DapBreakpointUpdateResult(DapBreakpointUpdateOutcome.Unsupported);
                     }
                     else if (remove)
@@ -5110,10 +5118,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                         var context = GetOrCreateInspectionContext();
                         var observed = _legacyBreakpointObservations.Values.SelectMany(static value => value).ToArray();
                         // A matching frame counts a source visit. Resuming automatically also requires exclusive trace ownership.
-                        if (traceExecution is { } execution && LegacyBreakpointEventsComplete
-                            && _legacyFunctionObservations.Length == 0
+                        if (LegacyBreakpointEventsComplete && _legacyFunctionObservations.Length == 0
                             && _activeBreakpointUpdate is not { WriteStarted: true, Result: null })
-                            _legacyTraceStopEvidence = new(context, execution, observed);
+                            _legacyTraceStopEvidence = new(context, _legacyBreakpointRevision, traceExecution, observed);
                         ScheduleLegacyBreakpointHit(hitThread, context, observed);
                     }
                     else _legacyHitCountsIncomplete = true;
@@ -7623,7 +7630,8 @@ internal enum DapStepOverOutcome
 internal readonly record struct DapExecutionStop(int? ThreadId, long Revision);
 
 internal readonly record struct LegacyTraceExecution(long Generation, string? Owner);
-internal sealed record LegacyTraceStopEvidence(string Context, LegacyTraceExecution Execution, LegacyBreakpointObservation[] Breakpoints);
+internal sealed record LegacyTraceStopEvidence(string Context, long BreakpointRevision, LegacyTraceExecution? Execution,
+    LegacyBreakpointObservation[] Breakpoints);
 
 internal sealed record DapStepOverResult(
     DapStepOverOutcome Outcome,
