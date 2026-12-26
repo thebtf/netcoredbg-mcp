@@ -201,6 +201,7 @@ def environment(store: Path, platform: str, extra: dict | None = None, base=None
     env.update(
         HOME=str(home),
         USERPROFILE=str(home),
+        DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="false",
         TMP=str(temporary),
         TEMP=str(temporary),
         TMPDIR=str(temporary),

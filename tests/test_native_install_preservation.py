@@ -118,6 +118,7 @@ def test_child_environment_owns_the_home_and_drops_credentials(tmp_path: Path) -
 
     assert child["HOME"] == str(store / "home")
     assert child["USERPROFILE"] == str(store / "home")
+    assert child["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] == "false"
     assert child["TMPDIR"] == str(store / "tmp")
     assert child["PATH"] == str(tmp_path)
     assert "GITHUB_TOKEN" not in child and "GH_TOKEN" not in child

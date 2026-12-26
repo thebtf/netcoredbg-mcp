@@ -1078,6 +1078,7 @@ def child_environment(
             "APPDATA": str(appdata / "Roaming"),
             "LOCALAPPDATA": str(appdata / "Local"),
             "DOTNET_CLI_HOME": str(root / "dotnet-home"),
+            "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH": "false",
             "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
             "DOTNET_NOLOGO": "1",
             "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER": "1",

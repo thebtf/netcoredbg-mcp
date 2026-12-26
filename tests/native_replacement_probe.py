@@ -89,6 +89,7 @@ def environment(workspace, executable, debugger):
     env.update(
         PATH=str(executable.parent) + os.pathsep + str(Path(env["SystemRoot"]) / "System32"),
         NETCOREDBG_PATH=str(debugger),
+        DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="false",
         PYTHONUTF8="1",
         PYTHONNOUSERSITE="1",
     )

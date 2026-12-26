@@ -812,6 +812,7 @@ def test_child_environment_redirects_every_user_state_path_inside_the_owned_root
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = environment_for(tmp_path, monkeypatch)
+    assert env["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] == "false"
     root = (tmp_path / "root").resolve()
     operator = (tmp_path / "operator").resolve()
     for name in (

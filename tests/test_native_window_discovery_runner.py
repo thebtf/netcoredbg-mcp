@@ -281,6 +281,7 @@ def test_candidate_environment_does_not_inherit_reference_path_or_profile(tmp_pa
         str(tmp_path / "windows" / "System32"),
         str(tmp_path / "sdk"),
     ]
+    assert env["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] == "false"
     assert (env["FLAUI_BRIDGE_PATH"], env["USERPROFILE"]) == (
         str(bridge),
         str(tmp_path / "profile"),

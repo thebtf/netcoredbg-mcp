@@ -246,6 +246,7 @@ def environment(where: dict, executable: Path, *, base: dict) -> dict:
     env.update(
         HOME=homes,
         USERPROFILE=homes,
+        DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="false",
         LOCALAPPDATA=homes,
         APPDATA=homes,
         TEMP=temp,

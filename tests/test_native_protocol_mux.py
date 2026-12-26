@@ -179,6 +179,7 @@ def test_the_private_environment_forces_the_staged_engine_and_keeps_it_first_on_
     plan = derive(tmp_path)
     env = plan["sides"]["candidate"]["env"]
     assert env["MCPMUX_ENGINE"] == "1" and env["MCPMUX_DISABLE_LAUNCHER"] == "1"
+    assert env["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] == "false"
     engine = str(tmp_path / "bin")
     assert env["PATH"].split(os.pathsep)[0] == engine
     assert env["PATH"].count(engine) == 1

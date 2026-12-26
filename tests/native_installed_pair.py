@@ -411,6 +411,7 @@ def environment(workspace: Path, executable: Path, adapter: Path) -> dict:
     env.update(
         PATH=os.pathsep.join(path),
         NETCOREDBG_PATH=str(adapter),
+        DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="false",
         PYTHONUTF8="1",
         PYTHONNOUSERSITE="1",
     )
