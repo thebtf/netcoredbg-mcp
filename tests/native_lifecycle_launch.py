@@ -788,7 +788,14 @@ class Owned:
     def current(self, pid: int) -> dict[str, Any] | None:
         """Resolve a PID-only public reply to a proven, independently live incarnation."""
         candidate = self.latest.get(pid)
-        return self.known[candidate] if candidate is not None and live(*candidate) is not None else None
+        if candidate is None:
+            return None
+        row = self.known[candidate]
+        if candidate == self.anchor:
+            return row if live(*candidate) is not None else None
+        # A fork can be observed before exec. Recheck the image and arguments against
+        # the same birth and originally admitted parent when binding a reported PID.
+        return self.admit(candidate, row["parent"])
 
     def ancestry(self, candidate: tuple[int, float]) -> bool:
         """Walk the immediate-parent chain from ``candidate`` up to the anchor identity."""

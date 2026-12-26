@@ -1118,6 +1118,23 @@ def test_sample_admits_only_the_anchors_descendants(
     assert (90, 90.0) not in owned.known
 
 
+def test_fixture_exec_keeps_the_admitted_lifetime_and_parent(tmp_path, monkeypatch):
+    table, owned = build(tmp_path, monkeypatch)
+    fixture = table.rows[30]
+    image, argv = fixture.exe_name, fixture.argv
+    fixture.exe_name, fixture.argv = table.rows[20].exe_name, []
+    owned.sample()
+    assert owned.admit_bound(30) is None
+
+    fixture.exe_name, fixture.argv = image, argv
+    row = owned.admit_bound(30)
+    assert row is not None and row["role"] == "fixture" and row["image"] == image
+    assert row["birth"] == fixture.birth and row["parent"] == (20, 20.0)
+    assert owned.live_fixtures() == [row]
+    fixture.parent = 90
+    assert owned.admit_bound(30) is None
+
+
 def test_sample_rejects_a_descendant_whose_parent_link_changed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

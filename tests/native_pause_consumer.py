@@ -197,9 +197,14 @@ class OwnedProcesses:
         parent_id = self.client_identity if parent is None else parent
         try:
             identity = (process.pid, process.create_time())
-            if identity in self.processes:
-                return True
-            if len(self.processes) >= self.MAX_PROCESSES:
+            previous = self.processes.get(identity)
+            if previous is not None:
+                # A child sampled before exec still has its debugger parent's image.
+                if (previous["observed_parent"] != parent_id or previous["role"] != "debugger"
+                        or self.processes.get(parent_id, {}).get("role") != "debugger"
+                        or process.exe() == previous["executable"]):
+                    return True
+            elif len(self.processes) >= self.MAX_PROCESSES:
                 raise ValueError("Owned process inventory exceeds its bound")
             current = self.prove(parent_id, identity)
             executable = current.exe()

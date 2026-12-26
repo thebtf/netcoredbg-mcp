@@ -390,9 +390,20 @@ class Owned:
 
     def admit(self, parent: tuple[int, float], process: psutil.Process) -> None:
         identity = (process.pid, process.create_time())
-        if identity in self.rows or identity == parent:
+        if identity == parent:
             return
-        if len(self.rows) >= self.MAX:
+        previous = self.rows.get(identity)
+        if previous is not None:
+            # Between fork and exec the debugger's child still has its parent's image.
+            # Only that duplicate is provisional. Keep the bound server and any interpreter evidence.
+            if (os.name != "posix" or previous["parent"] != parent or previous["role"] != "debugger"
+                    or self.rows.get(parent, {}).get("role") != "debugger"):
+                return
+            current = self.live(identity)
+            if current is None or current.exe() == previous["executable"]:
+                return
+            process = current
+        elif len(self.rows) >= self.MAX:
             raise ValueError("owned process inventory exceeded its bound")
         if identity[1] < parent[1] or process.ppid() != parent[0]:
             raise ValueError(f"PID {process.pid} is not the immediate child of its parent")
