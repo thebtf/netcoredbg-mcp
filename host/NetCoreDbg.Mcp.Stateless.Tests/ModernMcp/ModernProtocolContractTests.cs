@@ -867,6 +867,45 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_InvalidRequestSelectors_ReturnReleasedErrorAndKeepSessionUsable()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = deadline.Token;
+        await using var driver = await ModernMcpProcessDriver.StartFirstWireAsync(token, options: new ModernMcpStartOptions(
+            HostArguments: ["--legacy-compat"]));
+        var initialized = Assert.IsType<JsonRpcResponse>(await driver.SendFirstRequestAsync("initialize", new JsonObject
+        {
+            ["protocolVersion"] = "2025-11-25",
+            ["clientInfo"] = new JsonObject { ["name"] = "wire-selectors", ["version"] = "1" },
+            ["capabilities"] = new JsonObject(),
+        }, new RequestId("init"), token));
+        Assert.Equal("2025-11-25", initialized.Result?["protocolVersion"]?.GetValue<string>());
+        await driver.SendNotificationAsync("notifications/initialized", token);
+
+        async Task AssertInvalidAsync(string method, JsonObject parameters)
+        {
+            var id = new RequestId(method);
+            var reply = Assert.IsType<JsonRpcError>(await driver.ExchangeUntilNextIdAsync(
+                new JsonRpcRequest { Id = id, Method = method, Params = parameters }, token));
+            Assert.Equal(id, reply.Id);
+            Assert.Equal(-32602, reply.Error.Code);
+            Assert.Equal("Invalid request parameters", reply.Error.Message);
+            Assert.Equal(string.Empty, Assert.IsType<JsonElement>(reply.Error.Data).GetString());
+        }
+
+        await AssertInvalidAsync("tools/call", new JsonObject { ["Name"] = "get_debug_state" });
+        await AssertInvalidAsync("prompts/get", new JsonObject());
+        await AssertInvalidAsync("resources/read", new JsonObject { ["uri"] = 42 });
+        await AssertInvalidAsync("resources/subscribe", new JsonObject { ["Uri"] = "debug://state" });
+        await AssertInvalidAsync("resources/unsubscribe", new JsonObject { ["uri"] = null });
+
+        var response = Assert.IsType<JsonRpcResponse>(await driver.SendFirstRequestAsync("tools/call",
+            new JsonObject { ["name"] = "get_debug_state", ["arguments"] = new JsonObject() }, new RequestId("valid"), token));
+        var state = ModernMcpProcessDriver.LegacyPayload(ModernMcpProcessDriver.RequireResult(response));
+        Assert.Equal("idle", state?["data"]?["state"]?.GetValue<string>());
+    }
+
+    [Fact]
     public async Task LegacyCompat_ProjectedInputsRejectMalformedArguments()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(

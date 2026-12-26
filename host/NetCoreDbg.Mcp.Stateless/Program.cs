@@ -228,29 +228,28 @@ internal static partial class Program
                         }
                     }
 
-                    if (!sessions.LegacyCompat ||
-                        context.JsonRpcMessage is not JsonRpcRequest { Method: RequestMethods.PromptsGet } request ||
+                    if (!sessions.LegacyCompat || context.JsonRpcMessage is not JsonRpcRequest request ||
+                        RequiredSelector(request.Method) is not { } selector ||
                         !ToolCatalog.IsReleasedEncoding(request.Context?.ProtocolVersion ?? context.Server.NegotiatedProtocolVersion))
                     {
                         await next(context, cancellationToken).ConfigureAwait(false);
                         return;
                     }
 
+                    if (request.Params is not JsonObject fields || fields[selector]?.GetValueKind() != JsonValueKind.String ||
+                        (request.Method == RequestMethods.PromptsGet && fields["arguments"] is not null and not JsonObject))
+                    {
+                        await context.Server.SendMessageAsync(InvalidRequestParameters(request.Id), cancellationToken).ConfigureAwait(false);
+                        return;
+                    }
+
                     try
                     {
-                        if (request.Params is JsonObject promptParams && promptParams["arguments"] is not null and not JsonObject)
-                            throw new NativePrompts.InvalidPromptArgumentsException();
-
                         await next(context, cancellationToken).ConfigureAwait(false);
                     }
-                    catch (NativePrompts.InvalidPromptArgumentsException error)
+                    catch (NativePrompts.InvalidPromptArgumentsException) when (request.Method == RequestMethods.PromptsGet)
                     {
-                        // The SDK exception formatter only projects object-valued diagnostic data.
-                        await context.Server.SendMessageAsync(new JsonRpcError
-                        {
-                            Id = request.Id,
-                            Error = new JsonRpcErrorDetail { Code = (int)error.ErrorCode, Message = error.Message, Data = string.Empty },
-                        }, cancellationToken).ConfigureAwait(false);
+                        await context.Server.SendMessageAsync(InvalidRequestParameters(request.Id), cancellationToken).ConfigureAwait(false);
                     }
                 });
                 filters.AddOutgoingFilter(next => async (context, cancellationToken) =>
@@ -304,6 +303,25 @@ internal static partial class Program
 
         return builder.Build();
     }
+
+    private static string? RequiredSelector(string method) => method switch
+    {
+        RequestMethods.ToolsCall or RequestMethods.PromptsGet => "name",
+        RequestMethods.ResourcesRead or RequestMethods.ResourcesSubscribe or RequestMethods.ResourcesUnsubscribe => "uri",
+        _ => null,
+    };
+
+    // The SDK exception formatter only projects object-valued diagnostic data.
+    private static JsonRpcError InvalidRequestParameters(RequestId id) => new()
+    {
+        Id = id,
+        Error = new JsonRpcErrorDetail
+        {
+            Code = (int)McpErrorCode.InvalidParams,
+            Message = "Invalid request parameters",
+            Data = string.Empty,
+        },
+    };
 
     private static bool CanDeserializeMutationArguments(string tool, JsonObject arguments, bool legacyCompat)
     {
