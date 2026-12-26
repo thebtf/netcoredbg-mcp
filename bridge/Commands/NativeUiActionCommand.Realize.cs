@@ -98,12 +98,10 @@ internal sealed partial class NativeUiActionCommand
         var remaining = MaximumNodes;
         while (pending.TryDequeue(out var level))
         {
-            var children = level.Parent.FindAllChildren();
-            if (children.Length > remaining || level.Depth >= 128 && children.Length != 0)
-                throw new InvalidOperationException("The realized item's container membership could not be established.");
-            remaining -= children.Length;
-            foreach (var child in children)
+            foreach (var child in level.Parent.FindAllChildren())
             {
+                if (level.Depth >= 128 || --remaining < 0)
+                    throw new InvalidOperationException("The realized item's container membership could not be established.");
                 if (!child.Properties.ProcessId.TryGetValue(out var owner) || owner != pid)
                     throw new InvalidOperationException("The realized item is outside the bound process.");
                 if (!boundary.IsContentOfRoot(child)) continue;
