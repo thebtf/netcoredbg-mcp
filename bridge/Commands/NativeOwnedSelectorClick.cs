@@ -90,9 +90,10 @@ internal static class NativeOwnedSelectorClick
                 return Failed("The click was not authorized.");
 
             using var commitDpi = NativeOwnedPointer.PhysicalDpi.Enter();
-            if ((!invoke && !commitDpi.Established) || Recheck() is not { } current) return Failed("The click target changed before dispatch.");
+            if (!invoke && !commitDpi.Established) return Failed("The click target changed before dispatch.");
             if (invoke)
             {
+                if (Recheck() is not { } current) return Failed("The click target changed before dispatch.");
                 using var prior = stealth ? NativeOwnedPointer.ForegroundPin.TryCapture() : null;
                 if (stealth && prior is null) return Failed("The previous foreground window could not be pinned; no click was dispatched.");
                 if (ReadInvoke(current.Target, out var pattern) != Present || pattern is null)

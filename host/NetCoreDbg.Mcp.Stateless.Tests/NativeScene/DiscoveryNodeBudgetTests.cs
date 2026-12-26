@@ -20,7 +20,7 @@ public sealed class DiscoveryNodeBudgetTests
     [Fact]
     public void TruncatedChildrenAcrossLevelsCannotReuseTheInspectionBudget()
     {
-        var walk = WalkType.GetMethod("For", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [2]);
+        var walk = WalkType.GetMethod("For", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [2, Type.Missing]);
         var admit = WalkType.GetMethod("TryAdmit", Instance)!.CreateDelegate<Func<bool>>(walk);
         var omit = WalkType.GetMethod("TryInspect", Instance)!.CreateDelegate<Func<bool>>(walk);
         var exclude = WalkType.GetMethod("TryExclude", Instance)!.CreateDelegate<Func<bool>>(walk);
@@ -42,7 +42,7 @@ public sealed class DiscoveryNodeBudgetTests
     [InlineData(int.MaxValue, 1024)]
     public void IgnoredRootEdgesAreBoundedWithoutConsumingTheSelectedTreesNodeAllowance(int roots, int permittedEdges)
     {
-        var walk = WalkType.GetMethod("For", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [roots]);
+        var walk = WalkType.GetMethod("For", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [roots, Type.Missing]);
         var exclude = WalkType.GetMethod("TryExclude", Instance)!.CreateDelegate<Func<bool>>(walk);
         var admit = WalkType.GetMethod("TryAdmit", Instance)!.CreateDelegate<Func<bool>>(walk);
         for (int i = 0; i < permittedEdges; i++) Assert.True(exclude());

@@ -407,7 +407,7 @@ public sealed class LegacyDiscoveryEnvelopeTests
 
     private static string? ControlTypeOf(JsonObject selector) =>
         CommandType
-            .GetMethod("ControlTypeOf", BindingFlags.NonPublic | BindingFlags.Static)!
+            .GetMethod("ControlTypeOf", BindingFlags.NonPublic | BindingFlags.Static, [typeof(JsonObject)])!
             .Invoke(null, [selector])
             ?.ToString();
 

@@ -687,6 +687,17 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         catch (Exception) { return null; } // The read still succeeds without an identity for later comparison.
     }
 
+    private static FlaUI.Core.CacheRequest SelectorCache(AutomationElement root)
+    {
+        var properties = root.Automation.PropertyLibrary.Element;
+        return new FlaUI.Core.CacheRequest
+        {
+            TreeScope = TreeScope.Element,
+            AutomationElementMode = AutomationElementMode.Full,
+            Properties = { properties.ProcessId, properties.AutomationId, properties.NativeWindowHandle, properties.RuntimeId },
+        };
+    }
+
     /// <summary>
     /// First descendant of the selected root that satisfies every supplied ordinary
     /// criterion. The walk is preorder over verified bound-process nodes, so a
@@ -706,6 +717,10 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         var pending = new Stack<AutomationElement>();
         if (!walk.TryAdmit())
             throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
+        var cache = requireUnique ? SelectorCache(root) : null;
+        if (name is not null) cache?.Add(root.Automation.PropertyLibrary.Element.Name);
+        if (controlType.HasValue) cache?.Add(root.Automation.PropertyLibrary.Element.ControlType);
+        using var activation = cache?.Activate();
         PushBoundChildren(root, pending, pid, boundary, walk);
         AutomationElement? found = null;
         while (pending.Count != 0)
@@ -1459,7 +1474,11 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         AutomationElement root, int pid, List<AutomationElement> windows, string automationId)
     {
         var boundary = new NativeRootBoundary(windows, root);
-        return ElementCommands.ResolveUniqueBoundElement(root,
+        using var activation = SelectorCache(root).Activate();
+        if (root.FrameworkAutomationElement.GetUpdatedCache() is not { } cachedRoot)
+            return new GuardedSelectorResolution(GuardedSelectorOutcome.Unobservable, null, 0,
+                "UIA could not refresh the selector root.");
+        return ElementCommands.ResolveUniqueBoundElement(cachedRoot,
             new JsonObject { ["automationId"] = automationId }, pid, MaximumNodes,
             requireReadableAutomationId: true,
             excluded: node => !boundary.IsContentOfRoot(node),
