@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
 using FlaUI.Core.AutomationElements;
+using FlaUI.Core.Conditions;
 using FlaUI.Core.Definitions;
 using FlaUI.Core.Patterns;
 
@@ -11,6 +12,7 @@ internal sealed partial class NativeUiActionCommand
 {
     private const uint DialogOwnerRelationship = 4; // GW_OWNER
     private const uint DialogRootAncestor = 2; // GA_ROOT
+    private const string DialogWindowClass = "#32770";
     private const string FileNameComboId = "1148";
     private const string ShellFileNameHostId = "FileNameControlHost";
     private const int ShellFileNameEditId = 1001;
@@ -149,7 +151,14 @@ internal sealed partial class NativeUiActionCommand
 
             noMatch = "file-dialog-no-filename-combo";
             var boundary = new NativeRootBoundary(windows, window);
-            var walker = window.Automation.TreeWalkerFactory.GetRawViewWalker();
+            // Filter discovery only. ElementHolds still follows raw parents back to the bound dialog.
+            var cf = window.ConditionFactory;
+            var walker = window.Automation.TreeWalkerFactory.GetCustomTreeWalker(new OrCondition(
+                cf.ByControlType(ControlType.Window),
+                cf.ByAutomationId(FileNameComboId),
+                cf.ByAutomationId(ShellFileNameHostId),
+                cf.ByControlType(ControlType.Edit),
+                cf.ByAutomationId("1")));
             var pending = new Queue<(AutomationElement Element, bool InsideCombo)>();
             pending.Enqueue((window, false));
             var discovered = 1;
@@ -279,14 +288,14 @@ internal sealed partial class NativeUiActionCommand
             FileDialogGetOwner(hwnd, DialogOwnerRelationship) != ownerHwnd || FileDialogGetAncestor(hwnd, DialogRootAncestor) != hwnd ||
             ElementCommands.GetWindowThreadProcessId(hwnd, out var nativePid) == 0 || nativePid != (uint)pid ||
             !NativeUiInvokeCommand.IsRootBound(root, pid, hwnd)) return false;
-        return IsNativeDialogClass(hwnd) == true;
+        return ReadDialogWindowClass(hwnd) == DialogWindowClass;
     }
 
-    private static bool? IsNativeDialogClass(IntPtr hwnd)
+    private static string? ReadDialogWindowClass(IntPtr hwnd)
     {
         var name = new StringBuilder(256);
         var length = FileDialogGetClassName(hwnd, name, name.Capacity);
-        return length == 0 ? null : length == 6 && name.ToString() == "#32770";
+        return length == 0 ? null : name.ToString();
     }
 
     private static bool IsDialogNativeContent(IntPtr hwnd, IntPtr dialog, int pid) =>
@@ -368,11 +377,27 @@ internal sealed partial class NativeUiActionCommand
             {
                 current = FileDialogGetOwner(current, DialogOwnerRelationship);
                 if (current == IntPtr.Zero) return Marshal.GetLastPInvokeError() == 0;
-                if (current == dialog) return false;
-                if (current == owner) return IsNativeDialogClass(hwnd) == false;
+                if (current == dialog)
+                {
+                    const int gwlExStyle = -20;
+                    var dialogThread = ElementCommands.GetWindowThreadProcessId(dialog, out var dialogPid);
+                    var popupThread = ElementCommands.GetWindowThreadProcessId(hwnd, out var popupPid);
+                    return IsFileDialogTooltip(depth, (dialogThread, dialogPid), (popupThread, popupPid),
+                        ReadDialogWindowClass(hwnd), GetWindowLong(hwnd, GwlStyle), GetWindowLong(hwnd, gwlExStyle));
+                }
+                if (current == owner) return ReadDialogWindowClass(hwnd) is not (null or DialogWindowClass);
             }
             return false;
         }, IntPtr.Zero);
+
+    internal static bool IsFileDialogTooltip(int ownerDepth, (uint Thread, uint Process) dialog,
+        (uint Thread, uint Process) popup, string? className, int style, int extendedStyle)
+    {
+        const int wsPopup = unchecked((int)0x80000000);
+        const int wsExToolWindow = 0x80;
+        return ownerDepth == 0 && dialog.Thread != 0 && dialog.Process != 0 && popup == dialog &&
+            className == "tooltips_class32" && (style & wsPopup) != 0 && (extendedStyle & wsExToolWindow) != 0;
+    }
 
     private delegate bool FileDialogWindowCallback(IntPtr hwnd, IntPtr parameter);
 
