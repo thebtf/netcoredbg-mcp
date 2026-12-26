@@ -1373,7 +1373,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 return false;
             }
 
-            var window = process.MainWindowHandle;
+            var window = FlaUIBridge.Commands.NativeApplicationWindow.Resolve(process);
             if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out var owner) == 0 || owner != (uint)target.ProcessId)
                 return false;
             hwnd = window.ToInt64();

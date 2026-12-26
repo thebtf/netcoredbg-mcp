@@ -378,7 +378,7 @@ internal sealed class NativeUiInvokeCommand : IDisposable
     }
 
     internal static bool IsTargetCurrent(Process process, string identity, IntPtr hwnd) =>
-        IsProcessWindowCurrent(process, identity, hwnd) && process.MainWindowHandle == hwnd;
+        IsProcessWindowCurrent(process, identity, hwnd) && NativeApplicationWindow.Resolve(process) == hwnd;
 
     internal static bool IsProcessWindowCurrent(Process process, string identity, IntPtr hwnd)
     {

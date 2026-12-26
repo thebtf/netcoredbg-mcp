@@ -111,13 +111,16 @@ internal static class NativeControlFocus
             _ = retained.SafeHandle;
             var anchor = new IntPtr(launch.RootHwnd);
             FlaUIBridge.Commands.ActivationWindowPair? activation = null;
-            bool SessionHolds()
+            bool TryGetSessionWindow(out IntPtr current)
             {
+                current = IntPtr.Zero;
                 retained.Refresh();
-                return !retained.HasExited && retained.StartTime.ToUniversalTime().Ticks == NativeUiFallbackDiscovery.StartTicks(launch.ProcessIdentity, launch.ProcessId) &&
-                    OwnedHandle(anchor, launch.ProcessId) &&
-                    (activation?.Matches(retained.MainWindowHandle) ?? (retained.MainWindowHandle == anchor));
+                if (retained.HasExited || retained.StartTime.ToUniversalTime().Ticks != NativeUiFallbackDiscovery.StartTicks(launch.ProcessIdentity, launch.ProcessId) ||
+                    !OwnedHandle(anchor, launch.ProcessId)) return false;
+                current = FlaUIBridge.Commands.NativeApplicationWindow.Resolve(retained);
+                return activation?.Matches(current) ?? (current == anchor);
             }
+            bool SessionHolds() => TryGetSessionWindow(out _);
             var handle = launch.RootHwnd;
             int[]? required = null;
             if (req["selectedWindow"] is JsonObject pin)
@@ -238,18 +241,18 @@ internal static class NativeControlFocus
                     () => automation.ElementFromHandle(hwnd), HoldsRoot, InPinnedRoot, Choose, automation.GetFocusedElement,
                     SessionHolds, PrepareActivation, Send, () => Read(id, out _));
             }
+            bool SameWindow() => TryGetSessionWindow(out var current) && pair!.Matches(current);
             if (intent is NativePhysicalClick.Hover hover)
             {
                 if (!primary) return Fail("The packaged hover provider is unavailable.");
                 return NativePhysicalClick.ExchangeHover(hover, automation, root, hwnd, launch.ProcessId, window, InPinnedRoot,
-                    () => SessionHolds() && pair!.Matches(retained.MainWindowHandle) && !IsIconic(hwnd), Send,
+                    () => SameWindow() && !IsIconic(hwnd), Send,
                     () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
             }
             if (intent is not null)
             {
                 if (intent is NativePhysicalClick.AnnotatedLeft { Mark: var permitMark } && (permitMark.Hwnd != handle || permitMark.ProcessId != launch.ProcessId))
                     return Fail("The annotation refers to a different process or window.");
-                bool SameWindow() => SessionHolds() && pair!.Matches(retained.MainWindowHandle);
                 bool HoldsClick() => SameWindow() && !IsIconic(hwnd);
                 NativePhysicalClick.PinnedElement? PinElement(string? endpointAutomationId, NativePhysicalClick.CachePin? cache)
                 {

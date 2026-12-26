@@ -30,6 +30,7 @@
   <ItemGroup>
     <Compile Include="../../bridge/Commands/OwnedClipboardWire.cs" Link="NativeUi/OwnedClipboardWire.cs" />
     <Compile Include="../../bridge/Commands/ProviderTextWire.cs" Link="NativeUi/ProviderTextWire.cs" />
+    <Compile Include="../../bridge/Commands/NativeApplicationWindow.cs" Link="NativeUi/NativeApplicationWindow.cs" />
     <Compile Include="../../bridge/Commands/NativeWindowReadDiagnostic.cs" Link="NativeUi/NativeWindowReadDiagnostic.cs" />
     <Compile Include="../../bridge/Commands/DiscoveryResponseJson.cs" Link="NativeUi/DiscoveryResponseJson.cs" />
     <Compile Include="../../bridge/Commands/NativeGestureObservation.cs" Link="NativeUi/NativeGestureObservation.cs" />

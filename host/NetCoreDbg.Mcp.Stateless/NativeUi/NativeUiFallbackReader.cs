@@ -93,7 +93,7 @@ internal static partial class NativeUiFallbackReader
         _ = process.SafeHandle;
         var hwnd = new IntPtr(launch.RootHwnd);
         var automation = new CUIAutomation8Class();
-        if (process.HasExited || !BirthIdentityHolds(process, launch.ProcessIdentity) || process.MainWindowHandle != hwnd ||
+        if (process.HasExited || !BirthIdentityHolds(process, launch.ProcessIdentity) || NativeApplicationWindow.Resolve(process) != hwnd ||
             automation.ElementFromHandle(hwnd) is not { } root || !HoldsBoundProcess(root, launch.ProcessId, hwnd) || ReadRuntimeId(root) is not { } rid)
             return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedTargetChanged);
         var window = NativeUiFallbackDiscovery.WindowIdentity(launch.RootHwnd, rid);

@@ -39,9 +39,13 @@ internal static class NativeOwnedSelectorClick
             _ = retained.SafeHandle;
             nint anchor = new(launch), hwnd = new(handle);
             bool IsOwned(nint candidate) => NativeOwnedPointer.IsOwnedRoot(candidate, pid);
-            bool Holds() => IsOwned(anchor) && IsOwned(hwnd) &&
-                NativeUiInvokeCommand.IsProcessWindowCurrent(retained, identity, anchor) &&
-                (retained.MainWindowHandle == anchor || retained.MainWindowHandle == hwnd);
+            bool Holds()
+            {
+                if (!IsOwned(anchor) || !IsOwned(hwnd) || !NativeUiInvokeCommand.IsProcessWindowCurrent(retained, identity, anchor))
+                    return false;
+                var current = NativeApplicationWindow.Resolve(retained);
+                return current == anchor || current == hwnd;
+            }
             var exact = NativeSelectorClickWire.ExactId(selector);
             (AutomationElement Root, AutomationElement Scope, AutomationElement Target)? Resolve()
             {
