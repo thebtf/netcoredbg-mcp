@@ -1612,14 +1612,18 @@ run. `runtime_smoke_start`, `runtime_smoke_run_probe` and `runtime_smoke_run_pla
 start durable runs. Use `runtime_smoke_wait_for_result`, `runtime_smoke_get_result`,
 `runtime_smoke_evidence_bundle`, `runtime_smoke_tail_events`,
 `runtime_smoke_mark_event_cursor`, `runtime_smoke_get_event_delta`, and
-`runtime_smoke_stop` to observe or stop them. Cursors cover lifecycle events only;
-additional sources and `agent_mode` are blocked. `runtime_smoke_cleanup_contract`
+`runtime_smoke_stop` to observe or stop them. A terminal event carries the
+compact result, including cleanup. During a v2 run, `runtime_smoke_get_result`
+returns the buffered application diagnostics. The wait cursor lets you read
+those entries. An explicit mark starts after them. `runtime_smoke_cleanup_contract`
 reports the current host process only and cannot clear unconfirmed cleanup. A new
 host does not prove cleanup in a previous host. Only the default probe budgets
 are supported. The native `file.json` probe reads regular local files on Windows
 and Linux. On Linux, use a recognized disk filesystem such as ext4 or XFS, or a tmpfs.
 Network, FUSE, overlay, and other unrecognized mounts are refused before reading file contents.
-If complete file observations and their projections exceed the 255 KiB evidence budget,
+Near the limit, the result omits the duplicate `native_execution_subset` help.
+`runtime_smoke_validate_plan` still returns it. If complete file observations
+and their projections exceed the 255 KiB evidence budget,
 the largest selections are marked `BLOCKED` without returning partial values; the remaining
 1 KiB is reserved for the public response metadata.
 Use the default Python release for UI smoke scenarios or other

@@ -979,9 +979,14 @@ subprocess с timeout по умолчанию пять секунд и макс�
 output checkpoint, выполните validated plan и завершите запуск его cleanup-контрактом.
 `verify_debug_freshness` подтверждает, что live process соответствует ожидаемым
 workspace и artifacts.
-Для длительной orchestration используйте lifecycle family:
-`runtime_smoke_start`, `runtime_smoke_tail_events`, `runtime_smoke_get_result`
-и `runtime_smoke_stop`. Consumer-mode release gate описан в
+Для длительной проверки запустите `runtime_smoke_start`. Итоговое событие
+в `runtime_smoke_tail_events` содержит сводку и результат очистки. В ходе проверки
+v2 `runtime_smoke_get_result` возвращает накопленную диагностику приложения.
+Курсор из `runtime_smoke_wait_for_result` позволяет прочитать эти записи,
+а `runtime_smoke_mark_event_cursor` ставит отметку после них. Для остановки
+используйте `runtime_smoke_stop`. Если отчёт близок к лимиту, справку
+`native_execution_subset` можно получить через `runtime_smoke_validate_plan`.
+Consumer-mode release gate описан в
 [production testing playbook](docs/PRODUCTION-TESTING-PLAYBOOK.md), а примеры в
 [`docs/examples/`](docs/examples/) покрывают WPF workflow, WPF DataGrid drag/drop
 и diagnostic-plan shapes.

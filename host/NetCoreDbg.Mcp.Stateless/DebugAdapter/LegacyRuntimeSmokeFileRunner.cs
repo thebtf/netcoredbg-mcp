@@ -1534,7 +1534,10 @@ internal static class LegacyRuntimeSmokeFileRunner
         bool FitsEvidence()
         {
             UpdateSummary();
-            return BoundedBytes(mediaRedactor is null ? result : mediaRedactor.RedactRun(result), evidenceBudget) is not null;
+            bool Fits() => BoundedBytes(mediaRedactor is null ? result : mediaRedactor.RedactRun(result), evidenceBudget) is not null;
+
+            // Validation already returns the native help. Drop its duplicate before rejecting an observation.
+            return Fits() || (result.Remove("native_execution_subset") && Fits());
         }
 
         void UpdateSummary() => UpdateRunSummary(result, status, reason, actionCount, started.ElapsedMilliseconds);
