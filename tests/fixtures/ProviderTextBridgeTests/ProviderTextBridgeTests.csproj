@@ -7,15 +7,9 @@
     <UseWPF>true</UseWPF>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="FlaUI.UIA3" Version="5.0.0" />
+    <ProjectReference Include="../../../bridge/FlaUIBridge.csproj" AdditionalProperties="BridgeTestHost=true" />
     <Compile Include="../../../host/NetCoreDbg.Mcp.Stateless/DebugAdapter/FailedLaunchResources.cs" Link="FailedLaunchResources.cs" />
     <Compile Include="../../../host/NetCoreDbg.Mcp.Stateless/NativeUi/ProviderTextReservations.cs" Link="ProviderTextReservations.cs" />
     <Compile Include="../../../host/NetCoreDbg.Mcp.Stateless/NativeUi/ProviderTextExchange.cs" Link="ProviderTextExchange.cs" />
-    <Compile Include="../../../bridge/Commands/DiscoveryResponseJson.cs" Link="DiscoveryResponseJson.cs" />
-    <Compile Include="../../../bridge/Commands/NativeTextObservation.cs" Link="NativeTextObservation.cs" />
-    <Compile Include="../../../bridge/Commands/OwnedClipboardWire.cs" Link="OwnedClipboardWire.cs" />
-    <Compile Include="../../../bridge/Commands/ProviderTextWire.cs" Link="ProviderTextWire.cs" />
-    <Compile Include="../../../bridge/Commands/NativeProviderAutomation.cs" Link="NativeProviderAutomation.cs" />
-    <Compile Include="../../../bridge/Commands/ProviderTextCommand.cs" Link="ProviderTextCommand.cs" />
   </ItemGroup>
 </Project>
