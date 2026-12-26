@@ -690,6 +690,15 @@ internal static partial class NativeUiFallbackReader
         return SearchWithin(new ReadContext(automation, processId, rootHwnd), scope, automationId, name, controlType, includeSelf, mode, observeRoot);
     }
 
+    internal static IUIAutomationCacheRequest OwnershipCache(CUIAutomation8Class automation)
+    {
+        var cache = automation.CreateCacheRequest();
+        cache.TreeScope = TreeScope.TreeScope_Element;
+        cache.AddProperty(UiaProcessId);
+        cache.AddProperty(UiaNativeWindowHandle);
+        return cache;
+    }
+
     private static SearchResult SearchWithin(ReadContext context, IUIAutomationElement scope, string? automationId, string? name,
         string? controlType, bool includeSelf = false, SearchMode mode = SearchMode.Visible,
         Func<IUIAutomationElement, FallbackMatch>? observeRoot = null, Func<IUIAutomationElement, FallbackMatch>? refine = null)
@@ -718,7 +727,7 @@ internal static partial class NativeUiFallbackReader
                 (candidate, descend) = context.ObserveBatchCandidate(current, readSelector, observeRoot);
             else
             {
-                if (context.Classify(current) == ElementScope.Foreign)
+                if (context.Classify(current, cached: !ReferenceEquals(current, scope)) == ElementScope.Foreign)
                     continue;
                 candidate = readSelector(current);
             }
@@ -758,15 +767,16 @@ internal static partial class NativeUiFallbackReader
     private static NativeUiFallbackSelection.MatchFacts ReadMatchFacts(IUIAutomationElement element, string? wantedId, string? wantedName, string? wantedType, SearchMode mode)
     {
         var offscreen = 0;
-        var visible = mode != SearchMode.RealizedFocus && TryReadInt(element, UiaIsOffscreen, out offscreen);
         var actualId = string.Empty;
         var actualName = string.Empty;
         var actualType = 0;
-        bool inspect = !visible || offscreen == 0;
-        var automationId = inspect && wantedId is not null && TryReadString(element, UiaAutomationId, out actualId);
+        var automationId = wantedId is not null && TryReadString(element, UiaAutomationId, out actualId);
+        var viable = !automationId || actualId == wantedId;
+        var visible = viable && mode != SearchMode.RealizedFocus && TryReadInt(element, UiaIsOffscreen, out offscreen);
+        var inspect = viable && (!visible || offscreen == 0);
         var controlType = inspect && wantedType is not null && TryReadInt(element, UiaControlType, out actualType);
-        var viable = (!automationId || actualId == wantedId) && (!controlType || string.Equals(ControlTypeName(actualType), wantedType, StringComparison.OrdinalIgnoreCase));
-        var name = inspect && viable && wantedName is not null && (mode == SearchMode.VisibleRichTitle ? TryFocusTitle(element, wantedName, out actualName) : TryReadString(element, UiaName, out actualName));
+        var inspectName = !controlType || string.Equals(ControlTypeName(actualType), wantedType, StringComparison.OrdinalIgnoreCase);
+        var name = inspect && inspectName && wantedName is not null && (mode == SearchMode.VisibleRichTitle ? TryFocusTitle(element, wantedName, out actualName) : TryReadString(element, UiaName, out actualName));
         return new NativeUiFallbackSelection.MatchFacts(
             visible,
             visible && offscreen == 0,
@@ -883,6 +893,7 @@ internal static partial class NativeUiFallbackReader
     private sealed class ReadContext(CUIAutomation8Class automation, int processId, IntPtr rootHwnd)
     {
         private IUIAutomationCondition? _true;
+        private IUIAutomationCacheRequest? _ownership;
 
         internal NodeBudget Budget { get; } = new(NativeUiFallbackDiscovery.MaximumNodes);
 
@@ -908,12 +919,19 @@ internal static partial class NativeUiFallbackReader
         /// process, window handle or owner chain is an unconfirmed element, and the whole
         /// observation is refused instead of guessed.
         /// </summary>
-        internal ElementScope Classify(IUIAutomationElement element)
+        internal ElementScope Classify(IUIAutomationElement element, bool cached = false)
         {
-            if (RequireReadInt(element, UiaProcessId, "owning process") != processId)
+            int Read(int property, string name)
+            {
+                if (!cached) return RequireReadInt(element, property, name);
+                return NativeUiFallbackSelection.TryAsNumber(element.GetCachedPropertyValue(property), out var value)
+                    ? value : throw new InvalidOperationException($"The {name} of an element could not be read.");
+            }
+
+            if (Read(UiaProcessId, "owning process") != processId)
                 return ElementScope.Foreign;
 
-            var handle = RequireReadInt(element, UiaNativeWindowHandle, "native window handle");
+            var handle = Read(UiaNativeWindowHandle, "native window handle");
             if (handle == 0)
                 return ElementScope.Content;
 
@@ -950,12 +968,13 @@ internal static partial class NativeUiFallbackReader
         /// refusal, never an empty branch: an unread branch cannot be reported as a tree
         /// without children, nor can it leave another branch looking unique.
         /// </summary>
-        internal IUIAutomationElementArray Children(IUIAutomationElement element)
+        internal IUIAutomationElementArray Children(IUIAutomationElement element, IUIAutomationCacheRequest? cache = null)
         {
             try
             {
                 _true ??= automation.CreateTrueCondition();
-                return element.FindAll(TreeScope.TreeScope_Children, _true);
+                return cache is null ? element.FindAll(TreeScope.TreeScope_Children, _true)
+                    : element.FindAllBuildCache(TreeScope.TreeScope_Children, _true, cache);
             }
             catch (COMException exception)
             {
@@ -996,7 +1015,7 @@ internal static partial class NativeUiFallbackReader
 
         internal void EnqueueChildren(IUIAutomationElement element, Queue<IUIAutomationElement> pending)
         {
-            var children = Children(element);
+            var children = Children(element, _ownership ??= OwnershipCache(automation));
             if (children.Length > NativeUiFallbackDiscovery.MaximumNodes - pending.Count)
                 throw new InvalidOperationException("The search exceeded the observation limit.");
             for (var index = 0; index < children.Length; index++)

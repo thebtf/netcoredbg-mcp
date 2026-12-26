@@ -132,6 +132,8 @@ internal static class NativeControlFocus
             if (!SessionHolds() || !OwnedHandle(hwnd, launch.ProcessId))
                 return Fail(scroll ? "The owned window changed before the control operation." : "The owned window changed before focus.");
             var automation = new CUIAutomation8Class();
+            var ownership = NativeUiFallbackReader.OwnershipCache(automation);
+            var ancestors = automation.RawViewWalker;
             bool HoldsRoot(IUIAutomationElement e) => e.CurrentProcessId == launch.ProcessId && new IntPtr(e.CurrentNativeWindowHandle) == hwnd && OwnedHandle(hwnd, launch.ProcessId);
             var root = automation.ElementFromHandle(hwnd);
             var rootId = root.GetRuntimeId();
@@ -195,17 +197,18 @@ internal static class NativeControlFocus
             }
             FallbackMatch ObservePinnedRoot(IUIAutomationElement element)
             {
-                for (int depth = 0; depth < 64 && element is not null; depth++, element = automation.RawViewWalker.GetParentElement(element))
+                var current = element.BuildUpdatedCache(ownership);
+                for (int depth = 0; depth < 64 && current is not null; depth++, current = ancestors.GetParentElementBuildCache(current, ownership))
                 {
-                    var pid = element.CurrentProcessId;
+                    var pid = current.CachedProcessId;
                     if (pid == 0) return FallbackMatch.Unconfirmed;
                     if (pid != launch.ProcessId) return FallbackMatch.Rejected;
-                    var native = new IntPtr(element.CurrentNativeWindowHandle);
+                    var native = current.CachedNativeWindowHandle;
                     if (native == IntPtr.Zero) continue;
                     var top = GetAncestor(native, 2);
                     if (top == IntPtr.Zero) return FallbackMatch.Unconfirmed;
                     if (top != hwnd) return FallbackMatch.Rejected;
-                    if (native == hwnd && element.GetRuntimeId() is { } found && rootId.AsSpan().SequenceEqual(found))
+                    if (native == hwnd && current.GetRuntimeId() is { } found && rootId.AsSpan().SequenceEqual(found))
                         return FallbackMatch.Confirmed;
                 }
                 return FallbackMatch.Unconfirmed;
