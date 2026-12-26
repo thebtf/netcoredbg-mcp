@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using FlaUI.UIA3;
 using FlaUIBridge.Commands;
 
 namespace FlaUIBridge;
@@ -211,7 +212,8 @@ public static class Program
                         (string?)decision["nonce"] == nonce && (string?)decision["correlationId"] == correlationId
                         ? decision["request"] as JsonObject : null;
                 }
-                await NativeOwnedSelectorClick.ExchangeAsync(request, processId, JsonRpcHandler.Automation,
+                using var clickAutomation = new UIA3Automation();
+                await NativeOwnedSelectorClick.ExchangeAsync(request, processId, clickAutomation,
                     result => WriteInvokeResponseAsync(pipe, nonce, correlationId, result), ReadClickDecisionAsync,
                     () => NativeOwnedPointer.Connected(pipe.SafePipeHandle));
                 return;
@@ -234,7 +236,8 @@ public static class Program
                 return;
             }
 
-            var prepared = NativeUiInvokeCommand.Prepare(request, processId, JsonRpcHandler.Automation, out var command);
+            using var automation = NativeProviderAutomation.Create();
+            var prepared = NativeUiInvokeCommand.Prepare(request, processId, automation, out var command);
             using (command)
             {
                 await WriteInvokeResponseAsync(pipe, nonce, correlationId, prepared);
@@ -285,14 +288,16 @@ public static class Program
 
             var correlationId = envelope["correlationId"]!.GetValue<string>();
             var grid = NativeUiActionContract.IsGridActionRequest(request);
-            var prepared = NativeUiActionCommand.Prepare(request, processId, JsonRpcHandler.Automation, out var command);
+            var gridGesture = NativeUiActionContract.IsGridGestureRequest(request);
+            using var automation = gridGesture ? new UIA3Automation() : NativeProviderAutomation.Create();
+            var prepared = NativeUiActionCommand.Prepare(request, processId, automation, out var command);
             using (command)
             {
                 await WriteInvokeResponseAsync(pipe, nonce, correlationId, prepared, grid);
                 if (command is null)
                     return;
 
-                if (NativeUiActionContract.IsGridGestureRequest(request))
+                if (gridGesture)
                 {
                     var ready = prepared;
                     if (NativeUiActionContract.ReadStatus(ready) == NativeUiGridContract.RevealReady)

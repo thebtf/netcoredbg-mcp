@@ -65,7 +65,11 @@ internal static class NativeOwnedSelectorClick
             if (capability == Disallowed) return Failed("The InvokePattern capability could not be verified.");
             var invoke = capability == Present;
             SelectorPoint? physical = null;
-            if (!invoke)
+            if (invoke)
+            {
+                NativeProviderAutomation.DisableAutomaticFocus(automation);
+            }
+            else
             {
                 if (!dpi.Established) return Failed("The physical click could not establish a per-monitor DPI context.");
                 var admission = PinPhysical(prepared.Target, prepared.Root);
