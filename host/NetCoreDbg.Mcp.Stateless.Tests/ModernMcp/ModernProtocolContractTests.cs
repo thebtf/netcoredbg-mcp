@@ -481,6 +481,74 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_ProjectSearch_RootsReplyDoesNotDisableCancellationOfSameIdCall()
+    {
+        var scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            var project = Directory.CreateDirectory(Path.Combine(scratch, "project")).FullName;
+            await File.WriteAllTextAsync(Path.Combine(project, "Marker.cs"), "public class ProjectMarker {}\n");
+            await File.WriteAllTextAsync(Path.Combine(scratch, "Marker.cs"), "public class FallbackMarker {}\n");
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var token = deadline.Token;
+            await using var driver = await ModernMcpProcessDriver.StartFirstWireAsync(token, options: new ModernMcpStartOptions(
+                HostArguments: ["--legacy-compat"], StartupDirectory: scratch,
+                AdditionalEnvironment: new Dictionary<string, string?> { ["NETCOREDBG_PROJECT_ROOT"] = null, ["MCP_PROJECT_ROOT"] = null }));
+            var initialized = Assert.IsType<JsonRpcResponse>(await driver.SendFirstRequestAsync("initialize", new JsonObject
+            {
+                ["protocolVersion"] = "2025-11-25",
+                ["clientInfo"] = new JsonObject { ["name"] = "wire-overlap-test", ["version"] = "1" },
+                ["capabilities"] = new JsonObject { ["roots"] = new JsonObject() },
+            }, new RequestId("init"), token));
+            Assert.Equal("2025-11-25", initialized.Result?["protocolVersion"]?.GetValue<string>());
+            await driver.SendNotificationAsync("notifications/initialized", token);
+
+            var read = new JsonObject
+            {
+                ["name"] = "get_source_context",
+                ["arguments"] = new JsonObject { ["file"] = "Marker.cs", ["line"] = 1, ["radius"] = 0 },
+            };
+            var firstId = new RequestId("first-read");
+            var firstRoots = Assert.IsType<JsonRpcRequest>(await driver.ExchangeUntilNextIdAsync(
+                new JsonRpcRequest { Id = firstId, Method = "tools/call", Params = read }, token));
+            Assert.Equal("roots/list", firstRoots.Method);
+
+            var heldId = firstRoots.Id;
+            var cancel = JsonSerializer.SerializeToNode(new CancelledNotificationParams { RequestId = heldId }, McpJsonUtilities.DefaultOptions);
+            Assert.Equal(JsonValueKind.Number, cancel?["requestId"]?.GetValueKind());
+            var heldRoots = Assert.IsType<JsonRpcRequest>(await driver.ExchangeUntilNextIdAsync(
+                new JsonRpcRequest { Id = heldId, Method = "tools/call", Params = read }, token));
+            Assert.Equal("roots/list", heldRoots.Method);
+            Assert.NotEqual(firstRoots.Id, heldRoots.Id);
+
+            var completed = Assert.IsType<JsonRpcResponse>(await driver.ExchangeUntilNextIdAsync(new JsonRpcResponse
+            {
+                Id = firstRoots.Id,
+                Result = new JsonObject { ["roots"] = new JsonArray(new JsonObject { ["uri"] = new Uri(project).AbsoluteUri }) },
+            }, token));
+            Assert.Equal(firstId, completed.Id);
+            var data = ModernMcpProcessDriver.LegacyPayload(ModernMcpProcessDriver.RequireResult(completed))?["data"];
+            Assert.Equal(project, data?["project_root"]?.GetValue<string>());
+            Assert.Equal("public class ProjectMarker {}", Assert.Single(Assert.IsType<JsonArray>(data?["lines"]))?["text"]?.GetValue<string>());
+
+            var cancelled = Assert.IsType<JsonRpcError>(await driver.ExchangeUntilNextIdAsync(new JsonRpcNotification
+            {
+                Method = NotificationMethods.CancelledNotification,
+                Params = cancel,
+            }, token));
+            Assert.Equal(heldId, cancelled.Id);
+            Assert.Equal(0, cancelled.Error.Code);
+            Assert.Equal("Request cancelled", cancelled.Error.Message);
+
+            var pingId = new RequestId("after-cancel");
+            var pong = Assert.IsType<JsonRpcResponse>(await driver.ExchangeUntilNextIdAsync(
+                new JsonRpcRequest { Id = pingId, Method = "ping" }, token));
+            Assert.Equal(pingId, pong.Id);
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Fact]
     public async Task LegacyCompat_ProjectSearch_DoesNotHoldLifecycleDuringClientRoots()
     {
         var scratch = ModernMcpScratchDirectory.Create();
