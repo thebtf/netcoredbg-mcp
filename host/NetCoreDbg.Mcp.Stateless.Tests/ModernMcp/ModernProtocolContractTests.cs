@@ -4300,7 +4300,7 @@ public sealed class ModernProtocolContractTests
     public async Task LegacyCompat_BreakpointClear_DisarmsDirectTracesAndPreservesCoincidentGroup()
     {
         var source = Path.GetFullPath(BreakpointSourcePath);
-        var other = Path.Combine(RepositoryLayout.Root, "host/NetCoreDbg.Mcp.Stateless.Tests/Fixtures/ControlledDapAdapter/Program.cs");
+        var other = Path.GetFullPath(Path.Combine(RepositoryLayout.Root, "host/NetCoreDbg.Mcp.Stateless.Tests/Fixtures/ControlledDapAdapter/Program.cs"));
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
             ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
             FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "breakpoint",

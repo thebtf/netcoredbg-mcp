@@ -1030,6 +1030,8 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
     {
         if (StringValue(request.Parameters?["name"]) != "start_debug" || payload.ContainsKey("data")) return false;
         if (StringValue(payload["error"]) == "INVALID_TOOL_ARGUMENTS") return true;
+        if (StringValue(payload["error"]) == "START_DEBUG_LAUNCH_PROFILE_INVALID")
+            return StringValue(request.Parameters?["arguments"]?["launch_profile"]) is not null;
         var path = StringValue(request.Parameters?["arguments"]?["build_project"]);
         return StringValue(payload["error"]) == (string.IsNullOrEmpty(path)
             ? "pre_build=True requires build_project path to .csproj file. Either provide build_project or set pre_build=False."
