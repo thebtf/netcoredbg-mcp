@@ -5231,8 +5231,10 @@ internal static partial class Program
             var snapshot = session?.GetLegacyResourceState();
             if (snapshot is { Complete: false } || snapshot is { DetailsComplete: false })
                 return (null, new("session_incomplete", "Debug session evidence is incomplete."));
-            var inventory = session?.GetRuntimeInventory(true, MaximumSerializedInspectionBytes);
-            if (use != FreshnessUse.Diagnostic && inventory is { } observed && observed.Status != DapRuntimeInventoryStatus.Success)
+            bool checkModules = use == FreshnessUse.Diagnostic && arguments.Modules.Length != 0;
+            var inventory = session?.GetRuntimeInventory(true, MaximumSerializedInspectionBytes, checkModules);
+            if (inventory is { Status: not DapRuntimeInventoryStatus.Success } observed &&
+                (use != FreshnessUse.Diagnostic || checkModules && observed.Status == DapRuntimeInventoryStatus.Incomplete))
                 return (null, new("inventory_unavailable", "Runtime inventory state is unavailable or too large."));
             var moduleContent = inventory is null ? "{\"modules\":[]}" : inventory.Value.SerializedContent;
             _legacyGate.Release();
@@ -5244,7 +5246,7 @@ internal static partial class Program
                 {
                     using var moduleDocument = moduleContent is null ? null : JsonDocument.Parse(moduleContent);
                     return LegacyDebugFreshness.Verify(arguments, projectPath, snapshot?.ProcessId, snapshot?.ProcessName,
-                        snapshot?.Sources, moduleDocument?.RootElement.GetProperty("modules") ?? default);
+                        snapshot?.Sources, moduleDocument?.RootElement.GetProperty("modules") ?? default, inventory?.ModuleKeys);
                 }, token).ConfigureAwait(false);
             }
             catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException)
@@ -6979,7 +6981,7 @@ internal static partial class Program
             "running" => ["pause_execution", "get_output", "get_output_tail", "search_output", "get_debug_state", "debuggee_activity", "get_progress", "stop_debug", "add_breakpoint", "add_function_breakpoint", "get_loaded_sources"],
             "stopped" => ["get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "get_exception_info", "step_over", "step_into", "step_out", "continue_execution", "add_breakpoint", "add_function_breakpoint", "remove_breakpoint", "clear_breakpoints", "list_breakpoints", "set_variable", "get_progress", "read_memory", "write_memory", "stop_debug", "get_loaded_sources", "disassemble", "get_locations", "ui_get_window_tree", "ui_find_element", "ui_click", "ui_send_keys", "ui_send_keys_focused", "ui_set_focus", "apply_code_change"],
             "applying_changes" => ["get_debug_state"],
-            "terminated" => ["get_output", "get_output_tail", "search_output", "get_progress", "get_loaded_sources", "stop_debug", "start_debug"],
+            "terminated" => ["get_output", "get_output_tail", "search_output", "get_progress", "get_loaded_sources", "stop_debug"],
             _ => ["get_debug_state", "stop_debug"],
         };
 

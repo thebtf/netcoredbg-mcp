@@ -1696,7 +1696,16 @@ public sealed class ModernProtocolContractTests
             Assert.Null(result["error"]);
             Assert.Equal("terminated", result["state"]?.GetValue<string>());
             Assert.Equal("terminated", result["data"]?["state"]?.GetValue<string>());
-            Assert.Equal("terminated", (await LegacyConsoleCallAsync(driver, "get_debug_state", new JsonObject(), owner))["state"]?.GetValue<string>());
+            var terminal = await LegacyConsoleCallAsync(driver, "get_debug_state", new JsonObject(), owner);
+            Assert.Equal("terminated", (string?)terminal["state"]);
+            foreach (var reply in new[] { result, terminal })
+            {
+                var actionsAfterExit = Assert.IsType<JsonArray>(reply["next_actions"]).Select(static item => (string?)item).ToArray();
+                Assert.Contains("stop_debug", actionsAfterExit);
+                Assert.DoesNotContain("start_debug", actionsAfterExit);
+            }
+            var stopped = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
+            Assert.Contains(Assert.IsType<JsonArray>(stopped["next_actions"]), item => (string?)item == "start_debug");
         }
         finally
         {
@@ -8360,6 +8369,7 @@ public sealed class ModernProtocolContractTests
     {
         var events = JsonNode.Parse("""
             {"launch":[{"event":"process","body":{"name":"Observed","isLocalProcess":false}},
+                       {"event":"module","body":{"reason":"new","module":{"id":12,"name":"Main.dll","path":"bin/renamed.dll"}}},
                        {"event":"module","generatedCount":5,"generatedTextLength":60000,
                         "body":{"reason":"new","module":{"id":1,"name":"Fixture.dll"}}}]}
             """)!;
@@ -8376,7 +8386,11 @@ public sealed class ModernProtocolContractTests
         {
             var direct = await LegacyConsoleCallAsync(driver, "verify_debug_freshness", new JsonObject(), owner);
             Assert.Contains("inventory", (string?)direct["error"], StringComparison.OrdinalIgnoreCase);
-            foreach (bool matches in new[] { true, false })
+            foreach (var (pidMatches, module, mismatch) in new (bool, string?, string?)[]
+            {
+                (true, null, null), (false, null, "process_id_mismatch"),
+                (true, "MAIN.dll", null), (true, "bin/renamed.dll", null), (true, "Absent.dll", "expected_module_missing"),
+            })
             {
                 var plan = JsonNode.Parse("""
                     {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"check","transitions":[{"id":"read",
@@ -8386,17 +8400,19 @@ public sealed class ModernProtocolContractTests
                      "limits":{"max_text_length":240,"max_list_items":8,"max_json_bytes":32768}}]}]}]}
                     """)!;
                 plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!["app"]!["expected_process_id"] =
-                    matches ? Environment.ProcessId : Environment.ProcessId + 1;
+                    pidMatches ? Environment.ProcessId : Environment.ProcessId + 1;
+                if (module is not null)
+                    plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!["app"]!["expected_modules"] = new JsonArray(module);
                 var result = await LegacyConsoleCallAsync(driver, "run_runtime_smoke", new JsonObject { ["plan"] = plan }, owner);
                 var probe = result["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
-                Assert.Equal(matches ? "PASS" : "FAIL", (string?)probe?["status"]);
+                Assert.Equal(mismatch is null ? "PASS" : "FAIL", (string?)probe?["status"]);
                 var freshness = Assert.IsType<JsonObject>(probe?["value"]?["freshness"]);
                 Assert.Equal(Environment.ProcessId, (int?)freshness["process"]?["process_id"]);
-                Assert.Equal(matches ? "WARN" : "FAIL", (string?)freshness["status"]);
+                Assert.Equal(mismatch is null ? "WARN" : "FAIL", (string?)freshness["status"]);
                 Assert.Equal("modules_unavailable", (string?)freshness["warnings"]?[0]?["kind"]);
                 Assert.Null(freshness["modules"]?["count"]);
                 Assert.Empty(Assert.IsType<JsonArray>(freshness["modules"]?["records"]));
-                if (!matches) Assert.Equal("process_id_mismatch", (string?)freshness["mismatches"]?[0]?["kind"]);
+                if (mismatch is not null) Assert.Equal(mismatch, (string?)freshness["mismatches"]?[0]?["kind"]);
             }
         }
         finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }

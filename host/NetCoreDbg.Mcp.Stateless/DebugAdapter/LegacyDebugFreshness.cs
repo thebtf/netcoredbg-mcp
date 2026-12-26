@@ -94,7 +94,7 @@ internal static class LegacyDebugFreshness
     }
 
     internal static object Verify(Arguments args, string? projectPath, int? processId, string? processName,
-        IReadOnlyDictionary<string, DapLoadedSource>? sources, JsonElement modules)
+        IReadOnlyDictionary<string, DapLoadedSource>? sources, JsonElement modules, (string Name, string? Path)[]? omittedModules)
     {
         var expectedWorkspace = string.IsNullOrEmpty(args.Workspace) ? null : DisplayPath(args.Workspace);
         var expectedSources = args.Sources.Select(DisplayPath).ToArray();
@@ -151,9 +151,28 @@ internal static class LegacyDebugFreshness
         }
         if (!inventoryAvailable || expectedModules.Length > 0 && records.Count == 0)
             warnings.Add(new { kind = "modules_unavailable", expected = expectedModules });
-        foreach (var path in expectedModules)
-            if (records.Count > 0 && !modulePaths.Any(actual => SamePath(actual, path)) && !moduleNames.Contains(Unicode15CaseFold.Fold(Path.GetFileName(path))))
-                mismatches.Add(new { kind = "expected_module_missing", expected = path });
+        if (omittedModules is not null)
+        {
+            var pathsToFind = expectedModules.Select(Path.GetFullPath).ToHashSet(PathComparer);
+            var namesToFind = expectedModules.Select(path => Unicode15CaseFold.Fold(Path.GetFileName(path))).ToHashSet(StringComparer.Ordinal);
+            foreach (var (name, path) in omittedModules)
+            {
+                var actualPath = string.IsNullOrEmpty(path) ? null : DisplayPath(path);
+                if (actualPath is not null) pathsToFind.Remove(Path.GetFullPath(actualPath));
+                var actualName = name.Length != 0 ? name : Path.GetFileName(actualPath) ?? "";
+                namesToFind.Remove(Unicode15CaseFold.Fold(actualName));
+                if (pathsToFind.Count == 0 || namesToFind.Count == 0) break;
+            }
+            foreach (var path in expectedModules)
+                if (pathsToFind.Contains(Path.GetFullPath(path)) && namesToFind.Contains(Unicode15CaseFold.Fold(Path.GetFileName(path))))
+                    mismatches.Add(new { kind = "expected_module_missing", expected = path });
+        }
+        else if (records.Count != 0)
+        {
+            foreach (var path in expectedModules)
+                if (!modulePaths.Any(actual => SamePath(actual, path)) && !moduleNames.Contains(Unicode15CaseFold.Fold(Path.GetFileName(path))))
+                    mismatches.Add(new { kind = "expected_module_missing", expected = path });
+        }
         var existing = new List<string>();
         var missing = new List<string>();
         foreach (var path in expectedArtifacts)

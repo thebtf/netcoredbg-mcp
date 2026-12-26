@@ -523,7 +523,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
     }
 
-    internal DapRuntimeInventorySnapshot GetRuntimeInventory(bool modules, int maximumSerializedBytes)
+    internal DapRuntimeInventorySnapshot GetRuntimeInventory(bool modules, int maximumSerializedBytes, bool retainModuleKeys = false)
     {
         lock (_runtimeInventoryGate)
         {
@@ -537,7 +537,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 + Math.Max(0, count - 1) + RuntimeIntegerBytes(count);
             if (bytes > maximumSerializedBytes)
             {
-                return new(DapRuntimeInventoryStatus.TooLarge);
+                return new(DapRuntimeInventoryStatus.TooLarge, ModuleKeys: modules && retainModuleKeys
+                    ? _moduleOrder.Select(static entry => (entry.RawName, entry.RawPath)).ToArray() : null);
             }
 
             // Encoded fields and incremental sizes are retained at ingestion. Only an
@@ -615,9 +616,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private readonly record struct RuntimeModuleId(long Number, string? Text);
 
-    private sealed record RuntimeModuleEntry(RuntimeModuleId Id, JsonEncodedText? EncodedId, JsonEncodedText Name,
-        JsonEncodedText? Path, JsonEncodedText? Version, bool IsOptimized, JsonEncodedText? SymbolStatus)
+    private sealed record RuntimeModuleEntry(RuntimeModuleId Id, JsonEncodedText? EncodedId, string RawName,
+        string? RawPath, JsonEncodedText? Version, bool IsOptimized, JsonEncodedText? SymbolStatus)
     {
+        internal JsonEncodedText Name { get; } = JsonEncodedText.Encode(RawName);
+        internal JsonEncodedText? Path { get; } = EncodeRuntimeOptionalText(RawPath);
+
         internal long Bytes => ModuleEntrySyntaxBytes
             + (Id.Text is null ? RuntimeIntegerBytes(Id.Number) : RuntimeTextBytes(EncodedId))
             + RuntimeTextBytes(Name) + RuntimeTextBytes(Path) + RuntimeTextBytes(Version)
@@ -4617,8 +4621,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         var symbols = ReadRuntimeOptionalString(module, "symbolStatus");
         if (reason == "new" ? previous is not null : previous is null) return;
 
-        var entry = new RuntimeModuleEntry(id, EncodeRuntimeOptionalText(id.Text), JsonEncodedText.Encode(name),
-            EncodeRuntimeOptionalText(path), EncodeRuntimeOptionalText(version), optimized, EncodeRuntimeOptionalText(symbols));
+        var entry = new RuntimeModuleEntry(id, EncodeRuntimeOptionalText(id.Text), name, path,
+            EncodeRuntimeOptionalText(version), optimized, EncodeRuntimeOptionalText(symbols));
         var nextBytes = _moduleBytes - (previous?.Value.Bytes ?? 0) + entry.Bytes;
         var nextCount = _modules.Count + (previous is null ? 1 : 0);
         if (RuntimeArrayBytes(nextBytes, nextCount) > MaximumPayloadBytes)
@@ -7868,4 +7872,5 @@ internal sealed record DapSetVariableResult(DapSetVariableOutcome Outcome, strin
 
 internal enum DapRuntimeInventoryStatus { Success, Incomplete, TooLarge }
 
-internal readonly record struct DapRuntimeInventorySnapshot(DapRuntimeInventoryStatus Status, string? SerializedContent = null);
+internal readonly record struct DapRuntimeInventorySnapshot(DapRuntimeInventoryStatus Status, string? SerializedContent = null,
+    (string Name, string? Path)[]? ModuleKeys = null);
