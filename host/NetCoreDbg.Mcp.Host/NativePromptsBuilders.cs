@@ -114,9 +114,12 @@ internal static partial class NativePrompts
 
         steps.Add("## Step 1: Start debug session");
         steps.Add("```");
-        steps.Add(
-            "start_debug(program=\"bin/Debug/<framework>/App.dll\", build_project=\"App.csproj\", pre_build=True)");
+        steps.Add(appType == "gui"
+            ? "start_debug(program=\"bin/Debug/<framework>/App.dll\", build_project=\"App.csproj\", pre_build=True)"
+            : "start_debug(program=\"bin/Debug/<framework>/App.dll\", build_project=\"App.csproj\", pre_build=True, stop_at_entry=True)");
         steps.Add("```\n");
+        if (appType != "gui")
+            steps.Add("Confirm STOPPED with `get_debug_state()` before continuing. Inspect only at a confirmed stop.\n");
 
         if (appType == "gui")
         {

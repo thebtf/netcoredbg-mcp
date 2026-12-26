@@ -43,8 +43,19 @@ public sealed class LegacyPromptContractTests
 
         var debug = await driver.Client.GetPromptAsync("debug");
         var debugText = string.Join("\n", debug.Messages.Select(message => Assert.IsType<TextContentBlock>(message.Content).Text));
+        Assert.Contains("Windows x64", debugText);
+        Assert.Contains(@".\NetCoreDbg.Mcp.Stateless.exe --legacy-compat setup --enc", debugText);
+        Assert.DoesNotContain("netcoredbg-mcp setup --enc", debugText);
         Assert.Contains("resumes all threads", debugText);
         Assert.DoesNotContain("resume only that thread", debugText);
+        Assert.Contains("data.currentThreadId", debugText);
+        Assert.Contains("confirm RUNNING before clicks, keyboard input, dragging or scrolling", debugText);
+        var stopped = Assert.Single(debugText.Split('\n'), line => line.StartsWith("| STOPPED |", StringComparison.Ordinal));
+        Assert.Contains("continue_execution", stopped);
+        Assert.DoesNotContain("ui_", stopped);
+        Assert.Contains("A click does not confirm a breakpoint hit", text);
+        Assert.Contains("get_call_stack(thread_id=N) for each stopped thread", text);
+        Assert.Contains("confirm RUNNING before acting", visualText);
 
         var investigation = await driver.Client.GetPromptAsync("investigate", new Dictionary<string, object?>
         {

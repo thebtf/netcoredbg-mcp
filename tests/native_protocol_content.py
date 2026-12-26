@@ -847,11 +847,12 @@ def rendered(record, notice=NOTICE):
 # ── comparison ───────────────────────────────────────────────────────────
 
 
-# Deliberate guide corrections: #470 describes DAP continue; the other spellings
-# come from the installed tool schemas and get_scopes' actual response fields.
+# The installed wheel predates #470. The source Python guide already has this correction.
+CONTINUE_OLD = "\n- Wrong thread stopped → continue_execution(thread_id=current) to resume only that thread\n"
+CONTINUE_NEW = ("\n- Wrong thread stopped → continue_execution(thread_id=current) requests that the adapter "
+                "resumes all threads; thread_id selects the active thread.\n")
+
 GUIDE_CORRECTIONS = (
-    ("continue-all-threads", "continue_execution(thread_id=current) to resume only that thread",
-     "continue_execution(thread_id=current) requests that the adapter resumes all threads; thread_id selects the active thread."),
     ("get-variables-argument", "get_variables(ref=", "get_variables(variables_reference="),
     ("set-variable-argument", "set_variable(ref=", "set_variable(variables_reference="),
     ("fresh-scope-value", "new_scopes[0].ref", 'new_scopes["data"][0]["variablesReference"]'),
@@ -924,22 +925,30 @@ Break on the next line and read the `sql` local with `get_variables`.
 This shows the SQL for one query. Count executed commands separately when investigating N+1 queries.'''
 
 
-GUI_CORRECTIONS = json.loads((Path(__file__).parent / "fixtures" / "native_gui_prompt_corrections.json").read_bytes())
+PROMPT_CORRECTIONS = json.loads((Path(__file__).parent / "fixtures" / "native_gui_prompt_corrections.json").read_bytes())
 
 
 def explained_body_changes(released, candidate, *, prompt_name=None, message_index=None):
     if released == candidate:
         return []
-    if prompt_name == "debug-exception" and message_index == 2:
-        if released.count(EXCEPTION_OUTPUT_OLD) == 1 and released.replace(EXCEPTION_OUTPUT_OLD, EXCEPTION_OUTPUT_NEW) == candidate:
-            return ["exception-output-tail"]
-        return None
     applied = []
-    if message_index == 0:
-        for change in GUI_CORRECTIONS.get(prompt_name, ()):
-            if released.count(change["before"]) == 1:
-                released = released.replace(change["before"], change["after"])
-                applied.append(change["id"])
+    if message_index == (2 if prompt_name == "debug-exception" else 0):
+        for change in PROMPT_CORRECTIONS.get(prompt_name, ()):
+            prefix, match, suffix = released.partition(change["before"])
+            if not match or match in suffix:
+                continue
+            if (prefix and not prefix.endswith("\n")) or (suffix and not suffix.startswith("\n")):
+                continue
+            released = prefix + change["after"] + suffix
+            applied.append(change["id"])
+        if prompt_name == "debug-exception":
+            if released.count(EXCEPTION_OUTPUT_OLD) != 1:
+                return None
+            released = released.replace(EXCEPTION_OUTPUT_OLD, EXCEPTION_OUTPUT_NEW)
+            return ["exception-output-tail", *applied] if released == candidate else None
+        if prompt_name == "debug" and released.count(CONTINUE_OLD) == 1:
+            released = released.replace(CONTINUE_OLD, CONTINUE_NEW)
+            applied.append("continue-all-threads")
     if prompt_name == "investigate" and message_index == 0:
         if released.count(INVESTIGATE_QUERY_OLD) == 1:
             released = released.replace(INVESTIGATE_QUERY_OLD, INVESTIGATE_QUERY_NEW)

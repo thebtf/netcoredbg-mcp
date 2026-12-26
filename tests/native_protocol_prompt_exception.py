@@ -223,7 +223,8 @@ async def render_console_plans(call, source, *, released):
         "debug-scenario": console_examples(await call("prompts/get", scenario), scenario,
             f"# Debug Plan: {symptom}\n\n**App type: Console** — breakpoints before or after launch.", (
                 ("## Step 1: Start debug session", (
-                    'start_debug(program="bin/Debug/<framework>/App.dll", build_project="App.csproj", pre_build=True)',
+                    'start_debug(program="bin/Debug/<framework>/App.dll", build_project="App.csproj", pre_build=True)'
+                    if released else 'start_debug(program="bin/Debug/<framework>/App.dll", build_project="App.csproj", pre_build=True, stop_at_entry=True)',
                 )),
                 ("## Step 2: Set breakpoints", (f'add_breakpoint(file="{source}", line=<suspected_line>)',)),
                 ("## Step 3: Run to breakpoint", ("continue_execution()",)),

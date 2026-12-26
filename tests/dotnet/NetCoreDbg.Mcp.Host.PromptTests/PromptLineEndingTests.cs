@@ -89,8 +89,7 @@ public sealed class PromptLineEndingTests
 
         AssertNoCarriageReturn(nativeResult);
         AssertNoCarriageReturn(pythonResult);
-        PromptRenderingTests.AssertResultsEqual(pythonResult, nativeResult,
-            name == "debug-exception" ? 2 : -1, [PromptRenderingTests.ExceptionOutput]);
+        PromptRenderingTests.AssertStaticPromptEqual(name, pythonResult, nativeResult);
     }
 
     /// <summary>

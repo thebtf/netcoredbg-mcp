@@ -73,7 +73,7 @@ SCENARIO = """# Debug Plan: InvalidOperationException
 
 ## Step 1: Start debug session
 ```
-start_debug(program="bin/Debug/<framework>/App.dll", build_project="App.csproj", pre_build=True)
+start_debug(program="bin/Debug/<framework>/App.dll", build_project="App.csproj", pre_build=True, stop_at_entry=True)
 ```
 ## Step 2: Set breakpoints
 ```
@@ -484,10 +484,14 @@ def test_released_ref_is_retained_but_the_issued_operand_is_canonical(evidence):
     old, corrected = "get_variables(ref=...)", "get_variables(variables_reference=...)"
     for name in ("investigate", "debug-scenario"):
         replace_frame(evidence, "received", evidence["ids"][name], lambda row:
-            row["result"]["messages"][0]["content"].update(text=row["result"]["messages"][0]["content"]["text"].replace(corrected, old)))
+            row["result"]["messages"][0]["content"].update(text=row["result"]["messages"][0]["content"]["text"]
+                .replace(corrected, old).replace(", stop_at_entry=True", "")))
         original = evidence["promptException"]["observed"]["consolePlans"][name]["get_variables"]
         original.update(literal=old, renderedLine=original["renderedLine"].replace(corrected, old),
                         argumentCorrection={"released": "ref", "issued": "variables_reference"})
+    start = evidence["promptException"]["observed"]["consolePlans"]["debug-scenario"]["start_debug"]
+    for key in ("literal", "renderedLine"):
+        start[key] = start[key].replace(", stop_at_entry=True", "")
     corrected_fresh = 'get_variables(variables_reference=new_scopes["data"][0]["variablesReference"])'
     old_fresh = "get_variables(ref=new_scopes[0].ref)"
     replace_frame(evidence, "received", evidence["ids"]["debug-mistakes"], lambda row:
@@ -514,6 +518,7 @@ def test_released_ref_is_retained_but_the_issued_operand_is_canonical(evidence):
     ("investigate", "## InvalidOperationException Investigation", "## NullReferenceException Investigation"),
     ("investigate", "get_variables(variables_reference=...)", "get_variables(variables_reference=908)"),
     ("debug-scenario", "{source}", "Unrelated.cs"),
+    ("debug-scenario", ", stop_at_entry=True", ""),
 ])
 def test_console_plan_rejects_wrong_playbook_or_rendered_operand(evidence, prompt, original, altered):
     prepared = evidence["promptException"]["prepared"]
