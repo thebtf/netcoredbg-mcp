@@ -36,10 +36,9 @@ internal sealed class GuestAttachJourney : IDisposable
         var before = await _receiver.WaitAsync("receiver-ready.json", token);
         var target = ProcessIdentity.Read(_target);
         _evidence.Json("target-process.json", target);
-        var hwnd = before.LiveWindow();
-        Probe.Require(target.SessionId == consumer.SessionId && Probe.SamePath(target.ImagePath, _staged.Fixture) &&
-            hwnd > 0 && _target.MainWindowHandle.ToInt64() == hwnd, "The external CLR receiver did not bind the guest console.");
-        CheckSample(before, target, hwnd, false);
+        Probe.Require(target.SessionId == consumer.SessionId && Probe.SamePath(target.ImagePath, _staged.Fixture),
+            "The external CLR receiver did not bind the guest console.");
+        var window = CheckSample(before, target, false);
         modules.Observe("attach-target", _target, target);
 
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -71,7 +70,7 @@ internal sealed class GuestAttachJourney : IDisposable
                 "Public debugger state did not bind the live external receiver.");
             _receiver.Send("pattern-sample");
             var during = await _receiver.WaitAsync("receiver-attached.json", token);
-            CheckSample(during, target, hwnd, true);
+            Probe.Require(CheckSample(during, target, true) == window, "The receiver window changed during attach.");
 
             var stopIssuedTicks = UtcTicks();
             var stop = await CallAsync(client, "stop_debug", null, token);
@@ -82,7 +81,7 @@ internal sealed class GuestAttachJourney : IDisposable
                 "The passive adapter did not retire normally with its private stage removed.");
             _receiver.Send("pattern-sample");
             var after = await _receiver.WaitAsync("receiver-detached.json", token);
-            CheckSample(after, target, hwnd, false);
+            Probe.Require(CheckSample(after, target, false) == window, "The receiver window changed after detach.");
             Probe.Require(during.Raw.GetProperty("smokeControls").GetRawText() == before.Raw.GetProperty("smokeControls").GetRawText() &&
                 after.Raw.GetProperty("smokeControls").GetRawText() == before.Raw.GetProperty("smokeControls").GetRawText(),
                 "The attach route altered the independent receiver's smoke controls.");
@@ -101,7 +100,7 @@ internal sealed class GuestAttachJourney : IDisposable
             Probe.Require(_target.ExitCode == 0, "The independent receiver did not exit naturally with code zero.");
             _evidence.Json("terminal.json", new
             {
-                target, adapter, receiverHwnd = hwnd, stageMembers, stageRemoved = !Directory.Exists(stage),
+                target, adapter, receiverHwnd = window.Handle, stageMembers, stageRemoved = !Directory.Exists(stage),
                 attachIssuedTicks, attachReturnedTicks, stopIssuedTicks, stopReturnedTicks, idleObservedTicks, exitRequestedTicks,
                 targetExitCode = _target.ExitCode, forcedCleanup = false,
             });
@@ -137,13 +136,13 @@ internal sealed class GuestAttachJourney : IDisposable
         _receiver.Send("exit");
     }
 
-    private void CheckSample(Observation sample, ProcessIdentity target, long hwnd, bool attached)
+    private ReceiverWindow CheckSample(Observation sample, ProcessIdentity target, bool attached)
     {
-        sample.RequireIdentity(target);
         sample.RequireFresh();
-        Probe.Require(sample.LiveWindow() == hwnd && sample.Raw.GetProperty("debuggerAttached").GetBoolean() == attached &&
+        Probe.Require(sample.Raw.GetProperty("debuggerAttached").GetBoolean() == attached &&
             !_target.HasExited && ProcessIdentity.Read(_target) == target,
             "A managed attachment sample did not match the same live receiver and expected state.");
+        return sample.LiveWindow(_target, target);
     }
 
     private static async Task<JsonElement> CallAsync(McpClient client, string tool, Dictionary<string, object?>? arguments,

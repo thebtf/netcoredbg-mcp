@@ -82,11 +82,9 @@ internal static class DirectStock
             phase = "receiver-identity";
             target = ProcessIdentity.OpenObservedReceiver(ready.Pid);
             targetIdentity = ProcessIdentity.Read(target);
-            ready.RequireIdentity(targetIdentity);
-            var hwnd = ready.LiveWindow();
             Probe.Require(targetIdentity.SessionId == client.SessionId && Probe.SamePath(targetIdentity.ImagePath, staged.Fixture)
-                && job.Contains(target) && hwnd > 0 && target.MainWindowHandle.ToInt64() == hwnd,
-                "The fresh receiver does not belong to this direct launch.");
+                && job.Contains(target), "The fresh receiver does not belong to this direct launch.");
+            ready.LiveWindow(target, targetIdentity);
             ready.RequireFresh();
             receiverReady = true;
             outcome = "receiver-ready";

@@ -137,18 +137,15 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             fixtureProcess = ProcessIdentity.OpenObservedReceiver(ready.Pid);
             var fixture = ProcessIdentity.Read(fixtureProcess);
             evidence.Json("fixture-process.json", fixture);
-            ready.RequireIdentity(fixture);
-            var handle = ready.LiveWindow();
             Probe.Require(fixture.SessionId == consumer.SessionId && Probe.SamePath(fixture.ImagePath, staged.Fixture) &&
-                long.Parse(fixture.StartTicks, System.Globalization.CultureInfo.InvariantCulture) >= long.Parse(peer.StartTicks, System.Globalization.CultureInfo.InvariantCulture) &&
-                handle > 0 && fixtureProcess.MainWindowHandle.ToInt64() == handle,
-                "The original receiver HWND and staged fixture process did not bind the client's session.");
+                long.Parse(fixture.StartTicks, System.Globalization.CultureInfo.InvariantCulture) >= long.Parse(peer.StartTicks, System.Globalization.CultureInfo.InvariantCulture),
+                "The staged fixture process did not bind the client's session.");
+            var window = ready.LiveWindow(fixtureProcess, fixture);
             modules?.Observe("fixture", fixtureProcess, fixture);
 
             receiver.Send("pattern-sample");
             var before = await receiver.WaitAsync("receiver-before.json", token);
-            before.RequireIdentity(fixture);
-            Probe.Require(before.LiveWindow() == handle, "The fixture window changed before Invoke.");
+            Probe.Require(before.LiveWindow(fixtureProcess, fixture) == window, "The fixture window changed before Invoke.");
             before.RequireFresh();
 
             invokeAttempted = true;
@@ -156,8 +153,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             invokeReplyObserved = true;
             receiver.Send("pattern-sample");
             var after = await receiver.WaitAsync("receiver-after.json", token);
-            after.RequireIdentity(fixture);
-            Probe.Require(after.LiveWindow() == handle, "The fixture window changed after Invoke.");
+            Probe.Require(after.LiveWindow(fixtureProcess, fixture) == window, "The fixture window changed after Invoke.");
             after.RequireOneInvoke(before);
             var invokeResult = RequireEnvelope(invoke, "ui_invoke").GetProperty("data");
             Probe.Require(invokeResult.GetProperty("invoked").GetBoolean() &&
@@ -167,7 +163,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 invokeResult.GetProperty("controlType").GetString() == "Button", "The MCP response did not identify the original PatternInvoke button.");
 
             if (journey is not null)
-                after = await journey.CheckLiveAsync(client, fixtureProcess, receiver, handle, token);
+                after = await journey.CheckLiveAsync(client, fixtureProcess, receiver, window, token);
 
             receiver.Send("exit");
             var exited = await receiver.WaitAsync("receiver-exit.json", token);
@@ -197,7 +193,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             await errorLog.FlushAsync(token);
             evidence.Json("terminal.json", new
             {
-                client = consumer, peer, fixture, receiverHwnd = handle,
+                client = consumer, peer, fixture, receiverHwnd = window.Handle,
                 peerExitCode = peerProcess.ExitCode, fixtureExitCode = fixtureProcess.ExitCode,
                 stdinClosed = eofSent, stdoutEof = responses.Eof.IsCompletedSuccessfully, forcedCleanup = false,
             });

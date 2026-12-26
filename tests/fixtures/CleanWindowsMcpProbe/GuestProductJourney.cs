@@ -69,7 +69,7 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
         SaveInstalledManifest();
     }
 
-    internal async Task<Observation> CheckLiveAsync(McpClient client, Process fixture, Receiver receiver, long hwnd, CancellationToken token)
+    internal async Task<Observation> CheckLiveAsync(McpClient client, Process fixture, Receiver receiver, ReceiverWindow window, CancellationToken token)
     {
         var identity = ProcessIdentity.Read(fixture);
         var threads = await DataAsync(client, "get_threads", null, token);
@@ -122,10 +122,9 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
 
         receiver.Send("smoke-arm");
         var armed = await receiver.WaitAsync("receiver-effect-armed.json", token);
-        armed.RequireIdentity(identity);
         var controls = armed.Raw.GetProperty("smokeControls");
         var arm = controls.GetProperty("arm").GetString();
-        Probe.Require(armed.LiveWindow() == hwnd && controls.GetProperty("automationId").GetString() == "SmokeInvoke",
+        Probe.Require(armed.LiveWindow(fixture, identity) == window && controls.GetProperty("automationId").GetString() == "SmokeInvoke",
             "The armed receiver did not expose the original SmokeInvoke selector.");
         Probe.Require(Probe.SamePath(controls.GetProperty("path").GetString()!, effect),
             "The armed receiver publication path differs from the file plan path.");
@@ -160,8 +159,7 @@ internal sealed class GuestProductJourney(string workspace, StagedPayload staged
         var result = await DataAsync(client, "runtime_smoke_get_result", new() { ["run_id"] = effectRun }, token);
         receiver.Send("pattern-sample");
         var settled = await receiver.WaitAsync("receiver-effect-settled.json", token);
-        settled.RequireIdentity(identity);
-        Probe.Require(settled.LiveWindow() == hwnd, "The receiver changed during the file plan.");
+        Probe.Require(settled.LiveWindow(fixture, identity) == window, "The receiver changed during the file plan.");
         var settledControls = settled.Raw.GetProperty("smokeControls");
         byte[]? original = null;
         try { original = File.ReadAllBytes(effect); }
