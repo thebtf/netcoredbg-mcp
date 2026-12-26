@@ -278,8 +278,8 @@ support is absent, and active adds are rejected. `verified` reflects the last
 acknowledged DAP response, not a hit or later breakpoint event. Conditions and
 hit conditions are passed to the adapter; it may ignore them without the
 corresponding DAP capabilities. An uncertain write is not retried automatically.
-When function and source breakpoints are both active, a generic breakpoint stop
-can make source hit counts unavailable rather than attributing it incorrectly.
+With function breakpoints active, a source hit counts a visit to a unique
+effective line. It does not identify which breakpoint caused the stop.
 If the adapter refuses an update to an existing function breakpoint, the native
 route retains its previous entry; the Python route currently removes it. Each
 debug session retains up to 4,096 distinct observed function-breakpoint IDs to
@@ -414,7 +414,8 @@ Both `list_breakpoints` and `debug://breakpoints` show armed tracepoints.
 A line shared by a breakpoint and one or more traces appears once. Only the tool
 returns hit counts. Reading a trace location does not make it a stopping breakpoint.
 Verification and adjusted lines come from DAP acknowledgements and matching
-breakpoint events; a matched removal event removes the requested entry. If IDs
+breakpoint events. When the adapter removes a binding, a trace or group retains
+its requested line without the old adapter ID or adjusted line. If IDs
 are missing, reused or exceed the observation limit, listing and resource reads
 return an error instead of stale observations, including after stop. Clearing all
 requested entries or a later start with complete observations restores reads.
@@ -441,7 +442,9 @@ observation remains conservative when filenames are ambiguous. Inspection
 reports failure when application or required hit counts are unconfirmed.
 
 By default, `debug_hygiene_preflight` clears direct breakpoint and tracepoint
-requests and the trace log. It can target one project file; exception filters
+requests and the trace log. `cleared.breakpoints` counts distinct locations
+that lost their last owner. `tracepoints_removed` counts individual traces.
+The tool can target one project file. Exception filters
 are cleared only when requested. Group-owned points are retained and cause
 `FAIL` while in scope. Global results include remaining function breakpoints.
 An unconfirmed update reports `FAIL` and is not retried automatically.

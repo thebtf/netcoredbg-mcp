@@ -581,6 +581,8 @@ def _explicit_hygiene(c, calls, source_file, launch, environment):
     }))
     counts = clear["cleared"]
     require(clear["status"] == "PASS" and clear["remaining_breakpoints"] == [] and clear["cleanup_errors"] == [] and
+            type(counts.get("breakpoints")) is int and counts["breakpoints"] == 2 and
+            type(clear.get("tracepoints_removed")) is int and clear["tracepoints_removed"] == 1 and
             type(counts["exception_filters"]) is int and counts["exception_filters"] == 1 and
             type(counts["trace_log_entries"]) is int and counts["trace_log_entries"] == len(logged),
             "live hygiene failed to acknowledge explicit clearing")

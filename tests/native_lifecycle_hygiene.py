@@ -258,6 +258,8 @@ async def observe_explicit_hygiene(
         cleaned.get("status") == "PASS"
         and cleaned.get("remaining_breakpoints") == []
         and cleaned.get("cleanup_errors") == []
+        and counts.get("breakpoints") == 2
+        and type(cleaned.get("tracepoints_removed")) is int and cleaned["tracepoints_removed"] == 1
         and counts.get("exception_filters") == 1
         and counts.get("trace_log_entries") == len(iterations),
         f"Explicit hygiene did not acknowledge all selected clears: {cleaned}",

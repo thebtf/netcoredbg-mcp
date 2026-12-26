@@ -3688,15 +3688,33 @@ internal static partial class Program
         }
 
 
+        private IEnumerable<(string File, int Line, string? Condition, int? DapLine, bool Verified)> LegacySourceLocations(string? file)
+        {
+            var locations = new HashSet<long>();
+            bool Include(string path, long identity) =>
+                (file is null || _legacyBreakpointPathComparer.Equals(file, path)) && locations.Add(identity);
+
+            // Co-owners share a physical identity. Prefer the stopping owner's condition over a trace's unconditional binding.
+            foreach (var point in _legacyBreakpoints)
+            {
+                if (!Include(point.File, point.Identity)) continue;
+                _legacyBreakpointObservations.TryGetValue(point.Incarnation, out var observed);
+                yield return (point.File, point.Line, point.Condition, observed?.DapLine, observed?.Verified ?? false);
+            }
+            foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
+                if (Include(point.File, point.Identity))
+                    yield return (point.File, point.Line, point.Condition, point.DapLine, point.Verified);
+            foreach (var point in _legacyTracepoints)
+                if (point.Armed && Include(point.File, point.Identity))
+                    yield return (point.File, point.Line, null, point.DapLine, point.Verified);
+        }
+
         private Dictionary<string, List<object>> LegacyBreakpointSnapshot(string? file, bool includeHits)
         {
             var result = new Dictionary<string, List<object>>(_legacyBreakpointPathComparer);
             if (file is not null) result[file] = [];
-            var locations = new HashSet<long>();
-            void AddLocation(string path, int line, long identity, string? condition, int? dapLine, bool verified)
+            foreach (var (path, line, condition, dapLine, verified) in LegacySourceLocations(file))
             {
-                if (file is not null && !_legacyBreakpointPathComparer.Equals(file, path)) return;
-                if (!locations.Add(identity)) return;
                 if (!result.TryGetValue(path, out var entries))
                 {
                     // The released breakpoint resource publishes registry keys, lowercased on Windows.
@@ -3707,17 +3725,6 @@ internal static partial class Program
                     ? new { line, dap_line = dapLine, condition, verified, hit_count = _legacyBreakpointObserverSession?.GetLegacyHitCount(path, line) ?? 0 }
                     : new { line, dap_line = dapLine, condition, verified });
             }
-
-            // Co-owners share a physical identity. Prefer the stopping owner's condition over a trace's unconditional binding.
-            foreach (var breakpoint in _legacyBreakpoints)
-            {
-                _legacyBreakpointObservations.TryGetValue(breakpoint.Incarnation, out var observed);
-                AddLocation(breakpoint.File, breakpoint.Line, breakpoint.Identity, breakpoint.Condition, observed?.DapLine, observed?.Verified ?? false);
-            }
-            foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
-                AddLocation(point.File, point.Line, point.Identity, point.Condition, point.DapLine, point.Verified);
-            foreach (var point in _legacyTracepoints)
-                if (point.Armed) AddLocation(point.File, point.Line, point.Identity, null, point.DapLine, point.Verified);
             if (includeHits && file is null && _legacyFunctionBreakpoints.Count > 0)
             {
                 ReconcileLegacyFunctionBreakpoints();
@@ -5049,6 +5056,7 @@ internal static partial class Program
                         _legacyResources.SignalBreakpoints();
                         if (!await ApplyFileAsync(point.File, "clear_tracepoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
                         clearedTraces++;
+                        if (LegacyPhysicalIdentity(point.File, point.Line) is null) clearedPoints++;
                     }
                     var files = _legacyBreakpoints.Where(point => InScope(point.File)).Select(static point => point.File).Distinct(_legacyBreakpointPathComparer).ToArray();
                     foreach (var file in files)
@@ -5065,7 +5073,7 @@ internal static partial class Program
                             var matches = _legacyBreakpoints.Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)).ToArray();
                             foreach (var point in matches) { _legacyBreakpointObservations.Remove(point.Incarnation); _legacyBreakpoints.Remove(point); }
                             if (matches.Length != 0) { _legacyTraceRevision++; _legacyResources.SignalBreakpoints(); }
-                            return matches.Length;
+                            return matches.Count(point => LegacyPhysicalIdentity(file, point.Line) is null);
                         });
                         if (!await ApplyFileAsync(file, "clear_breakpoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
                         clearedPoints += removed;
@@ -5105,15 +5113,8 @@ internal static partial class Program
                     errors.Add(new { operation = "clear_breakpoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
                 WithLegacyBreakpointState(() =>
                 {
-                    foreach (var point in _legacyBreakpoints.Where(point => InScope(point.File)))
-                    {
-                        _legacyBreakpointObservations.TryGetValue(point.Incarnation, out var observed);
-                        remaining.Add(new { file = point.File, line = point.Line, dap_line = observed?.DapLine, condition = point.Condition, verified = observed?.Verified ?? false });
-                    }
-                    foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints).Where(point => InScope(point.File)))
-                        remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = point.Condition, verified = point.Verified });
-                    foreach (var point in _legacyTracepoints.Where(point => point.Armed && InScope(point.File)))
-                        remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = (string?)null, verified = point.Verified });
+                    foreach (var (file, line, condition, dapLine, verified) in LegacySourceLocations(breakpointFile))
+                        remaining.Add(new { file, line, dap_line = dapLine, condition, verified });
                     if (breakpointFile is null)
                     {
                         ReconcileLegacyFunctionBreakpoints();
@@ -9074,7 +9075,7 @@ internal static partial class Program
             if (remaining <= TimeSpan.Zero) return (result, false);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operationToken);
             deadline.CancelAfter(remaining);
-            while (result is { Outcome: DapContinueOutcome.Stopped, Reason: "breakpoint", Stop: { } stop })
+            while (result is { Outcome: DapContinueOutcome.Stopped, Reason: "breakpoint", Stop: { ThreadId: not null } stop })
             {
                 DapContinueResult? next;
                 bool unknown;

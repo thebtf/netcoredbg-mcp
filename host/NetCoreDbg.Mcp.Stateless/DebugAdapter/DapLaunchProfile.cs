@@ -18,8 +18,6 @@ internal sealed class DapLaunchProfileException : Exception
 {
     internal DapLaunchProfileException(string? detail = null) : base("Launch profile could not be resolved safely.") => Detail = detail;
     internal string? Detail { get; }
-
-    internal static DapLaunchProfileException Missing() => new("Launch profile not found. Check launch_profile and the profiles in .netcoredbg-mcp.launch.json.");
 }
 
 internal static class DapLaunchProfile
@@ -73,7 +71,8 @@ internal static class DapLaunchProfile
         if (document is null)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!string.IsNullOrEmpty(profileName)) throw DapLaunchProfileException.Missing();
+            if (!string.IsNullOrEmpty(profileName))
+                throw new DapLaunchProfileException("No launch profile file found. Create .netcoredbg-mcp.launch.json in the project root.");
             return new DapLaunchProfileResult(
                 explicitEnvironment,
                 explicitEnvironment is null ? null : Metadata("tool-argument", null, null, explicitEnvironment));
@@ -97,7 +96,8 @@ internal static class DapLaunchProfile
                 }
             }
 
-            if (!profiles.TryGetProperty(selected, out var profile)) throw DapLaunchProfileException.Missing();
+            if (!profiles.TryGetProperty(selected, out var profile))
+                throw new DapLaunchProfileException("Launch profile not found. Check launch_profile and the profiles in .netcoredbg-mcp.launch.json.");
             if (profile.ValueKind != JsonValueKind.Object)
                 throw new DapLaunchProfileException();
 
