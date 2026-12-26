@@ -36,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from pathlib import Path
 
 # The exact compatibility notice the native legacy route prepends to message 0.
 # Source: host/NetCoreDbg.Mcp.Stateless/LegacyPrompts.cs (NativeLimit).
@@ -923,6 +924,9 @@ Break on the next line and read the `sql` local with `get_variables`.
 This shows the SQL for one query. Count executed commands separately when investigating N+1 queries.'''
 
 
+GUI_CORRECTIONS = json.loads((Path(__file__).parent / "fixtures" / "native_gui_prompt_corrections.json").read_bytes())
+
+
 def explained_body_changes(released, candidate, *, prompt_name=None, message_index=None):
     if released == candidate:
         return []
@@ -931,6 +935,11 @@ def explained_body_changes(released, candidate, *, prompt_name=None, message_ind
             return ["exception-output-tail"]
         return None
     applied = []
+    if message_index == 0:
+        for change in GUI_CORRECTIONS.get(prompt_name, ()):
+            if released.count(change["before"]) == 1:
+                released = released.replace(change["before"], change["after"])
+                applied.append(change["id"])
     if prompt_name == "investigate" and message_index == 0:
         if released.count(INVESTIGATE_QUERY_OLD) == 1:
             released = released.replace(INVESTIGATE_QUERY_OLD, INVESTIGATE_QUERY_NEW)

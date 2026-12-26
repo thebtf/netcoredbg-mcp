@@ -100,12 +100,18 @@ internal static class LegacyRuntimeSmokeValidation
         return result;
     }
 
+    internal static void AddSchemaHelp(JsonObject result, bool includeV2)
+    {
+        result["accepted_schema_values"] = ArrayOf([V1, V2]);
+        if (includeV2) result["accepted_top_level_keys_v2"] = ArrayOf(Top.Concat(V2Only));
+    }
+
     private static JsonObject Help(JsonObject? plan)
     {
         var aliases = new JsonObject(); var required = new JsonObject();
         foreach (var name in Operations.Keys.OrderBy(x => x, StringComparer.Ordinal)) { aliases[name] = Alias(name); required[name] = ArrayOf(Operations[name]); }
-        var result = new JsonObject { ["accepted_schema_values"] = ArrayOf([V1, V2]), ["accepted_top_level_keys"] = ArrayOf(Top), ["accepted_operation_names"] = ArrayOf(Operations.Keys.OrderBy(x => x, StringComparer.Ordinal)), ["operation_aliases"] = aliases, ["operation_required_fields"] = required };
-        if (plan is not null && (Eq(plan["schema"], V2) || V2Only.Any(plan.ContainsKey))) result["accepted_top_level_keys_v2"] = ArrayOf(Top.Concat(V2Only));
+        var result = new JsonObject { ["accepted_top_level_keys"] = ArrayOf(Top), ["accepted_operation_names"] = ArrayOf(Operations.Keys.OrderBy(x => x, StringComparer.Ordinal)), ["operation_aliases"] = aliases, ["operation_required_fields"] = required };
+        AddSchemaHelp(result, plan is not null && (Eq(plan["schema"], V2) || V2Only.Any(plan.ContainsKey)));
         return result;
     }
 

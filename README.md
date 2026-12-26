@@ -263,6 +263,11 @@ saved `pre_build` setting. `terminate_debug` sends DAP terminate only when the
 adapter advertises support and waits for a terminal event; otherwise it uses
 disconnect. An uncertain termination is not retried automatically.
 
+After a step or continue, `get_debug_state` reports the observed top frame when
+available. Select a fresh stack before using frame or variable references. A stop
+reports its own `description` and `text`. An exception cached at an earlier stop
+remains visible in `get_debug_state.exceptionInfo`, not as a new exception.
+
 Function breakpoint requests persist in the host process across stop/start.
 Global `list_breakpoints` includes `__function_breakpoints__`; file-filtered
 listing and `debug://breakpoints` contain source breakpoints only. Global clear
@@ -405,8 +410,9 @@ an explicit start can resend the desired set after the prior session is cleaned 
 Sources for adds must exist. Paths are relative to the host's startup working
 directory and existing links are resolved, but lexical `..` is collapsed before
 link resolution and dangling links are not resolved, unlike Python `realpath`.
-`list_breakpoints`, `clear_breakpoints` and the subscribable
-`debug://breakpoints` resource cover these source locations only.
+Both `list_breakpoints` and `debug://breakpoints` show armed tracepoints.
+A line shared by a breakpoint and one or more traces appears once. Only the tool
+returns hit counts. Reading a trace location does not make it a stopping breakpoint.
 Verification and adjusted lines come from DAP acknowledgements and matching
 breakpoint events; a matched removal event removes the requested entry. If IDs
 are missing, reused or exceed the observation limit, listing and resource reads
@@ -543,7 +549,8 @@ is used. Required inherited variables are applied first, then profile values,
 then direct `env` overrides. A missing requested profile or invalid file returns
 `START_DEBUG_LAUNCH_PROFILE_INVALID`; an unavailable root returns
 `START_DEBUG_PROJECT_UNAVAILABLE`. The optional `launchEnvironment` result
-contains names and counts, never values.
+contains names and counts, never values. In legacy mode, the error message
+distinguishes a missing profile from invalid JSON without echoing file contents.
 
 Set `preBuild: true` and `buildProject` to restore and build before launching;
 `buildConfiguration` is `Debug` or `Release` (default `Debug`). The equivalent

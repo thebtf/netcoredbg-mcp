@@ -17,6 +17,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="../../fixtures/native_gui_prompt_corrections.json" Link="native_gui_prompt_corrections.json" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="..\..\..\host\NetCoreDbg.Mcp.Host\NetCoreDbg.Mcp.Host.csproj" />
   </ItemGroup>
 

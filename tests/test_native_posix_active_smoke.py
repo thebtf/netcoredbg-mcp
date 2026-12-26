@@ -67,6 +67,9 @@ def test_removed_case_must_return_application_missing_id_not_generic_error_or_re
 def test_removing_guard_does_not_authorize_deleting_a_caller_breakpoint():
     before = {str(SOURCE): [{"line": 174, "verified": True}, {"line": 175, "verified": True}]}
     smoke.same_breakpoints(before, deepcopy(before), SOURCE, 175, 174)
+    missing = {str(SOURCE): [before[str(SOURCE)][0]]}
+    with pytest.raises(ValueError, match="caller breakpoint"):
+        smoke.same_breakpoints(missing, missing, SOURCE, 175, 174)
     with pytest.raises(ValueError, match="caller breakpoint"):
         smoke.same_breakpoints(before, {str(SOURCE): [before[str(SOURCE)][1]]}, SOURCE, 175, 174)
 

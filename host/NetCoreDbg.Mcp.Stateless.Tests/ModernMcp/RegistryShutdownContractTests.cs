@@ -5893,6 +5893,65 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task LegacyRuntimeSmoke_StoppedV2ResultRetainsPlanMetadata(int generatedCases)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var plan = JsonNode.Parse("""
+            {
+              "schema": "netcoredbg.runtime_smoke.v2",
+              "cases": [{"id":"pending", "transitions":[{"id":"hold", "settle":{"idle_ms":60000}}]}]
+            }
+            """)!.AsObject();
+        if (generatedCases != 0)
+        {
+            plan["generate"] = JsonNode.Parse("""
+                {"template":"state-only-file-json", "matrix":[{"id":"later", "path":"state.json", "jsonpath":"$.ok"}]}
+                """);
+            plan["metrics_thresholds"] = JsonNode.Parse("""{"action_latency_ms":{"max":100}}""");
+        }
+        var started = Content(await harness.CallLegacyAsync("runtime_smoke_start", new JsonObject { ["plan"] = plan }, "v2-start"));
+        var id = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+        JsonObject ById() => new() { ["run_id"] = id };
+        var stop = Content(await harness.CallLegacyAsync("runtime_smoke_stop", ById(), "v2-stop").WaitAsync(ObservationTimeout));
+        var stopped = Assert.IsType<JsonObject>(stop["data"]);
+        Assert.Equal("IMPASSE", (string?)stopped["status"]);
+        Assert.Equal("runtime smoke run stopped", (string?)stopped["reason"]);
+        Assert.Equal("STOPPED", (string?)stopped["lifecycle_status"]);
+        Assert.True((bool?)stopped["stopped"]);
+        Assert.True((bool?)stopped["final"]);
+        Assert.Equal(0, (int?)stopped["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(stopped["cases"]));
+        Assert.Equal(generatedCases, (int?)stopped["generated_case_count"]);
+        Assert.True(stopped.ContainsKey("baseline"));
+        Assert.Null(stopped["baseline"]);
+        Assert.True(stopped.ContainsKey("metrics_thresholds"));
+        Assert.Null(stopped["metrics_thresholds"]);
+        Assert.Equal(["netcoredbg.runtime_smoke.v1", "netcoredbg.runtime_smoke.v2"], Values("accepted_schema_values"));
+        Assert.Equal(["schema", "name", "description", "preflight", "launch", "freshness", "steps", "actions", "assertions",
+            "evidence", "cleanup", "teardown", "budgets", "stop_on_first_failed_assertion", "baseline", "generate", "cases",
+            "diagnostics", "metrics_thresholds", "input_policy", "run_confidence"], Values("accepted_top_level_keys_v2"));
+        Assert.Equal(["noop", "ui.click", "ui.click_verified", "ui.double_click_verified", "ui.drag", "ui.grid.assert_range",
+            "ui.grid.click_row", "ui.grid.double_click_row", "ui.grid.ensure_visible", "ui.grid.get_state", "ui.grid.right_click_row",
+            "ui.grid.select", "ui.grid.select_row", "ui.hover", "ui.input.ensure_target", "ui.invoke", "ui.key_sequence",
+            "ui.noop", "ui.right_click_verified", "ui.text.type_replace_selection", "wait"], Values("accepted_action_kinds"));
+        Assert.Equal(["app_diagnostics", "debug.evaluate", "debug.tracepoint", "file.json", "oracle_pack", "output.field",
+            "output.since", "process.metric", "ui.grid", "ui.grid.viewport", "ui.property", "ui.text"], Values("accepted_probe_kinds"));
+        var compact = Assert.IsType<JsonObject>(stopped["compact"]);
+        Assert.Equal("IMPASSE", (string?)compact["status"]);
+        Assert.Equal(0, (int?)compact["case_count"]);
+        Assert.Equal(generatedCases, (int?)compact["generated_case_count"]);
+        Assert.Equal("PASS", (string?)stopped["cleanup"]?["status"]);
+        Assert.True(JsonNode.DeepEquals(stopped["cleanup"], compact["cleanup"]));
+        var retained = Content(await harness.CallLegacyAsync("runtime_smoke_get_result", ById(), "v2-retained"));
+        Assert.True(JsonNode.DeepEquals(stopped, retained["data"]), retained.ToJsonString());
+
+        string[] Values(string key) => Assert.IsType<JsonArray>(stopped[key]).Select(item => item!.GetValue<string>()).ToArray();
+    }
+
+    [Theory]
     [InlineData("runtime_smoke_run_probe")]
     [InlineData("runtime_smoke_run_plan")]
     public async Task LegacyRuntimeSmoke_DurableFileRunReturnsFinalEvidenceAndStopIsIdempotent(string tool)

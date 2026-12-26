@@ -570,7 +570,7 @@ def _explicit_hygiene(c, calls, source_file, launch, environment):
     before_frame = frame("beforeStack", "beforeFrame", barrier_line, "RunLoop")
     require(before["currentThreadId"] == exception["currentThreadId"], "live hygiene catch moved to another fixture thread")
     first = completion(1, "firstCompletion")
-    breakpoints("beforeBreakpoints", {barrier_line} if c.native else {barrier_line, trace_line})
+    breakpoints("beforeBreakpoints", {barrier_line, trace_line})
     logged = iterations(agrees("beforeTraceLog", read("beforeTrace", "get_trace_log", {})))
     require(logged[:len(waited[-1])] == waited[-1], "live hygiene did not retain the real seeded trace before clearing")
     before_output = read("beforeOutput", "get_output", {})

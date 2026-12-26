@@ -679,6 +679,15 @@ def test_gui_virtualization_corrections_do_not_excuse_a_nearby_change():
     assert explained_body_changes(original, fixed.replace('value="row"', 'value="other"'), **args) is None
 
 
+def test_screenshot_correction_cannot_mask_another_edit_or_move_to_a_different_prompt():
+    old = "Returns base64 PNG of the app window. You see what the user sees.\nUse when:"
+    new = ("The first content block contains an inline WebP preview (`image/webp`) of the window.\n"
+           "The second is a text block with JSON metadata, including `width` and `height`.\nUse when:")
+    assert explained_body_changes(old, new, prompt_name="debug-visual", message_index=0) == ["preview-format"]
+    assert explained_body_changes(old, new + " always", prompt_name="debug-visual", message_index=0) is None
+    assert explained_body_changes(old, new, prompt_name="debug-gui", message_index=0) is None
+
+
 def test_exception_output_correction_does_not_excuse_a_nearby_change():
     original = (
         '```\nget_exception_context()\n```\n'

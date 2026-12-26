@@ -151,7 +151,7 @@ def guard_projection(result, run_id, source, case_line, caller):
 
 def same_breakpoints(before, after, source, caller_line, sibling_line):
     lines = {row["line"] for row in before.get(str(source), []) if row["verified"] is True}
-    require(set(before) == {str(source)} and lines in ({sibling_line}, {caller_line, sibling_line})
+    require(set(before) == {str(source)} and lines == {caller_line, sibling_line}
             and len(lines) == len(before[str(source)]) and controls.same(before, after),
             "guard changed a caller breakpoint or left its own breakpoint")
 

@@ -125,11 +125,10 @@ class OfflinePeer:
                 self.reason = None
             result = {"state": "stopped" if self.reason else "running", "reason": self.reason}
         elif tool == "list_breakpoints":
-            result = (
-                {}
-                if self.cleared and self.defect != "left-breakpoint"
-                else {str(self.source): [{"line": 2}]}
-            )
+            entries = [{"line": 2}]
+            if self.defect != "hidden-trace":
+                entries.append({"line": self.trace["line"]})
+            result = {} if self.cleared and self.defect != "left-breakpoint" else {str(self.source): entries}
         elif tool == "get_output":
             result = {"output": f"{HEARTBEAT_PREFIX}20\n"}
             if self.continued == 2:
@@ -208,6 +207,7 @@ def test_explicit_hygiene_preserves_original_stop_then_allows_same_lifetime_to_c
         ("unrelated-trace", "does not belong"),
         ("already-caught", "did not stop before the first catch"),
         ("stale-log", "original trace log survived"),
+        ("hidden-trace", "breakpoint and tracepoint"),
         ("left-breakpoint", "targeted breakpoint survived"),
         ("moved-frame", "Unexpected fixture stop frame"),
         ("filter-survived", "second caught throw"),

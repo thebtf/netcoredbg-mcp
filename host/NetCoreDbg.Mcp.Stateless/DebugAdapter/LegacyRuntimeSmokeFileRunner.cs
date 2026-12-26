@@ -167,7 +167,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (BoundedBytes(thresholds, budget) is null) reason = "metric thresholds exceed the native response budget";
             else
             {
-                var empty = CreateRunResult(result, thresholds, NoGlobalInput(plan!["input_policy"]));
+                var empty = CreateRunResult(result["generated_case_count"]!.GetValue<int>(), thresholds, NoGlobalInput(plan!["input_policy"]));
                 UpdateRunSummary(empty, "PASS", "runtime smoke v2 scenario passed", int.MaxValue, long.MaxValue);
                 if (BoundedBytes(empty, budget) is null) reason = "metric thresholds exceed the native response budget";
             }
@@ -807,7 +807,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             ? BigInteger.Parse(actionsLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
         double? maxSeconds = budgets?["max_elapsed_seconds"] is { } elapsedLimit
             ? double.Parse(elapsedLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
-        var result = CreateRunResult(admission, metricsThresholds, NoGlobalInput(plan!["input_policy"]));
+        var result = CreateRunResult(admission["generated_case_count"]!.GetValue<int>(), metricsThresholds, NoGlobalInput(plan!["input_policy"]));
         if (declaredDiagnostics is not null) result["diagnostic_launch"] = declaredDiagnostics.DeepClone();
         var cases = result["cases"]!.AsArray();
         var refs = result["evidence_refs"]!.AsArray();
@@ -1540,7 +1540,17 @@ internal static class LegacyRuntimeSmokeFileRunner
         void UpdateSummary() => UpdateRunSummary(result, status, reason, actionCount, started.ElapsedMilliseconds);
     }
 
-    private static JsonObject CreateRunResult(JsonObject admission, JsonObject? thresholds, bool noGlobalInput)
+    internal static JsonObject CreateStoppedResult(JsonNode? plan)
+    {
+        var v2 = plan is JsonObject root && Text(root["schema"]) == "netcoredbg.runtime_smoke.v2";
+        // Each admitted matrix row yields one case. A stop can precede execution, so don't render the plan again.
+        int generated = v2 && plan!["generate"] is JsonObject generate && generate["matrix"] is JsonArray matrix ? matrix.Count : 0;
+        var result = CreateRunResult(v2 ? generated : null, thresholds: null, noGlobalInput: v2 && NoGlobalInput(plan!["input_policy"]));
+        result["stopped"] = true;
+        return result;
+    }
+
+    private static JsonObject CreateRunResult(int? generatedCaseCount, JsonObject? thresholds, bool noGlobalInput)
     {
         var cleanup = Cleanup();
         cleanup["failed_case_cleanups"] = new JsonArray();
@@ -1550,14 +1560,16 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["failed_assertions"] = new JsonArray(),
             ["cleanup"] = cleanup,
             ["evidence_refs"] = new JsonArray(),
-            ["generated_case_count"] = admission["generated_case_count"]?.DeepClone(),
             ["cases"] = new JsonArray(),
-            ["baseline"] = null,
-            ["metrics_thresholds"] = thresholds?.DeepClone(),
         };
+        if (generatedCaseCount is null) return result;
+        result["generated_case_count"] = generatedCaseCount.Value;
+        result["baseline"] = null;
+        result["metrics_thresholds"] = thresholds?.DeepClone();
         if (noGlobalInput) RecordNoGlobalInput(result);
-        foreach (string field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds", "accepted_probe_phases", "native_execution_subset" })
-            if (admission.ContainsKey(field)) result[field] = admission[field]?.DeepClone();
+        LegacyRuntimeSmokeValidation.AddSchemaHelp(result, includeV2: true);
+        LegacyRuntimeSmokeV2.AddAcceptedKinds(result);
+        result["native_execution_subset"] = ExecutionSubset;
         return result;
     }
 
@@ -1569,7 +1581,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         return budget;
     }
 
-    private static void UpdateRunSummary(JsonObject result, string status, string reason, int actionCount, long elapsed)
+    internal static void UpdateRunSummary(JsonObject result, string status, string reason, int actionCount, long elapsed)
     {
         result["status"] = status;
         result["reason"] = reason;
@@ -1581,11 +1593,11 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["reason"] = reason,
             ["elapsed_ms"] = elapsed,
             ["action_count"] = actionCount,
-            ["generated_case_count"] = result["generated_case_count"]?.DeepClone(),
             ["case_count"] = result["cases"]!.AsArray().Count,
             ["cleanup"] = Compact(result["cleanup"]!),
             ["evidence_refs"] = Compact(result["evidence_refs"]!),
         };
+        if (result["generated_case_count"] is { } generated) compact["generated_case_count"] = generated.DeepClone();
         if (result["exception"] is { } error) compact["exception"] = Compact(error);
         if (result["correlations"] is { } correlations) compact["correlations"] = Compact(correlations);
         if (result["case_evidence_omitted"] is { } omitted) compact["case_evidence_omitted"] = omitted.DeepClone();

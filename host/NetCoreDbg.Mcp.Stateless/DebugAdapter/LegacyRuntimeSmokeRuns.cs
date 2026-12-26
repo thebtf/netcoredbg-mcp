@@ -295,7 +295,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !requestToken.IsCancellationRequested)
         {
-            result = StoppedResult(run);
+            result = StoppedResult(run, plan);
             return result;
         }
         finally
@@ -769,7 +769,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
         catch (OperationCanceledException) when (run.Cancellation.IsCancellationRequested)
         {
-            result = StoppedResult(run);
+            result = StoppedResult(run, plan);
             eventKind = "stopped";
         }
         catch (Exception failure)
@@ -805,54 +805,26 @@ internal sealed class LegacyRuntimeSmokeRuns
         catch (Exception error) when (error is IOException or ObjectDisposedException) { }
     }
 
-    private JsonObject StoppedResult(Execution run)
+    private JsonObject StoppedResult(Execution run, JsonNode? plan)
     {
+        var result = LegacyRuntimeSmokeFileRunner.CreateStoppedResult(plan);
+        var cleanup = result["cleanup"]!.AsObject();
         var unknownEffect = run.Effect?.EvaluationUnresolved == true;
         var retainedWorker = _fileOwnership.UnresolvedReason;
-        var failures = new JsonArray();
+        var failures = cleanup["failures"]!.AsArray();
         if (unknownEffect) failures.Add("evaluation outcome is unconfirmed");
         if (retainedWorker is not null) failures.Add(retainedWorker);
         if (run.Effect?.TracepointCleanupFailure is { } tracepointFailure) failures.Add(tracepointFailure);
         var reason = unknownEffect ? "runtime smoke stopped; evaluation may have executed. Do not retry automatically." : "runtime smoke run stopped";
-        var cleanup = new JsonObject
-        {
-            ["status"] = failures.Count == 0 ? "PASS" : "FAIL",
-            ["attempted"] = new JsonArray(),
-            ["failures"] = failures,
-            ["failed_case_cleanups"] = new JsonArray(),
-            ["tracepoints_removed"] = run.Effect?.TracepointsRemoved ?? 0,
-            ["isolated_profiles_torn_down"] = 0,
-            ["debug_stop"] = null,
-            ["process_registry_after"] = null,
-        };
+        if (failures.Count != 0) cleanup["status"] = "FAIL";
+        cleanup["tracepoints_removed"] = run.Effect?.TracepointsRemoved ?? 0;
         if (retainedWorker is not null) cleanup["pending_file_worker"] = retainedWorker;
         if (run.Effect?.PlanCleanupEvidence is { } planCleanup)
             LegacyRuntimeSmokeFileRunner.MergePlanCleanup(cleanup, planCleanup);
-        if (run.Effect?.MediaRedactor is { } redactor) cleanup = redactor.RedactRun(cleanup);
+        if (run.Effect?.MediaRedactor is { } redactor) result["cleanup"] = redactor.RedactRun(cleanup);
         var elapsed = (long)Stopwatch.GetElapsedTime(run.Started).TotalMilliseconds;
-        return new JsonObject
-        {
-            ["status"] = "IMPASSE",
-            ["reason"] = reason,
-            ["elapsed_ms"] = elapsed,
-            ["action_count"] = 0,
-            ["completed_steps"] = new JsonArray(),
-            ["failed_assertions"] = new JsonArray(),
-            ["cleanup"] = cleanup,
-            ["evidence_refs"] = new JsonArray(),
-            ["cases"] = new JsonArray(),
-            ["stopped"] = true,
-            ["compact"] = new JsonObject
-            {
-                ["status"] = "IMPASSE",
-                ["reason"] = reason,
-                ["elapsed_ms"] = elapsed,
-                ["action_count"] = 0,
-                ["case_count"] = 0,
-                ["cleanup"] = cleanup.DeepClone(),
-                ["evidence_refs"] = new JsonArray()
-            },
-        };
+        LegacyRuntimeSmokeFileRunner.UpdateRunSummary(result, "IMPASSE", reason, 0, elapsed);
+        return result;
     }
 
     private void Publish(Run run, JsonObject result, string eventKind)

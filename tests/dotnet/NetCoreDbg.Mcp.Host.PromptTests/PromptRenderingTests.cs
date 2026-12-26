@@ -1,3 +1,4 @@
+using System.Text.Json;
 using ModelContextProtocol.Protocol;
 using Xunit;
 
@@ -14,6 +15,14 @@ public sealed class PromptRenderingTests
     private readonly PythonBaselineFixture _python;
 
     public PromptRenderingTests(PythonBaselineFixture python) => _python = python;
+
+    private static IEnumerable<(string Before, string After)> GuiCorrections(string name)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "native_gui_prompt_corrections.json");
+        using var changes = JsonDocument.Parse(File.ReadAllBytes(path));
+        foreach (var item in changes.RootElement.GetProperty(name).EnumerateArray())
+            yield return (item.GetProperty("before").GetString()!, item.GetProperty("after").GetString()!);
+    }
 
     [Theory]
     [InlineData("debug")]
@@ -37,10 +46,10 @@ public sealed class PromptRenderingTests
         }, name switch
         {
             "debug-exception" => [ExceptionOutput],
-            "debug-gui" => [VariableArgument,
+            "debug-gui" => [VariableArgument, .. GuiCorrections(name),
                 ("container_automation_id=\"VirtList\", property=", "container_automation_id=\"VirtList\", prop_name="),
                 ("container_automation_id=\"CueDataGrid\",\n    property=\"AutomationId\"", "container_automation_id=\"CueDataGrid\",\n    prop_name=\"AutomationId\"")],
-            "debug-visual" => [VariableArgument],
+            "debug-visual" => [VariableArgument, .. GuiCorrections(name)],
             "debug-mistakes" => [VariableArgument,
                 ("new_scopes[0].ref", "new_scopes[\"data\"][0][\"variablesReference\"]")],
             _ => [],

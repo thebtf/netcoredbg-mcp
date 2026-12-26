@@ -1,0 +1,36 @@
+{
+  "debug-gui": [
+    {
+      "id": "stealth-input",
+      "before": "ui_get_window_tree()\nui_click(automation_id=\"btnSave\")\n```\n\nIn stealth mode, UI tree reads and automation-id clicks avoid foreground\nactivation. `ui_send_keys` and `ui_send_keys_batch` use flash-focus: the bridge",
+      "after": "ui_get_window_tree()\nui_invoke(automation_id=\"btnSave\")\n```\n\nIn stealth mode, use `ui_invoke` for buttons that support InvokePattern.\nA provider can still change focus. Use an isolated desktop if the user needs uninterrupted input.\n`ui_send_keys` and `ui_send_keys_batch` use flash-focus: the bridge"
+    },
+    {
+      "id": "native-provider",
+      "before": "If FlaUIBridge.exe is available, interactions use FlaUI (UIA3) for reliable\naccess to WPF patterns (SelectionItem, ExpandCollapse, Value). Without it,\npywinauto is used as fallback — works for most controls.",
+      "after": "Windows controls use FlaUI (UIA3) through the packaged bridge. If the bridge\nis unavailable, check the installation. There is no Python fallback."
+    },
+    {
+      "id": "click-delivery",
+      "before": "| Activate button (preferred) | ui_invoke(automation_id=\"btnSave\") — uses InvokePattern, no mouse |\n| Bring debuggee to foreground | ui_bring_to_front() — exits stealth by explicitly activating the window |\n| Click button (coordinate) | ui_click(automation_id=\"btnSave\") — mouse click, needs visible element |",
+      "after": "| Activate button (preferred) | ui_invoke(automation_id=\"btnSave\") uses the provider's InvokePattern only. It never clicks the mouse. |\n| Bring debuggee to foreground | ui_bring_to_front() — exits stealth by explicitly activating the window |\n| Click by exact AutomationId | ui_click(automation_id=\"btnSave\") uses InvokePattern when available and may fall back to a guarded physical click. |\n| Click a screen point | ui_click_at(x, y) sends a physical click at absolute screen coordinates. The point must be uncovered in the owned window, which must be in the foreground at dispatch. |"
+    },
+    {
+      "id": "physical-click",
+      "before": "PREFER ui_invoke over ui_click for buttons — it works even when the element is off-screen or obscured.",
+      "after": "Use `ui_click_at` outside stealth mode when you need mouse events."
+    }
+  ],
+  "debug-visual": [
+    {
+      "id": "preview-format",
+      "before": "Returns base64 PNG of the app window. You see what the user sees.",
+      "after": "The first content block contains an inline WebP preview (`image/webp`) of the window.\nThe second is a text block with JSON metadata, including `width` and `height`."
+    },
+    {
+      "id": "annotation-index",
+      "before": "Returns screenshot with numbered red boxes around interactive elements,\nPLUS a JSON element index.\n\nResponse:\n```json\n{\n  \"image\": \"base64_png...\",\n  \"elements\": [\n    {\"id\": 1, \"name\": \"Save\", \"type\": \"Button\", \"automationId\": \"btnSave\"},\n    {\"id\": 2, \"name\": \"\", \"type\": \"TextBox\", \"automationId\": \"txtName\"}\n  ]\n}\n```\n\nThen click by number:\n```\nui_click_annotated(element_id=1)  # clicks \"Save\" button",
+      "after": "The inline WebP preview shows numbered boxes. The separate JSON metadata\ncontains an `elements` index. By default, each entry is a string such as\n`\"1: Save\"`. Pass `compact=False` for objects with `id`, `name`, `type` and `automationId`.\n\nCheck the latest index before clicking. If mark 1 is Save, use:\n```\nui_click_annotated(element_id=1)"
+    }
+  ]
+}

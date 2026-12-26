@@ -1,17 +1,8 @@
 namespace NetCoreDbg.Mcp.Host;
 
 /// <summary>
-/// Verbatim text content for the native prompt catalog, ported byte-for-byte from
-/// <c>src/netcoredbg_mcp/prompts.py</c>. Kept in its own file, separate from
-/// <c>NativePrompts.cs</c>, to mirror that file's own "content separated from
-/// registration logic" structure.
-///
-/// The content blocks below are intentionally flush-left (no per-line indentation)
-/// inside their raw string literals: C# raw string literals strip a common leading
-/// -whitespace prefix from every line based on the closing delimiter's column, and
-/// flush-left content with a flush-left closing delimiter guarantees zero stripping,
-/// so every line here reproduces the Python source exactly, including its own
-/// intentional interior indentation (e.g. nested list continuations).
+/// Native guide text follows the Python prompts, with corrections for the shipped tools.
+/// Keep raw strings flush left so their closing delimiters preserve the source indentation.
 /// </summary>
 internal static partial class NativePrompts
 {
@@ -355,11 +346,12 @@ start_debug(
     stealth_mode=True,
 )
 ui_get_window_tree()
-ui_click(automation_id="btnSave")
+ui_invoke(automation_id="btnSave")
 ```
 
-In stealth mode, UI tree reads and automation-id clicks avoid foreground
-activation. `ui_send_keys` and `ui_send_keys_batch` use flash-focus: the bridge
+In stealth mode, use `ui_invoke` for buttons that support InvokePattern.
+A provider can still change focus. Use an isolated desktop if the user needs uninterrupted input.
+`ui_send_keys` and `ui_send_keys_batch` use flash-focus: the bridge
 briefly activates the debuggee, sends input, then restores the previous
 foreground window. Screenshots use `PrintWindow`; if WPF renders a blank frame,
 the bridge may fall back to flash-focus capture and report that fallback.
@@ -380,15 +372,15 @@ step_over()  # step through init one line at a time
 ## UI Interaction While Debugging
 
 When the app is RUNNING (not stopped at breakpoint), you can interact with it.
-If FlaUIBridge.exe is available, interactions use FlaUI (UIA3) for reliable
-access to WPF patterns (SelectionItem, ExpandCollapse, Value). Without it,
-pywinauto is used as fallback — works for most controls.
+Windows controls use FlaUI (UIA3) through the packaged bridge. If the bridge
+is unavailable, check the installation. There is no Python fallback.
 
 | Action | Tool |
 |--------|------|
-| Activate button (preferred) | ui_invoke(automation_id="btnSave") — uses InvokePattern, no mouse |
+| Activate button (preferred) | ui_invoke(automation_id="btnSave") uses the provider's InvokePattern only. It never clicks the mouse. |
 | Bring debuggee to foreground | ui_bring_to_front() — exits stealth by explicitly activating the window |
-| Click button (coordinate) | ui_click(automation_id="btnSave") — mouse click, needs visible element |
+| Click by exact AutomationId | ui_click(automation_id="btnSave") uses InvokePattern when available and may fall back to a guarded physical click. |
+| Click a screen point | ui_click_at(x, y) sends a physical click at absolute screen coordinates. The point must be uncovered in the owned window, which must be in the foreground at dispatch. |
 | Toggle checkbox | ui_toggle(automation_id="chkEnabled") — returns new state On/Off |
 | Complete file dialog | ui_file_dialog(path="C:/data/test.txt") — enters path and clicks Open |
 | Type text | ui_send_keys(keys="hello", automation_id="txtInput") |
@@ -417,7 +409,7 @@ pywinauto is used as fallback — works for most controls.
 | Write clipboard | ui_clipboard_write(text="hello") — writes Unicode text; use before Ctrl+V |
 | Realize virtualized item | ui_realize_virtualized_item(container_automation_id="VirtList", prop_name="AutomationId", value="VirtList_Row_150") — idempotent; safe to re-realize |
 
-PREFER ui_invoke over ui_click for buttons — it works even when the element is off-screen or obscured.
+Use `ui_click_at` outside stealth mode when you need mouse events.
 PREFER ui_toggle over ui_click for checkboxes — it returns the actual state after toggling.
 
 ### Worked example A: Realize a virtualized row and click it
@@ -599,7 +591,8 @@ Sometimes the automation tree isn't enough. You need to SEE the UI.
 ```
 ui_take_screenshot()
 ```
-Returns base64 PNG of the app window. You see what the user sees.
+The first content block contains an inline WebP preview (`image/webp`) of the window.
+The second is a text block with JSON metadata, including `width` and `height`.
 
 Use when:
 - Verifying layout after a debug step
@@ -611,23 +604,13 @@ Use when:
 ```
 ui_take_annotated_screenshot(max_depth=3, interactive_only=True)
 ```
-Returns screenshot with numbered red boxes around interactive elements,
-PLUS a JSON element index.
+The inline WebP preview shows numbered boxes. The separate JSON metadata
+contains an `elements` index. By default, each entry is a string such as
+`"1: Save"`. Pass `compact=False` for objects with `id`, `name`, `type` and `automationId`.
 
-Response:
-```json
-{
-  "image": "base64_png...",
-  "elements": [
-    {"id": 1, "name": "Save", "type": "Button", "automationId": "btnSave"},
-    {"id": 2, "name": "", "type": "TextBox", "automationId": "txtName"}
-  ]
-}
+Check the latest index before clicking. If mark 1 is Save, use:
 ```
-
-Then click by number:
-```
-ui_click_annotated(element_id=1)  # clicks "Save" button
+ui_click_annotated(element_id=1)
 ```
 
 Use when:

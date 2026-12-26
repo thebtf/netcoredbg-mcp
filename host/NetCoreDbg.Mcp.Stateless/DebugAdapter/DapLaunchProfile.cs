@@ -16,7 +16,10 @@ internal sealed record DapLaunchProfileMetadata(
 
 internal sealed class DapLaunchProfileException : Exception
 {
-    internal DapLaunchProfileException() : base("Launch profile could not be resolved safely.") { }
+    internal DapLaunchProfileException(string? detail = null) : base("Launch profile could not be resolved safely.") => Detail = detail;
+    internal string? Detail { get; }
+
+    internal static DapLaunchProfileException Missing() => new("Launch profile not found. Check launch_profile and the profiles in .netcoredbg-mcp.launch.json.");
 }
 
 internal static class DapLaunchProfile
@@ -57,7 +60,11 @@ internal static class DapLaunchProfile
             }
             catch (FileNotFoundException) { }
             catch (DirectoryNotFoundException) { }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException)
+            catch (JsonException)
+            {
+                throw new DapLaunchProfileException("Invalid launch profile JSON. Check the syntax of .netcoredbg-mcp.launch.json.");
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
                 throw new DapLaunchProfileException();
             }
@@ -66,7 +73,7 @@ internal static class DapLaunchProfile
         if (document is null)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!string.IsNullOrEmpty(profileName)) throw new DapLaunchProfileException();
+            if (!string.IsNullOrEmpty(profileName)) throw DapLaunchProfileException.Missing();
             return new DapLaunchProfileResult(
                 explicitEnvironment,
                 explicitEnvironment is null ? null : Metadata("tool-argument", null, null, explicitEnvironment));
@@ -90,7 +97,8 @@ internal static class DapLaunchProfile
                 }
             }
 
-            if (!profiles.TryGetProperty(selected, out var profile) || profile.ValueKind != JsonValueKind.Object)
+            if (!profiles.TryGetProperty(selected, out var profile)) throw DapLaunchProfileException.Missing();
+            if (profile.ValueKind != JsonValueKind.Object)
                 throw new DapLaunchProfileException();
 
             var resolved = new Dictionary<string, string?>(DapLaunchEnvironment.NameComparer);

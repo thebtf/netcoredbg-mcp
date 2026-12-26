@@ -156,7 +156,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private JsonElement? _legacyInvalidation;
     private JsonElement? _legacyMemoryEvent;
     private bool _legacyEventDetailsIncomplete;
-    private JsonElement? _legacyExceptionInfo;
+    private (long Stop, JsonElement Body)? _legacyExceptionInfo;
+    // Observing a location does not select a frame for the caller's next inspection or mutation.
+    private (string Context, int Id)? _legacyExecutionFrame;
     private Task? _cleanupTask;
     private Task? _cleanupRootTask;
     private Task? _cleanupPreparationTask;
@@ -289,14 +291,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     internal (DapSessionState State, IReadOnlyDictionary<string, DapLoadedSource>? Sources, bool Complete,
         DapThread[]? Threads, int? ProcessId, string? ProcessName, string? Description, string? Text,
-        double? LastStopAt, double? LastResumeAt, JsonElement? Invalidation, JsonElement? MemoryEvent, JsonElement? ExceptionInfo, bool DetailsComplete) GetLegacyResourceState()
+        double? LastStopAt, double? LastResumeAt, JsonElement? Invalidation, JsonElement? MemoryEvent, JsonElement? ExceptionInfo, bool DetailsComplete,
+        int? ExecutionFrameId) GetLegacyResourceState()
     {
         lock (_stateGate)
         {
             return (LegacyStateUnderLock(), _loadedSourcesIncomplete ? null : _loadedSources.ToDictionary(
                 static item => item.Key, static item => item.Value.Source, StringComparer.Ordinal), !_loadedSourcesIncomplete,
                 _legacyThreads, _legacyProcessId, _legacyProcessName, _stopDescription, _stopText,
-                _legacyLastStopAt, _legacyLastResumeAt, _legacyInvalidation, _legacyMemoryEvent, _legacyExceptionInfo, !_legacyEventDetailsIncomplete);
+                _legacyLastStopAt, _legacyLastResumeAt, _legacyInvalidation, _legacyMemoryEvent, _legacyExceptionInfo?.Body, !_legacyEventDetailsIncomplete,
+                _legacyExecutionFrame is { } frame && frame.Context == _inspectionContextId ? frame.Id : null);
         }
     }
 
@@ -481,8 +485,25 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     internal async Task<DapStackFrame?> GetExecutionFrameAsync(DapExecutionStop stop, CancellationToken cancellationToken)
     {
-        var stack = await GetCallStackForOptionalThreadAsync(stop.ThreadId, 0, 1, false, cancellationToken, stop).ConfigureAwait(false);
-        return !stack.IsRefused && stack.Frames.Count != 0 && IsExecutionStopCurrent(stop) ? stack.Frames[0] : null;
+        var stack = await GetCallStackForOptionalThreadAsync(stop.ThreadId, 0, 1, true, cancellationToken, stop).ConfigureAwait(false);
+        if (stack.IsRefused || stack.Frames.Count == 0 || stack.InspectionContextId is not { } context) return null;
+        lock (_stateGate)
+        {
+            if (!IsExecutionStopCurrent(stop) || context != _inspectionContextId) return null;
+            _legacyExecutionFrame = (context, stack.Frames[0].Id);
+            return stack.Frames[0];
+        }
+    }
+
+    internal (string? Description, string? Text, JsonElement? ExceptionInfo)? GetLegacyStopDetails(DapExecutionStop stop)
+    {
+        lock (_stateGate)
+        {
+            if (!IsExecutionStopCurrent(stop)) return null;
+            var exception = !_legacyEventDetailsIncomplete && _legacyExceptionInfo is { } cached && cached.Stop == stop.Revision
+                ? cached.Body : (JsonElement?)null;
+            return (_stopDescription, _stopText, exception);
+        }
     }
 
     internal DapSessionState? CaptureInspectionState(string context)
@@ -2939,6 +2960,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                         _legacyHitCountsIncomplete = true;
                         return;
                     }
+                    _legacyExecutionFrame = (context, frame.Id);
                     LegacyBreakpointObservation? matching = null;
                     foreach (var item in captured)
                     {
@@ -4100,7 +4122,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (_resourceEventObserver is not null && request.Command == "exceptionInfo" && targetCurrent && success.ValueKind == JsonValueKind.True)
             {
                 if (body.ValueKind == JsonValueKind.Object && Encoding.UTF8.GetByteCount(body.GetRawText()) <= 64 * 1024)
-                    _legacyExceptionInfo = body.Clone();
+                    _legacyExceptionInfo = (_activityStopped, body.Clone());
                 else _legacyEventDetailsIncomplete = true;
                 try { _resourceEventObserver("state"); } catch (Exception) { }
             }

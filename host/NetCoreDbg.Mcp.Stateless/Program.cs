@@ -1039,7 +1039,7 @@ internal static partial class Program
                 _ => "stopped-other",
             } : lifecycle.State;
             var frame = !idle && _legacyInspectionSessionId == _legacySessionId && _legacyInspectionContextId is { } context
-                && session!.CaptureInspectionState(context) is not null ? _legacyCurrentFrameId : null;
+                && session!.CaptureInspectionState(context) is not null ? _legacyCurrentFrameId : state.ExecutionFrameId;
             var threads = idle ? Array.Empty<DapThread>() : state.Threads ?? Array.Empty<DapThread>();
             var debuggeePid = idle ? null : state.ProcessId;
             var debuggeeAlive = LegacyAliveness(lifecycle.State, debuggeePid);
@@ -1519,11 +1519,22 @@ internal static partial class Program
                         if (!_legacyBreakpointGate.Wait(0)) return LegacyError("A breakpoint update is already in progress.");
                         breakpointHeld = true;
                         _legacyBreakpointSessionId = _legacySessionId;
+                        _legacyResources.BeginBreakpointBatch();
+                        breakpointBatchHeld = true;
                     }
                     cancellationToken.ThrowIfCancellationRequested();
                     _legacyTraceRevision++;
-                    if (name == AddTracepoint) _legacyTraceManagerCreated = true;
-                    if (name == AddTracepoint) _legacyTracepoints.Add(point); else _legacyTracepoints.Remove(point);
+                    if (name == AddTracepoint)
+                    {
+                        _legacyTraceManagerCreated = true;
+                        _legacyTracepoints.Add(point);
+                    }
+                    else
+                    {
+                        _legacyTracepoints.Remove(point);
+                        ResetLegacyObservationFailureIfEmpty();
+                    }
+                    _legacyResources.SignalBreakpoints();
                     var requested = SnapshotLegacyBreakpointLines(point.File);
                     if (_legacySessionId is { } traceSession)
                     {
@@ -1669,7 +1680,7 @@ internal static partial class Program
                             foreach (var (file, _) in clearFiles) MarkLegacyBreakpointUnconfirmed(file);
                         }
                         if (breakpointFile is null && _legacySessionId is null) _legacyFunctionBreakpoints.Clear();
-                        if (!LegacyHasStoppingBreakpoints()) _legacyBreakpointObservationsIncomplete = false;
+                        ResetLegacyObservationFailureIfEmpty();
                         if (sources.Length != 0) _legacyResources.SignalBreakpoints();
                         return null;
                     });
@@ -1846,7 +1857,7 @@ internal static partial class Program
                             breakpointSession.WithLegacyBreakpointLock(() =>
                             {
                                 ReconcileLegacyBreakpointObservations(breakpointSession);
-                                _legacyBreakpointObservationsIncomplete = LegacyHasStoppingBreakpoints() && !breakpointSession.LegacyBreakpointEventsComplete;
+                                _legacyBreakpointObservationsIncomplete = LegacyHasSourceBreakpoints() && !breakpointSession.LegacyBreakpointEventsComplete;
                                 return true;
                             });
                         ClearLegacyGroupsAfterConfirmedStop();
@@ -2707,7 +2718,7 @@ internal static partial class Program
                             breakpointSession.WithLegacyBreakpointLock(() =>
                             {
                                 ReconcileLegacyBreakpointObservations(breakpointSession);
-                                _legacyBreakpointObservationsIncomplete = LegacyHasStoppingBreakpoints() && !breakpointSession.LegacyBreakpointEventsComplete;
+                                _legacyBreakpointObservationsIncomplete = LegacyHasSourceBreakpoints() && !breakpointSession.LegacyBreakpointEventsComplete;
                                 return true;
                             });
                         ClearLegacyGroupsAfterConfirmedStop();
@@ -3209,11 +3220,9 @@ internal static partial class Program
                 var motion = (name, kind) switch
                 {
                     (StepInto, "step_into_success") or (StepOut, "step_out_success") or (StepOver, "step_over_success") =>
-                        LegacyExecution("stopped", "step", content.GetProperty("threadId").GetInt32(), false, null,
-                            CurrentLegacyLocation(sessionId, legacyStop!)),
-                    (ContinueExecution, "continue_stopped") => LegacyExecution("stopped", content.GetProperty("reason").GetString(),
-                        content.TryGetProperty("threadId", out var thread) ? thread.GetInt32() : null, false, null,
-                        CurrentLegacyLocation(sessionId, legacyStop!)),
+                        LegacyStoppedExecution(sessionId, legacyStop!, "step", content.GetProperty("threadId").GetInt32()),
+                    (ContinueExecution, "continue_stopped") => LegacyStoppedExecution(sessionId, legacyStop!,
+                        content.GetProperty("reason").GetString(), content.TryGetProperty("threadId", out var thread) ? thread.GetInt32() : null),
                     (StepInto, "step_into_terminal") or (StepOut, "step_out_terminal") or (ContinueExecution, "continue_terminal") =>
                         LegacyExecution("terminated", null, null, false, content.TryGetProperty("exitCode", out var exit) ? exit.GetInt32() : null),
                     (StepInto, "step_into_timed_out") or (StepOut, "step_out_timed_out") =>
@@ -3291,7 +3300,7 @@ internal static partial class Program
                 {
                     _legacyBreakpointObservations.Remove(_legacyBreakpoints[index].Incarnation);
                     _legacyBreakpoints.RemoveAt(index);
-                    if (!LegacyHasStoppingBreakpoints()) _legacyBreakpointObservationsIncomplete = false;
+                    ResetLegacyObservationFailureIfEmpty();
                 }
                 return index >= 0;
             }
@@ -3626,9 +3635,17 @@ internal static partial class Program
             });
         }
 
-        private bool LegacyHasStoppingBreakpoints() => _legacyBreakpoints.Count != 0 || _legacyGroups.Values.Any(static group => group.Breakpoints.Count != 0);
-        private bool LegacyBreakpointObservationsComplete() => !LegacyHasStoppingBreakpoints()
+        private bool LegacyHasSourceBreakpoints() => _legacyBreakpoints.Count != 0
+            || _legacyGroups.Values.Any(static group => group.Breakpoints.Count != 0)
+            || _legacyTracepoints.Any(static point => point.Armed);
+
+        private bool LegacyBreakpointObservationsComplete() => !LegacyHasSourceBreakpoints()
             || (_legacyBreakpointObserverSession is { } session ? session.LegacyBreakpointEventsComplete : !_legacyBreakpointObservationsIncomplete);
+
+        private void ResetLegacyObservationFailureIfEmpty()
+        {
+            if (_legacyBreakpointObservationsIncomplete && !LegacyHasSourceBreakpoints()) _legacyBreakpointObservationsIncomplete = false;
+        }
 
         private void ReconcileLegacyBreakpointObservations(NetCoreDbgSession session)
         {
@@ -3658,7 +3675,7 @@ internal static partial class Program
                 }
                 else _legacyBreakpointObservations[observation.Incarnation] = observation;
             }
-            if (!LegacyHasStoppingBreakpoints()) _legacyBreakpointObservationsIncomplete = false;
+            ResetLegacyObservationFailureIfEmpty();
         }
         private void ReconcileLegacyFunctionBreakpoints()
         {
@@ -3675,36 +3692,32 @@ internal static partial class Program
         {
             var result = new Dictionary<string, List<object>>(_legacyBreakpointPathComparer);
             if (file is not null) result[file] = [];
-            List<object> Entries(string path)
+            var locations = new HashSet<long>();
+            void AddLocation(string path, int line, long identity, string? condition, int? dapLine, bool verified)
             {
+                if (file is not null && !_legacyBreakpointPathComparer.Equals(file, path)) return;
+                if (!locations.Add(identity)) return;
                 if (!result.TryGetValue(path, out var entries))
                 {
                     // The released breakpoint resource publishes registry keys, lowercased on Windows.
                     var key = !includeHits && OperatingSystem.IsWindows() ? path.ToLowerInvariant() : path;
                     result[key] = entries = [];
                 }
-                return entries;
+                entries.Add(includeHits
+                    ? new { line, dap_line = dapLine, condition, verified, hit_count = _legacyBreakpointObserverSession?.GetLegacyHitCount(path, line) ?? 0 }
+                    : new { line, dap_line = dapLine, condition, verified });
             }
+
+            // Co-owners share a physical identity. Prefer the stopping owner's condition over a trace's unconditional binding.
             foreach (var breakpoint in _legacyBreakpoints)
             {
-                if (file is not null && !_legacyBreakpointPathComparer.Equals(file, breakpoint.File)) continue;
-                var entries = Entries(breakpoint.File);
                 _legacyBreakpointObservations.TryGetValue(breakpoint.Incarnation, out var observed);
-                entries.Add(includeHits
-                    ? new { line = breakpoint.Line, dap_line = observed?.DapLine, condition = breakpoint.Condition, verified = observed?.Verified ?? false, hit_count = _legacyBreakpointObserverSession?.GetLegacyHitCount(breakpoint.File, breakpoint.Line) ?? 0 }
-                    : new { line = breakpoint.Line, dap_line = observed?.DapLine, condition = breakpoint.Condition, verified = observed?.Verified ?? false });
+                AddLocation(breakpoint.File, breakpoint.Line, breakpoint.Identity, breakpoint.Condition, observed?.DapLine, observed?.Verified ?? false);
             }
-            var groupedLocations = new List<(string File, int Line)>();
             foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
-            {
-                if (file is not null && !_legacyBreakpointPathComparer.Equals(file, point.File)) continue;
-                if (FindLegacyBreakpoint(point.File, point.Line) >= 0 || groupedLocations.Any(item => item.Line == point.Line && _legacyBreakpointPathComparer.Equals(item.File, point.File))) continue;
-                groupedLocations.Add((point.File, point.Line));
-                var entries = Entries(point.File);
-                entries.Add(includeHits
-                    ? new { line = point.Line, dap_line = point.DapLine, condition = point.Condition, verified = point.Verified, hit_count = _legacyBreakpointObserverSession?.GetLegacyHitCount(point.File, point.Line) ?? 0 }
-                    : new { line = point.Line, dap_line = point.DapLine, condition = point.Condition, verified = point.Verified });
-            }
+                AddLocation(point.File, point.Line, point.Identity, point.Condition, point.DapLine, point.Verified);
+            foreach (var point in _legacyTracepoints)
+                if (point.Armed) AddLocation(point.File, point.Line, point.Identity, null, point.DapLine, point.Verified);
             if (includeHits && file is null && _legacyFunctionBreakpoints.Count > 0)
             {
                 ReconcileLegacyFunctionBreakpoints();
@@ -3796,7 +3809,7 @@ internal static partial class Program
                 _legacyTraceRevision++;
                 _legacyResources.SignalBreakpoints();
             }
-            if (_legacyBreakpoints.Count == 0) _legacyBreakpointObservationsIncomplete = false;
+            ResetLegacyObservationFailureIfEmpty();
             _legacyGroupUnconfirmedFiles.Clear();
             _legacyUnconfirmedBreakpointFiles.Clear();
             _legacyUnconfirmedBreakpointOverflow = false;
@@ -3963,6 +3976,7 @@ internal static partial class Program
                 {
                     _legacyGroups.Remove(group.Name);
                     foreach (var point in group.Tracepoints) _legacyTracepoints.Remove(point);
+                    ResetLegacyObservationFailureIfEmpty();
                 }
                 _legacyResources.SignalBreakpoints();
                 return clear ? LegacyGroupCleared(group) : WithLegacyBreakpointState(() => LegacyGroupResponse(group, inspect: false));
@@ -5056,6 +5070,7 @@ internal static partial class Program
                         if (!await ApplyFileAsync(file, "clear_breakpoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
                         clearedPoints += removed;
                     }
+                    ResetLegacyObservationFailureIfEmpty();
                     if (!stoppedOnFailure && breakpointFile is null && _legacyFunctionBreakpoints.Count != 0)
                     {
                         ReconcileLegacyFunctionBreakpoints();
@@ -6751,7 +6766,7 @@ internal static partial class Program
                 breakpointSession.WithLegacyBreakpointLock(() =>
                 {
                     ReconcileLegacyBreakpointObservations(breakpointSession);
-                    _legacyBreakpointObservationsIncomplete = LegacyHasStoppingBreakpoints() && !breakpointSession.LegacyBreakpointEventsComplete;
+                    _legacyBreakpointObservationsIncomplete = LegacyHasSourceBreakpoints() && !breakpointSession.LegacyBreakpointEventsComplete;
                     return true;
                 });
             ClearLegacyGroupsAfterConfirmedStop();
@@ -6968,22 +6983,37 @@ internal static partial class Program
             if (error == "DEBUGGER_PROVISION_PUBLISHED_CLEANUP_UNCONFIRMED"
                 && result.StructuredContent is { } published && published.TryGetProperty("data", out var data))
                 return LegacyUncertainError(error, state, data);
+            if (error == "START_DEBUG_LAUNCH_PROFILE_INVALID" && result.StructuredContent is { } launch
+                && launch.TryGetProperty("detail", out var detail))
+                return Result(new { error, state, next_actions = LegacyActions(state), message = detail.GetString() }, false);
             return LegacyError(error ?? "Native operation did not complete successfully.", state);
         }
 
         private static LegacyExecutionContent LegacyExecution(string state, string? reason, int? threadId, bool timedOut, int? exitCode,
-            LegacyExecutionLocation? location = null, string? message = null) =>
+            string? message = null) =>
             new(state, reason, threadId, timedOut, exitCode,
                 message ?? (timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed."),
-                LegacyActions(state), location);
+                LegacyActions(state));
 
-        private LegacyExecutionLocation? CurrentLegacyLocation(string sessionId, LegacyExecutionObservation observation) =>
-            observation.Location is { } location && _sessions.TryGetValue(sessionId, out var current)
-                && ReferenceEquals(current, observation.Session) && current.IsExecutionStopCurrent(observation.Stop) ? location : null;
+        private LegacyExecutionContent LegacyStoppedExecution(string sessionId, LegacyExecutionObservation observation, string? reason, int? threadId)
+        {
+            var result = LegacyExecution("stopped", reason, threadId, false, null);
+            if (!_sessions.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, observation.Session)
+                || current.GetLegacyStopDetails(observation.Stop) is not { } details) return result;
+            return result with
+            {
+                location = observation.Location,
+                description = details.Description ?? "",
+                text = details.Text ?? "",
+                exception_info = details.ExceptionInfo,
+            };
+        }
 
         private sealed record LegacyExecutionContent(string state, string? reason, int? thread_id, bool timed_out,
             int? exit_code, string message, string[] next_actions,
-            [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LegacyExecutionLocation? location);
+            string description = "", string text = "",
+            [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LegacyExecutionLocation? location = null,
+            [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonElement? exception_info = null);
 
         private sealed record LegacyExecutionLocation(string? file, long line, string function,
             IReadOnlyList<FrameSourceLine>? source_context);
@@ -7007,13 +7037,13 @@ internal static partial class Program
             {
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operationToken);
                 deadline.CancelAfter(TimeSpan.FromSeconds(2));
+                Session = session;
+                Stop = stop;
                 try
                 {
                     var frame = await session.GetExecutionFrameAsync(stop, deadline.Token).ConfigureAwait(false);
                     if (frame is not null)
                     {
-                        Session = session;
-                        Stop = stop;
                         Location = new LegacyExecutionLocation(frame.Source, frame.Line, frame.Name,
                             ReadLegacyFrameSource(root, frame, deadline.Token, callerToken));
                     }
@@ -7409,8 +7439,10 @@ internal static partial class Program
                     {
                         profile = await DapLaunchProfile.ResolveAsync(projectRoot, profileName, launchOptions?.Environment, startupCancellation.Token).ConfigureAwait(false);
                     }
-                    catch (DapLaunchProfileException)
+                    catch (DapLaunchProfileException failure)
                     {
+                        if (LegacyCompat && failure.Detail is { } detail)
+                            return Result(new { kind = "start_debug_launch_profile_invalid", error = "START_DEBUG_LAUNCH_PROFILE_INVALID", detail }, true);
                         return Error("start_debug_launch_profile_invalid", "START_DEBUG_LAUNCH_PROFILE_INVALID");
                     }
                 }
@@ -11821,7 +11853,7 @@ internal static partial class Program
                 Tool("remove_breakpoint", "Remove a requested source breakpoint.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["file","line"],"additionalProperties":false}""", ClosedReplacement),
                 Tool("add_function_breakpoint", "Set a function breakpoint; adapter support for function breakpoints is required while active. Conditions may be ignored by the adapter.", """{"type":"object","properties":{"function_name":{"type":"string"},"condition":{"default":null,"type":["string","null"]},"hit_condition":{"default":null,"type":["string","null"]}},"required":["function_name"],"additionalProperties":false}""", ClosedChange),
                 Tool("remove_function_breakpoint", "Remove a requested function breakpoint by exact name.", """{"type":"object","properties":{"function_name":{"type":"string"}},"required":["function_name"],"additionalProperties":false}""", ClosedReplacement),
-                Tool("list_breakpoints", "List requested source breakpoints and observed verification and hit counts; global listing also includes function breakpoints.", """{"type":"object","properties":{"file":{"default":null,"type":["string","null"]}},"additionalProperties":false}""", ClosedRead),
+                Tool("list_breakpoints", "List source breakpoint and armed tracepoint locations with observed verification and hit counts. Global listing also includes function breakpoints.", """{"type":"object","properties":{"file":{"default":null,"type":["string","null"]}},"additionalProperties":false}""", ClosedRead),
                 Tool("add_tracepoint", "Add an owner-guarded source tracepoint; ambiguous hits remain stopped and uncertain evaluations are not retried.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647},"expression":{"type":"string"}},"required":["file","line","expression"],"additionalProperties":false}""", ClosedChange),
                 Tool("remove_tracepoint", "Remove a tracepoint while preserving a coincident user breakpoint.", """{"type":"object","properties":{"tracepoint_id":{"type":"string"}},"required":["tracepoint_id"],"additionalProperties":false}""", ClosedChange),
                 Tool("instrumentation_group_create", "Create a named group of source breakpoints and tracepoints.", """{"type":"object","properties":{"name":{"type":"string"},"breakpoints":{"default":null,"type":["array","null"],"items":{"type":"object"}},"tracepoints":{"default":null,"type":["array","null"],"items":{"type":"object"}}},"required":["name"],"additionalProperties":false}""", ClosedDestructive),
@@ -11865,7 +11897,7 @@ internal static partial class Program
                 Tool("search_output", "Search shared retained output with case-insensitive Python re syntax. Counts all lines and returns at most 50 matches; bounded failures return errors.", """{"type":"object","properties":{"pattern":{"type":"string"},"context_lines":{"type":"integer","default":2},"category":{"default":null,"type":["string","null"]}},"required":["pattern"],"additionalProperties":false}""", ClosedRead),
                 Tool("output_checkpoint", "Create an owner-guarded output checkpoint, including before start; successful stop clears it.", """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}""", ClosedReplacement),
                 Tool("output_assert_since", "Assert required and forbidden patterns since an owner-guarded checkpoint. Regex matching uses case-sensitive Python re syntax by default. Discarded output fails; bounded work returns errors.", """{"type":"object","properties":{"checkpoint":{"type":"string"},"required":{"default":null,"type":["array","null"],"items":{"type":"string"}},"forbidden":{"default":null,"type":["array","null"],"items":{"type":"string"}},"regex":{"type":"boolean","default":true},"max_matches":{"type":"integer","default":20}},"required":["checkpoint"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("continue_execution", "Continue one stopped thread and observe the next stop, terminal event, or timeout; uncertain writes are not retried.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"]}},"additionalProperties":false}""", ClosedChange),
+                Tool("continue_execution", "Resume all threads and observe the next stop, terminal event, or timeout. thread_id selects the stopped thread context. Uncertain writes are not retried.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"]}},"additionalProperties":false}""", ClosedChange),
                 NativeCodeSearchCatalog.Definition("find_code_symbol"),
                 NativeCodeSearchCatalog.Definition("find_code_references"),
                 NativeCodeSearchCatalog.Definition("get_source_context"),
