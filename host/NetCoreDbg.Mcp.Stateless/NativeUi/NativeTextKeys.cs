@@ -256,9 +256,11 @@ internal static class NativeTextKeys
         return layout != 0 ? (info.Focus, thread, layout) : null;
     }
 
+    internal enum SelectionPhase { Prepare, Commit }
+
     internal static int Exchange(Plan plan, bool targeted, nint hwnd, int pid, JsonObject window,
         Func<IUIAutomationElement> readRoot, Func<IUIAutomationElement, bool> rootBound,
-        Func<IUIAutomationElement, bool> inRoot, Func<IUIAutomationElement, IUIAutomationElement?> choose,
+        Func<IUIAutomationElement, bool> inRoot, Func<IUIAutomationElement, SelectionPhase, IUIAutomationElement?> choose,
         Func<IUIAutomationElement?> readFocus, Func<bool> current, Func<bool> prepareActivation,
         Action<JsonObject> send, Func<JsonObject?> read)
     {
@@ -275,7 +277,7 @@ internal static class NativeTextKeys
         if (hasInput && !targeted && foreground != hwnd) return Fail("The selected window does not own the current keyboard focus.");
         var initialFocus = foreground == hwnd ? readFocus()?.GetRuntimeId() : null;
         var root = readRoot();
-        var receiver = hasInput ? choose(root) : root;
+        var receiver = hasInput ? choose(root, SelectionPhase.Prepare) : root;
         if (receiver is null || !HoldsRoot(root) || !inRoot(receiver) ||
             hasInput && (receiver.CurrentIsEnabled == 0 || receiver.CurrentIsKeyboardFocusable == 0) || receiver.GetRuntimeId() is not { Length: >= 1 and <= 64 } receiverId ||
             !current() || GetForegroundWindow() != foreground)
@@ -324,7 +326,7 @@ internal static class NativeTextKeys
         {
             token.ThrowIfCancellationRequested();
             var liveRoot = readRoot();
-            var pinned = choose(liveRoot);
+            var pinned = choose(liveRoot, SelectionPhase.Commit);
             if (!current() || !HoldsRoot(liveRoot) || !IsReceiver(pinned) || GetForegroundWindow() != foreground ||
                 foreground == hwnd && !SameFocus(initialFocus, readFocus()?.GetRuntimeId()))
                 throw new InvalidOperationException("The keyboard recipient changed before dispatch.");

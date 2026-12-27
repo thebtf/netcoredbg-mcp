@@ -170,26 +170,28 @@ internal static class NativeControlFocus
                 };
                 return null;
             }
-            IUIAutomationElement? Resolve(IUIAutomationElement top)
+            IUIAutomationElement? Resolve(IUIAutomationElement top, bool preselect = false)
             {
                 if (textKeys && (!SessionHolds() || !HoldsRoot(top) || !rootId.AsSpan().SequenceEqual(top.GetRuntimeId()))) return null;
                 var nested = rootKey is not null && top.CurrentAutomationId != rootKey ? rootKey : null;
                 IUIAutomationElement? scope, ordinary;
-                if (textKeys && nested is not null)
+                if (preselect && nested is not null)
                 {
                     var selection = NativeUiFallbackReader.FindScopedRecipient(automation, top, nested, autoId, name, type,
                         launch.ProcessId, hwnd, searchMode, InPinnedRoot);
                     if (selection is null) return null;
                     (scope, ordinary) = selection.Value;
-                    if (ObservePinnedRoot(ordinary, scope) != FallbackMatch.Confirmed) return null;
                 }
                 else
                 {
                     scope = nested is null ? top : Find(top, nested, null, null);
                     if (scope is null || autoId is null && name is null && type is null) return scope;
+                    if (textKeys && nested is not null && !InPinnedRoot(scope)) return null;
                     ordinary = Find(scope, autoId, name, type);
                 }
-                if (ordinary is null || attribute is null) return ordinary;
+                if (ordinary is null) return null;
+                if (textKeys && nested is not null && ObservePinnedRoot(ordinary, scope) != FallbackMatch.Confirmed) return null;
+                if (attribute is null) return ordinary;
                 var walker = automation.ControlViewWalker;
                 var matches = FlaUIBridge.Commands.ScopedExactAttributeTraversal.Select<IUIAutomationElement>(scope,
                     (e, child) => child ? walker.GetFirstChildElementBuildCache(e, ownership) : walker.GetNextSiblingElementBuildCache(e, ownership),
@@ -254,7 +256,10 @@ internal static class NativeControlFocus
             if (keyPlan is not null)
             {
                 var hasSelector = args.Count != 0;
-                IUIAutomationElement? Choose(IUIAutomationElement top) => hasSelector ? Resolve(top) : automation.GetFocusedElement();
+                // Only preselection may overlap the two searches. A competing editor can move
+                // into the scope during discovery, so commit resolves inside it again afterwards.
+                IUIAutomationElement? Choose(IUIAutomationElement top, NativeTextKeys.SelectionPhase phase) =>
+                    hasSelector ? Resolve(top, preselect: phase == NativeTextKeys.SelectionPhase.Prepare) : automation.GetFocusedElement();
                 return NativeTextKeys.Exchange(keyPlan, hasSelector, hwnd, launch.ProcessId, window,
                     () => automation.ElementFromHandle(hwnd), HoldsRoot, InPinnedRoot, Choose, automation.GetFocusedElement,
                     SessionHolds, PrepareActivation, Send, () => Read(id, out _));
