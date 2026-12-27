@@ -8246,6 +8246,68 @@ public sealed class ModernProtocolContractTests
     }
 
     [Theory]
+    [InlineData(false, "success", 2)]
+    [InlineData(true, "success", 2)]
+    [InlineData(false, "too-many-frames", 257)]
+    public async Task LegacyCompat_CallStack_AcceptsAllAndLargeDepthsWithoutLosingScopes(bool paged, string mode, int count)
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", SupportsDelayedStackTraceLoading: paged,
+                StackTraceResponseMode: mode)), startupTimeout: TimeSpan.FromSeconds(10));
+        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("legacy-stack-catalog")));
+        var tool = Assert.Single(Assert.IsType<JsonArray>(catalog["tools"]).Select(static item => Assert.IsType<JsonObject>(item)),
+            static item => item["name"]?.GetValue<string>() == "get_call_stack");
+        var schema = Assert.IsType<JsonObject>(tool["inputSchema"]);
+        var levels = Assert.IsType<JsonObject>(schema["properties"]?["levels"]);
+        Assert.Equal(0, levels["minimum"]?.GetValue<int>());
+        Assert.True(levels["maximum"]?.GetValue<int>() >= 257);
+
+        var owner = new JsonObject { ["muxSessionId"] = "legacy-stack-paging" };
+        Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, owner))["data"]?["success"]?.GetValue<bool>());
+        using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+            var all = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject { ["levels"] = 0 }, owner);
+            Assert.Null(all["error"]);
+            Assert.Equal("stopped", all["state"]?.GetValue<string>());
+            var frames = Assert.IsType<JsonArray>(all["data"]?["frames"]);
+            Assert.Equal(count, frames.Count);
+            var first = Assert.IsType<JsonObject>(frames[0]);
+            Assert.NotEqual(first["id"]?.GetValue<int>(), frames[^1]?["id"]?.GetValue<int>());
+
+            var scopes = await LegacyConsoleCallAsync(driver, "get_scopes", new JsonObject(), owner);
+            Assert.Null(scopes["error"]);
+            Assert.Equal("stopped", scopes["state"]?.GetValue<string>());
+            Assert.Contains(Assert.IsType<JsonArray>(scopes["data"]), item => item?["name"]?.GetValue<string>() == "Locals");
+
+            var rejected = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject { ["levels"] = -1 }, owner);
+            Assert.Equal("INVALID_TOOL_ARGUMENTS", rejected["error"]?.GetValue<string>());
+            Assert.Equal("stopped", rejected["state"]?.GetValue<string>());
+            Assert.False(rejected.ContainsKey("data"));
+
+            var one = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject { ["levels"] = 1 }, owner);
+            Assert.Null(one["error"]);
+            var single = Assert.Single(Assert.IsType<JsonArray>(one["data"]?["frames"]));
+            Assert.True(JsonNode.DeepEquals(first, single));
+
+            var beyond = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject { ["levels"] = 257 }, owner);
+            Assert.Null(beyond["error"]);
+            Assert.True(JsonNode.DeepEquals(frames, Assert.IsType<JsonArray>(beyond["data"]?["frames"])));
+        }
+        finally
+        {
+            await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
+        }
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("null")]
     [InlineData("0")]

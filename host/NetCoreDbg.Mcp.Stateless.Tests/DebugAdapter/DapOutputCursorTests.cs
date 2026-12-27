@@ -97,6 +97,18 @@ public sealed class DapOutputCursorTests
         var stale = Request("runtime_smoke_get_event_delta", read, newSource)["source_deltas"]?["debug_output"];
         Assert.True((bool?)stale?["stale_cursor"]);
         Assert.Empty(Assert.IsType<JsonArray>(stale?["entries"]));
+        var next = Request("runtime_smoke_mark_event_cursor", new { run_id = runId, include_debug_output = true }, firstSource)["cursor"];
+        for (int i = 0; i < 430; i++) original.Append("message", "stdout", i);
+        var first = Request("runtime_smoke_get_event_delta", new { cursor = next, event_limit = 129 }, firstSource);
+        var page = first["source_deltas"]!["debug_output"]!;
+        Assert.True((bool?)page["limited"]);
+        Assert.Equal(129, page["entries"]!.AsArray().Count);
+        var more = Request("runtime_smoke_get_event_delta", new { cursor = first["cursor"], event_limit = int.MaxValue }, firstSource);
+        var rest = more["source_deltas"]!["debug_output"]!;
+        Assert.False((bool?)rest["limited"]);
+        Assert.Equal(int.MaxValue, (int?)rest["limit"]);
+        Assert.Equal(Enumerable.Range(0, 430), page["entries"]!.AsArray().Concat(rest["entries"]!.AsArray())
+            .Select(e => e!["variables_reference"]!.GetValue<int>()));
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         _ = await (Task<JsonObject>)runs.GetType().GetMethod("WaitForResultAsync", instance)!
             .Invoke(runs, [runId, "owner", 5000, 100, 0, 1, deadline.Token])!;
