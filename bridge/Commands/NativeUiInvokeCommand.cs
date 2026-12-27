@@ -106,11 +106,8 @@ internal sealed class NativeUiInvokeCommand : IDisposable
                 return Refused("UI_INVOKE_PATTERN_UNSUPPORTED");
             rootId ??= ReadActionRuntimeId(root, selectionMode);
             elementId ??= ReadActionRuntimeId(element, selectionMode);
-            if ((selectionMode != SelectionMode.Legacy &&
-                    (!HasExpectedAutomationId(element, automationId) || !IsRootBound(root, pid, handle) ||
-                     !ReadActionRuntimeId(root, selectionMode).SequenceEqual(rootId) ||
-                     !ReadActionRuntimeId(element, selectionMode).SequenceEqual(elementId))) ||
-                !IsElementBound(element, pid, handle, automationId) || !IsTargetCurrent(process, identity, handle))
+            if (!TargetHoldsAfterProbe(root, element, pid, handle, automationId, rootId, elementId, selectionMode) ||
+                !IsTargetCurrent(process, identity, handle))
                 return Refused("UI_INVOKE_TARGET_CHANGED");
             command = new NativeUiInvokeCommand(process, identity, handle, automationId, automation, rootId, elementId, selectionMode, namedSelector);
             process = null;
@@ -150,15 +147,9 @@ internal sealed class NativeUiInvokeCommand : IDisposable
                 return Refused("UI_INVOKE_TARGET_CHANGED");
             if (!element.Patterns.Invoke.TryGetPattern(out var pattern))
                 return Refused("UI_INVOKE_PATTERN_UNSUPPORTED");
-            if ((_selectionMode != SelectionMode.Legacy &&
-                    (!HasExpectedAutomationId(element, _automationId) ||
-                     !ReadActionRuntimeId(root, _selectionMode).SequenceEqual(_rootRuntimeId) ||
-                     !ReadActionRuntimeId(element, _selectionMode).SequenceEqual(_elementRuntimeId))) ||
-                !IsElementBound(element, _process.Id, _hwnd, _automationId) ||
-                !IsRootBound(root, _process.Id, _hwnd) || !IsTargetCurrent(_process, _processIdentity, _hwnd))
-            {
+            if (!TargetHoldsAfterProbe(root, element, _process.Id, _hwnd, _automationId, _rootRuntimeId, _elementRuntimeId, _selectionMode) ||
+                !IsTargetCurrent(_process, _processIdentity, _hwnd))
                 return Refused("UI_INVOKE_TARGET_CHANGED");
-            }
 
             // No physical input, input-idle wait, property reads, or retries after this call.
             try
@@ -354,6 +345,21 @@ internal sealed class NativeUiInvokeCommand : IDisposable
     internal static bool IsRootBound(AutomationElement root, int pid, IntPtr hwnd) =>
         root.Properties.ProcessId.IsSupported && root.Properties.ProcessId.Value == pid &&
         root.Properties.NativeWindowHandle.IsSupported && root.Properties.NativeWindowHandle.Value == hwnd;
+
+    private static bool TargetHoldsAfterProbe(AutomationElement root, AutomationElement element, int pid, IntPtr hwnd,
+        string automationId, int[] rootId, int[] elementId, SelectionMode mode)
+    {
+        if (mode == SelectionMode.Legacy)
+            return IsElementBound(element, pid, hwnd, automationId) && IsRootBound(root, pid, hwnd);
+
+        // Fetch the identity fields together after the pattern probe, never from the discovery snapshot.
+        using var activation = NativeUiLegacyDiscoveryCommand.SelectorCache(root).Activate();
+        var current = element.FrameworkAutomationElement.GetUpdatedCache();
+        if (current is null || !ReadRuntimeId(current).AsSpan().SequenceEqual(elementId) ||
+            !IsElementBound(current, pid, hwnd, automationId)) return false;
+        var window = root.FrameworkAutomationElement.GetUpdatedCache();
+        return window is not null && IsRootBound(window, pid, hwnd) && ReadRuntimeId(window).AsSpan().SequenceEqual(rootId);
+    }
 
     private static bool IsElementBound(AutomationElement element, int pid, IntPtr hwnd, string automationId) =>
         element.Properties.ProcessId.IsSupported && element.Properties.ProcessId.Value == pid &&

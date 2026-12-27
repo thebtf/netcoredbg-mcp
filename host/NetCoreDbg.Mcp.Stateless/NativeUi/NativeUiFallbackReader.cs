@@ -705,9 +705,12 @@ internal static partial class NativeUiFallbackReader
     {
         var pending = new Queue<IUIAutomationElement>();
         if (includeSelf)
+        {
+            if (!context.Budget.TryTake()) throw new InvalidOperationException("The search exceeded the observation limit.");
             pending.Enqueue(scope);
+        }
         else
-            context.EnqueueChildren(scope, pending);
+            context.EnqueueChildren(context.SearchChildren(scope), pending);
 
         FallbackMatch ObserveSelector(IUIAutomationElement element) => NativeUiFallbackSelection.Judge(automationId, name, controlType,
             ReadMatchFacts(element, automationId, name, controlType, mode), visibleOnly: mode != SearchMode.RealizedFocus);
@@ -715,22 +718,15 @@ internal static partial class NativeUiFallbackReader
         IUIAutomationElement? match = null;
         var confirmed = 0;
         var unconfirmed = 0;
-        while (pending.Count != 0)
+        foreach (var branch in context.SearchBranches(scope, pending, mode, observeRoot is not null))
         {
-            var current = pending.Dequeue();
-            if (!context.Budget.TryTake())
-                throw new InvalidOperationException("The search exceeded the observation limit.");
-
+            var current = branch.Element;
             FallbackMatch candidate;
             var descend = true;
             if (observeRoot is not null)
                 (candidate, descend) = context.ObserveBatchCandidate(current, readSelector, observeRoot);
             else
-            {
-                if (context.Classify(current, cached: !ReferenceEquals(current, scope)) == ElementScope.Foreign)
-                    continue;
                 candidate = readSelector(current);
-            }
 
             if (candidate == FallbackMatch.Confirmed && refine is not null) candidate = refine(current);
             switch (candidate)
@@ -746,8 +742,9 @@ internal static partial class NativeUiFallbackReader
                     break;
             }
 
-            if (descend)
-                context.EnqueueChildren(current, pending);
+            if (!descend) continue;
+            if (branch.Failure is { } failure) throw failure;
+            context.EnqueueChildren(branch.Children ?? context.SearchChildren(current), pending);
         }
 
         return NativeUiFallbackSelection.Decide(confirmed, unconfirmed) switch
@@ -867,11 +864,19 @@ internal static partial class NativeUiFallbackReader
 
     internal readonly record struct SearchResult(SearchOutcome Outcome, IUIAutomationElement? Element, int Matches);
 
+    private readonly record struct SearchBranch(IUIAutomationElement Element,
+        IUIAutomationElementArray? Children = null, InvalidOperationException? Failure = null);
+
     private sealed class NodeBudget(int maximum)
     {
-        private int _taken;
+        private int _remaining = maximum;
 
-        internal bool TryTake() => _taken++ < maximum;
+        internal bool TryTake(int count = 1)
+        {
+            if (count < 0 || count > _remaining) return false;
+            _remaining -= count;
+            return true;
+        }
     }
 
     /// <summary>
@@ -1013,12 +1018,38 @@ internal static partial class NativeUiFallbackReader
             }
         }
 
-        internal void EnqueueChildren(IUIAutomationElement element, Queue<IUIAutomationElement> pending)
+        internal IUIAutomationElementArray SearchChildren(IUIAutomationElement element) =>
+            Children(element, _ownership ??= OwnershipCache(automation));
+
+        internal IEnumerable<SearchBranch> SearchBranches(IUIAutomationElement scope, Queue<IUIAutomationElement> pending,
+            SearchMode mode, bool exactRoot)
         {
-            var children = Children(element, _ownership ??= OwnershipCache(automation));
-            if (children.Length > NativeUiFallbackDiscovery.MaximumNodes - pending.Count)
-                throw new InvalidOperationException("The search exceeded the observation limit.");
-            for (var index = 0; index < children.Length; index++)
+            // Batch keys must check the live native root before descending. Ordinary discovery keeps its serial walk.
+            if (exactRoot || mode == SearchMode.Visible)
+            {
+                while (pending.TryDequeue(out var next))
+                    if (exactRoot || Classify(next, cached: !ReferenceEquals(next, scope)) == ElementScope.Content)
+                        yield return new SearchBranch(next);
+                yield break;
+            }
+
+            // Only prefetch children. Judge each selector live in queue order, before consuming its child list.
+            SearchBranch? Expand(IUIAutomationElement current)
+            {
+                if (Classify(current, cached: !ReferenceEquals(current, scope)) == ElementScope.Foreign) return null;
+                try { return new SearchBranch(current, SearchChildren(current)); }
+                catch (InvalidOperationException error) { return new SearchBranch(current, Failure: error); }
+            }
+
+            foreach (var branch in OwnedChildBatch.Read(pending, Expand))
+                if (branch is { } owned) yield return owned;
+        }
+
+        internal void EnqueueChildren(IUIAutomationElementArray children, Queue<IUIAutomationElement> pending)
+        {
+            var count = children.Length;
+            if (!Budget.TryTake(count)) throw new InvalidOperationException("The search exceeded the observation limit.");
+            for (var index = 0; index < count; index++)
                 pending.Enqueue(ElementAt(children, index));
         }
     }

@@ -40,12 +40,19 @@ internal sealed partial class NativeUiActionCommand
         try
         {
             if (needsRealization) placeholder!.Realize();
+            var identity = NativeUiInvokeCommand.ReadRuntimeId(item);
+            if (needsRealization)
+            {
+                if (!ContainerHolds()) return Unconfirmed();
 
-            // A WPF item peer can report the grid as its logical parent and synthesize
-            // its name and ID from a detached wrapper. The same runtime identity must
-            // be reachable by walking down from the prepared container.
-            var realized = ReachableItem(container, pid, NativeUiInvokeCommand.ReadRuntimeId(item),
-                new NativeRootBoundary(windows, root));
+                // WPF can synthesize the lookup property on a detached wrapper. Query the
+                // container again to refresh its child view, without realizing a second item.
+                var current = items.FindItemByProperty(null, property, _request.ItemValue!);
+                if (current is null || !identity.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(current)))
+                    return Unconfirmed();
+            }
+
+            var realized = ReachableItem(container, pid, identity, new NativeRootBoundary(windows, root));
             if (realized is null || !realized.Properties.AutomationId.TryGetValue(out var elementId) || elementId is null)
                 return Unconfirmed();
             var matched = _request.ItemProperty switch
