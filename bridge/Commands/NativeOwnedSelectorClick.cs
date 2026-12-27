@@ -47,11 +47,29 @@ internal static class NativeOwnedSelectorClick
                 return current == anchor || current == hwnd;
             }
             var exact = NativeSelectorClickWire.ExactId(selector);
-            (AutomationElement Root, AutomationElement Scope, AutomationElement Target)? Resolve()
+            (AutomationElement Root, AutomationElement Scope, AutomationElement Target)? Resolve(AutomationElement? pinnedScope = null)
             {
                 if (!connected() || !Holds()) return null;
                 var root = automation.FromHandle(hwnd);
                 if (!NativeUiInvokeCommand.IsRootBound(root, pid, hwnd) || !SameId(root, window["runtimeId"])) return null;
+                if (pinnedScope is not null && selector.Count == 2 && (string?)selector["root_id"] is { } scopeKey &&
+                    (string?)selector["xpath"] is { } xpath && !pinnedScope.Equals(root))
+                {
+                    if (root.Properties.AutomationId.ValueOrDefault == scopeKey || root.Name == scopeKey || !InRoot(pinnedScope, root)) return null;
+                    var windows = ElementCommands.GetProcessTopLevelWindows(automation, pid);
+                    var boundary = new NativeRootBoundary(windows, root);
+                    if (!boundary.IsContentOfRoot(pinnedScope)) return null;
+                    // The committed scope lets the XPath walk run alongside the fresh window-wide uniqueness check.
+                    var lookup = Task.Run(() => NativeUiLegacyDiscoveryCommand.UniqueActionIdDescendant(root, scopeKey, pid, boundary, windows.Count));
+                    IReadOnlyList<AutomationElement> matches;
+                    AutomationElement? scope;
+                    try { matches = ScopedDiscoveryXPath.Select(pinnedScope, pid, xpath, node => !boundary.IsContentOfRoot(node)); }
+                    finally { scope = lookup.GetAwaiter().GetResult(); }
+                    if (matches.Count > 1) throw new System.Reflection.AmbiguousMatchException("The click selector is ambiguous.");
+                    if (scope is null || !scope.Equals(pinnedScope) || matches.Count != 1 ||
+                        !InRoot(matches[0], scope) || !InRoot(matches[0], root)) return null;
+                    return (root, scope, matches[0]);
+                }
                 var selected = NativeUiLegacyDiscoveryCommand.ResolveClick(automation, root, pid, selector, exact is not null);
                 return selected is { } match && InRoot(match.Target, root) ? (root, match.Scope, match.Target) : null;
             }
@@ -144,7 +162,7 @@ internal static class NativeOwnedSelectorClick
             if ((string?)dispatched["status"] != "complete") return dispatched;
             return Complete(NativeSelectorClickWire.PhysicalResult(exact, stealth, native.Point.X, native.Point.Y, (int)clock.ElapsedMilliseconds));
 
-            (AutomationElement Root, AutomationElement Scope, AutomationElement Target)? Recheck() => Resolve() is { } live &&
+            (AutomationElement Root, AutomationElement Scope, AutomationElement Target)? Recheck() => Resolve(prepared.Scope) is { } live &&
                 prepared.Target.Equals(live.Target) && prepared.Scope.Equals(live.Scope) &&
                 targetId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(live.Target)) &&
                 scopeId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(live.Scope)) ? live : null;
