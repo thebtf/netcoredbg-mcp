@@ -634,6 +634,31 @@ public sealed class NativeUiGridContractTests
         Assert.True(JsonNode.DeepEquals(new JsonArray(0, 1), result["observed_selected_indices"]));
     }
 
+    [Theory]
+    [InlineData("B", "D", true)]
+    [InlineData("D", "B", false)]
+    [InlineData("B", null, false)]
+    public void SelectedIdentitiesMustStayAtTheirBoundOrdinals(string first, string? last, bool confirmed)
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var resolved = JsonNode.Parse("""[{"index":3,"identity":"D"},{"index":1,"identity":"B"}]""")!.AsArray();
+        var columns = new List<string> { "Order" };
+        var set = Activator.CreateInstance(grid.GetNestedType("OwnedSet", BindingFlags.NonPublic)!,
+            [new[] { 3, 1 }, true, columns, columns, resolved])!;
+        var indices = new JsonArray(1);
+        var rows = new JsonArray(new JsonObject { ["index"] = 1, ["cells"] = new JsonObject { ["Order"] = first } });
+        if (last is not null)
+        {
+            indices.Add(3);
+            rows.Add(new JsonObject { ["index"] = 3, ["cells"] = new JsonObject { ["Order"] = last } });
+        }
+
+        var result = (JsonObject)grid.GetMethod("OwnedSetResult", Static)!.Invoke(null, [set, indices, rows])!;
+
+        Assert.Equal(confirmed, (bool?)result["confirmed_selection"]);
+        Assert.Equal(confirmed ? "PASS" : "FAIL", (string?)result["status"]);
+    }
+
     private static JsonObject SetResult(Type grid, int[] requested, IEnumerable<int> selected)
     {
         var ordinals = new JsonArray();

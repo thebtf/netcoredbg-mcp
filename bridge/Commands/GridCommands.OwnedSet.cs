@@ -87,6 +87,8 @@ public static partial class GridCommands
 
     private static bool SameHistoricalRows(OwnedRangeView view, GridReadScope scope, int[] ordinals)
     {
+        // Both selection orders prefer the same direct row children.
+        if (view.DirectRows) return true;
         scope.Admit(view.Grid);
         var historical = HistoricalSelectionRows(view.Grid, scope);
         return ordinals.All(index => index < historical.Count &&
@@ -182,7 +184,10 @@ public static partial class GridCommands
         {
             var requested = resolved.Select(row => row!["identity"]!.GetValue<string>()).ToArray();
             var observed = rows.Select(row => OwnedVisibilityIdentity(row!.AsObject(), set.IdentityColumns!, releasedFallback: true)).ToArray();
-            exact = exact && requested.Length == observed.Length && requested.ToHashSet(StringComparer.Ordinal).SetEquals(observed!);
+            var identities = resolved.ToDictionary(row => row!["index"]!.GetValue<int>(), row => row!["identity"]!.GetValue<string>());
+            exact = exact && identities.Count == observed.Length;
+            for (var i = 0; exact && i < observed.Length; i++)
+                exact = identities.TryGetValue(rows[i]!["index"]!.GetValue<int>(), out var expected) && expected == observed[i];
             result["selected_identities"] = SetStrings(requested);
             result["observed_selected_identities"] = new JsonArray(observed.Select(static value => (JsonNode?)JsonValue.Create(value)).ToArray());
             result["resolved_rows"] = resolved.DeepClone();

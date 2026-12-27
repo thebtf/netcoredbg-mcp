@@ -692,13 +692,17 @@ public static partial class GridCommands
     /// with no direct row is searched by descendant. The split into selectable-first is
     /// the released one.
     /// </summary>
-    private static AutomationElement[] ScopedGridRows(AutomationElement grid, GridReadScope scope)
+    private static AutomationElement[] ScopedGridRows(AutomationElement grid, GridReadScope scope) =>
+        ScopedGridRows(grid, scope, out _);
+
+    private static AutomationElement[] ScopedGridRows(AutomationElement grid, GridReadScope scope, out bool direct)
     {
         var children = scope.Children(grid);
         var directRows = children
             .Where(IsRowLike)
             .ToArray();
-        if (directRows.Length > 0)
+        direct = directRows.Length > 0;
+        if (direct)
             return directRows;
 
         var descendants = scope.PreorderDescendants(children)

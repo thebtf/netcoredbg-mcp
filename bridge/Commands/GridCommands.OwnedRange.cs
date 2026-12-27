@@ -28,7 +28,7 @@ public static partial class GridCommands
 
     internal readonly record struct OwnedRangeCell(int? Column, string Text);
 
-    private sealed record OwnedRangeView(AutomationElement Grid, int[] GridId, int RowCount, ISelectionPattern Selection, AutomationElement[] Rows);
+    private sealed record OwnedRangeView(AutomationElement Grid, int[] GridId, int RowCount, ISelectionPattern Selection, AutomationElement[] Rows, bool DirectRows);
 
     internal static JsonObject? PrepareOwnedRange(AutomationElement grid, GridReadScope scope,
         int start, int end, out OwnedRange? range)
@@ -87,7 +87,7 @@ public static partial class GridCommands
         try
         {
             var columns = range.Set?.Columns ?? ReadColumns(request);
-            if (!gridCurrent() || !CurrentOwnedRange(grid, newScope(), range, out var preparedView) || !gridCurrent())
+            if (!gridCurrent() || !CurrentOwnedRangeView(grid, newScope(), range, out var preparedView))
                 return Changed();
             var evidenceScope = newScope();
             evidenceScope.Admit(grid);
@@ -103,18 +103,18 @@ public static partial class GridCommands
                 if (!gridCurrent()) return null;
                 var scope = newScope();
                 if (!CurrentOwnedRangeView(grid, scope, range, out var view)) return null;
-                ISelectionItemPattern? BindMember(int member) =>
-                    MatchesOwnedRangeRow(view!, scope, range, member, out var bound) ? bound : null;
-                if (offset == 0)
+                if (offset == 0 && range.OriginalExtras is not null && !OriginalRangeExtrasCurrent(view!, scope, range))
                 {
-                    if (BindMember(0) is not { } first) return null;
-                    if (!first.IsSelected.TryGetValue(out var firstSelected) ||
-                        firstSelected != range.FirstSelected ||
-                        (range.OriginalExtras is not null && !OriginalRangeExtrasCurrent(view!, scope, range)))
-                    {
-                        refused = UnboundRangeSelection();
-                        return null;
-                    }
+                    refused = UnboundRangeSelection();
+                    return null;
+                }
+                ISelectionItemPattern? BindMember(int member)
+                {
+                    if (!MatchesOwnedRangeRow(view!, scope, range, member, out var bound)) return null;
+                    if (offset != 0 || member != 0) return bound;
+                    if (bound!.IsSelected.TryGetValue(out var selected) && selected == range.FirstSelected) return bound;
+                    refused = UnboundRangeSelection();
+                    return null;
                 }
                 return BindMember;
             }
@@ -179,7 +179,8 @@ public static partial class GridCommands
         if (!grid.Patterns.Selection.TryGetPattern(out var selection))
             return OwnedRangeUnsupported("SelectionPattern");
 
-        var rows = historicalOrdinals ? HistoricalSelectionRows(grid, scope).ToArray() : ScopedGridRows(grid, scope);
+        var direct = false;
+        var rows = historicalOrdinals ? HistoricalSelectionRows(grid, scope).ToArray() : ScopedGridRows(grid, scope, out direct);
         if (publicRange is { } bounds)
         {
             if (bounds.Start < 0 || bounds.End < bounds.Start || bounds.End >= rows.Length)
@@ -190,7 +191,7 @@ public static partial class GridCommands
         if (!gridPattern.RowCount.TryGetValue(out var rowCount) || rowCount < 0)
             return OwnedRangeRefusal("BLOCKED", "grid row count is unavailable");
 
-        view = new OwnedRangeView(grid, NativeUiInvokeCommand.ReadRuntimeId(grid), rowCount, selection, rows);
+        view = new OwnedRangeView(grid, NativeUiInvokeCommand.ReadRuntimeId(grid), rowCount, selection, rows, direct);
         return null;
     }
 
@@ -389,17 +390,18 @@ public static partial class GridCommands
         OwnedRange range, Func<bool> gridCurrent, List<string> columns)
     {
         var scope = newScope();
-        if (!gridCurrent() || !CurrentOwnedRange(grid, scope, range, out var view) ||
+        if (!gridCurrent() || !CurrentOwnedRangeView(grid, scope, range, out var view) ||
             !ObserveOwnedSelectedRows(view!, scope, out var observed))
             return null;
 
         var headers = ColumnHeaders(grid, scope);
         var rows = new JsonArray();
         var indices = new JsonArray();
-        foreach (var (index, _) in observed)
+        foreach (var (index, runtimeId) in observed)
         {
             var row = BuildRow(view!.Rows[index], index, columns, headers, scope);
-            if (row["selected"]?.GetValue<bool>() != true)
+            if (row["selected"]?.GetValue<bool>() != true ||
+                range.Rows.TryGetValue(index, out var expected) && !SameOwnedSingle(index, expected, runtimeId, row))
                 return null;
             rows.Add(row);
             indices.Add(index);
@@ -414,9 +416,7 @@ public static partial class GridCommands
             if (observed[i].Index != final[i].Index || !observed[i].RuntimeId.AsSpan().SequenceEqual(final[i].RuntimeId))
                 return null;
 
-        if (observed.Any(row => range.Rows.TryGetValue(row.Index, out var expected) &&
-            !row.RuntimeId.AsSpan().SequenceEqual(expected.RuntimeId)))
-            return null;
+
         if (range.Set is { } set)
             return OwnedSetResult(set, indices, rows);
 
