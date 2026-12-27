@@ -95,6 +95,11 @@ configuration saves the absolute path so the client can restart elsewhere.
 Without a pin, setup emits `--project-from-cwd`. A missing project directory
 produces an error instead of a configuration for a different workspace.
 
+After switching to EnC, check any explicit `NETCOREDBG_PATH` path in your client
+profile. If it points into the previous installation, keep that profile for
+rollback. Run `--legacy-compat setup` without the old path and use the new
+configuration. Setup rejects a missing executable.
+
 Setup reuses an existing debugger or downloads the
 stock Samsung archive pinned for the server architecture into the managed
 directory. Windows x64, Linux x64/arm64 and macOS arm64 use
@@ -503,6 +508,15 @@ window marks the end of the log, which may be beyond the page you received.
 With `agent_mode=true`, follow `agent_mode.next_request` to read the next page.
 For a plain `runtime_smoke_get_event_delta` request with `event_limit=0`, keep
 your original cursor to resume reading. The empty reply reports the end of the log.
+Before a debugger starts, output and trace cursors return empty pages. A cursor
+can follow the plan’s own first launch, but never a replacement session.
+
+For a named `app_diagnostics` probe, `runtime_smoke_run_plan` returns a
+`pack_manifest` descriptor. Once the run finishes, use `runtime_smoke_wait_for_result`,
+`runtime_smoke_evidence_bundle`, or `runtime_smoke_get_event_delta` from the
+same client. Check `pack_manifest.materialized` before opening `pack-manifest.json`
+beside the matched report. A value of `false` means this read did not confirm
+that the file contains the manifest for your run.
 
 On Windows, `start_debug(stealth_mode=true)` asks the server to restore the
 previous foreground window after launch. This does not create an isolated desktop

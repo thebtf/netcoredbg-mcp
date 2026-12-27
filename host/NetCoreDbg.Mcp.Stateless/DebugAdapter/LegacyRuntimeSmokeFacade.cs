@@ -113,10 +113,12 @@ internal sealed class LegacyRuntimeSmokeFacade
     {
         if (prepared.Plan is null) return prepared.Data;
         var pack = name == "runtime_smoke_start" ? null : LegacySmokeEvidencePack.FromPlan(prepared.Plan);
+        if (pack is not null && effect?.MediaRedactor is not null)
+            pack = pack with { PackId = LegacySmokeMediaRedactor.Replacement };
         if (effect is not null) effect.DeclaredPack = pack;
         var result = runner is null ? _runs.Start(prepared.Plan, owner) : _runs.StartWithRunner(prepared.Plan, owner, runner, effect);
         if (name != "runtime_smoke_start") result["validation"] = ValidationSummary(prepared.Data);
-        if (pack is not null && result["run_id"] is not null) result["pack_manifest"] = pack.Descriptor();
+        if (pack is not null) result["pack_manifest"] = pack.Descriptor();
         if (name == "runtime_smoke_run_probe")
         {
             result["run_created"] = result["run_id"] is not null;

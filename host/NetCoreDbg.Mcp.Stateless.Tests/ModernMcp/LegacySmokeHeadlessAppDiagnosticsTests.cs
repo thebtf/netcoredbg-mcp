@@ -141,6 +141,31 @@ public sealed class LegacySmokeHeadlessAppDiagnosticsTests
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
 
+    [Fact]
+    public async Task DirectoryPoll_DoesNotTreatThePublishedEvidencePackAsANewReport()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        string scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            string report = Path.Combine(scratch, "report.json");
+            await File.WriteAllTextAsync(report, """{"observations":[{"status":"PASS","value":{"marker":"actual"}}]}""");
+            File.SetLastWriteTimeUtc(report, DateTime.UtcNow.AddMinutes(-1));
+            await File.WriteAllTextAsync(Path.Combine(scratch, "pack-manifest.json"), """{"schema":"netcoredbg.runtime_smoke.evidence_pack"}""");
+            await using var driver = await StartAsync(scratch);
+            var probe = Diagnostic();
+            var poll = new JsonObject { ["path"] = scratch, ["timeout_ms"] = 0 };
+            probe["poll"] = poll;
+            var found = await RunAsync(driver, probe);
+            Assert.Equal("actual", (string?)found["value"]?["observations"]?[0]?["value"]?["marker"]);
+            poll["since"] = found["value"]!["poll"]!["cursor"]!.DeepClone();
+            var stale = await RunAsync(driver, probe.DeepClone().AsObject());
+            Assert.Equal("BLOCKED", (string?)stale["status"]);
+            Assert.Equal("diagnostic JSON not observed after since cursor", (string?)stale["reason"]);
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]

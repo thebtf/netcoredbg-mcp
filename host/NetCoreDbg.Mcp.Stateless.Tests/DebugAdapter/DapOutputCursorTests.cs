@@ -50,7 +50,7 @@ public sealed class DapOutputCursorTests
     }
 
     [Fact]
-    public async Task IdleDurableCursorKeepsSelectedSourcesEmptyAcrossDebuggerChanges()
+    public async Task IdleDurableCursorFollowsOnlyTheFirstLaunchOwnedByItsRun()
     {
         const string prefix = "NetCoreDbg.Mcp.Stateless.DebugAdapter.";
         const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
@@ -116,6 +116,28 @@ public sealed class DapOutputCursorTests
             Assert.True(JsonNode.DeepEquals(sources, later["cursor"]?["sources"]));
             Assert.Empty(later["source_deltas"]!["debug_output"]!["entries"]!.AsArray());
             Assert.Empty(later["source_deltas"]!["trace_source"]!["entries"]!.AsArray());
+
+            var launched = new Output();
+            launched.Append("first line from this run", "stdout", 0);
+            launched.Append("second line", "stdout", 0);
+            var owned = Activator.CreateInstance(ProductType("LegacySmokeDebuggerOrigin"), [8L, "own-launch"])!;
+            var ownSource = Activator.CreateInstance(ProductType("LegacySmokeOutputSource"), [owned, launched.Buffer])!;
+            var publish = effect.GetType().GetMethod("PublishLaunch", instance)!;
+            publish.Invoke(effect, [owned, 17L]);
+            var first = Request(read, new { cursor, event_limit = 1 }, ownSource);
+            var page = first["source_deltas"]!["debug_output"]!;
+            Assert.Equal("first line from this run", (string?)page["entries"]![0]!["text"]);
+            Assert.True((bool?)page["limited"]);
+            Assert.Equal("own-launch", (string?)first["cursor"]!["sources"]!["debug_output"]!["session"]!["session_id"]);
+            var next = Request(read, new { cursor = first["cursor"] }, ownSource);
+            Assert.Equal("second line", (string?)next["source_deltas"]!["debug_output"]!["entries"]![0]!["text"]);
+            publish.Invoke(effect, [origin, 23L]);
+            foreach (var markToRead in new[] { cursor, first["cursor"] })
+            {
+                var stale = Request(read, new { cursor = markToRead }, source);
+                Assert.Empty(stale["source_deltas"]!["debug_output"]!["entries"]!.AsArray());
+                Assert.True((bool?)stale["source_deltas"]!["debug_output"]!["stale_cursor"]);
+            }
         }
         finally
         {

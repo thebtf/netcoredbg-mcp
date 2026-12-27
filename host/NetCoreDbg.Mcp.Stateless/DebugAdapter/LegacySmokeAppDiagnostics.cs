@@ -167,7 +167,7 @@ internal static class LegacySmokeAppDiagnostics
     {
         try
         {
-            var found = root?.FindNewestDiagnostic(path, static name => name.EndsWith(".json", OperatingSystem.IsWindows()
+            var found = root?.FindNewestDiagnostic(path, static name => IsReport(name) && name.EndsWith(".json", OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal), since, MaximumBytes, open: false, token);
             return found is { } selected ? (selected.Modified, Path.GetFileName(selected.Path)) : null;
         }
@@ -254,7 +254,7 @@ internal static class LegacySmokeAppDiagnostics
             }
             var versions = new HashSet<PinnedFrameSourceRoot.DiagnosticFileVersion>();
             if (directory == path)
-                _ = root.FindNewestDiagnostic(path, matcher!.IsMatch, null, MaximumBytes, open: false, token, CaptureVersion, identity);
+                _ = root.FindNewestDiagnostic(path, matcher!, null, MaximumBytes, open: false, token, CaptureVersion, identity);
             else
             {
                 try
@@ -562,7 +562,7 @@ internal static class LegacySmokeAppDiagnostics
                         evidence["reason"] = MissingMediaBoundary;
                         return (null, evidence);
                     }
-                    var selected = matcher is null ? null : scopedRoot.FindNewestDiagnostic(path, matcher.IsMatch, since, MaximumBytes, open: true,
+                    var selected = matcher is null ? null : scopedRoot.FindNewestDiagnostic(path, matcher, since, MaximumBytes, open: true,
                         token, eligible, media?.DirectoryIdentity);
                     using var file = matcher is null ? scopedRoot.OpenFile(path, MaximumBytes) : selected?.File;
                     if (file is null) throw new FileNotFoundException(missing);
@@ -726,8 +726,16 @@ internal static class LegacySmokeAppDiagnostics
 
     private static string ResolveFilePath(string raw, string? directory) => directory is null ? Path.GetFullPath(raw) : Path.GetFullPath(raw, directory);
 
-    private static Regex? FilePattern(FileAcquisition acquisition) => Text(acquisition.Options["pattern"]) is { } pattern
-        ? DiagnosticPattern(pattern) : acquisition.Kind == AcquisitionKind.Poll ? DiagnosticPattern("*.json") : null;
+    private static bool IsReport(string name) => !name.Equals(LegacySmokeEvidencePack.FileName,
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    private static Func<string, bool>? FilePattern(FileAcquisition acquisition)
+    {
+        string? pattern = Text(acquisition.Options["pattern"]);
+        if (pattern is null && acquisition.Kind != AcquisitionKind.Poll) return null;
+        var matcher = DiagnosticPattern(pattern ?? "*.json");
+        return name => IsReport(name) && matcher.IsMatch(name);
+    }
 
     private static Regex DiagnosticPattern(string pattern)
     {

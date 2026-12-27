@@ -134,8 +134,80 @@ public sealed class LegacySmokeEvidencePackTests
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
 
-    private static Task<ModernMcpProcessDriver> StartAsync(string root) => ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
-        ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"], StartupDirectory: root,
+    [Fact]
+    public async Task GeneratedProbe_PreservesLaunchContractAndNeverReplacesANewerRunsManifest()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        string scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            var args = JsonNode.Parse("""
+                {"name":"app-diagnostics-probe","probe":{"kind":"app_diagnostics","schema":"netcoredbg.runtime_smoke.diagnostics.v1",
+                 "app":{"name":"Headless"},"status":"BLOCKED","observations":[],"redaction":{"omit_fields":[]},
+                 "limits":{"max_text_length":240,"max_list_items":8,"max_json_bytes":32768}}}
+                """)!.AsObject();
+            string directory = Path.Combine(scratch, ".agent", "runtime-smoke", "app-diagnostics", "app-diagnostics-probe");
+            string path = Path.Combine(directory, "pack-manifest.json");
+            Assert.False(Directory.Exists(directory));
+            await using var driver = await StartAsync(scratch);
+            async Task<string> Publish(string owner)
+            {
+                var started = await CallAsync(driver, "runtime_smoke_run_probe", args, owner);
+                string id = Assert.IsType<string>((string?)started["run_id"]);
+                var expected = Assert.IsType<JsonObject>(started["generated_plan"]?["diagnostic_launch"]);
+                var result = await CallAsync(driver, "runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = id, ["timeout_ms"] = 5000 }, owner);
+                AssertBundle(result, id, "app-diagnostics-probe", "BLOCKED", true);
+                Assert.True(JsonNode.DeepEquals(expected, result["diagnostic_launch"]));
+                Assert.True(JsonNode.DeepEquals(expected, result["result"]?["diagnostic_launch"]));
+                Assert.Equal(id, (string?)JsonNode.Parse(await File.ReadAllTextAsync(path))?["run_id"]);
+                return id;
+            }
+            var first = await Publish("first");
+            var second = await Publish("second");
+            var reread = await CallAsync(driver, "runtime_smoke_evidence_bundle", new JsonObject { ["run_id"] = first }, "first");
+            AssertBundle(reread, first, "app-diagnostics-probe", "BLOCKED", false);
+            Assert.Equal(second, (string?)JsonNode.Parse(await File.ReadAllTextAsync(path))?["run_id"]);
+            const string other = """{"schema":"netcoredbg.runtime_smoke.evidence_pack","run_id":"unrelated"}""";
+            await File.WriteAllTextAsync(path, other);
+            var occupied = await CallAsync(driver, "runtime_smoke_evidence_bundle", new JsonObject { ["run_id"] = second }, "second");
+            AssertDescriptor(occupied, "app-diagnostics-probe", "BLOCKED", false);
+            Assert.Equal(other, await File.ReadAllTextAsync(path));
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Fact]
+    public async Task MissingRelativeReport_UsesConsumerDirectoryAndRefusesAnOutsideParent()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        string scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            var project = Directory.CreateDirectory(Path.Combine(scratch, "project")).FullName;
+            var cwd = Directory.CreateDirectory(Path.Combine(project, "consumer")).FullName;
+            await using var driver = await StartAsync(project, cwd);
+            var args = JsonNode.Parse("""
+                {"name":"missing","probe":{"kind":"app_diagnostics","schema":"netcoredbg.runtime_smoke.diagnostics.v1",
+                 "app":{"name":"Headless"},"status":"PASS","observations":[],"redaction":{"omit_fields":[]},
+                 "limits":{"max_text_length":240,"max_list_items":8,"max_json_bytes":32768},"wait_json":{"timeout_ms":0}}}
+                """)!.AsObject();
+            foreach (var target in new[] { "reports", "../../outside" })
+            {
+                args["probe"]!["wait_json"]!["path"] = target + "/missing.json";
+                var start = await CallAsync(driver, "runtime_smoke_run_probe", args);
+                var id = Assert.IsType<string>((string?)start["run_id"]);
+                var result = await CallAsync(driver, "runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = id, ["timeout_ms"] = 5000 });
+                AssertDescriptor(result, "missing", "BLOCKED", target == "reports");
+            }
+            Assert.True(File.Exists(Path.Combine(cwd, "reports", "pack-manifest.json")));
+            Assert.False(Directory.Exists(Path.Combine(project, "reports")));
+            Assert.False(Directory.Exists(Path.Combine(scratch, "outside")));
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    private static Task<ModernMcpProcessDriver> StartAsync(string root, string? startup = null) => ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+        ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"], StartupDirectory: startup ?? root,
         AdditionalEnvironment: new Dictionary<string, string?> { ["NETCOREDBG_PROJECT_ROOT"] = root, ["MCP_PROJECT_ROOT"] = null }));
 
     private static async Task<JsonObject> CallAsync(ModernMcpProcessDriver driver, string tool, JsonObject arguments, string owner = "pack-reader")

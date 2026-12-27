@@ -6,6 +6,7 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal sealed record LegacySmokeEvidencePack(string PackId, string Status)
 {
+    internal const string FileName = "pack-manifest.json";
     private static readonly Regex AbsolutePath = new(@"(?:^|[\s:='""(\[])[/\\]|[A-Za-z]:[/\\]", RegexOptions.CultureInvariant);
 
     internal static LegacySmokeEvidencePack? FromPlan(JsonObject plan) =>
@@ -23,7 +24,7 @@ internal sealed record LegacySmokeEvidencePack(string PackId, string Status)
     {
         ["pack_id"] = PackId,
         ["status"] = Status,
-        ["manifest_ref"] = "pack-manifest.json",
+        ["manifest_ref"] = FileName,
         ["materialized"] = materialized
     };
 
@@ -73,7 +74,7 @@ internal sealed record LegacySmokeEvidencePack(string PackId, string Status)
     private static IEnumerable<JsonObject> Objects(JsonNode? node) =>
         node is JsonArray array ? array.OfType<JsonObject>() : [];
 
-    internal JsonObject? Document(JsonObject result, out string? directory)
+    internal JsonObject? Document(JsonObject result, LegacySmokeAppDiagnostics.LaunchSource? launch, out string? directory)
     {
         directory = null;
         if ((bool?)result["final"] != true || Text(result["run_id"]) is not string runId || !SafeText(runId)) return null;
@@ -86,9 +87,8 @@ internal sealed record LegacySmokeEvidencePack(string PackId, string Status)
             if (probe["value"] is not JsonObject value) continue;
             if (evidenceDirectory is null && Text(probe["kind"]) == "app_diagnostics")
             {
-                string? path = AcquisitionPath(value["wait_json"]) ?? AcquisitionPath(value["poll"]);
-                if (path is not null)
-                    evidenceDirectory = Path.HasExtension(path) ? Path.GetDirectoryName(path) is { Length: > 0 } parent ? parent : "." : path;
+                evidenceDirectory = ReportDirectory(value["wait_json"], launch, poll: false)
+                    ?? ReportDirectory(value["poll"], launch, poll: true);
             }
             if (value["manifest"] is not JsonObject manifest) continue;
             foreach (var source in Objects(manifest["sources"]))
@@ -98,8 +98,9 @@ internal sealed record LegacySmokeEvidencePack(string PackId, string Status)
                 ids.Add(Text(projected["id"]));
             }
         }
-        if (evidenceDirectory is null && result["diagnostic_launch"] is JsonObject launch && launch["evidence"] is JsonObject evidence)
-            evidenceDirectory = Text(evidence["directory"]);
+        if (evidenceDirectory is null && result["diagnostic_launch"]?["evidence"] is JsonObject evidence &&
+            Text(evidence["directory"]) is { } declared)
+            evidenceDirectory = Path.GetFullPath(declared, launch?.WorkingDirectory ?? Environment.CurrentDirectory);
         if (evidenceDirectory is null) return null;
 
         var rollups = new JsonObject();
@@ -123,9 +124,29 @@ internal sealed record LegacySmokeEvidencePack(string PackId, string Status)
         };
     }
 
-    private static string? AcquisitionPath(JsonNode? node) => node is JsonObject acquisition
-        ? Text(acquisition["matched_path"]) ?? Text(acquisition["path"])
-        : null;
+    private static string? ReportDirectory(JsonNode? node, LegacySmokeAppDiagnostics.LaunchSource? launch, bool poll)
+    {
+        if (node is not JsonObject acquisition) return null;
+        if (Text(acquisition["matched_path"]) is { } matched) return Path.GetDirectoryName(Path.GetFullPath(matched));
+        if (Text(acquisition["path"]) is not { } raw) return null;
+        var declared = launch?.Contract["evidence"];
+        bool fromLaunch = raw == Text(declared?["directory"]) || raw == Text(declared?["path"]);
+        var path = fromLaunch && launch?.WorkingDirectory is { } cwd ? Path.GetFullPath(raw, cwd) : Path.GetFullPath(raw);
+        return poll || acquisition.ContainsKey("pattern") ? path : Path.GetDirectoryName(path);
+    }
+
+    internal static string? ExistingRunId(JsonObject manifest)
+    {
+        if (Text(manifest["schema"]) != "netcoredbg.runtime_smoke.evidence_pack" || Text(manifest["schema_version"]) != "1.0" ||
+            Text(manifest["pack_id"]) is null || Text(manifest["evidence_dir"]) != "." || manifest["sources"] is not JsonArray sources ||
+            manifest["rollups"] is not JsonObject rollups) return null;
+        foreach (var source in sources)
+            if (source is not JsonObject item || Text(item["id"]) is null || Text(item["status"]) is null ||
+                Text(item["kind"]) is null || Text(item["classification"]) is null) return null;
+        foreach (string field in new[] { "cleanup", "freshness", "redaction", "limits" })
+            if (rollups[field] is not JsonObject) return null;
+        return Text(manifest["run_id"]);
+    }
 
     private static JsonObject? ProjectSource(JsonObject source)
     {
@@ -144,7 +165,6 @@ internal sealed record LegacySmokeEvidencePack(string PackId, string Status)
                 projected["artifact_path"] = reference;
         }
 
-        // Freshness can also hold the entire live process, module and workspace inventory.
         foreach (string field in new[] { "freshness", "redaction", "limits" })
         {
             if (source[field] is not JsonObject details) continue;

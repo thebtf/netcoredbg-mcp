@@ -85,6 +85,13 @@ internal sealed class LegacyRuntimeSmokeEffect
     internal Action<string, JsonObject>? DiagnosticAcquisitionProgress { get; set; }
     internal LinuxFileObservationSession? DiagnosticFileObservation { get; set; }
     internal LegacySmokeDebuggerOrigin? CursorOrigin { get; set; }
+    internal (LegacySmokeDebuggerOrigin Origin, long TraceSequence)? FirstLaunch { get; private set; }
+
+    internal void PublishLaunch(LegacySmokeDebuggerOrigin origin, long traceSequence)
+    {
+        FirstLaunch ??= (origin, traceSequence);
+        CursorOrigin = origin;
+    }
     internal LegacySmokeUiBinding? Ui { get; init; }
     internal Func<Task<string?>>? DisconnectUi { get; set; }
     internal Func<Task<JsonObject?>>? V1DisconnectUi { get; init; }
@@ -478,6 +485,13 @@ internal sealed class LegacyRuntimeSmokeRuns
             };
             bool selectedMedia = run.Effect?.MediaRedactor is not null;
             var origin = run.Effect?.CursorOrigin;
+            if (run.Effect?.FirstLaunch is { } launch && launch.Origin == origin)
+            {
+                if (outputCursor is { Origin: null } idleOutput)
+                    outputCursor = idleOutput with { Origin = origin };
+                if (traceCursor is { Origin: null } idleTrace)
+                    traceCursor = idleTrace with { Origin = origin, AfterSequence = launch.TraceSequence };
+            }
             if (outputCursor is { } start)
             {
                 var page = outputSource is { } source && source.Origin == start.Origin && start.Origin == origin
@@ -933,41 +947,47 @@ internal sealed class LegacyRuntimeSmokeRuns
         if (Text(data["run_id"]) is not { } id || data["events"] is not JsonArray) return;
         LegacySmokeEvidencePack? pack;
         JsonObject? result;
-        string? project;
+        Run run;
         lock (_gate)
         {
-            if (Find(id, owner) is not { } run) return;
+            if (Find(id, owner) is not { } found) return;
+            run = found;
             pack = run.Effect?.DeclaredPack;
             result = (bool?)data["final"] == true ? run.Result : null;
-            project = run.Effect?.DiagnosticProjectRoot;
         }
         if (result is not null) pack = LegacySmokeEvidencePack.FromResult(result, pack);
         if (pack is null) return;
+        if (run.Effect?.MediaRedactor is { } redactor) pack = pack with { PackId = redactor.RedactLabel(pack.PackId) };
 
-        bool published = result is not null && project is not null && TryWritePack(pack, result, project);
+        bool published = result is not null && run.Effect?.DiagnosticProjectRoot is { } project && TryWritePack(run, pack, result, project);
         var descriptor = pack.Descriptor(published);
         data["pack_manifest"] = descriptor;
         if (data["result"] is JsonObject summary) summary["pack_manifest"] = descriptor.DeepClone();
     }
 
-    private bool TryWritePack(LegacySmokeEvidencePack pack, JsonObject result, string project)
+    private bool TryWritePack(Run run, LegacySmokeEvidencePack pack, JsonObject result, string project)
     {
         try
         {
-            if (pack.Document(result, out var directory) is not { } document || string.IsNullOrEmpty(directory)) return false;
-            var destination = Path.Combine(Path.GetFullPath(directory, project), "pack-manifest.json");
+            if (pack.Document(result, run.Effect?.DiagnosticLaunch, out var directory) is not { } document || directory is null) return false;
+            var destination = Path.Combine(directory, LegacySmokeEvidencePack.FileName);
             var bytes = JsonSerializer.SerializeToUtf8Bytes(document);
             if (bytes.Length > MaxResultBytes) return false;
             lock (_packGate)
             {
                 using var scope = LegacyFixtureWriteScope.Open(project);
+                scope.EnsureParentDirectory(destination);
                 if (scope.ValidateDestination(destination))
                 {
                     using var existing = LegacyFixtureRestoreExecution.OpenBaseline(destination, out _);
                     if (existing.Length > MaxResultBytes || JsonNode.Parse(existing) is not JsonObject current ||
-                        Text(current["schema"]) != "netcoredbg.runtime_smoke.evidence_pack" || Text(current["run_id"]) is null)
-                        return false;
-                    if (JsonNode.DeepEquals(current, document)) return true;
+                        LegacySmokeEvidencePack.ExistingRunId(current) is not { } previousId) return false;
+                    if (previousId == run.Id) return JsonNode.DeepEquals(current, document);
+                    lock (_gate)
+                    {
+                        if (!_runs.ContainsKey(run.Id) || _runs.TryGetValue(previousId, out var previous) && previous.Started >= run.Started)
+                            return false;
+                    }
                 }
                 using var output = scope.OpenDestination(destination);
                 output.Write(bytes);
@@ -1142,6 +1162,11 @@ internal sealed class LegacyRuntimeSmokeRuns
             ["cleanup"] = (payload["compact"]?["cleanup"] ?? payload["cleanup"])?.DeepClone(),
             ["next_actions"] = final ? new JsonArray("runtime_smoke_get_result", "runtime_smoke_run_plan") : new JsonArray("runtime_smoke_wait_for_result", "runtime_smoke_get_result", "runtime_smoke_stop")
         };
+        if (payload["diagnostic_launch"] is JsonObject launch)
+        {
+            bundle["diagnostic_launch"] = launch.DeepClone();
+            if (bundle["result"] is JsonObject summary) summary["diagnostic_launch"] = launch.DeepClone();
+        }
         if (payload["cleanup_contract"] is { } contract)
         {
             bundle["contaminated"] = true;

@@ -4992,7 +4992,7 @@ internal static partial class Program
                 generation = publishedGeneration;
                 sessionId = publishedSessionId;
                 uiAuthority = new SmokeUiAuthority { PlanLaunch = true };
-                runEffect.CursorOrigin = new(publishedGeneration, publishedSessionId);
+                runEffect.PublishLaunch(new(publishedGeneration, publishedSessionId), _legacyTraceAppendCount);
                 if (cleanup.Scope is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId,
                     v1 ? V1Stopped : null, v1 ? DisconnectV1Ui : null);
                 if (v1)

@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
@@ -49,6 +50,35 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
     }
 
     internal bool ValidateDestination(string absolutePath) => BindDestination(GetRelativeDestination(absolutePath))?.Identity is not null;
+
+    internal void EnsureParentDirectory(string absolutePath)
+    {
+        string relative = GetRelativeDestination(absolutePath);
+        if (_windowsPins is not null)
+        {
+            PinWindowsDestinationParent(relative, create: true);
+            return;
+        }
+
+        var parent = _root;
+        try
+        {
+            foreach (var component in relative.Split('/')[..^1])
+            {
+                if (MakeDirectory(parent, component, 448) != 0 && Marshal.GetLastPInvokeError() != 17) // 0700, EEXIST
+                    throw new IOException("Could not create the evidence directory.", new Win32Exception(Marshal.GetLastPInvokeError()));
+                var child = DarwinRegularJsonFile.Supported
+                    ? DarwinRegularJsonFile.OpenFixtureDirectory(parent, component)
+                    : LinuxRegularJsonFile.OpenScopedDestinationParent(parent, component);
+                if (parent != _root) parent.Dispose();
+                parent = child;
+            }
+        }
+        finally { if (parent != _root) parent.Dispose(); }
+    }
+
+    [DllImport("libc", EntryPoint = "mkdirat", SetLastError = true)]
+    private static extern int MakeDirectory(SafeFileHandle parent, [MarshalAs(UnmanagedType.LPUTF8Str)] string name, uint mode);
 
     internal FileStream OpenDestination(string absolutePath)
     {
@@ -124,7 +154,7 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
         else for (var index = _windowsPins.Count - 1; index >= 0; index--) _windowsPins[index].Dispose();
     }
 
-    private (SafeFileHandle Parent, string Name)? PinWindowsDestinationParent(string relative)
+    private (SafeFileHandle Parent, string Name)? PinWindowsDestinationParent(string relative, bool create = false)
     {
         var pins = _windowsPins!;
         var parents = _windowsParents!;
@@ -137,8 +167,12 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
             path = Path.Combine(path, component);
             if (!parents.TryGetValue(path, out var child))
             {
-                try { child = NativeShimStage.OpenExistingDirectory(parent, component); }
-                catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 2 or 3 }) { return null; }
+                try
+                {
+                    child = create ? NativeShimStage.OpenOrCreateDirectory(parent, component)
+                        : NativeShimStage.OpenExistingDirectory(parent, component);
+                }
+                catch (IOException exception) when (!create && exception.InnerException is Win32Exception { NativeErrorCode: 2 or 3 }) { return null; }
                 try { NativeShimStage.RequireDirectoryHandle(child); }
                 catch { child.Dispose(); throw; }
                 pins.Add(child);
