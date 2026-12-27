@@ -35,38 +35,34 @@ PATCH v0.23.17 исправляет окружение запуска с `null` 
 | Проверить исправление | Выполняет ограниченный runtime-smoke plan с cleanup, output checkpoints, freshness checks и записанным evidence. |
 | Искать по проекту | Находит C# symbols и references, читает source context или выполняет ограниченный запрос `search_source`. |
 
-Python-пакет остаётся точкой входа по умолчанию. Его wheel не содержит исполняемый
-файл опционального .NET preview. Исправленный preview поставляется отдельно;
-B3 native `step_over` и Native Scene Probe остаются исходниками современного
-.NET host и не добавляют инструменты в каталог Python.
+## Как попробовать .NET и сохранить текущие настройки
 
-Собранный из исходников stateful host также принимает MCP-клиентов, использующих
-`initialize`. Его каталог и обязательный `debugSessionId` остаются native API,
-а не контрактом Python. Совместимость старых клиентов, ресурсы и полный каталог
-ещё не перенесены (Engram #552). Отдельный опубликованный read-only preview
-по-прежнему поддерживает только современный протокол.
+Стабильной версией остаётся Python 0.23.17. Сервер на .NET работает без Python.
+Выберите [предварительную сборку для Windows x64](https://github.com/thebtf/netcoredbg-mcp/releases/tag/native-preview-fc5bc1a3)
+или [отдельную версию для Linux x64](https://github.com/thebtf/netcoredbg-mcp/releases/tag/native-opt-in-linux-x64-93bb5f38).
+Проверьте и распакуйте архив по инструкции на странице выпуска. Сохраните
+всю папку. Для загрузки отладчика может понадобиться интернет, а для самого
+приложения — среда выполнения или SDK.
 
-Если в настройках клиента указан конкретный проект, при переходе на .NET запусти
-`--legacy-compat --setup --project ПУТЬ` из каталога, относительно которого задан путь.
-В конфигурации сохранится абсолютный путь. Клиент сможет запускаться из другой папки.
-Без явного пути настройка использует `--project-from-cwd`. Если указанной папки нет,
-сервер сообщит об ошибке и не выдаст конфигурацию для другого проекта.
+Сохраните настройки MCP. Добавьте конфигурацию, которую выдаст команда `setup`,
+в отдельный профиль клиента. Перед переключением остановите текущую сессию.
+Чтобы вернуться к прежней версии, остановите сессию .NET и откройте сохранённый
+профиль с исходной установкой Python.
 
-В собранном из исходников stateful host доступен экспериментальный режим
-`--legacy-compat` для **одной console-сессии в процессе**. Он предоставляет
-в том числе `start_debug`, `attach_debug`, `get_debug_state`, `debuggee_activity`, `get_threads`, `get_call_stack`,
-`get_scopes`, `get_variables`, `evaluate_expression`, `set_variable`,
-`add_breakpoint`, `remove_breakpoint`, `add_function_breakpoint`, `remove_function_breakpoint`, `list_breakpoints`, `clear_breakpoints`, `configure_exceptions`, `get_exception_info`,
-`get_stop_context`, `get_exception_context`, `create_snapshot`, `list_snapshots`,
-`diff_snapshots`, `analyze_collection`, `summarize_object`, `get_modules`, `get_progress`, `get_loaded_sources`, `get_step_in_targets`, `read_memory`, `write_memory`, `disassemble`, `get_locations`,
-`step_over`, `step_into`, `step_out`, `pause_execution`, `continue_execution`,
-`get_output`, `get_output_tail`, `search_output`, `output_checkpoint`, `output_assert_since`, `verify_debug_freshness`,
-`get_build_diagnostics`, `stop_debug`, `restart_debug`, `terminate_debug`, `find_code_symbol`,
-`find_code_references` и `get_source_context`. Debug-команды используют неявную
-привязку сессии и отдельные форматы ответов в стиле Python.
-Без флага native API не меняется. Python backend не используется, установленный
-Python остаётся вариантом по умолчанию; это не
-полная совместимость #552.
+## Режим совместимости в сборке из исходников
+
+Для клиентов, которые используют интерфейс Python, укажите `--legacy-compat`.
+Один процесс сервера ведёт одну сессию отладки. В каталоге 135 инструментов,
+8 промптов и 4 ресурса, в том числе средства управления окнами Windows и
+запуска проверочных сценариев. Доступность действий зависит от платформы.
+Проверяйте интерактивные действия на отдельном рабочем столе Windows.
+В опубликованных сборках может ещё не быть изменений, описанных ниже.
+Без флага сервер использует интерфейс с явным `debugSessionId`.
+
+Если проект задан явно, запустите `--legacy-compat setup --project ПУТЬ`
+из папки, относительно которой указан путь. В настройках сохранится абсолютный
+путь. Без него сервер использует `--project-from-cwd`. Если папка не существует,
+сервер сообщит об ошибке и не выдаст настройки для другого проекта.
 
 Для экспериментального Windows x64 bundle команда `tools/native-bundle/NativeBundle.proj`
 собирает host, compiler и bridge как самодостаточные приложения на .NET 10; для
@@ -74,11 +70,17 @@ Python остаётся вариантом по умолчанию; это не
 preview сохраняют прежние runtime targets. Это не установленный релиз и не
 подтверждение работы UI. Команда сборки приведена в [английском README](README.md).
 
-The source-built `attach_debug` route is Windows-only. It retains the target
-handle, sends at most one non-terminating disconnect and reports CLR detach as
-unconfirmed. Cleanup can wait for the target to exit; safety after an unexpected
-host or adapter exit is not established. An unsupported `terminate_debug`
-uses the same retained owner and unconfirmed-detach reporting.
+В режиме совместимости `attach_debug` рассчитан на Windows, Linux x64 и arm64,
+а также на Mac с процессорами Intel и Apple Silicon. В Linux и macOS используйте
+подходящую версию netcoredbg и процесс своего пользователя. В macOS отладчик
+может найти процесс по PID уже после проверки. Если исходный процесс успел
+завершиться, сервер не гарантирует, что отладчик выберет именно его.
+
+При `stop_debug` сервер запрашивает отсоединение без завершения внешнего
+процесса. Ответ отладчика сам по себе не доказывает, что CLR отсоединилась
+и процесс продолжает работать. Если результат неизвестен, сервер сообщает
+об этом и сохраняет контроль до подтверждения очистки. Он не повторяет
+команду, которая могла дойти до отладчика.
 
 `write_memory` is destructive and capability-gated. An uncertain write may
 have changed memory and must not be retried automatically; cleanup can close
@@ -252,6 +254,13 @@ source context стека, определение типа приложения,
 `runtime_smoke_wait_for_result` принимает время ожидания больше 30 секунд.
 При чтении можно запросить больше 128 событий. На количество хранимых событий это не влияет.
 
+При постраничном чтении сохраняйте `cursor` последнего полученного события.
+Поле `next_cursor` в окне событий указывает на конец журнала, даже если часть
+записей ещё не прочитана. При `agent_mode=true` для продолжения используйте
+`agent_mode.next_request`. Если без этого режима вызвать `runtime_smoke_get_event_delta`
+с `event_limit=0`, ответ укажет на конец журнала. Для чтения непросмотренных
+записей передайте исходный курсор.
+
 `get_call_stack` выбирает верхний кадр и контекст текущей остановки для scopes,
 variables и evaluation. Выбор принадлежит этому mux-клиенту: если другой клиент
 запросил стек, запроси свой стек снова. Клиентов без mux ID различить нельзя.
@@ -355,10 +364,14 @@ Python. По умолчанию native хранит до 100 000 кодовых 
 tail ограничено знаковым 64-битным целым. Эти лимиты и доставка событий native
 могут отличаться от Python.
 
-`stealth_mode=true` и неизвестные аргументы отклоняются. По умолчанию `pre_build=true`, но native
-pre-build требует явный `build_project`; для готового бинарного файла задайте
-`pre_build=false`. Ограничения native launch profile, окружения и очистки
-процессов сохраняются. До переключения нужна отдельная проверка клиента.
+В Windows параметр `stealth_mode=true` у `start_debug` просит сервер вернуть
+на передний план прежнее окно после запуска. Этот режим не создаёт отдельный
+рабочий стол или второй указатель мыши. Для кнопок с поддержкой InvokePattern
+используйте `ui_invoke`. Если подтверждение не пришло, сначала проверьте,
+отреагировало ли приложение.
+
+`start_debug` отклоняет неизвестные аргументы. При `pre_build=true` (по умолчанию)
+укажите `build_project`. Для запуска готового приложения задайте `pre_build=false`.
 
 
 В собранном из исходников .NET host `start_debug` принимает `args`, `cwd` и

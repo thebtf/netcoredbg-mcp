@@ -35,35 +35,28 @@ describe its scope and verification boundaries; this checkout also contains unre
 | Verify a repair | Run a bounded runtime-smoke plan with cleanup, output checkpoints, freshness checks, and recorded evidence. |
 | Search a project | Find C# symbols and references, read source context, or run a bounded `search_source` query. |
 
-The Python package remains the default consumer entry point. Its wheel does not
-bundle the opt-in .NET preview executable. Corrected preview delivery is separate;
-B3 native `step_over`, the native step pair and Native Scene Probe work remain
-modern-host source-only and add no tools to the Python catalog.
+## Try .NET without changing your current client
 
-The source-built stateful host also accepts initialize-era MCP clients through
-the SDK's version negotiation. Its catalog and explicit `debugSessionId` inputs
-remain native, not the Python tool contract; legacy-client cutover, resources,
-and full catalog parity are still open (Engram #552). The separate published
-read-only preview retains its modern-only protocol boundary.
+Python 0.23.17 remains the stable release. The .NET server runs without Python.
+Choose the [Windows x64 preview](https://github.com/thebtf/netcoredbg-mcp/releases/tag/native-preview-fc5bc1a3)
+or the [Linux x64 opt-in](https://github.com/thebtf/netcoredbg-mcp/releases/tag/native-opt-in-linux-x64-93bb5f38).
+Follow that release’s verification and setup instructions. Keep the full extracted
+directory. The debugger may need a download, and the application you debug may
+need its own runtime or SDK.
 
-The source-built stateful host has an experimental, explicitly selected
-`--legacy-compat` mode for a **single process-local console session**. It exposes
-only `start_debug`, `attach_debug`, `get_debug_state`, `debuggee_activity`, `get_threads`, `get_call_stack`,
-`get_scopes`, `get_variables`, `evaluate_expression`, `quick_evaluate`, `set_variable`,
-`add_breakpoint`, `remove_breakpoint`, `add_function_breakpoint`, `remove_function_breakpoint`, `list_breakpoints`, `clear_breakpoints`, `configure_exceptions`, `get_exception_info`,
-`get_stop_context`, `get_exception_context`, `create_snapshot`, `list_snapshots`,
-`diff_snapshots`, `analyze_collection`, `summarize_object`, `get_modules`, `get_progress`, `get_loaded_sources`, `get_step_in_targets`, `read_memory`, `write_memory`, `disassemble`, `get_locations`,
-`step_over`, `step_into`, `step_out`, `pause_execution`, `continue_execution`,
-`get_output`, `get_output_tail`, `search_output`, `output_checkpoint`, `output_assert_since`, `verify_debug_freshness`,
-`get_build_diagnostics`, `stop_debug`, `cleanup_processes`, `restart_debug`, `terminate_debug`, `find_code_symbol`,
-`find_code_references`, `get_source_context`, `search_source`, `add_tracepoint`,
-`remove_tracepoint`, `get_trace_log`, `clear_trace_log`, `mark_trace_cursor`,
-`get_trace_delta`, `instrumentation_group_create`, `instrumentation_group_inspect`,
-`instrumentation_group_clear`, and `debug_hygiene_preflight`. Debug operations use implicit session binding
-and selected Python-style response envelopes.
-Without the flag the native catalog and explicit session contract are unchanged.
-This mode does not use the Python backend and
-does not change the installed Python default or provide full #552 compatibility.
+Save your MCP settings and put the entry printed by setup in a separate client
+profile. Stop the current session before switching. To switch back, stop the
+.NET session and reopen the saved profile with your original Python installation.
+
+## .NET compatibility mode in this checkout
+
+Use `--legacy-compat` for clients that expect the Python interface. Each server
+process manages one implicit debug session. It advertises 135 tools, 8 prompts
+and 4 resources, including Windows desktop tools and runtime smoke plans.
+The catalog is not a guarantee that every action works on every platform.
+Use an isolated Windows desktop for interactive tests. Published builds can
+predate changes described below. Without the flag, the native API uses explicit
+`debugSessionId` values.
 
 At host startup, the legacy route uses a nonempty `NETCOREDBG_PATH` as given.
 Otherwise it searches `~/.netcoredbg-mcp/netcoredbg/` (including one directory
@@ -505,11 +498,19 @@ result must fit 256 KiB. The explicit `debugSessionId` interface still accepts
 pages of 1–256 frames. `runtime_smoke_wait_for_result` accepts waits longer than
 30 seconds. Event reads accept limits above 128 without changing retention.
 
-`stealth_mode=true` and unrecognized arguments are rejected. Python's
-`pre_build=true` default is retained, but native pre-build requires an explicit
-`build_project`; use `pre_build=false` for an existing binary. Native launch
-profile, environment and process cleanup limitations still apply. This source
-mode requires separate consumer verification before any cutover.
+For paged reads, keep the last event’s `cursor`. The `next_cursor` in the event
+window marks the end of the log, which may be beyond the page you received.
+With `agent_mode=true`, follow `agent_mode.next_request` to read the next page.
+For a plain `runtime_smoke_get_event_delta` request with `event_limit=0`, keep
+your original cursor to resume reading. The empty reply reports the end of the log.
+
+On Windows, `start_debug(stealth_mode=true)` asks the server to restore the
+previous foreground window after launch. This does not create an isolated desktop
+or a second mouse pointer. Use `ui_invoke` for a button that supports InvokePattern.
+If delivery is unknown, check the application before deciding whether to try again.
+
+`start_debug` rejects unknown arguments. The default `pre_build=true` requires
+an explicit `build_project`. Set `pre_build=false` to use an existing binary.
 
 
 The source-built stateful host accepts `args`, `cwd`, and `stopAtEntry` in
