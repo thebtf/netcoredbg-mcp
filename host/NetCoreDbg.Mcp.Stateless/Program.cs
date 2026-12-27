@@ -2180,6 +2180,12 @@ internal static partial class Program
                             : data["run_id"] is not null
                                 ? new[] { "runtime_smoke_wait_for_result", "runtime_smoke_get_result", "runtime_smoke_stop" }
                                 : new[] { "runtime_smoke_validate_probe", "runtime_smoke_validate_plan" };
+                    if (name is "runtime_smoke_wait_for_result" or "runtime_smoke_evidence_bundle" or "runtime_smoke_get_event_delta")
+                    {
+                        _legacyGate.Release();
+                        gateHeld = false;
+                        _legacySmoke.AttachEvidencePack(data, muxId);
+                    }
                     var response = Result(new { state, next_actions = ExtendLegacyActions(state, next), message = "Native runtime smoke result.", data }, false);
                     return response.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumSerializedInspectionBytes
                         ? response : LegacyError("Runtime smoke result exceeds 256 KiB.", state);

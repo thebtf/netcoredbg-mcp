@@ -48,7 +48,7 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
             : LinuxRegularJsonFile.OpenScopedDirectory(root));
     }
 
-    internal void ValidateDestination(string absolutePath) => BindDestination(GetRelativeDestination(absolutePath));
+    internal bool ValidateDestination(string absolutePath) => BindDestination(GetRelativeDestination(absolutePath))?.Identity is not null;
 
     internal FileStream OpenDestination(string absolutePath)
     {

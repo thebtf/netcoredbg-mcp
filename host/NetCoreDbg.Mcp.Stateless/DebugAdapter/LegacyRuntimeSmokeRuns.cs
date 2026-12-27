@@ -47,16 +47,27 @@ internal readonly record struct LegacySmokeDebuggerOrigin(long Generation, strin
     internal JsonObject Token() => new() { ["generation"] = Generation, ["session_id"] = SessionId };
 }
 internal readonly record struct LegacySmokeOutputSource(LegacySmokeDebuggerOrigin Origin, DapOutputBuffer Buffer);
-internal readonly record struct LegacySmokeOutputCursor(LegacySmokeDebuggerOrigin Origin, DapOutputBuffer.DeltaPosition Position)
+internal readonly record struct LegacySmokeOutputCursor(LegacySmokeDebuggerOrigin? Origin, DapOutputBuffer.DeltaPosition Position)
 {
-    internal JsonObject Token() => new()
+    internal static LegacySmokeOutputCursor Idle => new(null, new(0, 0));
+
+    internal JsonObject Token()
     {
-        ["after_sequence"] = Position.AfterSequence, ["trimmed_before"] = Position.DiscardedThrough,
-        ["session"] = Origin.Token(),
-    };
+        var token = new JsonObject { ["after_sequence"] = Position.AfterSequence, ["trimmed_before"] = Position.DiscardedThrough };
+        if (Origin is { } origin) token["session"] = origin.Token();
+        return token;
+    }
 }
 
-internal readonly record struct LegacySmokeTraceCursor(LegacySmokeDebuggerOrigin Origin, long AfterSequence, JsonElement Token);
+internal readonly record struct LegacySmokeTraceCursor(LegacySmokeDebuggerOrigin? Origin, long AfterSequence, JsonElement Token)
+{
+    internal static JsonObject IdleToken() => new()
+    {
+        ["after_timestamp"] = null, ["after_ordinal"] = 0, ["global_after_timestamp"] = null, ["global_after_ordinal"] = 0,
+        ["tracepoint_id"] = null, ["buffer_start_timestamp"] = null, ["buffer_size"] = 0,
+        ["append_generation"] = 0, ["drop_generation"] = 0,
+    };
+}
 internal readonly record struct LegacySmokeTraceSource(LegacySmokeDebuggerOrigin Origin,
     Func<LegacySmokeTraceCursor?, int, (JsonObject Cursor, JsonObject? Delta)> Read);
 
@@ -83,6 +94,7 @@ internal sealed class LegacyRuntimeSmokeEffect
     internal bool BaselineCleanupUnconfirmed { get; set; }
     internal string? FixtureProjectRoot { get; init; }
     internal string? DiagnosticProjectRoot { get; init; }
+    internal LegacySmokeEvidencePack? DeclaredPack { get; set; }
     internal LegacySmokeAppDiagnostics.LaunchSource? DiagnosticLaunch { get; set; }
     internal LegacyRuntimeSmokeTracepointScope? Tracepoints { get; init; }
     internal LegacyRuntimeSmokeCleanupScope? PlanCleanup { get; init; }
@@ -151,6 +163,7 @@ internal sealed class LegacyRuntimeSmokeRuns
     private readonly LinuxFileObservationOwnership _fileOwnership;
     private readonly TimeProvider _clock = TimeProvider.System;
     private readonly object _gate = new();
+    private readonly object _packGate = new();
     private readonly Dictionary<string, Run> _runs = new(StringComparer.Ordinal);
     private readonly Queue<string> _completed = new();
     private Run? _active;
@@ -400,28 +413,33 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
     }
 
-    public JsonObject MarkEventCursor(string runId, string? owner, LegacySmokeOutputSource? output = null, bool includeDiagnostics = false,
-        LegacySmokeTraceSource? trace = null)
+    public JsonObject MarkEventCursor(string runId, string? owner, (bool DebugOutput, bool TraceSource, bool AppDiagnostics) include,
+        LegacySmokeOutputSource? output, LegacySmokeTraceSource? trace)
     {
         lock (_gate)
         {
             Run? run = Find(runId, owner);
             if (run is null) return MissingDelta(runId, 0, 0);
             var cursor = Cursor(run, run.Events.Count);
-            if (output is { } source && source.Origin == run.Effect?.CursorOrigin)
-                cursor["sources"] = new JsonObject { ["debug_output"] = new LegacySmokeOutputCursor(source.Origin, source.Buffer.MarkDelta()).Token() };
-            if (trace is { } traceSource && traceSource.Origin == run.Effect?.CursorOrigin)
+            JsonObject Sources() => (JsonObject)(cursor["sources"] ??= new JsonObject());
+            if (run.Effect?.CursorOrigin is { } origin)
             {
-                var sources = (JsonObject)(cursor["sources"] ??= new JsonObject());
-                var (mark, _) = traceSource.Read(null, 0);
-                mark["session"] = traceSource.Origin.Token();
-                sources["trace_source"] = mark;
+                if (include.DebugOutput && output is { } source && source.Origin == origin)
+                    Sources()["debug_output"] = new LegacySmokeOutputCursor(origin, source.Buffer.MarkDelta()).Token();
+                if (include.TraceSource && trace is { } traceSource && traceSource.Origin == origin)
+                {
+                    var (mark, _) = traceSource.Read(null, 0);
+                    mark["session"] = origin.Token();
+                    Sources()["trace_source"] = mark;
+                }
             }
-            if (includeDiagnostics && DiagnosticMark(run) is { } diagnostic)
+            else
             {
-                var sources = (JsonObject)(cursor["sources"] ??= new JsonObject());
-                sources["app_diagnostics"] = diagnostic.Token();
+                if (include.DebugOutput) Sources()["debug_output"] = LegacySmokeOutputCursor.Idle.Token();
+                if (include.TraceSource) Sources()["trace_source"] = LegacySmokeTraceCursor.IdleToken();
             }
+            if (include.AppDiagnostics && DiagnosticMark(run) is { } diagnostic)
+                Sources()["app_diagnostics"] = diagnostic.Token();
             return new JsonObject
             {
                 ["status"] = "PASS",
@@ -459,12 +477,13 @@ internal sealed class LegacyRuntimeSmokeRuns
                 ["next_actions"] = new JsonArray("runtime_smoke_get_event_delta", "runtime_smoke_mark_event_cursor", "runtime_smoke_evidence_bundle", "runtime_smoke_tail_events")
             };
             bool selectedMedia = run.Effect?.MediaRedactor is not null;
+            var origin = run.Effect?.CursorOrigin;
             if (outputCursor is { } start)
             {
-                var page = outputSource is { } source && source.Origin == start.Origin && start.Origin == run.Effect?.CursorOrigin
+                var page = outputSource is { } source && source.Origin == start.Origin && start.Origin == origin
                     ? source.Buffer.ReadDelta(start.Position, Math.Min(limit, MaxOutputPageEntries))
-                    : new DapOutputBuffer.Delta(start.Position, [], 0, true, 0);
-                if (!selectedMedia || start.Origin == run.Effect?.CursorOrigin)
+                    : new DapOutputBuffer.Delta(start.Position, [], 0, start.Origin is not null || origin is not null, 0);
+                if (start.Origin is null || !selectedMedia || start.Origin == origin)
                     cursor["sources"] = new JsonObject { ["debug_output"] = new LegacySmokeOutputCursor(start.Origin, page.Next).Token() };
                 var entries = new JsonArray();
                 foreach (var entry in page.Entries)
@@ -492,7 +511,7 @@ internal sealed class LegacyRuntimeSmokeRuns
             {
                 var tokens = (JsonObject)(cursor["sources"] ??= new JsonObject());
                 var deltas = (JsonObject)(delta["source_deltas"] ??= new JsonObject());
-                if (traceSource is { } reader && reader.Origin == trace.Origin && trace.Origin == run.Effect?.CursorOrigin)
+                if (traceSource is { } reader && reader.Origin == trace.Origin && trace.Origin == origin)
                 {
                     var (next, page) = reader.Read(trace, limit);
                     next["session"] = reader.Origin.Token();
@@ -501,14 +520,16 @@ internal sealed class LegacyRuntimeSmokeRuns
                 }
                 else
                 {
-                    if (!selectedMedia)
+                    if (trace.Origin is not { } traceOrigin)
+                        tokens["trace_source"] = LegacySmokeTraceCursor.IdleToken();
+                    else if (!selectedMedia)
                         tokens["trace_source"] = JsonNode.Parse(trace.Token.GetRawText());
-                    else if (trace.Origin == run.Effect?.CursorOrigin)
-                        tokens["trace_source"] = new JsonObject { ["session"] = trace.Origin.Token(), ["after_sequence"] = trace.AfterSequence };
+                    else if (traceOrigin == origin)
+                        tokens["trace_source"] = new JsonObject { ["session"] = traceOrigin.Token(), ["after_sequence"] = trace.AfterSequence };
                     deltas["trace_source"] = new JsonObject
                     {
-                        ["entries"] = new JsonArray(), ["available"] = 0, ["limit"] = limit,
-                        ["limited"] = false, ["stale_cursor"] = true, ["dropped_count"] = 0, ["truncated"] = false,
+                        ["entries"] = new JsonArray(), ["available"] = 0, ["limit"] = limit, ["limited"] = false,
+                        ["stale_cursor"] = trace.Origin is not null || origin is not null, ["dropped_count"] = 0, ["truncated"] = false,
                     };
                 }
             }
@@ -904,6 +925,59 @@ internal sealed class LegacyRuntimeSmokeRuns
             {
                 if (--run.CancelUsers == 0 && run.Completion.Task.IsCompleted) run.Cancellation.Dispose();
             }
+        }
+    }
+
+    internal void AttachEvidencePack(JsonObject data, string? owner)
+    {
+        if (Text(data["run_id"]) is not { } id || data["events"] is not JsonArray) return;
+        LegacySmokeEvidencePack? pack;
+        JsonObject? result;
+        string? project;
+        lock (_gate)
+        {
+            if (Find(id, owner) is not { } run) return;
+            pack = run.Effect?.DeclaredPack;
+            result = (bool?)data["final"] == true ? run.Result : null;
+            project = run.Effect?.DiagnosticProjectRoot;
+        }
+        if (result is not null) pack = LegacySmokeEvidencePack.FromResult(result, pack);
+        if (pack is null) return;
+
+        bool published = result is not null && project is not null && TryWritePack(pack, result, project);
+        var descriptor = pack.Descriptor(published);
+        data["pack_manifest"] = descriptor;
+        if (data["result"] is JsonObject summary) summary["pack_manifest"] = descriptor.DeepClone();
+    }
+
+    private bool TryWritePack(LegacySmokeEvidencePack pack, JsonObject result, string project)
+    {
+        try
+        {
+            if (pack.Document(result, out var directory) is not { } document || string.IsNullOrEmpty(directory)) return false;
+            var destination = Path.Combine(Path.GetFullPath(directory, project), "pack-manifest.json");
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(document);
+            if (bytes.Length > MaxResultBytes) return false;
+            lock (_packGate)
+            {
+                using var scope = LegacyFixtureWriteScope.Open(project);
+                if (scope.ValidateDestination(destination))
+                {
+                    using var existing = LegacyFixtureRestoreExecution.OpenBaseline(destination, out _);
+                    if (existing.Length > MaxResultBytes || JsonNode.Parse(existing) is not JsonObject current ||
+                        Text(current["schema"]) != "netcoredbg.runtime_smoke.evidence_pack" || Text(current["run_id"]) is null)
+                        return false;
+                    if (JsonNode.DeepEquals(current, document)) return true;
+                }
+                using var output = scope.OpenDestination(destination);
+                output.Write(bytes);
+                output.SetLength(output.Position);
+            }
+            return true;
+        }
+        catch (Exception error) when (error is JsonException || LegacyFixtureRestoreExecution.IsFileFailure(error))
+        {
+            return false;
         }
     }
 
