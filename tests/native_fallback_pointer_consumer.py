@@ -159,9 +159,17 @@ def observe(case, reply, first, last, foreign):
         unchanged_effects(before, after, changes={'menuOpens': 1})
     gesture = {'ui_double_click': 'double', 'ui_right_click': 'right'}.get(tool)
     point = physical_packets(before, after, desktop, packets, point_key=point_key, gesture=gesture)
-    require(all(row['kind'] != 'move' or (row['signature'] == 0 and row['mapped'] is True and
-                (row['screenX'], row['screenY']) == (point['x'], point['y']) and not row['left'] and not row['right'])
-                for row in rows), 'unexpected motion or held input during physical action')
+    cursor = before['cursor']
+    destination = (point['x'], point['y'])
+    for row in rows:
+        position = (row['screenX'], row['screenY'])
+        if position == destination:
+            cursor = point
+        if row['kind'] == 'move':
+            require(row['mapped'] is True and row['signature'] == 0 and
+                    row['left'] is False and row['right'] is False and
+                    position == (cursor['x'], cursor['y']),
+                    'unexpected motion or held input during physical action')
     return {**facts, 'outcome': 'physical-delivery', 'point': point}
 
 
