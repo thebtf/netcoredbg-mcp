@@ -354,11 +354,12 @@ internal sealed class NativeUiInvokeCommand : IDisposable
 
         // Fetch the identity fields together after the pattern probe, never from the discovery snapshot.
         using var activation = NativeUiLegacyDiscoveryCommand.SelectorCache(root).Activate();
-        var current = element.FrameworkAutomationElement.GetUpdatedCache();
-        if (current is null || !ReadRuntimeId(current).AsSpan().SequenceEqual(elementId) ||
-            !IsElementBound(current, pid, hwnd, automationId)) return false;
         var window = root.FrameworkAutomationElement.GetUpdatedCache();
-        return window is not null && IsRootBound(window, pid, hwnd) && ReadRuntimeId(window).AsSpan().SequenceEqual(rootId);
+        if (window is null || !IsRootBound(window, pid, hwnd) || !ReadRuntimeId(window).AsSpan().SequenceEqual(rootId))
+            return false;
+        var current = element.FrameworkAutomationElement.GetUpdatedCache();
+        return current is not null && ReadRuntimeId(current).AsSpan().SequenceEqual(elementId) &&
+            IsElementBound(current, pid, hwnd, automationId);
     }
 
     private static bool IsElementBound(AutomationElement element, int pid, IntPtr hwnd, string automationId) =>

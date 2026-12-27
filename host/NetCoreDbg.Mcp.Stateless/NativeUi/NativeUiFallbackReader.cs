@@ -718,15 +718,29 @@ internal static partial class NativeUiFallbackReader
         IUIAutomationElement? match = null;
         var confirmed = 0;
         var unconfirmed = 0;
-        foreach (var branch in context.SearchBranches(scope, pending, mode, observeRoot is not null))
+        var admitted = mode == SearchMode.Visible || observeRoot is not null ? null : new Queue<IUIAutomationElement>();
+        while (pending.Count != 0 || admitted is { Count: > 0 })
         {
-            var current = branch.Element;
+            // Match the entire frontier before reading descendants. At the node limit,
+            // refuse the first nonempty branch before asking for any more selectors.
+            if (admitted is { Count: > 0 } && (pending.Count == 0 || context.Budget.Exhausted))
+            {
+                foreach (var children in OwnedChildBatch.Read(admitted, context.SearchChildren))
+                    context.EnqueueChildren(children, pending);
+                continue;
+            }
+
+            var current = pending.Dequeue();
             FallbackMatch candidate;
             var descend = true;
             if (observeRoot is not null)
                 (candidate, descend) = context.ObserveBatchCandidate(current, readSelector, observeRoot);
             else
+            {
+                if (context.Classify(current, cached: !ReferenceEquals(current, scope)) == ElementScope.Foreign)
+                    continue;
                 candidate = readSelector(current);
+            }
 
             if (candidate == FallbackMatch.Confirmed && refine is not null) candidate = refine(current);
             switch (candidate)
@@ -743,8 +757,8 @@ internal static partial class NativeUiFallbackReader
             }
 
             if (!descend) continue;
-            if (branch.Failure is { } failure) throw failure;
-            context.EnqueueChildren(branch.Children ?? context.SearchChildren(current), pending);
+            if (admitted is not null) admitted.Enqueue(current);
+            else context.EnqueueChildren(context.SearchChildren(current), pending);
         }
 
         return NativeUiFallbackSelection.Decide(confirmed, unconfirmed) switch
@@ -864,12 +878,11 @@ internal static partial class NativeUiFallbackReader
 
     internal readonly record struct SearchResult(SearchOutcome Outcome, IUIAutomationElement? Element, int Matches);
 
-    private readonly record struct SearchBranch(IUIAutomationElement Element,
-        IUIAutomationElementArray? Children = null, InvalidOperationException? Failure = null);
-
     private sealed class NodeBudget(int maximum)
     {
         private int _remaining = maximum;
+
+        internal bool Exhausted => _remaining == 0;
 
         internal bool TryTake(int count = 1)
         {
@@ -1020,30 +1033,6 @@ internal static partial class NativeUiFallbackReader
 
         internal IUIAutomationElementArray SearchChildren(IUIAutomationElement element) =>
             Children(element, _ownership ??= OwnershipCache(automation));
-
-        internal IEnumerable<SearchBranch> SearchBranches(IUIAutomationElement scope, Queue<IUIAutomationElement> pending,
-            SearchMode mode, bool exactRoot)
-        {
-            // Batch keys must check the live native root before descending. Ordinary discovery keeps its serial walk.
-            if (exactRoot || mode == SearchMode.Visible)
-            {
-                while (pending.TryDequeue(out var next))
-                    if (exactRoot || Classify(next, cached: !ReferenceEquals(next, scope)) == ElementScope.Content)
-                        yield return new SearchBranch(next);
-                yield break;
-            }
-
-            // Only prefetch children. Judge each selector live in queue order, before consuming its child list.
-            SearchBranch? Expand(IUIAutomationElement current)
-            {
-                if (Classify(current, cached: !ReferenceEquals(current, scope)) == ElementScope.Foreign) return null;
-                try { return new SearchBranch(current, SearchChildren(current)); }
-                catch (InvalidOperationException error) { return new SearchBranch(current, Failure: error); }
-            }
-
-            foreach (var branch in OwnedChildBatch.Read(pending, Expand))
-                if (branch is { } owned) yield return owned;
-        }
 
         internal void EnqueueChildren(IUIAutomationElementArray children, Queue<IUIAutomationElement> pending)
         {

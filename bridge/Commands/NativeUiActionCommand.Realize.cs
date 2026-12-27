@@ -45,11 +45,9 @@ internal sealed partial class NativeUiActionCommand
             {
                 if (!ContainerHolds()) return Unconfirmed();
 
-                // WPF can synthesize the lookup property on a detached wrapper. Query the
-                // container again to refresh its child view, without realizing a second item.
-                var current = items.FindItemByProperty(null, property, _request.ItemValue!);
-                if (current is null || !identity.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(current)))
-                    return Unconfirmed();
+                // Refresh WPF's child view after it swaps a detached wrapper for a visual row.
+                // A same-name row may now sort first. Only the original runtime ID can pass below.
+                if (items.FindItemByProperty(null, property, _request.ItemValue!) is null) return Unconfirmed();
             }
 
             var realized = ReachableItem(container, pid, identity, new NativeRootBoundary(windows, root));
