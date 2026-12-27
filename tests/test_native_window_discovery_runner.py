@@ -164,6 +164,74 @@ def test_inaccessible_original_process_stays_unconfirmed(monkeypatch):
     assert evidence == [{**inventory[process], "state": "unknown", "error": "AccessDenied"}]
 
 
+@pytest.mark.parametrize("failed_journey", [False, True])
+def test_retirement_uses_original_child_when_pid_lookup_changes(monkeypatch, tmp_path, failed_journey):
+    from unittest.mock import AsyncMock, call
+
+    owner, child = Mock(pid=21), Mock(pid=22)
+    owner.children.return_value = [child]
+    for process in (owner, child):
+        process.exe.return_value = "peer.exe" if process is owner else "bridge.exe"
+        process.create_time.return_value = process.pid * 10
+        process.ppid.return_value = 1 if process is owner else owner.pid
+    peer = Mock(pid=owner.pid, returncode=None)
+    api = Mock(WAIT_OBJECT_0=0, WAIT_TIMEOUT=258)
+    api.WaitForSingleObject.return_value = 0
+    api.GetExitCodeProcess.side_effect = {101: 0, 102: 7}.__getitem__
+
+    def open_process(access, inherit, pid):
+        if pid == child.pid and peer.returncode is not None:
+            raise PermissionError(5, "late access denied")
+        return 101 if pid == owner.pid else 102
+
+    lookup = {owner.pid: owner, child.pid: child}
+
+    async def communicate():
+        peer.returncode = 0
+        lookup[child.pid] = Mock(pid=child.pid)
+        lookup[child.pid].create_time.return_value = 999
+        return b"", b""
+
+    peer.communicate = communicate
+    api.OpenProcess.side_effect = open_process
+    proof = {}
+
+    async def run():
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, "_winapi", api)
+            patch.setattr(runner.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+            patch.setattr(runner.asyncio, "create_subprocess_exec", AsyncMock(return_value=peer))
+            patch.setattr(runner.psutil, "Process", lookup.__getitem__)
+            async with managed(["peer.exe"], tmp_path, {}, None, proof):
+                if failed_journey:
+                    raise ValueError("journey failed")
+
+    if failed_journey:
+        with pytest.raises(ValueError, match="journey failed"):
+            asyncio.run(run())
+    else:
+        asyncio.run(run())
+    rows = proof["wait_outcomes"]["beforeForcedCleanup"]
+    bridge, = [row for row in rows if row["pid"] == child.pid]
+    assert (bridge["state"], bridge["birth"], bridge["exit_code"]) == ("exited", 220, 7)
+    assert runner.exited_cleanly(proof)
+    assert api.CloseHandle.call_args_list.count(call(102)) == 1
+    api.TerminateProcess.assert_not_called()
+
+
+def test_cleanup_rejects_reused_child_pid_and_closes_handle(monkeypatch):
+    api = Mock(WAIT_TIMEOUT=258)
+    api.OpenProcess.return_value = 102
+    api.WaitForSingleObject.return_value = 258
+    replacement = Mock(pid=22)
+    replacement.create_time.return_value = 999
+    monkeypatch.setitem(sys.modules, "_winapi", api)
+    monkeypatch.setattr(runner.psutil, "Process", lambda pid: replacement)
+    assert not runner._terminate_child(Mock(pid=22), 220)
+    api.TerminateProcess.assert_not_called()
+    api.CloseHandle.assert_called_once_with(102)
+
+
 @pytest.mark.parametrize("lifetime", ["original", "missing", "replacement"])
 def test_capture_keeps_results_after_stop_only_for_the_original_live_fixture(tmp_path, monkeypatch, lifetime):
     from .native_window_discovery_consumer import Recorder
