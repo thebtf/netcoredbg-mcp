@@ -510,6 +510,11 @@ public sealed class NativeUiFallbackSelectionTests
 
     [Theory]
     [InlineData("unique", "editor")]
+    [InlineData("different selectors same editor", "editor")]
+    [InlineData("different selectors different editors", null)]
+    [InlineData("duplicate XPath", null)]
+    [InlineData("missing XPath", null)]
+    [InlineData("stale target", null)]
     [InlineData("duplicate scope", null)]
     [InlineData("unreadable scope", null)]
     [InlineData("moving scope", null)]
@@ -539,13 +544,22 @@ public sealed class NativeUiFallbackSelectionTests
             "other control" when scenario == "unreadable scope" => "Unconfirmed",
             _ => "Rejected",
         };
-        string Target(string node) => node switch
+        var editorSeen = false;
+        string Target(string node)
         {
-            "editor" or "foreign editor" => "Confirmed",
-            "other control" when scenario == "duplicate target" => "Confirmed",
-            "other control" when scenario == "unreadable target" => "Unconfirmed",
-            _ => "Rejected",
-        };
+            if (node == "editor" && scenario == "stale target")
+            {
+                if (editorSeen) return "Rejected";
+                editorSeen = true;
+            }
+            return node switch
+            {
+                "editor" or "foreign editor" => "Confirmed",
+                "other control" when scenario == "duplicate target" => "Confirmed",
+                "other control" when scenario == "unreadable target" => "Unconfirmed",
+                _ => "Rejected",
+            };
+        }
         var method = SelectionType.GetMethod("FindScoped", BindingFlags.NonPublic | BindingFlags.Static)!
             .MakeGenericMethod(typeof(string), typeof(string[]));
         var match = method.GetParameters()[3].ParameterType;
@@ -557,8 +571,17 @@ public sealed class NativeUiFallbackSelectionTests
             var decision = Expression.Convert(Expression.Invoke(Expression.Constant(read), node), outcome);
             return Expression.Lambda(match, decision, node).Compile();
         }
+        IReadOnlyList<string> XPath(string scope) => scenario switch
+        {
+            "different selectors different editors" => ["other control"],
+            "duplicate XPath" => ["editor", "control view only"],
+            "missing XPath" => [],
+            _ => scope == "pane" ? ["editor"] : [],
+        };
+        Func<string, IReadOnlyList<string>>? project = scenario == "unique" ? null : XPath;
         var result = (ValueTuple<string, string>?)method.Invoke(null,
-            ["window", (Func<string, string[]>)Children, (Func<string[], IEnumerable<string>>)(rows => rows), Bind(Scope), Bind(Target)]);
+            ["window", (Func<string, string[]>)Children, (Func<string[], IEnumerable<string>>)(rows => rows), Bind(Scope), Bind(Target),
+                project, (Func<string, string, bool>)string.Equals, (Func<string, bool>)(node => node == "editor")]);
         Assert.Equal(expected, result?.Item2);
         if (expected is not null) Assert.Equal("pane", result?.Item1);
     }

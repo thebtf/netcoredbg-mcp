@@ -691,8 +691,9 @@ internal static partial class NativeUiFallbackReader
     }
 
     internal static (IUIAutomationElement Scope, IUIAutomationElement Target)? FindScopedRecipient(
-        CUIAutomation8Class automation, IUIAutomationElement top, string scopeId, string? automationId,
-        string? name, string? controlType, int pid, IntPtr hwnd, SearchMode mode, Func<IUIAutomationElement, bool> inWindow)
+        CUIAutomation8Class automation, IUIAutomationElement top, string? scopeId, string? automationId,
+        string? name, string? controlType, int pid, IntPtr hwnd, SearchMode mode, Func<IUIAutomationElement, bool> inWindow,
+        string? attribute, string? expected)
     {
         var context = new ReadContext(automation, pid, hwnd);
         FallbackMatch Matches(IUIAutomationElement element, string? id, string? title, string? type) =>
@@ -703,11 +704,31 @@ internal static partial class NativeUiFallbackReader
             var result = Matches(element, scopeId, null, null);
             return result == FallbackMatch.Confirmed && !inWindow(element) ? FallbackMatch.Unconfirmed : result;
         }
+        FallbackMatch Target(IUIAutomationElement element) => Matches(element, automationId, name, controlType);
+        string? Attribute(IUIAutomationElement element) => attribute switch
+        {
+            "AutomationId" => element.CurrentAutomationId,
+            "Name" => element.CurrentName,
+            "ClassName" => element.CurrentClassName,
+            _ => throw new InvalidOperationException(),
+        };
+        IReadOnlyList<IUIAutomationElement> Project(IUIAutomationElement scope)
+        {
+            // Pool threads use the MTA. Keep the walker and its cache request local to this projection.
+            var client = new CUIAutomation8Class();
+            var walker = client.ControlViewWalker;
+            var ownership = OwnershipCache(client);
+            return ScopedExactAttributeTraversal.Select<IUIAutomationElement>(scope,
+                (e, child) => child ? walker.GetFirstChildElementBuildCache(e, ownership) : walker.GetNextSiblingElementBuildCache(e, ownership),
+                e => (ReferenceEquals(e, scope) ? e.CurrentProcessId : e.CachedProcessId) == pid,
+                e => { var local = e.CachedNativeWindowHandle; return local != IntPtr.Zero && GetAncestor(local, GetAncestorRoot) != hwnd; },
+                Attribute, expected!, false, inWindow);
+        }
 
-        var result = NativeUiFallbackSelection.FindScoped<IUIAutomationElement, IUIAutomationElementArray>(
-            top, context.SearchChildren, context.Admitted, Scope, element => Matches(element, automationId, name, controlType));
-        return result is { } pair && Scope(pair.Scope) == FallbackMatch.Confirmed &&
-            Matches(pair.Target, automationId, name, controlType) == FallbackMatch.Confirmed ? pair : null;
+        return NativeUiFallbackSelection.FindScoped<IUIAutomationElement, IUIAutomationElementArray>(
+            top, context.SearchChildren, context.Admitted, scopeId is null ? null : Scope, Target,
+            attribute is null ? null : Project, (a, b) => automation.CompareElements(a, b) != 0,
+            element => Attribute(element) == expected);
     }
 
     internal static IUIAutomationCacheRequest OwnershipCache(CUIAutomation8Class automation)
