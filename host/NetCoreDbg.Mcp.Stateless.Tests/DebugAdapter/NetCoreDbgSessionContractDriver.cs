@@ -379,30 +379,24 @@ internal sealed class NetCoreDbgSessionContractDriver : IAsyncDisposable
                 _ = removeSlot!.Invoke(slots, [sessionId, null]);
                 _ = removeSession!.Invoke(sessions, [sessionId, null]);
             };
-            var slotConstructor = slotType.GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic,
-                binder: null, types: [typeof(TimeSpan), typeof(Func<CancellationToken, Task>), typeof(Func<ValueTask>), typeof(Action), typeof(Func<Task>)], modifiers: null);
-            Assert.NotNull(slotConstructor);
-            slot = slotConstructor!.Invoke([
-                TimeSpan.FromSeconds(2),
-                (Func<CancellationToken, Task>)(async token =>
+            slot = CreateSessionSlot(slotType,
+                async token =>
                 {
                     if (beforeStop is not null)
                     {
                         await beforeStop();
                     }
                     await StopAsync(token);
-                }),
-                (Func<ValueTask>)(async () =>
+                },
+                async () =>
                 {
                     if (beforeDispose is not null)
                     {
                         await beforeDispose();
                     }
                     await DisposeSessionAsync();
-                }),
-                remove,
-                null,
-            ]);
+                },
+                remove);
             var addSession = sessions.GetType().GetMethod("TryAdd", [typeof(string), _session.GetType()]);
             var addSlot = slots.GetType().GetMethod("TryAdd", [typeof(string), slotType]);
             Assert.NotNull(addSession);
@@ -417,12 +411,10 @@ internal sealed class NetCoreDbgSessionContractDriver : IAsyncDisposable
                 "step_out" => "StepOutAsync",
                 _ => throw new ArgumentOutOfRangeException(nameof(stepTool)),
             };
-            var operationMethod = inspectCallStack || evaluateContext is not null || inspectExceptionInfo || inspectLoadedSources || setVariableContext is not null
-                ? registryType.GetMethod(inspectLoadedSources ? "GetLoadedSourcesAsync" : setVariableContext is not null ? "SetVariableAsync" : inspectExceptionInfo ? "GetExceptionInfoAsync" : evaluateContext is null ? "GetCallStackAsync" : "EvaluateExpressionAsync", BindingFlags.Instance | BindingFlags.NonPublic,
-                    binder: null, types: [typeof(ModelContextProtocol.Protocol.CallToolRequestParams), typeof(CancellationToken)], modifiers: null)
-                : registryType.GetMethod(exceptionFilters is not null ? "ConfigureExceptionsAsync" : pauseExecution ? "PauseAsync" : breakpoint.HasValue ? "AddBreakpointAsync" : continueExecution ? "ContinueAsync" : stepMethod, BindingFlags.Instance | BindingFlags.NonPublic,
-                    binder: null, types: [typeof(ModelContextProtocol.Protocol.CallToolRequestParams), typeof(ModelContextProtocol.Protocol.RequestId), typeof(CancellationToken)], modifiers: null);
-            Assert.NotNull(operationMethod);
+            var withoutRequestId = inspectCallStack || evaluateContext is not null || inspectExceptionInfo || inspectLoadedSources || setVariableContext is not null;
+            var operationName = withoutRequestId
+                ? inspectLoadedSources ? "GetLoadedSourcesAsync" : setVariableContext is not null ? "SetVariableAsync" : inspectExceptionInfo ? "GetExceptionInfoAsync" : evaluateContext is null ? "GetCallStackAsync" : "EvaluateExpressionAsync"
+                : exceptionFilters is not null ? "ConfigureExceptionsAsync" : pauseExecution ? "PauseAsync" : breakpoint.HasValue ? "AddBreakpointAsync" : continueExecution ? "ContinueAsync" : stepMethod;
             var request = new ModelContextProtocol.Protocol.CallToolRequestParams
             {
                 Name = inspectLoadedSources ? "get_loaded_sources" : setVariableContext is not null ? "set_variable" : exceptionFilters is not null ? "configure_exceptions" : pauseExecution ? "pause_execution" : inspectCallStack ? "get_call_stack" : inspectExceptionInfo ? "get_exception_info" : evaluateContext is not null ? "evaluate_expression" : breakpoint.HasValue ? "add_breakpoint" : continueExecution ? "continue_execution" : stepTool ?? "step_over",
@@ -472,10 +464,12 @@ internal sealed class NetCoreDbgSessionContractDriver : IAsyncDisposable
                 invokingRequestId.Value = requestId;
                 try
                 {
-                    object?[] invocationArguments = inspectCallStack || evaluateContext is not null || inspectExceptionInfo || inspectLoadedSources || setVariableContext is not null
+                    object?[] invocationArguments = withoutRequestId
                         ? [request, token]
                         : [request, new ModelContextProtocol.Protocol.RequestId(requestId), token];
-                    var invocation = operationMethod!.Invoke(registry, invocationArguments);
+                    var invocation = registryType.InvokeMember(operationName,
+                        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.InvokeMethod | BindingFlags.OptionalParamBinding,
+                        binder: null, target: registry, args: invocationArguments);
                     return Assert.IsType<ValueTask<ModelContextProtocol.Protocol.CallToolResult>>(invocation).AsTask();
                 }
                 finally
@@ -1390,13 +1384,7 @@ internal sealed class NetCoreDbgSessionContractDriver : IAsyncDisposable
             return StopAsync(token);
         };
         Func<ValueTask> dispose = () => new ValueTask(DisposeSessionAsync());
-        var slotConstructor = slotType.GetConstructor(
-            BindingFlags.Instance | BindingFlags.NonPublic,
-            binder: null,
-            types: [typeof(TimeSpan), typeof(Func<CancellationToken, Task>), typeof(Func<ValueTask>), typeof(Action), typeof(Func<Task>)],
-            modifiers: null);
-        Assert.NotNull(slotConstructor);
-        slot = slotConstructor!.Invoke([TimeSpan.FromSeconds(2), stop, dispose, remove, null]);
+        slot = CreateSessionSlot(slotType, stop, dispose, remove);
         Assert.True((bool)addSession!.Invoke(sessions, [sessionId, _session])!);
         Assert.True((bool)addSlot!.Invoke(slots, [sessionId, slot])!);
 
@@ -1594,6 +1582,10 @@ internal sealed class NetCoreDbgSessionContractDriver : IAsyncDisposable
         Assert.True(IsTaskLike(method!.ReturnType), $"Missing production contract: {type.FullName}.{name} must return Task or ValueTask.");
         return method;
     }
+
+    private static object CreateSessionSlot(Type slotType, Func<CancellationToken, Task> stop, Func<ValueTask> dispose, Action remove) =>
+        Assert.Single(slotType.GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic))
+            .Invoke([TimeSpan.FromSeconds(2), stop, dispose, remove, Type.Missing, Type.Missing]);
 
     private static MethodInfo RequireAsyncDisposable(Type type)
     {
