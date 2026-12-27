@@ -183,7 +183,7 @@ internal sealed class LegacyRuntimeSmokeFacade
             if ((cursor.TryGetProperty("after_cursor", out var position) || cursor.TryGetProperty("next_cursor", out position)) &&
                 (position.ValueKind != JsonValueKind.Number || !position.TryGetInt32(out after) || after < 0))
                 return Invalid("cursor token after_cursor must be a non-negative integer");
-            if (!Number(arguments, "event_limit", 50, 128, out var limit)) return Invalid("event_limit must be between 0 and 128");
+            if (!Number(arguments, "event_limit", 50, out var limit)) return Invalid("event_limit must be a non-negative integer");
             var delta = _runs.GetEventDelta(runIdValue.GetString()!, owner, after, limit, outputCursor, output, diagnosticCursor, traceCursor, trace);
             return agentMode ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(delta) : delta;
         }
@@ -208,9 +208,9 @@ internal sealed class LegacyRuntimeSmokeFacade
                 return option.ValueKind is JsonValueKind.True or JsonValueKind.False;
             }
         }
-        if (!Number(arguments, "after_cursor", 0, int.MaxValue, out var afterCursor)) return Invalid("after_cursor must be non-negative");
+        if (!Number(arguments, "after_cursor", 0, out var afterCursor)) return Invalid("after_cursor must be non-negative");
         var limitKey = name == "runtime_smoke_tail_events" ? "limit" : "event_limit";
-        if (!Number(arguments, limitKey, 50, 128, out var eventLimit)) return Invalid($"{limitKey} must be between 0 and 128");
+        if (!Number(arguments, limitKey, 50, out var eventLimit)) return Invalid($"{limitKey} must be a non-negative integer");
         if (name == "runtime_smoke_tail_events") return _runs.TailEvents(runId, owner, afterCursor, eventLimit);
         var bundle = _runs.EvidenceBundle(runId, owner, afterCursor, eventLimit);
         return agentMode ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(bundle) : bundle;
@@ -248,10 +248,10 @@ internal sealed class LegacyRuntimeSmokeFacade
     {
         if (arguments.TryGetValue("agent_mode", out var mode) && mode.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return Invalid("agent_mode must be a boolean");
-        if (!Number(arguments, "timeout_ms", 1000, 30000, out var timeout) ||
-            !Number(arguments, "poll_interval_ms", 100, 30000, out var interval) ||
-            !Number(arguments, "after_cursor", 0, int.MaxValue, out var cursor) ||
-            !Number(arguments, "event_limit", 50, 128, out var limit))
+        if (!Number(arguments, "timeout_ms", 1000, out var timeout) ||
+            !Number(arguments, "poll_interval_ms", 100, out var interval) ||
+            !Number(arguments, "after_cursor", 0, out var cursor) ||
+            !Number(arguments, "event_limit", 50, out var limit))
             return Invalid("wait arguments must be non-negative integers within native limits");
         var bundle = await _runs.WaitForResultAsync(runId, owner, timeout, interval, cursor, limit, cancellationToken).ConfigureAwait(false);
         return mode.ValueKind == JsonValueKind.True ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(bundle, wait: true) : bundle;
@@ -262,11 +262,11 @@ internal sealed class LegacyRuntimeSmokeFacade
         _runs.StopActiveAsync(owner, cancellationToken);
     internal Task CloseAsync(CancellationToken cancellationToken) => _runs.CloseAsync(cancellationToken);
 
-    private static bool Number(IReadOnlyDictionary<string, JsonElement> arguments, string name, int fallback, int maximum, out int value)
+    private static bool Number(IReadOnlyDictionary<string, JsonElement> arguments, string name, int fallback, out int value)
     {
         value = fallback;
         return !arguments.TryGetValue(name, out var raw) ||
-            (raw.ValueKind == JsonValueKind.Number && raw.TryGetInt32(out value) && value >= 0 && value <= maximum);
+            (raw.ValueKind == JsonValueKind.Number && raw.TryGetInt32(out value) && value >= 0);
     }
 
     private static bool CanRun(JsonObject data) => data["can_run"] is JsonValue value && value.TryGetValue<bool>(out var canRun) && canRun;

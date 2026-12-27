@@ -496,7 +496,6 @@ internal static partial class Program
         private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(1);
         private const int MaximumSerializedThreadsBytes = 256 * 1024;
-        private const int MaximumSerializedCallStackBytes = 256 * 1024;
         private const int MaximumSerializedInspectionBytes = 256 * 1024;
         private const int MaximumBreakpointCount = 256;
         private readonly Dictionary<string, UtilitySnapshot> _utilitySnapshots = new(StringComparer.Ordinal);
@@ -3010,7 +3009,7 @@ internal static partial class Program
                     : name switch
                     {
                         GetThreads => await GetThreadsAsync(request, cancellationToken).ConfigureAwait(false),
-                        GetCallStack => await GetCallStackAsync(request, cancellationToken, includeLegacySource: true).ConfigureAwait(false),
+                        GetCallStack => await GetCallStackAsync(request, cancellationToken).ConfigureAwait(false),
                         PauseExecution => await PauseAsync(request, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false),
                         GetOutput => await GetOutputAsync(request, cancellationToken).ConfigureAwait(false),
                         GetOutputTail => await GetOutputAsync(request, cancellationToken, tail: true).ConfigureAwait(false),
@@ -3448,7 +3447,7 @@ internal static partial class Program
                 await session.WaitForLegacyHitObservationAsync().WaitAsync(operation).ConfigureAwait(false);
                 if (!session.IsStoppedContextCurrent(threadId, context)) return default;
                 TraceProgress("stack");
-                var stack = await session.GetCallStackAsync(threadId, 0, 1, true, operation).ConfigureAwait(false);
+                var stack = await session.GetLegacyCallStackAsync(threadId, 1, operation).ConfigureAwait(false);
                 TraceProgress("classify");
                 if (stack.IsRefused || stack.Frames.Count == 0 || stack.InspectionContextId != context
                     || stack.Frames[0].Source is not { } source || stack.Frames[0].Line is < 1 or > int.MaxValue
@@ -5838,8 +5837,8 @@ internal static partial class Program
                             observed["reason"] = "The stopped context changed before frame selection.";
                             return observed;
                         }
-                        stack = await session.GetCallStackAsync(thread, 0,
-                            requestedFrame is null ? 1 : DapCallStackResult.NamedEvaluationFrameLimit, true, operation.Token).ConfigureAwait(false);
+                        stack = await session.GetLegacyCallStackAsync(thread,
+                            requestedFrame is null ? 1 : DapCallStackResult.NamedEvaluationFrameLimit, operation.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
@@ -6507,7 +6506,7 @@ internal static partial class Program
                     if (!arguments.TryGetValue("name", out var nameValue) || nameValue.ValueKind != JsonValueKind.String
                         || nameValue.GetString() is not { } name || name.Length > 1024) return new(Error: "Invalid snapshot name.");
                     if (!TryUtilityLimits(out _, out var maxVariables)) return new(Error: "Invalid snapshot limits.");
-                    var stack = await session.GetCallStackAsync(thread, 0, 1, true, token).ConfigureAwait(false);
+                    var stack = await session.GetLegacyCallStackAsync(thread, 1, token).ConfigureAwait(false);
                     if (stack.IsRefused || stack.InspectionContextId != context || stack.Frames.Count == 0)
                         return new(Error: "No current stack frame.");
                     var scopes = await session.GetScopesAsync(context, stack.Frames[0].Id, token).ConfigureAwait(false);
@@ -8241,10 +8240,9 @@ internal static partial class Program
         }
         private async ValueTask<CallToolResult> GetCallStackAsync(
             CallToolRequestParams request,
-            CancellationToken cancellationToken,
-            bool includeLegacySource = false)
+            CancellationToken cancellationToken)
         {
-            if (!TryReadCallStackArguments(request.Arguments, out var arguments))
+            if (!TryReadCallStackArguments(request.Arguments, LegacyCompat, out var arguments))
             {
                 return InvalidArguments(GetCallStack);
             }
@@ -8272,19 +8270,17 @@ internal static partial class Program
                 }
 
                 using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.AbortToken);
-                var callStack = await session.GetCallStackForOptionalThreadAsync(
-                    arguments.ThreadId,
-                    arguments.StartFrame,
-                    arguments.Levels,
-                    arguments.IncludeInspectionContext,
-                    operation.Token).ConfigureAwait(false);
+                var callStack = LegacyCompat
+                    ? await session.GetLegacyCallStackAsync(arguments.ThreadId, arguments.Levels, operation.Token, arguments.StartFrame).ConfigureAwait(false)
+                    : await session.GetCallStackForOptionalThreadAsync(arguments.ThreadId, arguments.StartFrame, arguments.Levels,
+                        arguments.IncludeInspectionContext, operation.Token).ConfigureAwait(false);
                 if (callStack.IsRefused)
                 {
                     return Error("dap_stack_trace_refused", "DAP_STACK_TRACE_REFUSED");
                 }
 
                 IReadOnlyList<FrameSourceLine>? sourceContext = null;
-                if (includeLegacySource && slot.FrameSource is { } sourceRoot && callStack.Frames.Count != 0
+                if (LegacyCompat && slot.FrameSource is { } sourceRoot && callStack.Frames.Count != 0
                     && callStack.Frames[0] is { Source.Length: > 0, Line: > 0 } top)
                 {
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
@@ -8294,9 +8290,9 @@ internal static partial class Program
                 var result = new CallStackSuccessContent("call_stack_success", callStack.Frames, callStack.TotalFrames,
                     callStack.InspectionContextId, sourceContext);
                 var serialized = JsonSerializer.Serialize(result);
-                if (sourceContext is not null && Encoding.UTF8.GetByteCount(serialized) > MaximumSerializedCallStackBytes)
+                if (sourceContext is not null && Encoding.UTF8.GetByteCount(serialized) > DapCallStackResult.MaximumSerializedBytes)
                     serialized = JsonSerializer.Serialize(result with { source_context = null });
-                if (Encoding.UTF8.GetByteCount(serialized) > MaximumSerializedCallStackBytes)
+                if (Encoding.UTF8.GetByteCount(serialized) > DapCallStackResult.MaximumSerializedBytes)
                 {
                     closeAfterLease = true;
                     return Error("dap_stack_trace_protocol_error", "DAP_STACK_TRACE_PROTOCOL_ERROR");
@@ -8382,7 +8378,9 @@ internal static partial class Program
                         output.Add(item);
                     }
                 }
-                var stack = await session.GetCallStackAsync(threadId, 0, (uint)args.MaxFrames, true, operation.Token).ConfigureAwait(false);
+                var stack = legacy
+                    ? await session.GetLegacyCallStackAsync(threadId, (uint)args.MaxFrames, operation.Token).ConfigureAwait(false)
+                    : await session.GetCallStackAsync(threadId, 0, (uint)args.MaxFrames, true, operation.Token).ConfigureAwait(false);
                 if (stack.IsRefused) return InspectionRefusal();
                 if (stack.InspectionContextId != context) return Error("debug_context_stale", "DEBUG_CONTEXT_STALE");
                 var frames = stack.Frames.Take(args.MaxFrames).ToArray();
@@ -11534,6 +11532,7 @@ internal static partial class Program
 
         private static bool TryReadCallStackArguments(
             IDictionary<string, JsonElement>? arguments,
+            bool legacyStack,
             out CallStackArguments result)
         {
             result = null!;
@@ -11560,7 +11559,7 @@ internal static partial class Program
             if (arguments.TryGetValue("levels", out var levelsElement)
                 && (levelsElement.ValueKind != JsonValueKind.Number
                     || !levelsElement.TryGetUInt32(out levels)
-                    || levels is 0 or > 256))
+                    || (legacyStack ? levels > int.MaxValue : levels is 0 or > 256)))
             {
                 return false;
             }
@@ -11940,13 +11939,13 @@ internal static partial class Program
                 Tool("runtime_smoke_run_probe", "Start a durable runtime-smoke probe. Tracepoint guards remove only points created by their case. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"],"default":null},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"],"default":null},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"],"default":null},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_run_plan", "Start a supported native runtime-smoke plan. Evaluation can execute code. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"plan":{"type":["object","null"],"default":null},"plan_path":{"type":["string","null"],"default":null},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_get_result", "Get a retained native runtime-smoke result owned by this mux client.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_wait_for_result", "Wait up to 30 seconds for an owned runtime-smoke result and its bounded evidence. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"default":1000},"poll_interval_ms":{"type":"integer","minimum":0,"maximum":30000,"default":100},"after_cursor":{"type":"integer","minimum":0,"default":0},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_wait_for_result", "Wait for an owned runtime-smoke result and its bounded evidence. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":0,"maximum":2147483647,"default":1000},"poll_interval_ms":{"type":"integer","minimum":0,"maximum":2147483647,"default":100},"after_cursor":{"type":"integer","minimum":0,"default":0},"event_limit":{"type":"integer","minimum":0,"maximum":2147483647,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_stop", "Cancel or join an owned native runtime-smoke run; an undrained run stays nonfinal.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_start", "Start a supported inline runtime-smoke plan as a durable run.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_evidence_bundle", "Read bounded evidence for an owned native runtime-smoke run. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0,"default":0},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_tail_events", "Read bounded lifecycle events for an owned native runtime-smoke run.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":0,"maximum":128,"default":50}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_evidence_bundle", "Read bounded evidence for an owned native runtime-smoke run. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0,"default":0},"event_limit":{"type":"integer","minimum":0,"maximum":2147483647,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_tail_events", "Read bounded lifecycle events for an owned native runtime-smoke run.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":0,"maximum":2147483647,"default":50}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_mark_event_cursor", "Mark an owned lifecycle cursor and optional output, trace and diagnostic positions. Agent mode includes all available sources unless explicitly excluded.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"agent_mode":{"type":"boolean","default":false},"include_debug_output":{"type":["boolean","null"],"default":null},"include_trace_source":{"type":["boolean","null"],"default":null},"include_app_diagnostics":{"type":["boolean","null"],"default":null}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_get_event_delta", "Read bounded lifecycle, debugger output, trace and diagnostic entries after an owned cursor. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"cursor":{"type":"object"},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["cursor"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_get_event_delta", "Read bounded lifecycle, debugger output, trace and diagnostic entries after an owned cursor. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"cursor":{"type":"object"},"event_limit":{"type":"integer","minimum":0,"maximum":2147483647,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["cursor"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_cleanup_contract", "Check native runtime-smoke cleanup; unconfirmed cleanup remains blocked.", """{"type":"object","properties":{},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("attach_debug", "Attach to an existing local process (Windows or qualified Linux x64 stock CLR transport). Stop never terminates an attached target; CLR detach may remain unconfirmed.", """{"type":"object","properties":{"process_id":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["process_id"],"additionalProperties":false}"""),
                 Tool("restart_debug", "Restart with the saved launch configuration; rebuild defaults to true and requires build_project.", """{"type":"object","properties":{"rebuild":{"type":"boolean","default":true}},"additionalProperties":false}"""),
@@ -11957,7 +11956,7 @@ internal static partial class Program
                 Tool("debuggee_activity", "Observe DAP events and trace entries during a bounded running-session window.", """{"type":"object","properties":{"window_ms":{"type":"integer","minimum":1,"maximum":30000,"default":1000}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("verify_debug_freshness", "Compare recorded DAP process metadata, observed inventories, workspace and artifact paths; a recorded PID does not prove liveness or process identity.", """{"type":"object","properties":{"expected_process_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647,"default":null},"expected_process_name":{"type":["string","null"],"default":null},"expected_workspace":{"type":["string","null"],"default":null},"expected_sources":{"type":["array","null"],"items":{"type":"string"},"default":null},"expected_modules":{"type":["array","null"],"items":{"type":"string"},"default":null},"expected_artifacts":{"type":["array","null"],"items":{"type":"string"},"default":null},"require_active_process":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("get_threads", "Get threads from the implicit session.", """{"type":"object","properties":{},"additionalProperties":true}""", ClosedRead),
-                Tool("get_call_stack", "Read up to 256 frames from a stopped thread.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"]},"levels":{"default":20,"type":"integer","minimum":1,"maximum":256}},"additionalProperties":true}""", ClosedRead),
+                Tool("get_call_stack", "Read the call stack of a stopped thread. Omit levels for 20 frames or use 0 for all frames within the response size limit.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"]},"levels":{"default":20,"type":"integer","minimum":0,"maximum":2147483647}},"additionalProperties":true}""", ClosedRead),
                 Tool("add_breakpoint", "Set a source breakpoint; requested options require advertised adapter support and are not proof of enforcement.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647},"condition":{"default":null,"type":["string","null"]},"hit_condition":{"default":null,"type":["string","null"]}},"required":["file","line"],"additionalProperties":false}""", ClosedChange),
                 Tool("remove_breakpoint", "Remove a requested source breakpoint.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["file","line"],"additionalProperties":false}""", ClosedReplacement),
                 Tool("add_function_breakpoint", "Set a function breakpoint; adapter support for function breakpoints is required while active. Conditions may be ignored by the adapter.", """{"type":"object","properties":{"function_name":{"type":"string"},"condition":{"default":null,"type":["string","null"]},"hit_condition":{"default":null,"type":["string","null"]}},"required":["function_name"],"additionalProperties":false}""", ClosedChange),

@@ -488,7 +488,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     internal async Task<DapStackFrame?> GetExecutionFrameAsync(DapExecutionStop stop, CancellationToken cancellationToken)
     {
         if (stop.ThreadId is null) return null;
-        var stack = await GetCallStackForOptionalThreadAsync(stop.ThreadId, 0, 1, true, cancellationToken, stop).ConfigureAwait(false);
+        var stack = await GetLegacyCallStackAsync(stop.ThreadId, 1, cancellationToken, executionStop: stop).ConfigureAwait(false);
         if (stack.IsRefused || stack.Frames.Count == 0 || stack.InspectionContextId is not { } context) return null;
         lock (_stateGate)
         {
@@ -1253,14 +1253,22 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         CancellationToken cancellationToken) =>
         GetCallStackForOptionalThreadAsync(threadId, startFrame, levels, includeInspectionContext, cancellationToken);
 
-    internal async Task<DapCallStackResult> GetCallStackForOptionalThreadAsync(
-        int? threadId,
-        uint startFrame,
-        uint levels,
-        bool includeInspectionContext,
-        CancellationToken cancellationToken,
-        DapExecutionStop? executionStop = null)
+    internal Task<DapCallStackResult> GetCallStackForOptionalThreadAsync(
+        int? threadId, uint startFrame, uint levels, bool includeInspectionContext, CancellationToken cancellationToken) =>
+        ReadCallStackAsync(threadId, startFrame, levels, includeInspectionContext, cancellationToken, null, legacyStack: false);
+
+    internal Task<DapCallStackResult> GetLegacyCallStackAsync(
+        int? threadId, uint levels, CancellationToken cancellationToken, uint startFrame = 0, DapExecutionStop? executionStop = null) =>
+        ReadCallStackAsync(threadId, startFrame, levels, true, cancellationToken, executionStop, legacyStack: true);
+
+    private async Task<DapCallStackResult> ReadCallStackAsync(
+        int? threadId, uint startFrame, uint levels, bool includeInspectionContext, CancellationToken cancellationToken,
+        DapExecutionStop? executionStop, bool legacyStack)
     {
+        // A legacy depth is a client request, not a response allocation. Ask for one
+        // extra frame beyond what could fit so an oversized stack cannot look complete.
+        var maximumFrames = legacyStack ? DapCallStackResult.MaximumLegacyFrames : MaximumStackFrameCount;
+        if (legacyStack && (levels == 0 || levels > maximumFrames)) levels = (uint)maximumFrames + 1;
         var (response, isPaged) = await SendStackTraceRequestAsync(
             threadId,
             startFrame,
@@ -1276,7 +1284,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         if (response.Body.ValueKind != JsonValueKind.Object
             || !response.Body.TryGetProperty("stackFrames", out var stackFrames)
             || stackFrames.ValueKind != JsonValueKind.Array
-            || stackFrames.GetArrayLength() > MaximumStackFrameCount)
+            || stackFrames.GetArrayLength() > maximumFrames)
         {
             throw new InvalidDataException("DAP stackTrace response body is invalid.");
         }
@@ -1295,8 +1303,10 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
         var frameCount = stackFrames.GetArrayLength();
         var pageStart = isPaged ? 0 : (int)Math.Min(startFrame, (uint)frameCount);
-        var pageLength = isPaged ? frameCount : (int)Math.Min(levels, (uint)(frameCount - pageStart));
+        var pageLength = isPaged && !legacyStack ? frameCount : (int)Math.Min(levels, (uint)(frameCount - pageStart));
         var normalized = pageLength == 0 ? Array.Empty<DapStackFrame>() : new DapStackFrame[pageLength];
+        // Bound retained strings before serialization. The host checks the exact UTF-8 envelope.
+        var remainingTextUnits = DapCallStackResult.MaximumSerializedBytes;
         var index = 0;
         foreach (var stackFrame in stackFrames.EnumerateArray())
         {
@@ -1304,6 +1314,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             var frame = NormalizeStackFrame(stackFrame, pageIndex >= 0 && pageIndex < pageLength);
             if (frame is not null)
             {
+                remainingTextUnits -= frame.Name.Length + (frame.Source?.Length ?? 0);
+                if (remainingTextUnits < 0) throw new InvalidDataException("DAP stack frame text exceeds the response budget.");
                 normalized[pageIndex] = frame;
             }
 
@@ -1800,8 +1812,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             string? selectionError = null;
             if (selectedFrame is null)
             {
-                var stack = await GetCallStackAsync(target.ThreadId, 0, frameName is null ? 1 : DapCallStackResult.NamedEvaluationFrameLimit,
-                    true, cancellationToken).ConfigureAwait(false);
+                var stack = await GetLegacyCallStackAsync(target.ThreadId, frameName is null ? 1 : DapCallStackResult.NamedEvaluationFrameLimit,
+                    cancellationToken).ConfigureAwait(false);
                 if (stack.IsRefused || stack.InspectionContextId != target.Context)
                     return new(null, "Stopped context changed or no frame is available.", RequiresInspectionDrain());
                 if (frameName is not null)
@@ -2971,7 +2983,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             try
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                var stack = await GetCallStackAsync(threadId, 0, 1, true, timeout.Token).ConfigureAwait(false);
+                var stack = await GetLegacyCallStackAsync(threadId, 1, timeout.Token).ConfigureAwait(false);
                 if (stack.IsRefused || stack.Frames.Count == 0 || stack.Frames[0].Source is not { } frameSource
                     || stack.Frames[0].Line <= 0 || !TryNormalizeLegacyBreakpointSource(frameSource, out var source, requireExistingFile: false))
                 {
@@ -7762,6 +7774,9 @@ internal sealed record DapCallStackResult(
     bool IsRefused, IReadOnlyList<DapStackFrame> Frames, uint? TotalFrames, string? InspectionContextId = null)
 {
     internal const uint NamedEvaluationFrameLimit = 32;
+    internal const int MaximumSerializedBytes = 256 * 1024;
+    internal static int MaximumLegacyFrames => MaximumSerializedBytes /
+        """{"id":0,"name":"","source":"","line":0,"column":0}"""u8.Length;
 
     internal (int? FrameId, string? Error) ResolveNamedEvaluationFrame(string frameName, int threadId)
     {

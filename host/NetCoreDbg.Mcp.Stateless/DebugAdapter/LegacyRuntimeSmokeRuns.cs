@@ -143,6 +143,9 @@ internal sealed class LegacyRuntimeSmokeRuns
     private const int MaxCompletedRuns = 8;
     private const int MaxDiagnosticEntries = 128;
     private const int MaxResultBytes = 256 * 1024;
+    // Even the smallest output entries cannot fill a larger page within the response budget.
+    private static int MaxOutputPageEntries => MaxResultBytes /
+        """{"sequence":0,"category":"","variables_reference":0,"text":""}"""u8.Length + 1;
     private const int StopTimeoutMs = 5000;
     private readonly Func<JsonObject, CancellationToken, Task<JsonObject>> _runner;
     private readonly LinuxFileObservationOwnership _fileOwnership;
@@ -440,7 +443,7 @@ internal sealed class LegacyRuntimeSmokeRuns
             Run? run = Find(runId, owner);
             if (run is null) return MissingDelta(runId, afterCursor, limit);
             afterCursor = Math.Max(0, afterCursor);
-            limit = Math.Clamp(limit, 0, 128);
+            limit = Math.Max(0, limit);
             var events = EventPage(run, afterCursor, limit, compact: true);
             int continuation = events.Count > 0 ? events[events.Count - 1]!["cursor"]!.GetValue<int>() : run.Events.Count;
             var cursor = Cursor(run, continuation);
@@ -459,7 +462,7 @@ internal sealed class LegacyRuntimeSmokeRuns
             if (outputCursor is { } start)
             {
                 var page = outputSource is { } source && source.Origin == start.Origin && start.Origin == run.Effect?.CursorOrigin
-                    ? source.Buffer.ReadDelta(start.Position, limit)
+                    ? source.Buffer.ReadDelta(start.Position, Math.Min(limit, MaxOutputPageEntries))
                     : new DapOutputBuffer.Delta(start.Position, [], 0, true, 0);
                 if (!selectedMedia || start.Origin == run.Effect?.CursorOrigin)
                     cursor["sources"] = new JsonObject { ["debug_output"] = new LegacySmokeOutputCursor(start.Origin, page.Next).Token() };
@@ -481,7 +484,7 @@ internal sealed class LegacyRuntimeSmokeRuns
                     ["debug_output"] = new JsonObject
                     {
                         ["entries"] = entries, ["available"] = page.Available, ["limit"] = limit,
-                        ["limited"] = page.Available > limit, ["stale_cursor"] = page.Stale, ["dropped_count"] = page.Dropped,
+                        ["limited"] = page.Available > entries.Count, ["stale_cursor"] = page.Stale, ["dropped_count"] = page.Dropped,
                     }
                 };
             }
@@ -989,7 +992,7 @@ internal sealed class LegacyRuntimeSmokeRuns
 
     private static JsonObject Tail(Run run, int afterCursor, int limit)
     {
-        var events = EventPage(run, Math.Max(0, afterCursor), Math.Clamp(limit, 0, 128), compact: false);
+        var events = EventPage(run, Math.Max(0, afterCursor), Math.Max(0, limit), compact: false);
         return new JsonObject
         {
             ["status"] = run.Status,
@@ -1026,7 +1029,7 @@ internal sealed class LegacyRuntimeSmokeRuns
     private static JsonObject MissingDelta(string runId, int afterCursor, int limit)
     {
         afterCursor = Math.Max(0, afterCursor);
-        limit = Math.Clamp(limit, 0, 128);
+        limit = Math.Max(0, limit);
         return new JsonObject
         {
             ["status"] = "FAIL",
@@ -1042,7 +1045,7 @@ internal sealed class LegacyRuntimeSmokeRuns
     private static JsonObject Bundle(Run run, int afterCursor, int eventLimit)
     {
         afterCursor = Math.Max(0, afterCursor);
-        eventLimit = Math.Clamp(eventLimit, 0, 128);
+        eventLimit = Math.Max(0, eventLimit);
         var events = EventPage(run, afterCursor, eventLimit, compact: true);
         JsonObject payload = Payload(run, includeHistory: false);
         bool final = run.Result is not null;
@@ -1116,7 +1119,7 @@ internal sealed class LegacyRuntimeSmokeRuns
     private static JsonObject MissingBundle(string runId, int afterCursor, int eventLimit)
     {
         afterCursor = Math.Max(0, afterCursor);
-        eventLimit = Math.Clamp(eventLimit, 0, 128);
+        eventLimit = Math.Max(0, eventLimit);
         return new JsonObject
         {
             ["status"] = "FAIL",

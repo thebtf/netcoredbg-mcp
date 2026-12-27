@@ -499,8 +499,13 @@ Unicode code points per event and 10,000,000 in total, truncating oversized
 entries and evicting oldest entries. Tail line counts are limited to signed
 64-bit integers. These limits and native event delivery can differ from Python.
 
-Stack pages are limited to
-256 frames. `stealth_mode=true` and unrecognized arguments are rejected. Python's
+In `--legacy-compat`, `get_call_stack` returns up to 20 frames by default.
+Use `levels: 0` for all frames or a positive depth for a prefix. The normalized
+result must fit 256 KiB. The explicit `debugSessionId` interface still accepts
+pages of 1–256 frames. `runtime_smoke_wait_for_result` accepts waits longer than
+30 seconds. Event reads accept limits above 128 without changing retention.
+
+`stealth_mode=true` and unrecognized arguments are rejected. Python's
 `pre_build=true` default is retained, but native pre-build requires an explicit
 `build_project`; use `pre_build=false` for an existing binary. Native launch
 profile, environment and process cleanup limitations still apply. This source
