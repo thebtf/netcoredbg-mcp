@@ -89,6 +89,15 @@ internal sealed class NativeUiInvokeCommand : IDisposable
             var expectedElementId = observed
                 ? ((JsonArray)expected!["elementRuntimeId"]!).Select(value => value!.GetValue<int>()).ToArray()
                 : null;
+            if (legacyExact)
+            {
+                // Discovery already proved this ID unique in the owned root. Invoke must prove it again
+                // after authorization, including any duplicate added since discovery.
+                command = new NativeUiInvokeCommand(process, identity, handle, automationId, automation,
+                    rootId!, expectedElementId!, SelectionMode.LegacyExact, null);
+                process = null;
+                return new JsonObject { ["status"] = "ready" };
+            }
             var resolution = Resolve(automation, root, automationId, pid, selectionMode, expectedElementId, handle, namedSelector);
             if (resolution.Outcome != GuardedSelectorOutcome.Unique)
                 return SelectorRefusal(resolution.Outcome, selectionMode);
