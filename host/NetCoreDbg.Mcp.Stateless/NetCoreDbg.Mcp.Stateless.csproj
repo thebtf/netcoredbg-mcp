@@ -33,6 +33,7 @@
     <Compile Include="../../bridge/Commands/NativeApplicationWindow.cs" Link="NativeUi/NativeApplicationWindow.cs" />
     <Compile Include="../../bridge/Commands/NativeWindowReadDiagnostic.cs" Link="NativeUi/NativeWindowReadDiagnostic.cs" />
     <Compile Include="../../bridge/Commands/DiscoveryResponseJson.cs" Link="NativeUi/DiscoveryResponseJson.cs" />
+    <Compile Include="../../bridge/Commands/OwnedChildBatch.cs" Link="NativeUi/OwnedChildBatch.cs" />
     <Compile Include="../../bridge/Commands/NativeGestureObservation.cs" Link="NativeUi/NativeGestureObservation.cs" />
     <Compile Include="../../bridge/Commands/NativeTextObservation.cs" Link="NativeUi/NativeTextObservation.cs" />
     <Compile Include="../../bridge/Commands/LegacyQueryProjection.cs" Link="NativeUi/LegacyQueryProjection.cs" />

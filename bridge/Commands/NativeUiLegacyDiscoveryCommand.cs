@@ -715,7 +715,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
     /// <summary>
     /// First descendant of the selected root that satisfies every supplied ordinary
-    /// criterion. The walk is preorder over verified bound-process nodes, so a
+    /// criterion. First-match reads keep preorder. All walks verify process ownership, so a
     /// foreign or unreadable descendant refuses the observation instead of being
     /// skipped or read. Another enumerated top-level window of the bound process is
     /// not a descendant to search: its controls belong to its own root.
@@ -729,34 +729,60 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         if (!root.Properties.ProcessId.TryGetValue(out var rootPid) || rootPid != pid)
             throw new InvalidOperationException("An element outside the bound process was observed.");
 
-        var pending = new Stack<AutomationElement>();
         if (!walk.TryAdmit())
             throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
         var cache = onMiss is null ? SelectorCache(root) : null;
         if (name is not null) cache?.Add(root.Automation.PropertyLibrary.Element.Name);
         if (controlType.HasValue) cache?.Add(root.Automation.PropertyLibrary.Element.ControlType);
         using var activation = cache?.Activate();
-        PushBoundChildren(root, pending, pid, boundary, walk);
-        AutomationElement? found = null;
-        while (pending.Count != 0)
-        {
-            var current = pending.Pop();
-            if (requireReadable ? MatchesActionSelector(current, automationId, name, controlType) : MatchesBoundSelector(current, automationId, name, controlType))
-            {
-                if (!requireUnique) return current;
-                if (found is not null)
-                {
-                    if (requireReadable) throw new System.Reflection.AmbiguousMatchException("The invocation selector is ambiguous.");
-                    throw new InvalidOperationException("The invocation selector is ambiguous.");
-                }
-                found = current;
-            }
-            else onMiss?.Invoke(current);
+        bool Matches(AutomationElement element) => requireReadable
+            ? MatchesActionSelector(element, automationId, name, controlType)
+            : MatchesBoundSelector(element, automationId, name, controlType);
 
-            PushBoundChildren(current, pending, pid, boundary, walk);
+        if (requireUnique)
+        {
+            AutomationElement[] Children(AutomationElement parent)
+            {
+                // FlaUI keeps the active request on the calling thread.
+                using var worker = cache?.Activate();
+                return parent.FindAllChildren();
+            }
+
+            var admitted = new Queue<AutomationElement>();
+            admitted.Enqueue(root);
+            AutomationElement? found = null;
+            foreach (var children in OwnedChildBatch.Read(admitted, Children))
+            {
+                if (!walk.CanInspect(children.Length))
+                    throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
+                foreach (var child in children)
+                {
+                    if (!AdmitChild(child, pid, boundary, walk)) continue;
+                    if (Matches(child))
+                    {
+                        if (found is not null)
+                        {
+                            if (requireReadable) throw new System.Reflection.AmbiguousMatchException("The invocation selector is ambiguous.");
+                            throw new InvalidOperationException("The invocation selector is ambiguous.");
+                        }
+                        found = child;
+                    }
+                    else onMiss?.Invoke(child);
+                    admitted.Enqueue(child);
+                }
+            }
+            return found;
         }
 
-        return found;
+        var pending = new Stack<AutomationElement>();
+        PushBoundChildren(root, pending, pid, boundary, walk);
+        while (pending.TryPop(out var current))
+        {
+            if (Matches(current)) return current;
+            onMiss?.Invoke(current);
+            PushBoundChildren(current, pending, pid, boundary, walk);
+        }
+        return null;
     }
 
     /// <summary>
@@ -775,19 +801,18 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
         for (var index = children.Length - 1; index >= 0; index--)
         {
-            if (!children[index].Properties.ProcessId.TryGetValue(out var childPid) || childPid != pid)
-                throw new InvalidOperationException("An element outside the bound process was observed.");
-            if (!boundary.IsContentOfRoot(children[index]))
-            {
-                if (!walk.TryExclude())
-                    throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
-                continue;
-            }
-
-            if (!walk.TryAdmit())
-                throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
-            pending.Push(children[index]);
+            if (AdmitChild(children[index], pid, boundary, walk)) pending.Push(children[index]);
         }
+    }
+
+    private static bool AdmitChild(AutomationElement child, int pid, NativeRootBoundary boundary, DiscoveryWalk walk)
+    {
+        if (!child.Properties.ProcessId.TryGetValue(out var childPid) || childPid != pid)
+            throw new InvalidOperationException("An element outside the bound process was observed.");
+        var content = boundary.IsContentOfRoot(child);
+        if (!(content ? walk.TryAdmit() : walk.TryExclude()))
+            throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
+        return content;
     }
 
     private static bool MatchesBoundSelector(
@@ -1488,16 +1513,28 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     internal static GuardedSelectorResolution ResolveOwnedInvokeId(
         AutomationElement root, int pid, List<AutomationElement> windows, string automationId)
     {
-        var boundary = new NativeRootBoundary(windows, root);
-        using var activation = SelectorCache(root).Activate();
-        if (root.FrameworkAutomationElement.GetUpdatedCache() is not { } cachedRoot)
-            return new GuardedSelectorResolution(GuardedSelectorOutcome.Unobservable, null, 0,
-                "UIA could not refresh the selector root.");
-        return ElementCommands.ResolveUniqueBoundElement(cachedRoot,
-            new JsonObject { ["automationId"] = automationId }, pid, MaximumNodes,
-            requireReadableAutomationId: true,
-            excluded: node => !boundary.IsContentOfRoot(node),
-            maximumExcludedRoots: windows.Count);
+        if (!ElementCommands.IsValidGuardedSelectorText(automationId))
+            return new GuardedSelectorResolution(GuardedSelectorOutcome.Unobservable, null, 0, "Invalid action selector.");
+        try
+        {
+            var boundary = new NativeRootBoundary(windows, root);
+            var match = UniqueActionIdDescendant(root, automationId, pid, boundary, windows.Count);
+            if (MatchesActionSelector(root, automationId, null, null))
+            {
+                if (match is not null) return Ambiguous();
+                match = root;
+            }
+            return match is null
+                ? new GuardedSelectorResolution(GuardedSelectorOutcome.Missing, null, 0, null)
+                : new GuardedSelectorResolution(GuardedSelectorOutcome.Unique, match, 1, null);
+        }
+        catch (System.Reflection.AmbiguousMatchException) { return Ambiguous(); }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return new GuardedSelectorResolution(GuardedSelectorOutcome.Unobservable, null, 0, "The complete selector could not be read.");
+        }
+
+        static GuardedSelectorResolution Ambiguous() => new(GuardedSelectorOutcome.Ambiguous, null, 2, null);
     }
 
     private static bool TryBuildTarget(

@@ -49,6 +49,44 @@ public sealed class NativeRootBoundaryTests
 
     private static HashSet<string> Keys => [MainKey, ModalKey];
 
+    private static IEnumerable<string[]> ReadBranches(Queue<string> parents, Func<string, string[]> read) =>
+        (IEnumerable<string[]>)Static("FlaUIBridge.Commands.OwnedChildBatch", "Read")
+            .MakeGenericMethod(typeof(string), typeof(string[])).Invoke(null, [parents, read])!;
+
+    [Fact]
+    public void WindowSearchKeepsLateDuplicatesAndDoesNotEnterAnExcludedRoot()
+    {
+        var pending = new Queue<string>(["main"]);
+        string[] Children(string window) => window switch
+        {
+            "main" => ["first", "second", "modal", "third", "fourth", "last"],
+            "modal" => throw new InvalidOperationException("Foreign window"),
+            "first" or "last" => ["editor"],
+            _ => [],
+        };
+
+        var matches = new List<string>();
+        foreach (var children in ReadBranches(pending, Children))
+        {
+            foreach (var child in children)
+            {
+                if (child == "modal") continue;
+                if (child == "editor") matches.Add(child);
+                pending.Enqueue(child);
+            }
+        }
+        Assert.Equal(["editor", "editor"], matches);
+    }
+
+    [Fact]
+    public void AnUnreadablePeerCannotLeaveAnApparentlyUniqueMatch()
+    {
+        var pending = new Queue<string>(["first", "second"]);
+        var branches = ReadBranches(pending, window => window == "first"
+            ? ["editor"] : throw new InvalidOperationException("Provider lost"));
+        Assert.Throws<InvalidOperationException>(() => branches.First());
+    }
+
     [Fact]
     public void OnlyVisibleOwnedSizedWindowsBecomeDiscoveryRoots()
     {

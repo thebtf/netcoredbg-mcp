@@ -172,16 +172,18 @@ internal static class NativeControlFocus
             }
             IUIAutomationElement? Resolve(IUIAutomationElement top)
             {
+                if (textKeys && (!SessionHolds() || !HoldsRoot(top) || !rootId.AsSpan().SequenceEqual(top.GetRuntimeId()))) return null;
                 var scope = rootKey is null || string.Equals(top.CurrentAutomationId, rootKey, StringComparison.Ordinal)
                     ? top : Find(top, rootKey, null, null);
                 if (scope is null || autoId is null && name is null && type is null) return scope;
+                if (textKeys && !ReferenceEquals(scope, top) && !InPinnedRoot(scope)) return null;
                 var ordinary = Find(scope, autoId, name, type);
                 if (ordinary is null || attribute is null) return ordinary;
                 var walker = automation.ControlViewWalker;
                 var matches = FlaUIBridge.Commands.ScopedExactAttributeTraversal.Select<IUIAutomationElement>(scope,
-                    (e, child) => child ? walker.GetFirstChildElement(e) : walker.GetNextSiblingElement(e),
-                    e => e.CurrentProcessId == launch.ProcessId,
-                    e => { var local = e.CurrentNativeWindowHandle; return local != 0 && GetAncestor(new IntPtr(local), 2) != hwnd; },
+                    (e, child) => child ? walker.GetFirstChildElementBuildCache(e, ownership) : walker.GetNextSiblingElementBuildCache(e, ownership),
+                    e => (ReferenceEquals(e, scope) ? e.CurrentProcessId : e.CachedProcessId) == launch.ProcessId,
+                    e => { var local = e.CachedNativeWindowHandle; return local != IntPtr.Zero && GetAncestor(local, 2) != hwnd; },
                     e => attribute switch { "AutomationId" => e.CurrentAutomationId, "Name" => e.CurrentName, "ClassName" => e.CurrentClassName, _ => throw new InvalidOperationException() },
                     attributeValue!, false, InPinnedRoot);
                 if (matches.Count == 1 && automation.CompareElements(ordinary, matches[0]) != 0) return ordinary;
