@@ -722,10 +722,9 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     /// </summary>
     private static AutomationElement? FirstBoundMatch(
         AutomationElement root, string? automationId, string? name, ControlType? controlType, int pid,
-        NativeRootBoundary boundary, DiscoveryWalk walk, Action<AutomationElement>? onMiss = null, bool requireUnique = false, bool requireReadable = false)
+        NativeRootBoundary boundary, DiscoveryWalk walk, Action<AutomationElement>? onMiss = null, bool requireUnique = false,
+        bool requireReadable = false, bool includeRoot = false)
     {
-        // Released search is FindFirstDescendant, so the root itself is traversed
-        // but never returned as its own match.
         if (!root.Properties.ProcessId.TryGetValue(out var rootPid) || rootPid != pid)
             throw new InvalidOperationException("An element outside the bound process was observed.");
 
@@ -734,11 +733,12 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         var cache = onMiss is null ? SelectorCache(root) : null;
         if (name is not null) cache?.Add(root.Automation.PropertyLibrary.Element.Name);
         if (controlType.HasValue) cache?.Add(root.Automation.PropertyLibrary.Element.ControlType);
-        using var activation = cache?.Activate();
         bool Matches(AutomationElement element) => requireReadable
             ? MatchesActionSelector(element, automationId, name, controlType)
             : MatchesBoundSelector(element, automationId, name, controlType);
 
+        var rootMatch = includeRoot && Matches(root) ? root : null;
+        using var activation = cache?.Activate();
         if (requireUnique)
         {
             AutomationElement[] Children(AutomationElement parent)
@@ -750,7 +750,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
             var admitted = new Queue<AutomationElement>();
             admitted.Enqueue(root);
-            AutomationElement? found = null;
+            var found = rootMatch;
             foreach (var children in OwnedChildBatch.Read(admitted, Children))
             {
                 if (!walk.CanInspect(children.Length))
@@ -774,6 +774,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             return found;
         }
 
+        if (rootMatch is not null) return rootMatch;
         var pending = new Stack<AutomationElement>();
         PushBoundChildren(root, pending, pid, boundary, walk);
         while (pending.TryPop(out var current))
@@ -1518,12 +1519,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         try
         {
             var boundary = new NativeRootBoundary(windows, root);
-            var match = UniqueActionIdDescendant(root, automationId, pid, boundary, windows.Count);
-            if (MatchesActionSelector(root, automationId, null, null))
-            {
-                if (match is not null) return Ambiguous();
-                match = root;
-            }
+            var match = FirstBoundMatch(root, automationId, null, null, pid, boundary, DiscoveryWalk.For(windows.Count),
+                requireUnique: true, requireReadable: true, includeRoot: true);
             return match is null
                 ? new GuardedSelectorResolution(GuardedSelectorOutcome.Missing, null, 0, null)
                 : new GuardedSelectorResolution(GuardedSelectorOutcome.Unique, match, 1, null);

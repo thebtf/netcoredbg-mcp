@@ -84,7 +84,16 @@ public sealed class NativeRootBoundaryTests
         var pending = new Queue<string>(["first", "second"]);
         var branches = ReadBranches(pending, window => window == "first"
             ? ["editor"] : throw new InvalidOperationException("Provider lost"));
-        Assert.Throws<InvalidOperationException>(() => branches.First());
+        Assert.Throws<InvalidOperationException>(() => branches.ToArray());
+    }
+
+    [Fact]
+    public void TwoMatchesProveAmbiguityBeforeALaterBranchFails()
+    {
+        var pending = new Queue<string>(["first", "second"]);
+        var branches = ReadBranches(pending, window => window == "first"
+            ? ["Save", "Save"] : throw new InvalidOperationException("Provider lost"));
+        Assert.Equal(["Save", "Save"], branches.SelectMany(items => items).Take(2));
     }
 
     [Fact]

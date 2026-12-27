@@ -7,7 +7,7 @@ internal static class OwnedChildBatch
     {
         const int width = 4;
         TParent[]? parents = null;
-        TResult[]? results = null;
+        (TResult Value, Exception? Failure)[]? results = null;
         while (admitted.Count != 0)
         {
             var count = Math.Min(admitted.Count, width);
@@ -18,17 +18,21 @@ internal static class OwnedChildBatch
             }
 
             parents ??= new TParent[width];
-            results ??= new TResult[width];
+            results ??= new (TResult, Exception?)[width];
             for (var i = 0; i < count; i++) parents[i] = admitted.Dequeue();
-            try
+            Parallel.For(0, count, i =>
             {
-                Parallel.For(0, count, i => results[i] = read(parents[i]));
-            }
-            catch (AggregateException error)
+                try { results[i] = (read(parents[i]), null); }
+                catch (Exception error) when (error is not OutOfMemoryException) { results[i] = (default!, error); }
+            });
+
+            // A later failure cannot override an ambiguity already proven in an earlier branch.
+            for (var i = 0; i < count; i++)
             {
-                throw new InvalidOperationException("A branch of the selected window could not be read.", error);
+                var (value, failure) = results[i];
+                if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+                yield return value;
             }
-            for (var i = 0; i < count; i++) yield return results[i];
         }
     }
 }

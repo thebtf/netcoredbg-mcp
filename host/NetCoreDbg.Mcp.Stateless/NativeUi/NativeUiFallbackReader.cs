@@ -703,44 +703,21 @@ internal static partial class NativeUiFallbackReader
         string? controlType, bool includeSelf = false, SearchMode mode = SearchMode.Visible,
         Func<IUIAutomationElement, FallbackMatch>? observeRoot = null, Func<IUIAutomationElement, FallbackMatch>? refine = null)
     {
-        var admitted = new Queue<IUIAutomationElement>();
-        IEnumerable<IUIAutomationElement> Candidates()
-        {
-            if (includeSelf)
-                yield return scope;
-            else
-                admitted.Enqueue(scope);
+        var pending = new Queue<IUIAutomationElement>();
+        if (includeSelf)
+            pending.Enqueue(scope);
+        else
+            context.EnqueueChildren(scope, pending);
 
-            foreach (var children in context.SearchChildren(admitted, automationId, controlType))
-            {
-                var count = children.Length;
-                if (count > NativeUiFallbackDiscovery.MaximumNodes - admitted.Count)
-                    throw new InvalidOperationException("The search exceeded the observation limit.");
-                for (var index = 0; index < count; index++)
-                    yield return context.ElementAt(children, index);
-            }
-        }
-
-        FallbackMatch ObserveSelector(IUIAutomationElement element)
-        {
-            // Cached metadata can disprove a match, but only the live selector can confirm one.
-            if (!ReferenceEquals(element, scope))
-            {
-                if (automationId is not null && CachedSelectorProperty(element, UiaAutomationId) is string id && id != automationId)
-                    return FallbackMatch.Rejected;
-                if (controlType is not null && CachedSelectorProperty(element, UiaControlType) is int type &&
-                    ControlTypeName(type) is { Length: > 0 } actual && !string.Equals(actual, controlType, StringComparison.OrdinalIgnoreCase))
-                    return FallbackMatch.Rejected;
-            }
-            return NativeUiFallbackSelection.Judge(automationId, name, controlType,
-                ReadMatchFacts(element, automationId, name, controlType, mode), visibleOnly: mode != SearchMode.RealizedFocus);
-        }
+        FallbackMatch ObserveSelector(IUIAutomationElement element) => NativeUiFallbackSelection.Judge(automationId, name, controlType,
+            ReadMatchFacts(element, automationId, name, controlType, mode), visibleOnly: mode != SearchMode.RealizedFocus);
         Func<IUIAutomationElement, FallbackMatch> readSelector = ObserveSelector;
         IUIAutomationElement? match = null;
         var confirmed = 0;
         var unconfirmed = 0;
-        foreach (var current in Candidates())
+        while (pending.Count != 0)
         {
+            var current = pending.Dequeue();
             if (!context.Budget.TryTake())
                 throw new InvalidOperationException("The search exceeded the observation limit.");
 
@@ -770,7 +747,7 @@ internal static partial class NativeUiFallbackReader
             }
 
             if (descend)
-                admitted.Enqueue(current);
+                context.EnqueueChildren(current, pending);
         }
 
         return NativeUiFallbackSelection.Decide(confirmed, unconfirmed) switch
@@ -780,12 +757,6 @@ internal static partial class NativeUiFallbackReader
             FallbackSelection.Missing => new SearchResult(SearchOutcome.Missing, null, 0),
             _ => new SearchResult(SearchOutcome.Unobservable, null, confirmed),
         };
-    }
-
-    private static object? CachedSelectorProperty(IUIAutomationElement element, int property)
-    {
-        try { return element.GetCachedPropertyValueEx(property, 1); }
-        catch (COMException) { return null; }
     }
 
     /// <summary>
@@ -922,6 +893,7 @@ internal static partial class NativeUiFallbackReader
     private sealed class ReadContext(CUIAutomation8Class automation, int processId, IntPtr rootHwnd)
     {
         private IUIAutomationCondition? _true;
+        private IUIAutomationCacheRequest? _ownership;
 
         internal NodeBudget Budget { get; } = new(NativeUiFallbackDiscovery.MaximumNodes);
 
@@ -996,12 +968,13 @@ internal static partial class NativeUiFallbackReader
         /// refusal, never an empty branch: an unread branch cannot be reported as a tree
         /// without children, nor can it leave another branch looking unique.
         /// </summary>
-        internal IUIAutomationElementArray Children(IUIAutomationElement element)
+        internal IUIAutomationElementArray Children(IUIAutomationElement element, IUIAutomationCacheRequest? cache = null)
         {
             try
             {
                 _true ??= automation.CreateTrueCondition();
-                return element.FindAll(TreeScope.TreeScope_Children, _true);
+                return cache is null ? element.FindAll(TreeScope.TreeScope_Children, _true)
+                    : element.FindAllBuildCache(TreeScope.TreeScope_Children, _true, cache);
             }
             catch (COMException exception)
             {
@@ -1040,14 +1013,13 @@ internal static partial class NativeUiFallbackReader
             }
         }
 
-        internal IEnumerable<IUIAutomationElementArray> SearchChildren(Queue<IUIAutomationElement> admitted,
-            string? automationId, string? controlType)
+        internal void EnqueueChildren(IUIAutomationElement element, Queue<IUIAutomationElement> pending)
         {
-            var condition = automation.CreateTrueCondition();
-            var cache = OwnershipCache(automation);
-            if (automationId is not null) cache.AddProperty(UiaAutomationId);
-            if (controlType is not null) cache.AddProperty(UiaControlType);
-            return OwnedChildBatch.Read(admitted, parent => parent.FindAllBuildCache(TreeScope.TreeScope_Children, condition, cache));
+            var children = Children(element, _ownership ??= OwnershipCache(automation));
+            if (children.Length > NativeUiFallbackDiscovery.MaximumNodes - pending.Count)
+                throw new InvalidOperationException("The search exceeded the observation limit.");
+            for (var index = 0; index < children.Length; index++)
+                pending.Enqueue(ElementAt(children, index));
         }
     }
 }
