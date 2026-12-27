@@ -690,6 +690,26 @@ internal static partial class NativeUiFallbackReader
         return SearchWithin(new ReadContext(automation, processId, rootHwnd), scope, automationId, name, controlType, includeSelf, mode, observeRoot);
     }
 
+    internal static (IUIAutomationElement Scope, IUIAutomationElement Target)? FindScopedRecipient(
+        CUIAutomation8Class automation, IUIAutomationElement top, string scopeId, string? automationId,
+        string? name, string? controlType, int pid, IntPtr hwnd, SearchMode mode, Func<IUIAutomationElement, bool> inWindow)
+    {
+        var context = new ReadContext(automation, pid, hwnd);
+        FallbackMatch Matches(IUIAutomationElement element, string? id, string? title, string? type) =>
+            NativeUiFallbackSelection.Judge(id, title, type, ReadMatchFacts(element, id, title, type, mode),
+                visibleOnly: mode != SearchMode.RealizedFocus);
+        FallbackMatch Scope(IUIAutomationElement element)
+        {
+            var result = Matches(element, scopeId, null, null);
+            return result == FallbackMatch.Confirmed && !inWindow(element) ? FallbackMatch.Unconfirmed : result;
+        }
+
+        var result = NativeUiFallbackSelection.FindScoped<IUIAutomationElement, IUIAutomationElementArray>(
+            top, context.SearchChildren, context.Admitted, Scope, element => Matches(element, automationId, name, controlType));
+        return result is { } pair && Scope(pair.Scope) == FallbackMatch.Confirmed &&
+            Matches(pair.Target, automationId, name, controlType) == FallbackMatch.Confirmed ? pair : null;
+    }
+
     internal static IUIAutomationCacheRequest OwnershipCache(CUIAutomation8Class automation)
     {
         var cache = automation.CreateCacheRequest();
@@ -1033,6 +1053,17 @@ internal static partial class NativeUiFallbackReader
 
         internal IUIAutomationElementArray SearchChildren(IUIAutomationElement element) =>
             Children(element, _ownership ??= OwnershipCache(automation));
+
+        internal IEnumerable<IUIAutomationElement> Admitted(IUIAutomationElementArray children)
+        {
+            var count = children.Length;
+            if (!Budget.TryTake(count)) throw new InvalidOperationException("The search exceeded the observation limit.");
+            for (var index = 0; index < count; index++)
+            {
+                var child = ElementAt(children, index);
+                if (Classify(child, cached: true) == ElementScope.Content) yield return child;
+            }
+        }
 
         internal void EnqueueChildren(IUIAutomationElementArray children, Queue<IUIAutomationElement> pending)
         {

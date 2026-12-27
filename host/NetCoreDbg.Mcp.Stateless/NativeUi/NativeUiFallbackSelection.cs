@@ -137,6 +137,40 @@ internal static class NativeUiFallbackSelection
         return unconfirmed ? FallbackMatch.Unconfirmed : FallbackMatch.Confirmed;
     }
 
+    internal static (T Scope, T Target)? FindScoped<T, TChildren>(T window, Func<T, TChildren> children,
+        Func<TChildren, IEnumerable<T>> admitted, Func<T, FallbackMatch> matchScope,
+        Func<T, FallbackMatch> matchTarget) where T : class
+    {
+        var frontier = new Queue<(T Parent, bool Inside)>();
+        var next = new Queue<(T Parent, bool Inside)>();
+        frontier.Enqueue((window, false));
+        T? scope = null, target = null;
+        while (frontier.Count != 0)
+        {
+            // A competing scope can be nested in the first scope. Inspect the whole level
+            // before asking any node for children, including those outside the scope.
+            foreach (var (group, inside) in FlaUIBridge.Commands.OwnedChildBatch.Read(frontier,
+                branch => (children(branch.Parent), branch.Inside)))
+            {
+                foreach (var child in admitted(group))
+                {
+                    var root = matchScope(child);
+                    if (root == FallbackMatch.Unconfirmed || root == FallbackMatch.Confirmed && scope is not null) return null;
+                    if (root == FallbackMatch.Confirmed) scope = child;
+                    if (inside)
+                    {
+                        var match = matchTarget(child);
+                        if (match == FallbackMatch.Unconfirmed || match == FallbackMatch.Confirmed && target is not null) return null;
+                        if (match == FallbackMatch.Confirmed) target = child;
+                    }
+                    next.Enqueue((child, inside || root == FallbackMatch.Confirmed));
+                }
+            }
+            (frontier, next) = (next, frontier);
+        }
+        return scope is not null && target is not null ? (scope, target) : null;
+    }
+
     private enum BatchTraversal
     {
         Foreign,

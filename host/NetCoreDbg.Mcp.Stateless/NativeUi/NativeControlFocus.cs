@@ -154,11 +154,11 @@ internal static class NativeControlFocus
             var missing = false;
             Func<IUIAutomationElement, FallbackMatch>? observeRoot = tool == NativeTextKeys.Batch && autoId is not null
                 ? ObserveBatchRoot : null;
+            var searchMode = primary ? NativeUiFallbackReader.SearchMode.RealizedFocus : NativeUiFallbackReader.SearchMode.VisibleRichTitle;
             IUIAutomationElement? Find(IUIAutomationElement scope, string? a, string? n, string? t)
             {
                 var found = NativeUiFallbackReader.Search(automation, scope, a, n, t, launch.ProcessId, hwnd,
-                    mode: primary ? NativeUiFallbackReader.SearchMode.RealizedFocus : NativeUiFallbackReader.SearchMode.VisibleRichTitle,
-                    observeRoot: observeRoot);
+                    mode: searchMode, observeRoot: observeRoot);
                 if (found.Outcome == NativeUiFallbackReader.SearchOutcome.Unique) return found.Element;
                 missing = found.Outcome == NativeUiFallbackReader.SearchOutcome.Missing;
                 refused = found.Outcome switch
@@ -173,11 +173,22 @@ internal static class NativeControlFocus
             IUIAutomationElement? Resolve(IUIAutomationElement top)
             {
                 if (textKeys && (!SessionHolds() || !HoldsRoot(top) || !rootId.AsSpan().SequenceEqual(top.GetRuntimeId()))) return null;
-                var scope = rootKey is null || string.Equals(top.CurrentAutomationId, rootKey, StringComparison.Ordinal)
-                    ? top : Find(top, rootKey, null, null);
-                if (scope is null || autoId is null && name is null && type is null) return scope;
-                if (textKeys && !ReferenceEquals(scope, top) && !InPinnedRoot(scope)) return null;
-                var ordinary = Find(scope, autoId, name, type);
+                var nested = rootKey is not null && top.CurrentAutomationId != rootKey ? rootKey : null;
+                IUIAutomationElement? scope, ordinary;
+                if (textKeys && nested is not null)
+                {
+                    var selection = NativeUiFallbackReader.FindScopedRecipient(automation, top, nested, autoId, name, type,
+                        launch.ProcessId, hwnd, searchMode, InPinnedRoot);
+                    if (selection is null) return null;
+                    (scope, ordinary) = selection.Value;
+                    if (ObservePinnedRoot(ordinary, scope) != FallbackMatch.Confirmed) return null;
+                }
+                else
+                {
+                    scope = nested is null ? top : Find(top, nested, null, null);
+                    if (scope is null || autoId is null && name is null && type is null) return scope;
+                    ordinary = Find(scope, autoId, name, type);
+                }
                 if (ordinary is null || attribute is null) return ordinary;
                 var walker = automation.ControlViewWalker;
                 var matches = FlaUIBridge.Commands.ScopedExactAttributeTraversal.Select<IUIAutomationElement>(scope,
@@ -197,21 +208,23 @@ internal static class NativeControlFocus
                 try { return ObservePinnedRoot(element); }
                 catch (COMException) { return FallbackMatch.Unconfirmed; }
             }
-            FallbackMatch ObservePinnedRoot(IUIAutomationElement element)
+            FallbackMatch ObservePinnedRoot(IUIAutomationElement element, IUIAutomationElement? requiredScope = null)
             {
+                var scopeSeen = requiredScope is null;
                 var current = element.BuildUpdatedCache(ownership);
                 for (int depth = 0; depth < 64 && current is not null; depth++, current = ancestors.GetParentElementBuildCache(current, ownership))
                 {
                     var pid = current.CachedProcessId;
                     if (pid == 0) return FallbackMatch.Unconfirmed;
                     if (pid != launch.ProcessId) return FallbackMatch.Rejected;
+                    if (!scopeSeen && depth > 0 && automation.CompareElements(current, requiredScope!) != 0) scopeSeen = true;
                     var native = current.CachedNativeWindowHandle;
                     if (native == IntPtr.Zero) continue;
                     var top = GetAncestor(native, 2);
                     if (top == IntPtr.Zero) return FallbackMatch.Unconfirmed;
                     if (top != hwnd) return FallbackMatch.Rejected;
                     if (native == hwnd && current.GetRuntimeId() is { } found && rootId.AsSpan().SequenceEqual(found))
-                        return FallbackMatch.Confirmed;
+                        return scopeSeen ? FallbackMatch.Confirmed : FallbackMatch.Rejected;
                 }
                 return FallbackMatch.Unconfirmed;
             }
