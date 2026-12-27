@@ -198,7 +198,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private string? _inspectionContextId;
     private bool _inspectionClosed;
     private int _inspectionWriteDrainRequired;
-    private int _loadedSourcesWriteDrainRequired;
+    private volatile bool _writeInterrupted;
     private StepOverRecord? _activeStepOver;
     private int _stepOverDrainRequired;
     private ContinueRecord? _activeContinue;
@@ -434,7 +434,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
         }
     }
-    internal bool IsUsable => !IsRetirementRequested && Volatile.Read(ref _loadedSourcesWriteDrainRequired) == 0 && !_readerTask.IsCompleted && !HasExited();
+    internal bool IsUsable => !IsRetirementRequested && !HasIncompleteWrite && !_readerTask.IsCompleted && !HasExited();
     internal IReadOnlyList<DapInitialBreakpoint> InitialBreakpoints { get; private set; } = Array.Empty<DapInitialBreakpoint>();
 
     internal string GetOutput(bool clear, string? category) => _outputBuffer.Snapshot(clear, category);
@@ -1120,7 +1120,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 _legacyTermination = terminal;
             }
             await BeginRequestAsync("terminate", new { restart = false }, _requestTimeout,
-                cancellationToken, trackLoadedSourcesWrite: true, requestCreated: created => request = created).ConfigureAwait(false);
+                cancellationToken, requestCreated: created => request = created).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is IOException or InvalidDataException or OperationCanceledException or TimeoutException)
         {
@@ -1413,7 +1413,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 if (!_supportsLoadedSourcesRequest) return DapLoadedSourcesResult.Unsupported;
             }
 
-            request = await BeginRequestAsync("loadedSources", new { }, _requestTimeout, cancellationToken, trackLoadedSourcesWrite: true).ConfigureAwait(false);
+            request = await BeginRequestAsync("loadedSources", new { }, _requestTimeout, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -1433,7 +1433,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
     }
 
-    internal bool RequiresLoadedSourcesDrain() => Volatile.Read(ref _loadedSourcesWriteDrainRequired) != 0;
+    internal bool HasIncompleteWrite => _writeInterrupted;
 
     internal async Task<(string Status, JsonElement Body, string? Context)> ReadMemoryInspectionAsync(
         MemoryInspectionCommand operation, object arguments, bool emptyRead, CancellationToken cancellationToken)
@@ -3584,7 +3584,6 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         ContinueRecord? continueExecution = null,
         BreakpointUpdate? breakpointUpdate = null,
         PauseRecord? pause = null,
-        bool trackLoadedSourcesWrite = false,
         InitialBreakpointRequest? initialBreakpoints = null,
         Action<PendingRequest>? requestCreated = null,
         Action? onWriteStarted = null)
@@ -3626,9 +3625,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 type = "request",
                 command,
                 arguments,
-            }, deadline?.Token ?? cancellationToken, stepOver,
-                request.InspectionContextId is null && pause is null && !trackLoadedSourcesWrite && onWriteStarted is null ? null : request,
-                continueExecution, breakpointUpdate).ConfigureAwait(false);
+            }, request, deadline?.Token ?? cancellationToken).ConfigureAwait(false);
             return request;
         }
         catch (Exception exception)
@@ -3704,26 +3701,23 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     }
 
 
-    private async Task WriteMessageAsync(
-        object message,
-        CancellationToken cancellationToken,
-        StepOverRecord? stepOver = null,
-        PendingRequest? inspectionRequest = null,
-        ContinueRecord? continueExecution = null,
-        BreakpointUpdate? breakpointUpdate = null)
+    private async Task WriteMessageAsync(object message, PendingRequest request, CancellationToken cancellationToken)
     {
+        var stepOver = request.StepOver;
+        var continueExecution = request.ContinueExecution;
+        var breakpointUpdate = request.BreakpointUpdate;
         var payload = JsonSerializer.SerializeToUtf8Bytes(message, JsonOptions);
         var header = HeaderEncoding.GetBytes($"Content-Length: {payload.Length}\r\n\r\n");
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (Volatile.Read(ref _loadedSourcesWriteDrainRequired) != 0)
+            if (HasIncompleteWrite)
             {
-                throw new IOException("The DAP stream has an incomplete loadedSources request.");
+                throw new IOException("The DAP stream has an incomplete frame.");
             }
             await (_preHeaderWriteGate?.Invoke(cancellationToken) ?? Task.CompletedTask).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            if (inspectionRequest?.Pause is { } pause)
+            if (request.Pause is { } pause)
             {
                 lock (_stateGate)
                 {
@@ -3754,7 +3748,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     continueExecution?.MarkWriteStarted();
                 }
             }
-            if (inspectionRequest is { Command: "setVariable" or "writeMemory" or "applyDeltas" } mutation)
+            if (request is { Command: "setVariable" or "writeMemory" or "applyDeltas" } mutation)
             {
                 lock (_stateGate)
                 {
@@ -3769,7 +3763,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
             else
             {
-                inspectionRequest?.MarkWriteStarted();
+                request.MarkWriteStarted();
             }
             if (breakpointUpdate?.ExceptionFilters is not null)
             {
@@ -3786,19 +3780,22 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 breakpointUpdate?.MarkWriteStarted();
             }
-            await _input.WriteAsync(header, cancellationToken).ConfigureAwait(false);
-            await _input.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
-            await _input.FlushAsync(cancellationToken).ConfigureAwait(false);
-            inspectionRequest?.CommitWrite();
+            try
+            {
+                await _input.WriteAsync(header, cancellationToken).ConfigureAwait(false);
+                await _input.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                await _input.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // A queued command or even disconnect could finish the previous frame as its payload.
+                _writeInterrupted = true;
+                throw;
+            }
+            request.CommitWrite();
             breakpointUpdate?.CommitWrite();
             stepOver?.Commit(_requestTimeout, _stepOverTimeProvider);
             continueExecution?.Commit(_stepOverTimeProvider);
-        }
-        catch when (inspectionRequest is { Command: "loadedSources" or "terminate", WriteStarted: true, CommittedWrite: false })
-        {
-            // Fence queued writers before releasing the gate after an incomplete frame.
-            Interlocked.Exchange(ref _loadedSourcesWriteDrainRequired, 1);
-            throw;
         }
         finally
         {
@@ -5677,6 +5674,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private async Task TrySendCleanupRequestAsync(string command, object arguments)
     {
+        if (HasIncompleteWrite) return;
         try
         {
             using var requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(_forceCleanup.Token);

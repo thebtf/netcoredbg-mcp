@@ -8161,7 +8161,7 @@ internal static partial class Program
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                closeAfterLease = session.RequiresLoadedSourcesDrain();
+                closeAfterLease = session.HasIncompleteWrite;
                 throw;
             }
             catch (Exception)
