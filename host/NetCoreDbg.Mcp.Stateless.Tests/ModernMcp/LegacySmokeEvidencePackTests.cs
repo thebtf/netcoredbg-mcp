@@ -195,11 +195,18 @@ public sealed class LegacySmokeEvidencePackTests
             {
                 args["probe"]!["wait_json"]!["path"] = target + "/missing.json";
                 var start = await CallAsync(driver, "runtime_smoke_run_probe", args);
+                AssertDescriptor(start, "missing", "PASS", false);
                 var id = Assert.IsType<string>((string?)start["run_id"]);
                 var result = await CallAsync(driver, "runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = id, ["timeout_ms"] = 5000 });
-                AssertDescriptor(result, "missing", "BLOCKED", target == "reports");
+                AssertDescriptor(result, "Headless", "BLOCKED", target == "reports");
+                if (target == "reports")
+                {
+                    var manifest = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(cwd, "reports", "pack-manifest.json")));
+                    Assert.Equal(id, (string?)manifest?["run_id"]);
+                    Assert.Equal("Headless", (string?)manifest?["pack_id"]);
+                    Assert.Equal("APP_DIAGNOSTICS_MISSING", (string?)manifest?["sources"]?[0]?["classification"]);
+                }
             }
-            Assert.True(File.Exists(Path.Combine(cwd, "reports", "pack-manifest.json")));
             Assert.False(Directory.Exists(Path.Combine(project, "reports")));
             Assert.False(Directory.Exists(Path.Combine(scratch, "outside")));
         }
