@@ -506,6 +506,7 @@ public sealed class NativeUiGridContractTests
     [InlineData("stable")]
     [InlineData("other-active-selection")]
     [InlineData("wrong-before-write")]
+    [InlineData("target-recycled-during-sibling-read")]
     [InlineData("first-recycled")]
     [InlineData("last-recycled")]
     [InlineData("ambiguous-write")]
@@ -523,6 +524,8 @@ public sealed class NativeUiGridContractTests
         if (control == "wrong-before-write") current[0] = "wrong peer";
         string? BoundMember(int position)
         {
+            if (control == "target-recycled-during-sibling-read" && writes.Count == 1 && position == 0)
+                current[requested[1]] = "recycled A";
             var ordinal = requested[position];
             return current[ordinal] == prepared[ordinal] ? current[ordinal] : null;
         }

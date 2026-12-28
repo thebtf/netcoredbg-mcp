@@ -158,13 +158,19 @@ public static partial class GridCommands
         /// Another live top-level window's child is that window's own root and is left
         /// out here rather than read.
         /// </summary>
-        internal AutomationElement[] Children(AutomationElement parent)
+        internal AutomationElement[] Children(AutomationElement parent, Func<ControlType, bool>? include = null)
         {
+            var cache = NativeUiLegacyDiscoveryCommand.SelectorCache(parent);
+            if (include is not null) cache.Add(parent.Automation.PropertyLibrary.Element.ControlType);
+            // Restrict cached reads to admission and filtering. Patterns and identity checks stay live.
+            using var activation = cache.Activate();
             var children = parent.FindAllChildren();
+            if (children.Length > MaximumNodes - _inspections)
+                throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
             var admitted = new List<AutomationElement>(children.Length);
             foreach (var child in children)
             {
-                if (AdmitChild(child))
+                if (AdmitChild(child) && (include is null || include(child.ControlType)))
                     admitted.Add(child);
             }
             return admitted.ToArray();
@@ -777,11 +783,11 @@ public static partial class GridCommands
         GridReadScope? scope = null,
         bool requireLogicalIndex = false)
     {
-        var cells = BuildCells(row, columns, headers, scope);
+        var cells = BuildCells(row, columns, headers, scope, out var patternCells);
         var projected = new JsonObject
         {
             ["index"] = index,
-            ["row_index"] = RowIndex(row, requireLogicalIndex ? null : index, scope),
+            ["row_index"] = RowIndex(row, requireLogicalIndex ? null : index, scope, patternCells),
             ["automation_id"] = SafeString(() => row.AutomationId),
             ["name"] = SafeString(() => row.Name),
             ["control_type"] = SafeString(() => row.ControlType.ToString()),
@@ -822,10 +828,11 @@ public static partial class GridCommands
         AutomationElement row,
         List<string> columns,
         List<string> headers,
-        GridReadScope? scope = null)
+        GridReadScope? scope,
+        out AutomationElement[]? observedCells)
     {
         var checkRequested = scope is not null && columns.Count != 0;
-        var patternCells = BuildPatternCells(row, columns, headers, scope, checkRequested);
+        var patternCells = BuildPatternCells(row, columns, headers, scope, checkRequested, out observedCells);
         if (checkRequested ? HasRequestedCells(patternCells.Object, columns) : HasLegacyCellCoverage(patternCells, columns, headers))
             return patternCells;
 
@@ -878,9 +885,9 @@ public static partial class GridCommands
         bool indexedColumnsOnly)
     {
         var cells = (Object: new JsonObject(), Array: new JsonArray());
-        var candidates = Candidates(row, scope)
-            .Where(IsCellTextCandidate)
-            .ToArray();
+        var candidates = scope is null
+            ? row.FindAllChildren().Where(IsCellTextCandidate).ToArray()
+            : scope.Children(row, IsCellTextCandidate);
         if (candidates.Length == 0 && !indexedColumnsOnly)
         {
             candidates = Descendants(row, scope)
@@ -1010,14 +1017,17 @@ public static partial class GridCommands
         List<string> columns,
         List<string> headers,
         GridReadScope? scope,
-        bool indexedColumnsOnly)
+        bool indexedColumnsOnly,
+        out AutomationElement[]? observedCells)
     {
+        observedCells = null;
         var projected = (Object: new JsonObject(), Array: new JsonArray());
 
         try
         {
             var gridRow = new GridRow(row.FrameworkAutomationElement);
             var cells = gridRow.Cells;
+            if (scope is not null) observedCells = cells;
             for (var ordinal = 0; ordinal < cells.Length; ordinal++)
             {
                 var cell = cells[ordinal];
@@ -1284,23 +1294,16 @@ public static partial class GridCommands
         catch { return false; }
     }
 
-    private static bool IsCellTextCandidate(AutomationElement element)
+    private static bool IsCellTextCandidate(AutomationElement element) => IsCellTextCandidate(element.ControlType);
+
+    private static bool IsCellTextCandidate(ControlType controlType)
     {
-        var controlType = element.ControlType;
         return controlType == ControlType.Text ||
                controlType == ControlType.Edit ||
                controlType == ControlType.Document ||
                controlType == ControlType.Custom ||
                controlType == ControlType.DataItem;
     }
-
-    /// <summary>
-    /// Direct children of a node in a discovery read, each already verified against the
-    /// bound process and the selected root by <paramref name="scope"/>. Without a scope
-    /// this is the released unverified child enumeration.
-    /// </summary>
-    private static AutomationElement[] Candidates(AutomationElement node, GridReadScope? scope) =>
-        scope is null ? node.FindAllChildren() : scope.Children(node);
 
     /// <summary>
     /// Descendants of a node in document order for a discovery read, admitting every
@@ -1346,7 +1349,8 @@ public static partial class GridCommands
         return fallback;
     }
 
-    private static int? RowIndex(AutomationElement row, int? fallback, GridReadScope? scope = null)
+    private static int? RowIndex(AutomationElement row, int? fallback, GridReadScope? scope = null,
+        AutomationElement[]? observedCells = null)
     {
         try
         {
@@ -1357,8 +1361,7 @@ public static partial class GridCommands
 
         try
         {
-            var gridRow = new GridRow(row.FrameworkAutomationElement);
-            foreach (var cell in gridRow.Cells)
+            foreach (var cell in observedCells ?? new GridRow(row.FrameworkAutomationElement).Cells)
             {
                 scope?.Admit(cell);
                 if (cell.Patterns.GridItem.TryGetPattern(out var pattern) && TryReadIndex(pattern, out var index))

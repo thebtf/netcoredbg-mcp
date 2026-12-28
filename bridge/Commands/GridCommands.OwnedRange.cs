@@ -210,10 +210,8 @@ public static partial class GridCommands
             return OwnedRangeRefusal("BLOCKED", "row GridItem evidence does not match the grid");
 
         var cells = new List<OwnedRangeCell>();
-        foreach (var cell in scope.Children(row))
+        foreach (var cell in scope.Children(row, static type => type != ControlType.HeaderItem))
         {
-            if (cell.ControlType == ControlType.HeaderItem)
-                continue;
             int? column = null;
             if (cell.Patterns.GridItem.TryGetPattern(out var cellItem))
             {
