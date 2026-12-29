@@ -382,8 +382,8 @@ internal static partial class Program
             }
             if (args.TryGetValue("max_width", out var raw))
             {
-                if (!JsonIntegerInput.TryRead(raw, out var exact) || exact is < 1 or > ObservedWindowScreenshot.MaximumWidth) return false;
-                width = (int)exact;
+                if (!JsonIntegerInput.TryRead(raw, out var exact) || exact < 1) return false;
+                width = (int)Math.Min(exact, ObservedWindowScreenshot.MaximumWidth);
             }
             return true;
         }

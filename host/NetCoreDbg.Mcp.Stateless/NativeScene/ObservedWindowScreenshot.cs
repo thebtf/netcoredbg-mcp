@@ -86,7 +86,7 @@ internal static class ObservedWindowScreenshot
     internal static string InputSchema { get; } = $$"""
         {"type":"object","properties":{
           "format":{"type":"string","default":"webp"},
-          "max_width":{"type":"integer","minimum":1,"maximum":{{MaximumWidth}},"default":{{DefaultWidth}}},
+          "max_width":{"type":"integer","minimum":1,"default":{{DefaultWidth}},"description":"Preview width ceiling. Values above {{MaximumWidth}} use {{MaximumWidth}}. Smaller images are not enlarged."},
           "evidence":{"type":"boolean","default":false},
           "compositor_fallback":{"type":"boolean","default":false,"description":"With evidence, try Windows Graphics Capture only if PrintWindow fails or is probably black."},
           "crop_x":{"type":["integer","null"],"minimum":0,"default":null},

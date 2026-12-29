@@ -18,6 +18,7 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.NativeScene;
 public sealed class NativeSceneObservedWindowCaptureTests
 {
     private const int MaximumWidth = 4_096;
+    private const string ValidPng = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAFElEQVR4nGNUsX74nwEKmGAMEA0AM3sCQzEx96AAAAAASUVORK5CYII=";
     private static readonly Type BindingType = HostAssembly().GetType(
         "NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneSessionBinding", throwOnError: true)!;
 
@@ -36,6 +37,28 @@ public sealed class NativeSceneObservedWindowCaptureTests
         Assert.Equal(expectedRoute is not null, (bool)read.Invoke(null, args)!);
         if (expectedRoute is not null)
             Assert.Equal(expectedRoute, args[1]!.GetType().GetProperty("Route")!.GetValue(args[1])!.ToString());
+    }
+
+    [Theory]
+    [InlineData(0L, null)]
+    [InlineData(1280L, 1280)]
+    [InlineData(4097L, MaximumWidth)]
+    [InlineData(long.MaxValue, MaximumWidth)]
+    public void ScreenshotRequest_PositiveWidthIsCappedBeforeCapture(long requested, int? expected)
+    {
+        var registry = BindingType.Assembly.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!;
+        var read = registry.GetMethod("TryReadLegacyScreenshot", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var input = new Dictionary<string, JsonElement> { ["max_width"] = JsonSerializer.SerializeToElement(requested) };
+        var args = new object?[] { input, null };
+        Assert.Equal(expected.HasValue, (bool)read.Invoke(null, args)!);
+        if (!expected.HasValue) return;
+
+        var width = Assert.IsType<int>(args[1]!.GetType().GetProperty("MaxWidth")!.GetValue(args[1]));
+        Assert.Equal(expected.Value, width);
+        Assert.True(TryValidate(WindowPin(), width));
+        if (!OperatingSystem.IsWindows()) return;
+        Assert.True(HasPngHeader(Convert.FromBase64String(ValidPng), Provenance(3, 2), width));
+        Assert.False(HasPngHeader(BuildPngHeader(4097, 2), Provenance(4097, 2), width));
     }
 
     [Fact]
@@ -387,7 +410,7 @@ public sealed class NativeSceneObservedWindowCaptureTests
     public void ObservedWindowPng_ValidRasterAccepted_TruncatedRasterRefused()
     {
         if (!OperatingSystem.IsWindows()) return;
-        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAFElEQVR4nGNUsX74nwEKmGAMEA0AM3sCQzEx96AAAAAASUVORK5CYII=");
+        var png = Convert.FromBase64String(ValidPng);
         Assert.True(HasPngHeader(png, Provenance(3, 2)));
         Assert.False(HasPngHeader(png[..^12], Provenance(3, 2)));
         Assert.False(HasPngHeader([.. png[..33], .. png[^12..]], Provenance(3, 2)));
