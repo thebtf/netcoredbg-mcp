@@ -55,9 +55,10 @@ internal sealed partial class NativeUiInvokeBridgeClient
             // slow UIA reads, and name the prepared element so the commit cannot be replayed
             // against a different one.
             cancellationToken.ThrowIfCancellationRequested();
-            if (!authorizeDispatch())
-                return Refused(NativeUiActionContract.RefusedTargetChanged);
+            var authorized = authorizeDispatch();
             cancellationToken.ThrowIfCancellationRequested();
+            if (!authorized)
+                return Refused(NativeUiActionContract.RefusedTargetChanged);
             dispatchStarted = true;
             await WriteRequestAsync(
                 authorizationNonce,
@@ -80,6 +81,10 @@ internal sealed partial class NativeUiInvokeBridgeClient
                 "failed" when NativeUiActionContract.ReadMessage(response) is { Length: > 0 } => response,
                 _ => Unknown(),
             };
+        }
+        catch (OperationCanceledException) when (!dispatchStarted && cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception error)
         {
@@ -158,12 +163,17 @@ internal sealed partial class NativeUiInvokeBridgeClient
             void RequireAuthority()
             {
                 token.ThrowIfCancellationRequested();
-                if (!ConnectedTo(helper) || !authorize()) throw new InvalidOperationException("The original grid transaction is no longer current.");
+                var authorized = ConnectedTo(helper) && authorize();
                 token.ThrowIfCancellationRequested();
+                if (!authorized) throw new InvalidOperationException("The original grid transaction is no longer current.");
             }
             JsonObject Witness(JsonObject frame, string key, bool reveal) => frame[key] is JsonObject permit &&
                 NativeUiGridContract.ValidGestureWitness(permit, request, reveal) ? permit :
                 throw new InvalidDataException("The Grid helper sent an invalid effect permit.");
+        }
+        catch (OperationCanceledException) when (phase == GridGesturePhase.Prepare && token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception)
         {

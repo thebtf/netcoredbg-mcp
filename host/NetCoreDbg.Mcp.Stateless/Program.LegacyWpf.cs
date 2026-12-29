@@ -972,7 +972,7 @@ internal static partial class Program
             NativeUiActionContract.HasCriterion(request);
 
         private static async Task<CallToolResult> InvokeLegacySelectorAsync(Dictionary<string, JsonElement> args, string state,
-            LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token, CancellationToken deadline)
         {
             var selectors = JsonSerializer.SerializeToNode(args)!.AsObject();
             if (!TryReadLegacyInvokeSelector(selectors, out var request))
@@ -985,7 +985,7 @@ internal static partial class Program
                 if (!string.IsNullOrEmpty(request.XPath)) return LegacyError(
                     "XPath search requires FlaUI backend. Use automationId/name/controlType for invoke on pywinauto.", state);
                 var fallback = await binding.ActAsync(request.Kind, request, current, token, scope.Window, scope.ObservedElement).ConfigureAwait(false);
-                if (LegacyActionCompletionIssue(request.Kind, fallback, current(), state) is { } issue) return issue;
+                if (LegacyActionCompletionIssue(request.Kind, fallback, current(), state, deadline.IsCancellationRequested) is { } issue) return issue;
                 return FlaUIBridge.Commands.NativeUiActionContract.ReadStatus(fallback) switch
                 {
                     "succeeded" when fallback["result"] is JsonObject data && current() => RememberUiAction(LegacyResponse(data.DeepClone(), state)),
@@ -1204,11 +1204,16 @@ internal static partial class Program
             var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
             var heldInput = NativeHeldModifiers.IsTool(name);
             var existingInputRoute = NativePhysicalClick.IsTool(name) || textKeys || name is NativeKeySequence.Tool or "ui_click";
+            using var actionDeadline = IsLegacyActionTool(name) || name is "ui_click" or "ui_invoke" ||
+                gridRead is not null && NativeUiGridContract.TryGetWriteKind(gridRead, out _)
+                ? new CancellationTokenSource() : null;
             using var cancellation = monitorRead || textKeys || heldInput
                 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, scope.Retirement)
-                : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                : actionDeadline is not null
+                    ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, actionDeadline.Token)
+                    : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             if (name != "ui_monitor_wait")
-                cancellation.CancelAfter((gridRead is null ? null : NativeUiGridContract.RowActionBudget(gridRead)) ?? deadline);
+                (actionDeadline ?? cancellation).CancelAfter((gridRead is null ? null : NativeUiGridContract.RowActionBudget(gridRead)) ?? deadline);
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
             bool OwnerCurrent() => LegacyWpfOwnerCurrent(scope, binding, session, slot);
             bool Current() => OwnerCurrent() && !cancellation.IsCancellationRequested && (!existingInputRoute || HeldInputMatches(scope));
@@ -1256,7 +1261,7 @@ internal static partial class Program
                     if (LegacyActionInputResult(name, args, state, bridgeRoute, desktopAvailable: true) is { } invalid)
                         return invalid;
                     return await CallLegacyActionAsync(name, args, state, binding, Current, bridgeRoute, scope.Window,
-                        cancellation.Token).ConfigureAwait(false);
+                        cancellation.Token, actionDeadline!.Token).ConfigureAwait(false);
                 }
                 if (name == "ui_text") return await ReadTextAsync(args, state, scope, binding, session, Current, cancellation.Token).ConfigureAwait(false);
                 if (name == "ui_bring_to_front")
@@ -1463,7 +1468,7 @@ internal static partial class Program
                     var window = scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow?.Window;
                     if (window is null || !Current()) return LegacyError("The original window could not be verified for the click.", state);
                     var result = await binding.ActAsync(UiActionKind.Invoke, request, Current, cancellation.Token, window).ConfigureAwait(false);
-                    if (LegacyActionCompletionIssue(UiActionKind.Invoke, result, Current(), state) is { } issue) return issue;
+                    if (LegacyActionCompletionIssue(UiActionKind.Invoke, result, Current(), state, actionDeadline!.IsCancellationRequested) is { } issue) return issue;
                     return NativeUiActionContract.ReadStatus(result) == "succeeded"
                         ? RememberUiAction(LegacyResponse(new { clicked = true, method = "element_search" }, state))
                         : LegacyError(RefusalText(result), state);
@@ -1501,12 +1506,12 @@ internal static partial class Program
                         WindowStateReply(state, null, (string?)answer["message"] ?? "Window state change could not be confirmed; do not automatically retry.");
                 }
                 if (gridRead is not null)
-                    return await CallLegacyGridAsync(gridRead, args["action"].GetString()!, state, scope, binding, slot.LegacyStealthEffective, Current, cancellation.Token)
+                    return await CallLegacyGridAsync(gridRead, args["action"].GetString()!, state, scope, binding, slot.LegacyStealthEffective, Current, cancellation.Token, actionDeadline?.Token ?? default)
                         .ConfigureAwait(false);
                 if (IsLegacyDiscoveryTool(name))
                     return await CallLegacyDiscoveryAsync(name, args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                 if (name == "ui_invoke")
-                    return await InvokeLegacySelectorAsync(args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    return await InvokeLegacySelectorAsync(args, state, scope, binding, Current, cancellation.Token, actionDeadline!.Token).ConfigureAwait(false);
 
                 if (IsLegacyEventTool(name))
                     return await CallLegacyEventAsync(name, args, state, scope, binding, Current, cancellation.Token)

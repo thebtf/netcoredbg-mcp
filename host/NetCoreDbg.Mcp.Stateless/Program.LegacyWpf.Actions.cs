@@ -144,7 +144,7 @@ internal static partial class Program
         /// </summary>
         private async Task<CallToolResult> CallLegacyActionAsync(string name, Dictionary<string, JsonElement> args,
             string state, NativeSceneSessionBinding binding, Func<bool> current, bool bridgeRoute, JsonObject? selectedWindow,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, CancellationToken deadline)
         {
             if (!NativeUiActionContract.TryParseKind(ActionKindName(name), out var kind) ||
                 !NativeUiActionContract.TryReadPublicSelector(kind, JsonSerializer.SerializeToNode(args)!.AsObject(),
@@ -152,7 +152,7 @@ internal static partial class Program
                 return LegacyError("The action selector is invalid.", state);
 
             var result = await binding.ActAsync(kind, request, current, cancellationToken, selectedWindow).ConfigureAwait(false);
-            if (LegacyActionCompletionIssue(kind, result, current(), state) is { } issue) return issue;
+            if (LegacyActionCompletionIssue(kind, result, current(), state, deadline.IsCancellationRequested) is { } issue) return issue;
 
             switch (NativeUiActionContract.ReadStatus(result))
             {
@@ -187,12 +187,14 @@ internal static partial class Program
             return bridgeRoute ? NativeUiActionContract.BridgeRaisedPrefix + message : message;
         }
 
-        private static CallToolResult? LegacyActionCompletionIssue(UiActionKind kind, JsonObject result, bool current, string state)
+        private static CallToolResult? LegacyActionCompletionIssue(UiActionKind kind, JsonObject result, bool current, string state, bool deadlineExpired)
         {
             var status = NativeUiActionContract.ReadStatus(result);
-            var held = NativeUiActionContract.ReadCode(result) == NativeUiActionContract.RefusedCleanupUnconfirmed;
+            var code = NativeUiActionContract.ReadCode(result);
+            var interrupted = status == "refused" && code is "UI_ACTION_TIMEOUT" or "UI_ACTION_CANCELLED";
+            var held = code == NativeUiActionContract.RefusedCleanupUnconfirmed;
             var cleanup = held || result["cleanupUnconfirmed"]?.GetValue<bool>() == true;
-            if (current && !cleanup && status != "unknown") return null;
+            if (current && !cleanup && status != "unknown" && !interrupted) return null;
             var detail = status switch
             {
                 "unknown" when NativeUiActionContract.IsGridGesture(kind) => UnknownGridGestureText(result["result"] as JsonObject),
@@ -200,11 +202,12 @@ internal static partial class Program
                 "succeeded" => AcknowledgedUiAction,
                 "blocked" when NativeUiActionContract.IsGridGesture(kind) && result["result"] is JsonObject gridReceipt =>
                     BlockedGridGestureText(gridReceipt),
+                "refused" when interrupted => NativeUiActionRefusals.Describe(deadlineExpired ? "UI_ACTION_TIMEOUT" : code),
                 "blocked" or "refused" => "This request was refused without applying the action.",
                 "failed" => "The provider reported a failure on the original request. Do not automatically retry.",
                 _ => UnknownActionText(kind),
             };
-            if (!current) detail += " The original session is no longer current.";
+            if (!current && !interrupted) detail += " The original session is no longer current.";
             if (cleanup) detail += " Owned helper cleanup is unconfirmed; new helpers remain blocked.";
             var responseState = current ? state : "unknown";
             var response = current && status == "succeeded" && result["result"] is JsonObject currentData
@@ -310,6 +313,8 @@ internal static class NativeUiActionRefusals
         "UI_ACTION_PATTERN_UNSUPPORTED" =>
             "The resolved element does not expose the pattern this action needs; no input fallback is used.",
         "UI_ACTION_UNSUPPORTED" => "FlaUI bridge required for ExpandCollapsePattern",
+        "UI_ACTION_TIMEOUT" => "The UI action timed out before dispatch.",
+        "UI_ACTION_CANCELLED" => "The UI action was cancelled before dispatch.",
         "UI_ACTION_UNAVAILABLE" => "The local UI helper is unavailable before dispatch.",
         "UI_ACTION_BUSY" => "Another native UI operation is already active in this session.",
         "UI_ACTION_CLEANUP_UNCONFIRMED" =>
