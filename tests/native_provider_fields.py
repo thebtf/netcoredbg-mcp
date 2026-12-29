@@ -129,6 +129,10 @@ def staging_parent(env, cwd):
     Resolve the shell on the runner, then run it headless in the peer's scrubbed
     environment and working directory.
     """
+    profile = env.get("USERPROFILE")
+    if profile and profile == env.get("LOCALAPPDATA") == env.get("TEMP"):
+        # GetFolderPath verifies the known folder beneath the disposable profile.
+        (Path(profile) / "AppData" / "Local").mkdir(parents=True, exist_ok=True)
     shell = shutil.which("pwsh")
     if shell is None:
         inbox = Path(os.environ.get("SystemRoot", "")) / "System32/WindowsPowerShell/v1.0/powershell.exe"

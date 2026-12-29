@@ -186,6 +186,24 @@ def test_native_attach_uses_the_verified_staged_image_and_its_own_retirement(tmp
             _replay_cleanup(*args)
 
 
+def test_disposable_profile_has_a_local_folder_before_staging_lookup(tmp_path, monkeypatch):
+    from . import native_provider_fields as fields
+
+    profile = tmp_path / "isolated"
+    profile.mkdir()
+    env = dict.fromkeys(("USERPROFILE", "LOCALAPPDATA", "TEMP"), str(profile))
+    monkeypatch.setattr(fields.shutil, "which", lambda _: "pwsh")
+    monkeypatch.setattr(fields.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+
+    def lookup(command, **options):
+        local = Path(options["env"]["USERPROFILE"]) / "AppData" / "Local"
+        output = rb"C:\isolated\AppData\Local" if local.is_dir() else b""
+        return subprocess.CompletedProcess(command, 0, output, b"")
+
+    monkeypatch.setattr(fields.subprocess, "run", lookup)
+    assert fields.staging_parent(env, tmp_path) == PureWindowsPath(r"C:\isolated\AppData\Local")
+
+
 @pytest.mark.skipif(os.name != "nt", reason="the staging lookup is a Windows product path")
 @pytest.mark.parametrize("has_pwsh", [True, False])
 def test_staging_parent_is_measured_in_the_peer_environment(tmp_path, monkeypatch, has_pwsh):
