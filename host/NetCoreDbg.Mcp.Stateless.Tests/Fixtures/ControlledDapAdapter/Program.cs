@@ -2898,6 +2898,15 @@ internal sealed class ControlledDapAdapter
         object body;
         switch (expression)
         {
+            case string path when _outputScript.ValueKind == JsonValueKind.Object
+                && _outputScript.TryGetProperty("nestedExceptions", out var causes)
+                && path.StartsWith("$exception.InnerException", StringComparison.Ordinal):
+                var depth = path.Split(".InnerException", StringSplitOptions.None).Length - 1;
+                var result = path.EndsWith(".GetType().FullName", StringComparison.Ordinal) ? "System.Exception"
+                    : path.EndsWith(".Message", StringComparison.Ordinal) ? $"cause {depth}"
+                    : depth <= causes.GetInt32() ? "{System.Exception}" : "null";
+                body = new { result, variablesReference = 0 };
+                break;
             case "$exception.InnerException":
                 if (_options.VariablesResponseMode == "context-evaluation-invalidated")
                 {

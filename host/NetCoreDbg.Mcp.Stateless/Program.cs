@@ -2465,7 +2465,7 @@ internal static partial class Program
                 {
                     if (name == "create_snapshot" && arguments.TryGetValue("name", out var snapshotName)
                         && snapshotName.ValueKind == JsonValueKind.String && snapshotName.GetString() is { } requestedName
-                        && _utilitySnapshots.ContainsKey(requestedName)) return LegacyError($"Snapshot '{requestedName}' already exists.");
+                        && _utilitySnapshots.ContainsKey(requestedName)) return LegacyError(DuplicateSnapshotError(requestedName));
                     if (_legacySessionId is not { } utilitySession || !_sessions.TryGetValue(utilitySession, out var utilityOwner)
                         || !_slots.TryGetValue(utilitySession, out var utilitySlot)) return LegacyError("No active debug session.");
                     var captured = utilityOwner.CaptureStoppedContext();
@@ -2496,7 +2496,7 @@ internal static partial class Program
                         if (response.StructuredContent is { } failure && failure.TryGetProperty("error", out _)) return response;
                         if (utility.Snapshot is { } snapshot)
                         {
-                            if (_utilitySnapshots.ContainsKey(snapshot.Name)) return LegacyError($"Snapshot '{snapshot.Name}' already exists.", "stopped");
+                            if (_utilitySnapshots.ContainsKey(snapshot.Name)) return LegacyError(DuplicateSnapshotError(snapshot.Name), "stopped");
                             if (!TryUtilityLimits(out var maxSnapshots, out _)) return LegacyError("Invalid snapshot limits.", "stopped");
                             while (_utilitySnapshots.Count >= maxSnapshots) _utilitySnapshots.Remove(_utilitySnapshotOrder.Dequeue());
                             _utilitySnapshots.Add(snapshot.Name, snapshot);
@@ -6450,14 +6450,22 @@ internal static partial class Program
             }
         }
 
+        // LegacyError echoes the text twice. A JSON-escaped UTF-16 unit can occupy six bytes.
+        private static string DuplicateSnapshotError(string name) => name.Length <= MaximumSerializedInspectionBytes / 16
+            ? $"Snapshot '{name}' already exists." : "Snapshot already exists.";
+
         private CallToolResult LegacyStoredSnapshots(string name, Dictionary<string, JsonElement> arguments)
         {
             if (name == "list_snapshots")
+            {
+                if (_utilitySnapshotOrder.Sum(static key => (long)key.Length) > MaximumSerializedInspectionBytes)
+                    return LegacyError("Inspection result exceeds 256 KiB.");
                 return LegacyBoundedUtilityResponse(new
                 {
                     snapshots = _utilitySnapshotOrder.Select(key => _utilitySnapshots[key]).Select(static snapshot => new
                     { name = snapshot.Name, timestamp = snapshot.Timestamp, frame = snapshot.Frame, variable_count = snapshot.Variables.Count }).ToArray()
                 }, LegacySnapshot().State);
+            }
             if (!arguments.TryGetValue("name1", out var first) || first.ValueKind != JsonValueKind.String
                 || !arguments.TryGetValue("name2", out var second) || second.ValueKind != JsonValueKind.String)
                 return LegacyError("Snapshot names are required.");
@@ -6510,7 +6518,10 @@ internal static partial class Program
                 if (tool == "create_snapshot")
                 {
                     if (!arguments.TryGetValue("name", out var nameValue) || nameValue.ValueKind != JsonValueKind.String
-                        || nameValue.GetString() is not { } name || name.Length > 1024) return new(Error: "Invalid snapshot name.");
+                        || nameValue.GetString() is not { } name) return new(Error: "Invalid snapshot name.");
+                    if (name.Length > MaximumSerializedInspectionBytes) return new(Error: "Inspection result exceeds 256 KiB.");
+                    bytes = Encoding.UTF8.GetByteCount(name);
+                    if (bytes > MaximumSerializedInspectionBytes) return new(Error: "Inspection work budget exceeded.");
                     if (!TryUtilityLimits(out _, out var maxVariables)) return new(Error: "Invalid snapshot limits.");
                     var stack = await session.GetLegacyCallStackAsync(thread, 1, token).ConfigureAwait(false);
                     if (stack.IsRefused || stack.InspectionContextId != context || stack.Frames.Count == 0)
@@ -8326,7 +8337,7 @@ internal static partial class Program
         private async ValueTask<CallToolResult> GetCompositeContextAsync(CallToolRequestParams request, bool exceptionContext, CancellationToken cancellationToken, bool legacy = false, string? expectedContext = null)
         {
             var tool = exceptionContext ? GetExceptionContext : GetStopContext;
-            if (!TryReadCompositeArguments(request.Arguments, exceptionContext, out var args))
+            if (!TryReadCompositeArguments(request.Arguments, exceptionContext, legacy, out var args))
                 return InvalidArguments(tool);
             if (!_sessions.TryGetValue(args.SessionId, out var session) || !_slots.TryGetValue(args.SessionId, out var slot))
                 return NotFound();
@@ -8389,13 +8400,14 @@ internal static partial class Program
                     : await session.GetCallStackAsync(threadId, 0, (uint)args.MaxFrames, true, operation.Token).ConfigureAwait(false);
                 if (stack.IsRefused) return InspectionRefusal();
                 if (stack.InspectionContextId != context) return Error("debug_context_stale", "DEBUG_CONTEXT_STALE");
-                var frames = stack.Frames.Take(args.MaxFrames).ToArray();
+                var frames = stack.Frames;
+                var frameCount = args.MaxFrames == 0 ? frames.Count : Math.Min(args.MaxFrames, frames.Count);
                 if (exceptionContext)
                 {
                     budget.AddProperty("totalFrames", stack.TotalFrames);
                     content["totalFrames"] = stack.TotalFrames;
                 }
-                for (var index = 0; index < frames.Length; index++)
+                for (var index = 0; index < frameCount; index++)
                 {
                     var frame = frames[index];
                     object item = exceptionContext
@@ -8414,7 +8426,7 @@ internal static partial class Program
                     frameData.Add(item);
                     if (legacy && exceptionContext) { budget.Append(null, scopeVariables.Count == 0); scopeVariables.Add(null); }
                 }
-                for (var index = 0; index < frames.Length; index++)
+                for (var index = 0; index < frameCount; index++)
                 {
                     IReadOnlyList<DapVariable>? variables = null;
                     if (index < args.VariableFrames)
@@ -8466,13 +8478,17 @@ internal static partial class Program
                     budget.Replace(2, info.Body);
                     content["exception"] = info.Body;
                 }
-                if (exceptionContext && args.InnerExceptions > 0 && frames.Length == 0)
+                if (exceptionContext && args.InnerExceptions > 0 && frameCount == 0)
                     return Error("debug_context_unavailable", "DEBUG_CONTEXT_UNAVAILABLE");
-                if (exceptionContext && args.InnerExceptions > 0 && frames.Length > 0)
+                if (exceptionContext && args.InnerExceptions > 0 && frameCount > 0)
                 {
                     var prefix = "$exception.InnerException";
-                    for (var depth = 1; depth <= args.InnerExceptions; depth++)
+                    var remainingExpressionBytes = MaximumSerializedInspectionBytes;
+                    for (var depth = 1L; depth <= args.InnerExceptions; depth++)
                     {
+                        // Bound cumulative DAP work as the ASCII member path grows with depth.
+                        remainingExpressionBytes -= 3 * prefix.Length + ".GetType().FullName".Length + ".Message".Length;
+                        if (remainingExpressionBytes < 0) throw new CompositeTooLargeException();
                         evaluating = true;
                         var current = await session.EvaluateExpressionAsync(context, frames[0].Id, prefix, operation.Token).ConfigureAwait(false);
                         if (current.Outcome != DapEvaluateOutcome.Success)
@@ -11489,7 +11505,7 @@ internal static partial class Program
             return true;
         }
 
-        private static bool TryReadCompositeArguments(IDictionary<string, JsonElement>? input, bool exception, out CompositeArguments result)
+        private static bool TryReadCompositeArguments(IDictionary<string, JsonElement>? input, bool exception, bool legacy, out CompositeArguments result)
         {
             result = null!;
             if (input is null || !input.TryGetValue("debugSessionId", out var id)
@@ -11511,8 +11527,9 @@ internal static partial class Program
                 value = defaultValue;
                 if (!ReadOption(camel, snake, out var element)) return false;
                 if (element.ValueKind == JsonValueKind.Undefined) return true;
-                if (!JsonIntegerInput.TryRead(element, out var parsed) || parsed < minimum || parsed > maximum) return false;
-                value = (int)parsed;
+                if (!JsonIntegerInput.TryRead(element, out var parsed) || parsed < 0) return false;
+                if (!legacy && (parsed < minimum || parsed > maximum)) return false;
+                value = (int)Math.Min(parsed, int.MaxValue);
                 return true;
             }
             var frames = exception ? 10 : 5;
@@ -11986,9 +12003,9 @@ internal static partial class Program
                 Tool("set_variable", "Set a variable in the selected stopped context; select a fresh stack afterwards. Uncertain writes must not be retried automatically.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"name":{"type":"string"},"value":{"type":"string"}},"required":["variables_reference","name","value"],"additionalProperties":false}"""),
                 Tool("configure_exceptions", "Replace exception filters with owner permission. Omitted or null filters select an empty list.", """{"type":"object","properties":{"filters":{"default":null,"type":["array","null"],"items":{"type":"string"}}},"additionalProperties":false}""", ClosedChange),
                 Tool("get_exception_info", "Read exception information for the observed stopped context and optional thread.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}""", ClosedRead),
-                Tool("get_stop_context", "Read the implicit stopped context with bounded frames, first-scope locals, observed breakpoint hit counts and recent output. Pending or unavailable hit counts are refused.", """{"type":"object","properties":{"include_variables":{"default":true,"type":"boolean"},"include_output_tail":{"default":10,"type":"integer","minimum":0,"maximum":100}},"additionalProperties":false}"""),
-                Tool("get_exception_context", "Read the implicit exception context. Inner exception evaluation defaults to depth 5, may execute code and requires mux ownership; uncertain outcomes are not retried. Available scopes are included for selected frames within native bounds.", """{"type":"object","properties":{"max_frames":{"default":10,"type":"integer","minimum":1,"maximum":20},"include_variables_for_frames":{"default":1,"type":"integer","minimum":0,"maximum":5},"max_inner_exceptions":{"default":5,"type":"integer","minimum":0,"maximum":5}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = false, IdempotentHint = false, DestructiveHint = true }),
-                Tool("create_snapshot", "Capture all current-frame scope variables in a process-local snapshot; requires mux ownership. Oversized snapshots are refused.", """{"type":"object","properties":{"name":{"type":"string","maxLength":1024}},"required":["name"],"additionalProperties":false}"""),
+                Tool("get_stop_context", "Read the implicit stopped context with bounded frames, first-scope locals, observed breakpoint hit counts and recent output. Pending or unavailable hit counts are refused.", """{"type":"object","properties":{"include_variables":{"default":true,"type":"boolean"},"include_output_tail":{"default":10,"type":"integer","minimum":0}},"additionalProperties":false}"""),
+                Tool("get_exception_context", "Read the implicit exception context. Set max_frames to 0 for all frames within the response budget. Inner exception evaluation defaults to depth 5, may execute code and requires mux ownership; uncertain outcomes are not retried. Available scopes are included for selected frames within native bounds.", """{"type":"object","properties":{"max_frames":{"default":10,"type":"integer","minimum":0},"include_variables_for_frames":{"default":1,"type":"integer","minimum":0},"max_inner_exceptions":{"default":5,"type":"integer","minimum":0}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = false, IdempotentHint = false, DestructiveHint = true }),
+                Tool("create_snapshot", "Capture all current-frame scope variables in a process-local snapshot; requires mux ownership. Oversized snapshots are refused.", """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"""),
                 Tool("list_snapshots", "List process-local snapshots in creation order.", """{"type":"object","properties":{},"additionalProperties":true}""", ClosedRead),
                 Tool("diff_snapshots", "Compare named process-local snapshots in sorted name order.", """{"type":"object","properties":{"name1":{"type":"string"},"name2":{"type":"string"}},"required":["name1","name2"],"additionalProperties":false}""", ClosedRead),
                 Tool("analyze_collection", "Analyze bounded variables in the selected stopped context; mux ownership is required.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"sample_size":{"default":5,"type":"integer","minimum":1}},"required":["variables_reference"],"additionalProperties":false}"""),

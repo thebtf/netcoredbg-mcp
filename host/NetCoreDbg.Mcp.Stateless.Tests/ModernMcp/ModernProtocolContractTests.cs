@@ -7427,6 +7427,9 @@ public sealed class ModernProtocolContractTests
             AdditionalEnvironment: new Dictionary<string, string?> { ["NETCOREDBG_MAX_SNAPSHOTS"] = "2" }), startupTimeout: TimeSpan.FromSeconds(10));
         var owner = new JsonObject { ["muxSessionId"] = "utility-owner" };
         var other = new JsonObject { ["muxSessionId"] = "utility-other" };
+        var prefix = new string('n', 1024);
+        var beforeName = prefix + "before";
+        var afterName = prefix + "after";
         Assert.Empty(Assert.IsType<JsonArray>((await LegacyConsoleCallAsync(driver, "list_snapshots", new JsonObject(), other))["data"]?["snapshots"]));
         await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject { ["program"] = driver.InertProgramPath, ["pre_build"] = false }, owner);
         try
@@ -7436,13 +7439,13 @@ public sealed class ModernProtocolContractTests
             _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
             var denied = await LegacyConsoleCallAsync(driver, "create_snapshot", new JsonObject { ["name"] = "before" }, other);
             Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
-            var before = await LegacyConsoleCallAsync(driver, "create_snapshot", new JsonObject { ["name"] = "before" }, owner);
-            Assert.Equal("before", before["data"]?["name"]?.GetValue<string>());
-            Assert.NotNull((await LegacyConsoleCallAsync(driver, "create_snapshot", new JsonObject { ["name"] = "before" }, owner))["error"]);
+            var before = await LegacyConsoleCallAsync(driver, "create_snapshot", new JsonObject { ["name"] = beforeName }, owner);
+            Assert.Equal(beforeName, before["data"]?["name"]?.GetValue<string>());
+            Assert.NotNull((await LegacyConsoleCallAsync(driver, "create_snapshot", new JsonObject { ["name"] = beforeName }, owner))["error"]);
             _ = await LegacyConsoleCallAsync(driver, "step_over", new JsonObject(), owner);
-            var after = await LegacyConsoleCallAsync(driver, "create_snapshot", new JsonObject { ["name"] = "after" }, owner);
-            Assert.Equal("after", after["data"]?["name"]?.GetValue<string>());
-            var diff = await LegacyConsoleCallAsync(driver, "diff_snapshots", new JsonObject { ["name1"] = "before", ["name2"] = "after" }, other);
+            var after = await LegacyConsoleCallAsync(driver, "create_snapshot", new JsonObject { ["name"] = afterName }, owner);
+            Assert.Equal(afterName, after["data"]?["name"]?.GetValue<string>());
+            var diff = await LegacyConsoleCallAsync(driver, "diff_snapshots", new JsonObject { ["name1"] = beforeName, ["name2"] = afterName }, other);
             Assert.Contains(Assert.IsType<JsonArray>(diff["data"]?["changed"]), item => item?["name"]?.GetValue<string>() == "intVar");
             _ = await LegacyConsoleCallAsync(driver, "get_call_stack", new JsonObject(), owner);
             var collection = await LegacyConsoleCallAsync(driver, "analyze_collection", new JsonObject { ["variables_reference"] = 1002, ["sample_size"] = 1 }, owner);
@@ -7487,7 +7490,7 @@ public sealed class ModernProtocolContractTests
         finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
         var retained = await LegacyConsoleCallAsync(driver, "list_snapshots", new JsonObject(), other);
         Assert.Equal(2, Assert.IsType<JsonArray>(retained["data"]?["snapshots"]).Count);
-        Assert.Equal("after", retained["data"]?["snapshots"]?[0]?["name"]?.GetValue<string>());
+        Assert.Equal(afterName, retained["data"]?["snapshots"]?[0]?["name"]?.GetValue<string>());
         Assert.Equal("third", retained["data"]?["snapshots"]?[1]?["name"]?.GetValue<string>());
     }
 
@@ -7792,6 +7795,56 @@ public sealed class ModernProtocolContractTests
         }
         finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
     }
+    [Fact]
+    public async Task LegacyCompat_CompositeContexts_SliceActualFramesAndOutputBeyondExplicitLimits()
+    {
+        var output = new JsonArray();
+        for (var i = 0; i < 102; i++)
+            output.Add(new JsonObject { ["category"] = "stdout", ["output"] = $"entry {i}\n" });
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "exception",
+                StackTraceResponseMode: "full-stack-with-total-frames", SupportsExceptionInfoRequest: true),
+            AdditionalEnvironment: new Dictionary<string, string?>
+            {
+                ["CONTROLLED_DAP_OUTPUT_SCRIPT"] = new JsonObject { ["launch"] = output, ["nestedExceptions"] = 7 }.ToJsonString()
+            }));
+        var owner = new JsonObject { ["muxSessionId"] = "context-counts" };
+        await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject { ["program"] = driver.InertProgramPath, ["pre_build"] = false }, owner);
+        try
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await driver.WaitForFixtureEventAsync("stopped", observation.Token);
+            _ = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner);
+            var stop = await LegacyConsoleCallAsync(driver, "get_stop_context", new JsonObject { ["include_output_tail"] = 101 }, owner);
+            var tail = Assert.IsType<JsonArray>(stop["data"]?["recentOutput"]);
+            Assert.Equal(101, tail.Count);
+            Assert.Equal("entry 1", tail[0]?["text"]?.GetValue<string>());
+            var partial = await LegacyConsoleCallAsync(driver, "get_exception_context", new JsonObject
+            {
+                ["max_frames"] = 21, ["include_variables_for_frames"] = 6, ["max_inner_exceptions"] = 6
+            }, owner);
+            var frames = Assert.IsType<JsonArray>(partial["data"]?["frames"]);
+            Assert.Equal(21, frames.Count);
+            Assert.Equal(21, partial["data"]?["totalFrames"]?.GetValue<int>());
+            Assert.Equal("42", frames[5]?["variables"]?["Locals"]?[0]?["value"]?.GetValue<string>());
+            Assert.Null(frames[6]?["variables"]);
+            var inner = Assert.IsType<JsonArray>(partial["data"]?["innerExceptions"]);
+            Assert.Equal(6, inner.Count);
+            Assert.Equal("cause 6", inner[5]?["message"]?.GetValue<string>());
+            foreach (var depth in new[] { 0L, long.MaxValue })
+            {
+                var all = await LegacyConsoleCallAsync(driver, "get_exception_context", new JsonObject
+                {
+                    ["max_frames"] = depth, ["include_variables_for_frames"] = 0, ["max_inner_exceptions"] = 0
+                }, owner);
+                Assert.Equal(256, Assert.IsType<JsonArray>(all["data"]?["frames"]).Count);
+                Assert.Equal(256, all["data"]?["totalFrames"]?.GetValue<int>());
+            }
+        }
+        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
+    }
+
     [Fact]
     public async Task LegacyCompat_ExceptionContext_MultipleScopesExceedingLimit_ReturnsNoPartialData()
     {
