@@ -116,9 +116,10 @@ operations may take longer. Linux and macOS require an available exclusive
 directory-rename primitive. Interrupted setup can leave a `.netcoredbg-stage-*`
 directory; a cleanup failure reports its path. An invalid
 explicit debugger or `FLAUI_BRIDGE_PATH` fails without falling back. A valid
-explicit bridge takes precedence; on Windows setup then checks the managed
-bridge and finally `bridge/FlaUIBridge.exe` beside the native host. Setup does
-not build or start the bridge. Diagnostics go to stderr. Setup caches discovered
+explicit bridge takes precedence. Without an explicit path, Windows setup uses
+`bridge/FlaUIBridge.exe` beside the native host. Only if that file is absent
+does it use `~/.netcoredbg-mcp/bridge/FlaUIBridge.exe`. Setup does not build,
+start or overwrite the bridge. Diagnostics go to stderr. Setup caches discovered
 runtime `dbgshim.dll` files on Windows and `libdbgshim.so` files on Linux and
 macOS (the filename used by the released CLI). A different cached file is never overwritten;
 conflicts and partial failures are reported. Each file is limited to 32 MiB,

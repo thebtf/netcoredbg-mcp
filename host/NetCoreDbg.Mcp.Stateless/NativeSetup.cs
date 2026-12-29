@@ -45,9 +45,9 @@ internal static class NativeSetup
             }
             else if (OperatingSystem.IsWindows())
             {
-                if (LegacyDebuggerDiscovery.GetHomeDirectory() is { Length: > 0 } home)
+                bridge = ValidBridge(Path.Combine(AppContext.BaseDirectory, "bridge", "FlaUIBridge.exe"));
+                if (bridge is null && LegacyDebuggerDiscovery.GetHomeDirectory() is { Length: > 0 } home)
                     bridge = ValidBridge(Path.Combine(home, ".netcoredbg-mcp", "bridge", "FlaUIBridge.exe"));
-                bridge ??= ValidBridge(Path.Combine(AppContext.BaseDirectory, "bridge", "FlaUIBridge.exe"));
             }
             var configured = Environment.GetEnvironmentVariable("NETCOREDBG_PATH");
             var selected = LegacyDebuggerDiscovery.Resolve(configured);
