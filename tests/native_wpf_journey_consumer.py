@@ -126,19 +126,17 @@ def verify_pixels(data, encoding, size, marker):
             require(histogram.get(COVER, 0) == 0, "covering window leaked into the screenshot")
 
 
-def retained_raster(path, artifact_root, encoding):
-    path = Path(path)
-    require(path.is_absolute(), "invalid retained file path")
-    root = Path(artifact_root)
-    # Use the same namespace for strict resolution and containment, but preserve inventory path identity.
-    if os.name == "nt":
-        def extended(local):
-            if local.is_absolute() and len(local.drive) == 2 and local.drive.endswith(":"):
-                return Path("\\\\?\\" + str(local))
-            return local
+def raster_io_path(path):
+    local = Path(path)
+    if os.name == "nt" and local.is_absolute() and len(local.drive) == 2 and local.drive.endswith(":"):
+        return Path("\\\\?\\" + str(local))
+    return local
 
-        path = extended(path)
-        root = extended(root)
+
+def retained_raster(path, artifact_root, encoding):
+    path = raster_io_path(path)
+    require(path.is_absolute(), "invalid retained file path")
+    root = raster_io_path(artifact_root)
     require(not path.is_symlink(), "invalid retained file path")
     path = path.resolve(strict=True)
     require(path.is_relative_to(root) and path.suffix == "." + encoding.lower(),
