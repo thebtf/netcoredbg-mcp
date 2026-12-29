@@ -40,6 +40,22 @@ def require_attach_wire(calls, replies, target):
             "The public passive stop did not leave the original peer idle")
 
 
+def require_source_cancellation(outgoing, held, recovery):
+    expected = {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "held-source"}}
+    start = outgoing.index(held)
+    end = outgoing.index(recovery)
+    count = 0
+    for position, frame in enumerate(outgoing):
+        if position < 3 or "method" not in frame or frame["method"] == "tools/call":
+            continue
+        require(start < position < end and frame == expected,
+                "Unexpected SDK action or cancellation outside the held source request")
+        count += 1
+    # The explicit notification can be followed by SDK cancellation of the local token.
+    require(held["id"] == "held-source" and count in (1, 2),
+            "Expected one or two cancellations of the original source request before recovery")
+
+
 def require_wire(directory, paths, fixture, *, failed_effect=False, attach=None):
     outgoing = read_sdk_wire(directory / "stdio.client-to-server.jsonl")
     incoming = read_sdk_wire(directory / "stdio.server-to-client.jsonl")
@@ -69,11 +85,7 @@ def require_wire(directory, paths, fixture, *, failed_effect=False, attach=None)
     request_ids = [frame["id"] for frame in [initialize, catalog, *calls]]
     require(all(type(value) in (str, int) for value in request_ids) and len(set(request_ids)) == len(request_ids),
             "SDK request IDs must be unique within the client request stream")
-    cancellations = [frame for frame in outgoing if frame.get("method") == "notifications/cancelled"]
-    cancelled, = cancellations
-    require("id" not in cancelled and cancelled["params"]["requestId"] == calls[0]["id"] and
-            outgoing.index(calls[0]) < outgoing.index(cancelled) < outgoing.index(calls[1]),
-            "The SDK did not cancel its original source request before recovery")
+    require_source_cancellation(outgoing, calls[0], calls[1])
 
     callbacks = [frame for frame in incoming if "id" in frame and "method" in frame]
     callback_ids = [frame["id"] for frame in callbacks]
@@ -87,8 +99,7 @@ def require_wire(directory, paths, fixture, *, failed_effect=False, attach=None)
             "Malformed or repeated client callback response")
     successful = [frame for frame in callback_replies if "result" in frame]
     require([frame["id"] for frame in successful] == callback_ids[1:] and
-            all(frame["id"] == callback_ids[0] for frame in callback_replies if "error" in frame) and
-            all(frame.get("method") == "tools/call" or frame is cancelled or frame in callback_replies for frame in outgoing[3:]),
+            all(frame["id"] == callback_ids[0] for frame in callback_replies if "error" in frame),
             "A held callback was answered or a later callback was not correctly correlated")
     for parent, answer in zip(parents, successful, strict=True):
         root, = answer["result"]["roots"]
