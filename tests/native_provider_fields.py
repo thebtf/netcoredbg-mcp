@@ -126,11 +126,14 @@ STAGING_PARENT_QUERY = ("[Console]::OutputEncoding = [System.Text.UTF8Encoding]:
 def staging_parent(env, cwd):
     """Resolve the effective Windows staging root the way the installed peer resolves it.
 
-    The shell is found on the external runner PATH, then run headless inside the same
-    scrubbed environment and working directory as the cell it observes.
+    Resolve the shell on the runner, then run it headless in the peer's scrubbed
+    environment and working directory.
     """
     shell = shutil.which("pwsh")
-    require(shell is not None, "staging lookup shell is unavailable")
+    if shell is None:
+        inbox = Path(os.environ.get("SystemRoot", "")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        require(inbox.is_absolute() and inbox.is_file(), "staging lookup shell is unavailable")
+        shell = str(inbox)
     try:
         result = subprocess.run(
             [shell, "-NoProfile", "-NonInteractive", "-Command", STAGING_PARENT_QUERY],

@@ -128,11 +128,22 @@ def verify_pixels(data, encoding, size, marker):
 
 def retained_raster(path, artifact_root, encoding):
     path = Path(path)
-    require(path.is_absolute() and not path.is_symlink(), "invalid retained file path")
+    require(path.is_absolute(), "invalid retained file path")
+    root = Path(artifact_root)
+    # Use the same namespace for strict resolution and containment, but preserve inventory path identity.
+    if os.name == "nt":
+        def extended(local):
+            if local.is_absolute() and len(local.drive) == 2 and local.drive.endswith(":"):
+                return Path("\\\\?\\" + str(local))
+            return local
+
+        path = extended(path)
+        root = extended(root)
+    require(not path.is_symlink(), "invalid retained file path")
     path = path.resolve(strict=True)
-    require(path.is_relative_to(artifact_root) and path.suffix == "." + encoding.lower(),
+    require(path.is_relative_to(root) and path.suffix == "." + encoding.lower(),
             "file is not retained in the session's artifact root in the requested format")
-    return path, path.read_bytes()
+    return Path(artifact_root) / path.relative_to(root), path.read_bytes()
 
 
 def verify_preview(result, report, marker, size, max_width, grade):
