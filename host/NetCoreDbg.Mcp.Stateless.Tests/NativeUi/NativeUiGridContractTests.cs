@@ -324,6 +324,39 @@ public sealed class NativeUiGridContractTests
         Assert.Equal("BLOCKED", (string?)mixed!["status"]);
     }
 
+    [Theory]
+    [InlineData("select_set", false, "refused", "Refused")]
+    [InlineData("select_range", false, "unknown", "Unknown")]
+    [InlineData("select_row", false, "refused", "Refused")]
+    [InlineData("select_set", true, "unknown", "Unknown")]
+    [InlineData("select_range", true, "refused", "Refused")]
+    public async Task SmokeSelectionHonorsTheEarlierDeadline(string action, bool cancelPlan, string status, string delivery)
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        using var plan = new CancellationTokenSource();
+        var response = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken dispatched = default;
+        Task<JsonObject> Dispatch(CancellationToken token)
+        {
+            dispatched = token;
+            return response.Task;
+        }
+        var pending = (Task)Registry.GetMethod("SmokeGridActionAsync", Static)!.Invoke(null,
+            [new JsonObject { ["action"] = action }, clock, plan.Token, (Func<bool>)(() => true),
+                (Func<CancellationToken, Task<JsonObject>>)Dispatch, (Func<JsonObject, bool>)(_ => true)])!;
+        clock.Advance(TimeSpan.FromSeconds(cancelPlan ? 1 : 14));
+        Assert.False(dispatched.IsCancellationRequested);
+        if (cancelPlan) plan.Cancel();
+        else clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(dispatched.IsCancellationRequested);
+        response.SetResult(new JsonObject { ["status"] = status, ["code"] = "UI_ACTION_CANCELLED" });
+        await pending;
+        var reply = pending.GetType().GetProperty("Result")!.GetValue(pending)!;
+        Assert.Equal(delivery, reply.GetType().GetProperty("Delivery")!.GetValue(reply)!.ToString());
+        if (status == "refused")
+            Assert.Contains(cancelPlan ? "cancelled" : "timed out", (string)reply.GetType().GetProperty("Reason")!.GetValue(reply)!);
+    }
+
     [Fact]
     public void SelectionRangeCannotCrossTheObservationPipe()
     {

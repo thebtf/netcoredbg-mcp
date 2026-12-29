@@ -46,8 +46,8 @@ internal static class NativeUiGridContract
     internal static TimeSpan? RowActionBudget(JsonObject arguments)
     {
         var action = Text(arguments, "action");
-        if (action is not ("ensure_visible" or "select_row") && !IsGesture(action)) return null;
-        if (action != "ensure_visible" && arguments["ensure_visible"]?.GetValue<bool>() != true)
+        if (action is not ("ensure_visible" or "select_row" or "select_range" or SelectSet) && !IsGesture(action)) return null;
+        if (action is "select_range" or SelectSet || action != "ensure_visible" && arguments["ensure_visible"]?.GetValue<bool>() != true)
             return TimeSpan.FromSeconds(15);
         var moves = arguments["max_scrolls"]?.GetValue<int>() ?? DefaultMaxScrolls;
         var settle = arguments["scroll_settle_ms"]?.GetValue<int>() ?? DefaultScrollSettleMs;
