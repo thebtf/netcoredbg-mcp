@@ -133,6 +133,11 @@ def raster_io_path(path):
     return local
 
 
+def retained_files(artifacts):
+    root = raster_io_path(artifacts)
+    return {artifacts / item.relative_to(root) for item in root.rglob("*") if item.is_file()}
+
+
 def retained_raster(path, artifact_root, encoding):
     path = raster_io_path(path)
     require(path.is_absolute(), "invalid retained file path")
@@ -553,7 +558,7 @@ async def raster_evidence_journey(wire, original, cover, target, artifacts, size
             "fixture geometry or cover changed before the first capture")
 
     def files():
-        return {path for path in artifacts.rglob("*") if path.is_file()}
+        return retained_files(artifacts)
 
     def note(stage, **observed):
         captures.append({"stage": stage, "requestId": wire.next_id, **observed})
@@ -1089,7 +1094,7 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
         row.update(filesAfter=[], survivors=[])
 
     def files():
-        return {path for path in artifacts.rglob("*") if path.is_file()}
+        return retained_files(artifacts)
 
     async def screenshot(stage, report, cover, arguments):
         geometry, covered = window_geometry(report["hwnd"], cover["hwnd"])
@@ -1335,7 +1340,7 @@ async def raster_bitblt_journey(wire, parent, args, root, seen, captures):
         return value.value
 
     def files():
-        return {p for p in artifacts.rglob("*") if p.is_file()}
+        return retained_files(artifacts)
 
     def trace_lines():
         return trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []

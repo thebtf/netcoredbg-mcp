@@ -32,6 +32,8 @@ class WindowPixelOracleTests(unittest.TestCase):
         extended.write_bytes(b"retained")
         try:
             from tests.native_raster_qualification import inventory
+            from tests.native_wpf_journey_consumer import retained_files
+            self.assertEqual(retained_files(self.root), {path})
             self.assertEqual(retained_raster(str(path), self.root, "PNG"), (path, b"retained"))
             self.assertEqual(inventory(self.root), {path.relative_to(self.root).as_posix(): hashlib.sha256(b"retained").hexdigest()})
         finally:
