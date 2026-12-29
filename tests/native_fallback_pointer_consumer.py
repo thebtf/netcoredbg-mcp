@@ -11,7 +11,9 @@ from .native_physical_click_consumer import DesktopWitness, SIGNATURE
 from .native_pointer_scroll_consumer import require_stationary_pointer
 from .native_pointer_witness_check import command, delta
 from .native_provider_evidence import original_tool_pairs, require_single_lifetime
-from .native_window_discovery_consumer import Call, DecoyOracle, Oracle, Recorder, call, require, require_fresh_pair, state, wait_for_phase, witness_log
+from .native_window_discovery_consumer import (
+    Call, DecoyOracle, ObservationError, Oracle, Recorder, call, require, require_fresh_pair, state, wait_for_phase, witness_log,
+)
 
 CASE = 'fallback-pointer-comparison'
 BUTTON = {'automation_id': 'PointerTarget'}
@@ -157,10 +159,25 @@ def observe(case, reply, first, last, foreign):
         unchanged_effects(before, after, changes={'menuOpens': 1})
     gesture = {'ui_double_click': 'double', 'ui_right_click': 'right'}.get(tool)
     point = physical_packets(before, after, desktop, packets, point_key=point_key, gesture=gesture)
-    require(all(row['kind'] != 'move' or (row['signature'] == 0 and row['mapped'] is True and
-                (row['screenX'], row['screenY']) == (point['x'], point['y']) and not row['left'] and not row['right'])
-                for row in rows), 'unexpected motion or held input during physical action')
+    cursor = before['cursor']
+    destination = (point['x'], point['y'])
+    for row in rows:
+        position = (row['screenX'], row['screenY'])
+        if position == destination:
+            cursor = point
+        if row['kind'] == 'move':
+            require(row['mapped'] is True and row['signature'] == 0 and
+                    row['left'] is False and row['right'] is False and
+                    position == (cursor['x'], cursor['y']),
+                    'unexpected motion or held input during physical action')
     return {**facts, 'outcome': 'physical-delivery', 'point': point}
+
+
+def checked_observation(case, reply, before, after, decoy):
+    try:
+        return observe(case, reply, before, after, decoy)
+    except ObservationError as error:
+        raise ObservationError(f'{case[0]} request {reply.request["id"]}: {error}') from error
 
 
 def replay(frames, fixture_journal, decoy_journal, cases=CASES):
@@ -194,7 +211,8 @@ def replay(frames, fixture_journal, decoy_journal, cases=CASES):
         require((receiver['pid'], receiver['processStartTicks'], receiver['hwnd']) ==
                 (bound['pid'], bound['started'], bound['windows']['main']['hwnd']), 'original receiver lifetime changed')
         require_fresh_pair((d0['sampledSeq'], d0), (d1['sampledSeq'], d1), bound)
-        restored[label] = {'case': label, **observe(case, Call(tool, action_args, req, res), before, after, (d0, d1))}
+        reply = Call(tool, action_args, req, res)
+        restored[label] = {'case': label, **checked_observation(case, reply, before, after, (d0, d1))}
         origins[label] = {'firstRequest': request_id, 'nextStageRequest': after_id}
     require_single_lifetime(pairs, origins)
     return restored
@@ -303,7 +321,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, cases
             last_decoy = await foreign(label + '/after')
             last = await sample(label + '/after', point_key)
             other_after = require_fresh_pair(first_decoy, last_decoy, bound)
-            facts = observe(case, reply, first, last, (first_decoy[1], other_after))
+            facts = checked_observation(case, reply, first, last, (first_decoy[1], other_after))
             results[tool][0].append({'case': label, **facts})
             results[tool][1].append(reply)
     for tool, (facts, calls) in results.items():

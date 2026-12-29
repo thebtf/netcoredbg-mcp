@@ -673,7 +673,8 @@ internal static partial class NativePhysicalClick
         bool ReadyToPress(Modifier? arriving = null) => GetAsyncKeyState(1) >= 0 && OtherButtonsFree() && ModifiersMatch(arriving) &&
             (shape?.Escape != true && grid is null || GetAsyncKeyState(EscapeKey) >= 0);
         bool InFront() => GetForegroundWindow() == hwnd && GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid;
-        if (!Live() || !EndpointsHold() || !AdmittedRoute() || !ReadyToPress()) return Fail();
+        if (!Live() || from?.ConfirmSelector?.Invoke() == false || to?.ConfirmSelector?.Invoke() == false ||
+            !EndpointsHold() || !AdmittedRoute() || !ReadyToPress()) return Fail();
         var foreground = GetForegroundWindow();
         if (foreground != hwnd)
         {

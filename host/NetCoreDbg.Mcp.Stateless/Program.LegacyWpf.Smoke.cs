@@ -310,11 +310,12 @@ internal static partial class Program
                     {
                         if (stealth && NativeUiActionContract.IsGridGesture(kind)) return LegacySmokeUiReply.Refused("Grid row gestures require non-stealth foreground mouse input.");
                         var requestGrid = new UiActionRequest(kind, null, null, null, null, null, GridRequest: args);
-                        var result = await binding.ActAsync(kind, requestGrid, current, token, window).ConfigureAwait(false);
-                        return SmokeActionReply(result, current, data => kind != UiActionKind.GridSelectSet
+                        return await SmokeGridActionAsync(args, TimeProvider.System, token, current,
+                            cancel => binding.ActAsync(kind, requestGrid, current, cancel, window),
+                            data => kind != UiActionKind.GridSelectSet
                             ? data["status"] is not null
                             : (string?)data["status"] is "FAIL" or "BLOCKED" ||
-                                (string?)data["status"] == "PASS" && (bool?)data["confirmed_selection"] == true);
+                                (string?)data["status"] == "PASS" && (bool?)data["confirmed_selection"] == true).ConfigureAwait(false);
                     }
                     if (!NativeUiGridContract.IsReadObservation(args)) return LegacySmokeUiReply.Refused("The Grid operation is not available through the owned provider.");
                     return await Observe(NativeUiGridContract.ToolGrid, args).ConfigureAwait(false);
@@ -423,6 +424,24 @@ internal static partial class Program
             return status is "unknown" or "complete"
                 ? LegacySmokeUiReply.Unknown(reason ?? "UI delivery could not be verified. Do not automatically retry.")
                 : LegacySmokeUiReply.Refused(reason ?? "UI delivery was refused before dispatch.");
+        }
+
+        private static async Task<LegacySmokeUiReply> SmokeGridActionAsync(JsonObject args, TimeProvider clock,
+            CancellationToken token, Func<bool> current, Func<CancellationToken, Task<JsonObject>> dispatch,
+            Func<JsonObject, bool> confirm)
+        {
+            if ((string?)args["action"] is not ("select_row" or "select_range" or NativeUiGridContract.SelectSet) ||
+                NativeUiGridContract.RowActionBudget(args) is not { } budget)
+                return SmokeActionReply(await dispatch(token).ConfigureAwait(false), current, confirm);
+
+            using var deadline = new CancellationTokenSource(budget, clock);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token);
+            var reply = await dispatch(linked.Token).ConfigureAwait(false);
+            if (NativeUiActionContract.ReadStatus(reply) == "refused" &&
+                NativeUiActionContract.ReadCode(reply) == "UI_ACTION_CANCELLED")
+                return LegacySmokeUiReply.Refused(NativeUiActionRefusals.Describe(
+                    deadline.IsCancellationRequested && !token.IsCancellationRequested ? "UI_ACTION_TIMEOUT" : "UI_ACTION_CANCELLED"));
+            return SmokeActionReply(reply, () => !linked.IsCancellationRequested && current(), confirm);
         }
 
         private static LegacySmokeUiReply SmokeActionReply(JsonObject reply, Func<bool> current, Func<JsonObject, bool> confirm)

@@ -55,6 +55,7 @@ def geometry_admission(geometry, receiver):
 
 
 def inventory(root):
+    root = stock_observer.raster_io_path(root)
     return {path.relative_to(root).as_posix(): pair.sha256(path) for path in root.rglob("*") if path.is_file()}
 
 

@@ -126,13 +126,27 @@ def verify_pixels(data, encoding, size, marker):
             require(histogram.get(COVER, 0) == 0, "covering window leaked into the screenshot")
 
 
+def raster_io_path(path):
+    local = Path(path)
+    if os.name == "nt" and local.is_absolute() and len(local.drive) == 2 and local.drive.endswith(":"):
+        return Path("\\\\?\\" + str(local))
+    return local
+
+
+def retained_files(artifacts):
+    root = raster_io_path(artifacts)
+    return {artifacts / item.relative_to(root) for item in root.rglob("*") if item.is_file()}
+
+
 def retained_raster(path, artifact_root, encoding):
-    path = Path(path)
-    require(path.is_absolute() and not path.is_symlink(), "invalid retained file path")
+    path = raster_io_path(path)
+    require(path.is_absolute(), "invalid retained file path")
+    root = raster_io_path(artifact_root)
+    require(not path.is_symlink(), "invalid retained file path")
     path = path.resolve(strict=True)
-    require(path.is_relative_to(artifact_root) and path.suffix == "." + encoding.lower(),
+    require(path.is_relative_to(root) and path.suffix == "." + encoding.lower(),
             "file is not retained in the session's artifact root in the requested format")
-    return path, path.read_bytes()
+    return Path(artifact_root) / path.relative_to(root), path.read_bytes()
 
 
 def verify_preview(result, report, marker, size, max_width, grade):
@@ -544,7 +558,7 @@ async def raster_evidence_journey(wire, original, cover, target, artifacts, size
             "fixture geometry or cover changed before the first capture")
 
     def files():
-        return {path for path in artifacts.rglob("*") if path.is_file()}
+        return retained_files(artifacts)
 
     def note(stage, **observed):
         captures.append({"stage": stage, "requestId": wire.next_id, **observed})
@@ -1080,7 +1094,7 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
         row.update(filesAfter=[], survivors=[])
 
     def files():
-        return {path for path in artifacts.rglob("*") if path.is_file()}
+        return retained_files(artifacts)
 
     async def screenshot(stage, report, cover, arguments):
         geometry, covered = window_geometry(report["hwnd"], cover["hwnd"])
@@ -1326,7 +1340,7 @@ async def raster_bitblt_journey(wire, parent, args, root, seen, captures):
         return value.value
 
     def files():
-        return {p for p in artifacts.rglob("*") if p.is_file()}
+        return retained_files(artifacts)
 
     def trace_lines():
         return trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []

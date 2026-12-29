@@ -47,16 +47,27 @@ internal readonly record struct LegacySmokeDebuggerOrigin(long Generation, strin
     internal JsonObject Token() => new() { ["generation"] = Generation, ["session_id"] = SessionId };
 }
 internal readonly record struct LegacySmokeOutputSource(LegacySmokeDebuggerOrigin Origin, DapOutputBuffer Buffer);
-internal readonly record struct LegacySmokeOutputCursor(LegacySmokeDebuggerOrigin Origin, DapOutputBuffer.DeltaPosition Position)
+internal readonly record struct LegacySmokeOutputCursor(LegacySmokeDebuggerOrigin? Origin, DapOutputBuffer.DeltaPosition Position)
 {
-    internal JsonObject Token() => new()
+    internal static LegacySmokeOutputCursor Idle => new(null, new(0, 0));
+
+    internal JsonObject Token()
     {
-        ["after_sequence"] = Position.AfterSequence, ["trimmed_before"] = Position.DiscardedThrough,
-        ["session"] = Origin.Token(),
-    };
+        var token = new JsonObject { ["after_sequence"] = Position.AfterSequence, ["trimmed_before"] = Position.DiscardedThrough };
+        if (Origin is { } origin) token["session"] = origin.Token();
+        return token;
+    }
 }
 
-internal readonly record struct LegacySmokeTraceCursor(LegacySmokeDebuggerOrigin Origin, long AfterSequence, JsonElement Token);
+internal readonly record struct LegacySmokeTraceCursor(LegacySmokeDebuggerOrigin? Origin, long AfterSequence, JsonElement Token)
+{
+    internal static JsonObject IdleToken() => new()
+    {
+        ["after_timestamp"] = null, ["after_ordinal"] = 0, ["global_after_timestamp"] = null, ["global_after_ordinal"] = 0,
+        ["tracepoint_id"] = null, ["buffer_start_timestamp"] = null, ["buffer_size"] = 0,
+        ["append_generation"] = 0, ["drop_generation"] = 0,
+    };
+}
 internal readonly record struct LegacySmokeTraceSource(LegacySmokeDebuggerOrigin Origin,
     Func<LegacySmokeTraceCursor?, int, (JsonObject Cursor, JsonObject? Delta)> Read);
 
@@ -72,15 +83,25 @@ internal sealed class LegacyRuntimeSmokeEffect
     internal string? MediaRunId { get; set; }
     internal Action<JsonObject>? DiagnosticProgress { get; set; }
     internal Action<string, JsonObject>? DiagnosticAcquisitionProgress { get; set; }
+    internal LinuxFileObservationSession? DiagnosticFileObservation { get; set; }
     internal LegacySmokeDebuggerOrigin? CursorOrigin { get; set; }
+    internal (LegacySmokeDebuggerOrigin Origin, long TraceSequence)? FirstLaunch { get; private set; }
+
+    internal void PublishLaunch(LegacySmokeDebuggerOrigin origin, long traceSequence)
+    {
+        FirstLaunch ??= (origin, traceSequence);
+        CursorOrigin = origin;
+    }
     internal LegacySmokeUiBinding? Ui { get; init; }
     internal Func<Task<string?>>? DisconnectUi { get; set; }
     internal Func<Task<JsonObject?>>? V1DisconnectUi { get; init; }
+    internal Func<JsonObject, string, CancellationToken, Task<JsonObject>>? V1ProviderText { get; init; }
     internal Func<JsonObject, LegacyRuntimeSmokeEffect, CancellationToken, Task<(JsonObject? Data, string? Error)>>? BaselineLaunch { get; init; }
     internal Func<LegacySmokeHygiene, CancellationToken, Task<JsonObject>>? BaselineHygiene { get; init; }
     internal bool BaselineCleanupUnconfirmed { get; set; }
     internal string? FixtureProjectRoot { get; init; }
     internal string? DiagnosticProjectRoot { get; init; }
+    internal LegacySmokeEvidencePack? DeclaredPack { get; set; }
     internal LegacySmokeAppDiagnostics.LaunchSource? DiagnosticLaunch { get; set; }
     internal LegacyRuntimeSmokeTracepointScope? Tracepoints { get; init; }
     internal LegacyRuntimeSmokeCleanupScope? PlanCleanup { get; init; }
@@ -141,11 +162,15 @@ internal sealed class LegacyRuntimeSmokeRuns
     private const int MaxCompletedRuns = 8;
     private const int MaxDiagnosticEntries = 128;
     private const int MaxResultBytes = 256 * 1024;
+    // Even the smallest output entries cannot fill a larger page within the response budget.
+    private static int MaxOutputPageEntries => MaxResultBytes /
+        """{"sequence":0,"category":"","variables_reference":0,"text":""}"""u8.Length + 1;
     private const int StopTimeoutMs = 5000;
     private readonly Func<JsonObject, CancellationToken, Task<JsonObject>> _runner;
     private readonly LinuxFileObservationOwnership _fileOwnership;
     private readonly TimeProvider _clock = TimeProvider.System;
     private readonly object _gate = new();
+    private readonly object _packGate = new();
     private readonly Dictionary<string, Run> _runs = new(StringComparer.Ordinal);
     private readonly Queue<string> _completed = new();
     private Run? _active;
@@ -251,7 +276,7 @@ internal sealed class LegacyRuntimeSmokeRuns
             _runs.Add(run.Id, run);
             _active = run;
             _ = Task.Run(() => ExecuteAsync(run, copy, runner));
-            return RunningPayload(run);
+            return Payload(run);
         }
     }
 
@@ -294,7 +319,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !requestToken.IsCancellationRequested)
         {
-            result = StoppedResult(run);
+            result = StoppedResult(run, plan);
             return result;
         }
         finally
@@ -334,9 +359,9 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
     }
 
-    private static LegacySmokeDiagnosticCursor? DiagnosticMark(Run run, bool allowFinal)
+    private static LegacySmokeDiagnosticCursor? DiagnosticMark(Run run)
     {
-        if (run.Diagnostics is null || (run.Result is not null && (!allowFinal || run.DiagnosticsCount == 0))) return null;
+        if (run.Diagnostics is null || (run.Result is not null && run.DiagnosticsCount == 0)) return null;
         return new(run.Result is null ? run.DiagnosticsCount : 0, run.DiagnosticsCount);
     }
 
@@ -395,28 +420,33 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
     }
 
-    public JsonObject MarkEventCursor(string runId, string? owner, LegacySmokeOutputSource? output = null, bool includeDiagnostics = false,
-        LegacySmokeTraceSource? trace = null)
+    public JsonObject MarkEventCursor(string runId, string? owner, (bool DebugOutput, bool TraceSource, bool AppDiagnostics) include,
+        LegacySmokeOutputSource? output, LegacySmokeTraceSource? trace)
     {
         lock (_gate)
         {
             Run? run = Find(runId, owner);
             if (run is null) return MissingDelta(runId, 0, 0);
             var cursor = Cursor(run, run.Events.Count);
-            if (output is { } source && source.Origin == run.Effect?.CursorOrigin)
-                cursor["sources"] = new JsonObject { ["debug_output"] = new LegacySmokeOutputCursor(source.Origin, source.Buffer.MarkDelta()).Token() };
-            if (trace is { } traceSource && traceSource.Origin == run.Effect?.CursorOrigin)
+            JsonObject Sources() => (JsonObject)(cursor["sources"] ??= new JsonObject());
+            if (run.Effect?.CursorOrigin is { } origin)
             {
-                var sources = (JsonObject)(cursor["sources"] ??= new JsonObject());
-                var (mark, _) = traceSource.Read(null, 0);
-                mark["session"] = traceSource.Origin.Token();
-                sources["trace_source"] = mark;
+                if (include.DebugOutput && output is { } source && source.Origin == origin)
+                    Sources()["debug_output"] = new LegacySmokeOutputCursor(origin, source.Buffer.MarkDelta()).Token();
+                if (include.TraceSource && trace is { } traceSource && traceSource.Origin == origin)
+                {
+                    var (mark, _) = traceSource.Read(null, 0);
+                    mark["session"] = origin.Token();
+                    Sources()["trace_source"] = mark;
+                }
             }
-            if (includeDiagnostics && DiagnosticMark(run, allowFinal: true) is { } diagnostic)
+            else
             {
-                var sources = (JsonObject)(cursor["sources"] ??= new JsonObject());
-                sources["app_diagnostics"] = diagnostic.Token();
+                if (include.DebugOutput) Sources()["debug_output"] = LegacySmokeOutputCursor.Idle.Token();
+                if (include.TraceSource) Sources()["trace_source"] = LegacySmokeTraceCursor.IdleToken();
             }
+            if (include.AppDiagnostics && DiagnosticMark(run) is { } diagnostic)
+                Sources()["app_diagnostics"] = diagnostic.Token();
             return new JsonObject
             {
                 ["status"] = "PASS",
@@ -438,9 +468,8 @@ internal sealed class LegacyRuntimeSmokeRuns
             Run? run = Find(runId, owner);
             if (run is null) return MissingDelta(runId, afterCursor, limit);
             afterCursor = Math.Max(0, afterCursor);
-            limit = Math.Clamp(limit, 0, 128);
-            JsonObject tail = Tail(run, afterCursor, limit);
-            var events = (JsonArray)tail["events"]!;
+            limit = Math.Max(0, limit);
+            var events = EventPage(run, afterCursor, limit, compact: true);
             int continuation = events.Count > 0 ? events[events.Count - 1]!["cursor"]!.GetValue<int>() : run.Events.Count;
             var cursor = Cursor(run, continuation);
             var delta = new JsonObject
@@ -448,19 +477,27 @@ internal sealed class LegacyRuntimeSmokeRuns
                 ["status"] = "PASS",
                 ["reason"] = "runtime smoke event delta read",
                 ["run_id"] = run.Id,
-                ["events"] = events.DeepClone(),
+                ["events"] = events,
                 ["event_cursor"] = EventCursor(afterCursor, run.Events.Count, limit),
                 ["cursor"] = cursor,
                 ["final"] = run.Result is not null,
                 ["next_actions"] = new JsonArray("runtime_smoke_get_event_delta", "runtime_smoke_mark_event_cursor", "runtime_smoke_evidence_bundle", "runtime_smoke_tail_events")
             };
             bool selectedMedia = run.Effect?.MediaRedactor is not null;
+            var origin = run.Effect?.CursorOrigin;
+            if (run.Effect?.FirstLaunch is { } launch && launch.Origin == origin)
+            {
+                if (outputCursor is { Origin: null } idleOutput)
+                    outputCursor = idleOutput with { Origin = origin };
+                if (traceCursor is { Origin: null } idleTrace)
+                    traceCursor = idleTrace with { Origin = origin, AfterSequence = launch.TraceSequence };
+            }
             if (outputCursor is { } start)
             {
-                var page = outputSource is { } source && source.Origin == start.Origin && start.Origin == run.Effect?.CursorOrigin
-                    ? source.Buffer.ReadDelta(start.Position, limit)
-                    : new DapOutputBuffer.Delta(start.Position, [], 0, true, 0);
-                if (!selectedMedia || start.Origin == run.Effect?.CursorOrigin)
+                var page = outputSource is { } source && source.Origin == start.Origin && start.Origin == origin
+                    ? source.Buffer.ReadDelta(start.Position, Math.Min(limit, MaxOutputPageEntries))
+                    : new DapOutputBuffer.Delta(start.Position, [], 0, start.Origin is not null || origin is not null, 0);
+                if (start.Origin is null || !selectedMedia || start.Origin == origin)
                     cursor["sources"] = new JsonObject { ["debug_output"] = new LegacySmokeOutputCursor(start.Origin, page.Next).Token() };
                 var entries = new JsonArray();
                 foreach (var entry in page.Entries)
@@ -480,7 +517,7 @@ internal sealed class LegacyRuntimeSmokeRuns
                     ["debug_output"] = new JsonObject
                     {
                         ["entries"] = entries, ["available"] = page.Available, ["limit"] = limit,
-                        ["limited"] = page.Available > limit, ["stale_cursor"] = page.Stale, ["dropped_count"] = page.Dropped,
+                        ["limited"] = page.Available > entries.Count, ["stale_cursor"] = page.Stale, ["dropped_count"] = page.Dropped,
                     }
                 };
             }
@@ -488,7 +525,7 @@ internal sealed class LegacyRuntimeSmokeRuns
             {
                 var tokens = (JsonObject)(cursor["sources"] ??= new JsonObject());
                 var deltas = (JsonObject)(delta["source_deltas"] ??= new JsonObject());
-                if (traceSource is { } reader && reader.Origin == trace.Origin && trace.Origin == run.Effect?.CursorOrigin)
+                if (traceSource is { } reader && reader.Origin == trace.Origin && trace.Origin == origin)
                 {
                     var (next, page) = reader.Read(trace, limit);
                     next["session"] = reader.Origin.Token();
@@ -497,14 +534,16 @@ internal sealed class LegacyRuntimeSmokeRuns
                 }
                 else
                 {
-                    if (!selectedMedia)
+                    if (trace.Origin is not { } traceOrigin)
+                        tokens["trace_source"] = LegacySmokeTraceCursor.IdleToken();
+                    else if (!selectedMedia)
                         tokens["trace_source"] = JsonNode.Parse(trace.Token.GetRawText());
-                    else if (trace.Origin == run.Effect?.CursorOrigin)
-                        tokens["trace_source"] = new JsonObject { ["session"] = trace.Origin.Token(), ["after_sequence"] = trace.AfterSequence };
+                    else if (traceOrigin == origin)
+                        tokens["trace_source"] = new JsonObject { ["session"] = traceOrigin.Token(), ["after_sequence"] = trace.AfterSequence };
                     deltas["trace_source"] = new JsonObject
                     {
-                        ["entries"] = new JsonArray(), ["available"] = 0, ["limit"] = limit,
-                        ["limited"] = false, ["stale_cursor"] = true, ["dropped_count"] = 0, ["truncated"] = false,
+                        ["entries"] = new JsonArray(), ["available"] = 0, ["limit"] = limit, ["limited"] = false,
+                        ["stale_cursor"] = trace.Origin is not null || origin is not null, ["dropped_count"] = 0, ["truncated"] = false,
                     };
                 }
             }
@@ -768,7 +807,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
         catch (OperationCanceledException) when (run.Cancellation.IsCancellationRequested)
         {
-            result = StoppedResult(run);
+            result = StoppedResult(run, plan);
             eventKind = "stopped";
         }
         catch (Exception failure)
@@ -804,54 +843,26 @@ internal sealed class LegacyRuntimeSmokeRuns
         catch (Exception error) when (error is IOException or ObjectDisposedException) { }
     }
 
-    private JsonObject StoppedResult(Execution run)
+    private JsonObject StoppedResult(Execution run, JsonNode? plan)
     {
+        var result = LegacyRuntimeSmokeFileRunner.CreateStoppedResult(plan);
+        var cleanup = result["cleanup"]!.AsObject();
         var unknownEffect = run.Effect?.EvaluationUnresolved == true;
         var retainedWorker = _fileOwnership.UnresolvedReason;
-        var failures = new JsonArray();
+        var failures = cleanup["failures"]!.AsArray();
         if (unknownEffect) failures.Add("evaluation outcome is unconfirmed");
         if (retainedWorker is not null) failures.Add(retainedWorker);
         if (run.Effect?.TracepointCleanupFailure is { } tracepointFailure) failures.Add(tracepointFailure);
         var reason = unknownEffect ? "runtime smoke stopped; evaluation may have executed. Do not retry automatically." : "runtime smoke run stopped";
-        var cleanup = new JsonObject
-        {
-            ["status"] = failures.Count == 0 ? "PASS" : "FAIL",
-            ["attempted"] = new JsonArray(),
-            ["failures"] = failures,
-            ["failed_case_cleanups"] = new JsonArray(),
-            ["tracepoints_removed"] = run.Effect?.TracepointsRemoved ?? 0,
-            ["isolated_profiles_torn_down"] = 0,
-            ["debug_stop"] = null,
-            ["process_registry_after"] = null,
-        };
+        if (failures.Count != 0) cleanup["status"] = "FAIL";
+        cleanup["tracepoints_removed"] = run.Effect?.TracepointsRemoved ?? 0;
         if (retainedWorker is not null) cleanup["pending_file_worker"] = retainedWorker;
         if (run.Effect?.PlanCleanupEvidence is { } planCleanup)
             LegacyRuntimeSmokeFileRunner.MergePlanCleanup(cleanup, planCleanup);
-        if (run.Effect?.MediaRedactor is { } redactor) cleanup = redactor.RedactRun(cleanup);
+        if (run.Effect?.MediaRedactor is { } redactor) result["cleanup"] = redactor.RedactRun(cleanup);
         var elapsed = (long)Stopwatch.GetElapsedTime(run.Started).TotalMilliseconds;
-        return new JsonObject
-        {
-            ["status"] = "IMPASSE",
-            ["reason"] = reason,
-            ["elapsed_ms"] = elapsed,
-            ["action_count"] = 0,
-            ["completed_steps"] = new JsonArray(),
-            ["failed_assertions"] = new JsonArray(),
-            ["cleanup"] = cleanup,
-            ["evidence_refs"] = new JsonArray(),
-            ["cases"] = new JsonArray(),
-            ["stopped"] = true,
-            ["compact"] = new JsonObject
-            {
-                ["status"] = "IMPASSE",
-                ["reason"] = reason,
-                ["elapsed_ms"] = elapsed,
-                ["action_count"] = 0,
-                ["case_count"] = 0,
-                ["cleanup"] = cleanup.DeepClone(),
-                ["evidence_refs"] = new JsonArray()
-            },
-        };
+        LegacyRuntimeSmokeFileRunner.UpdateRunSummary(result, "IMPASSE", reason, 0, elapsed);
+        return result;
     }
 
     private void Publish(Run run, JsonObject result, string eventKind)
@@ -904,8 +915,8 @@ internal sealed class LegacyRuntimeSmokeRuns
                 };
                 eventKind = "failed";
             }
-            AppendEvent(run, eventKind, Text(result["reason"]) is string reason && reason.Length > 512 ? reason[..512] + "…" : Text(result["reason"]));
             run.Result = result;
+            AppendEvent(run, eventKind, Text(result["reason"]) is string reason && reason.Length > 512 ? reason[..512] + "…" : Text(result["reason"]));
             _active = null;
             _completed.Enqueue(run.Id);
             while (_completed.Count > MaxCompletedRuns) _runs.Remove(_completed.Dequeue());
@@ -931,6 +942,65 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
     }
 
+    internal void AttachEvidencePack(JsonObject data, string? owner)
+    {
+        if (Text(data["run_id"]) is not { } id || data["events"] is not JsonArray) return;
+        LegacySmokeEvidencePack? pack;
+        JsonObject? result;
+        Run run;
+        lock (_gate)
+        {
+            if (Find(id, owner) is not { } found) return;
+            run = found;
+            pack = run.Effect?.DeclaredPack;
+            result = (bool?)data["final"] == true ? run.Result : null;
+        }
+        if (result is not null) pack = LegacySmokeEvidencePack.FromResult(result, pack);
+        if (pack is null) return;
+        if (run.Effect?.MediaRedactor is { } redactor) pack = pack with { PackId = redactor.RedactLabel(pack.PackId) };
+
+        bool published = result is not null && run.Effect?.DiagnosticProjectRoot is { } project && TryWritePack(run, pack, result, project);
+        var descriptor = pack.Descriptor(published);
+        data["pack_manifest"] = descriptor;
+        if (data["result"] is JsonObject summary) summary["pack_manifest"] = descriptor.DeepClone();
+    }
+
+    private bool TryWritePack(Run run, LegacySmokeEvidencePack pack, JsonObject result, string project)
+    {
+        try
+        {
+            if (pack.Document(result, run.Effect?.DiagnosticLaunch, out var directory) is not { } document || directory is null) return false;
+            var destination = Path.Combine(directory, LegacySmokeEvidencePack.FileName);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(document);
+            if (bytes.Length > MaxResultBytes) return false;
+            lock (_packGate)
+            {
+                using var scope = LegacyFixtureWriteScope.Open(project);
+                scope.EnsureParentDirectory(destination);
+                if (scope.ValidateDestination(destination))
+                {
+                    using var existing = LegacyFixtureRestoreExecution.OpenBaseline(destination, out _);
+                    if (existing.Length > MaxResultBytes || JsonNode.Parse(existing) is not JsonObject current ||
+                        LegacySmokeEvidencePack.ExistingRunId(current) is not { } previousId) return false;
+                    if (previousId == run.Id) return JsonNode.DeepEquals(current, document);
+                    lock (_gate)
+                    {
+                        if (!_runs.ContainsKey(run.Id) || _runs.TryGetValue(previousId, out var previous) && previous.Started >= run.Started)
+                            return false;
+                    }
+                }
+                using var output = scope.OpenDestination(destination);
+                output.Write(bytes);
+                output.SetLength(output.Position);
+            }
+            return true;
+        }
+        catch (Exception error) when (error is JsonException || LegacyFixtureRestoreExecution.IsFileFailure(error))
+        {
+            return false;
+        }
+    }
+
     private Run? Find(string runId, string? owner) =>
         _runs.TryGetValue(runId, out Run? run) && SameOwner(run, owner) ? run : null;
 
@@ -939,7 +1009,7 @@ internal sealed class LegacyRuntimeSmokeRuns
 
     private static void AppendEvent(Run run, string kind, string? reason)
     {
-        run.Events.Add(new JsonObject
+        var item = new JsonObject
         {
             ["cursor"] = run.Events.Count + 1,
             ["kind"] = kind,
@@ -947,10 +1017,13 @@ internal sealed class LegacyRuntimeSmokeRuns
             ["run_id"] = run.Id,
             ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             ["reason"] = reason
-        });
+        };
+        if (kind == "started") item["plan_name"] = run.PlanName;
+        if (run.Result is { } result) item["result_compact"] = result["compact"]?.DeepClone();
+        run.Events.Add(item);
     }
 
-    private static JsonObject Payload(Run run)
+    private static JsonObject Payload(Run run, bool includeHistory = true)
     {
         var payload = run.Result is null ? RunningPayload(run) : (JsonObject)run.Result.DeepClone();
         if (run.CleanupReason is { } reason)
@@ -961,6 +1034,21 @@ internal sealed class LegacyRuntimeSmokeRuns
                 ["required"] = true, ["status"] = "REQUIRED", ["reason"] = reason,
                 ["run_id"] = run.Id, ["next_action"] = "runtime_smoke_cleanup_contract",
             };
+        }
+        if (includeHistory && run.Result is null && run.Diagnostics is { } entries)
+        {
+            var history = new JsonArray();
+            payload["app_diagnostics_history"] = history;
+            if (entries.Count == 0) return payload;
+            // Keep the newest rows that fit the response without advancing or trimming the diagnostic stream.
+            long available = LegacyRuntimeSmokeFileRunner.MaxEvidenceBytes;
+            available -= LegacyRuntimeSmokeFileRunner.BoundedBytes(payload, available) ?? available;
+            int remaining = run.DiagnosticsBytes + entries.Count - 1;
+            foreach (var (entry, size) in entries)
+            {
+                if (remaining <= available) history.Add(entry.DeepClone());
+                remaining -= size + 1;
+            }
         }
         return payload;
     }
@@ -984,16 +1072,21 @@ internal sealed class LegacyRuntimeSmokeRuns
         ["run_id"] = runId
     };
 
+    private static JsonArray EventPage(Run run, int afterCursor, int limit, bool compact)
+    {
+        var events = new JsonArray();
+        foreach (var item in run.Events)
+        {
+            if (events.Count == limit) break;
+            if (item["cursor"]!.GetValue<int>() > afterCursor)
+                events.Add(compact ? LegacyRuntimeSmokeFileRunner.Compact(item) : item.DeepClone());
+        }
+        return events;
+    }
+
     private static JsonObject Tail(Run run, int afterCursor, int limit)
     {
-        afterCursor = Math.Max(0, afterCursor);
-        limit = Math.Clamp(limit, 0, 128);
-        var events = new JsonArray();
-        foreach (JsonObject item in run.Events)
-        {
-            if (item["cursor"]!.GetValue<int>() > afterCursor && events.Count < limit)
-                events.Add(item.DeepClone());
-        }
+        var events = EventPage(run, Math.Max(0, afterCursor), Math.Max(0, limit), compact: false);
         return new JsonObject
         {
             ["status"] = run.Status,
@@ -1030,7 +1123,7 @@ internal sealed class LegacyRuntimeSmokeRuns
     private static JsonObject MissingDelta(string runId, int afterCursor, int limit)
     {
         afterCursor = Math.Max(0, afterCursor);
-        limit = Math.Clamp(limit, 0, 128);
+        limit = Math.Max(0, limit);
         return new JsonObject
         {
             ["status"] = "FAIL",
@@ -1046,18 +1139,14 @@ internal sealed class LegacyRuntimeSmokeRuns
     private static JsonObject Bundle(Run run, int afterCursor, int eventLimit)
     {
         afterCursor = Math.Max(0, afterCursor);
-        eventLimit = Math.Clamp(eventLimit, 0, 128);
-        var events = new JsonArray();
-        foreach (JsonObject item in run.Events)
-        {
-            if (item["cursor"]!.GetValue<int>() > afterCursor && events.Count < eventLimit)
-                events.Add(item.DeepClone());
-        }
-        JsonObject payload = Payload(run);
+        eventLimit = Math.Max(0, eventLimit);
+        var events = EventPage(run, afterCursor, eventLimit, compact: true);
+        JsonObject payload = Payload(run, includeHistory: false);
         bool final = run.Result is not null;
         var window = EventCursor(afterCursor, run.Events.Count, eventLimit);
-        if (DiagnosticMark(run, allowFinal: false) is { } diagnostics)
-            window["sources"] = new JsonObject { ["app_diagnostics"] = diagnostics.Token() };
+        // A live bundle replays buffered progress. Only an explicit mark starts after it.
+        if (!final && run.Diagnostics is { } entries)
+            window["sources"] = new JsonObject { ["app_diagnostics"] = new LegacySmokeDiagnosticCursor(0, entries.Count).Token() };
         var bundle = new JsonObject
         {
             ["status"] = payload["status"]?.DeepClone(),
@@ -1073,6 +1162,11 @@ internal sealed class LegacyRuntimeSmokeRuns
             ["cleanup"] = (payload["compact"]?["cleanup"] ?? payload["cleanup"])?.DeepClone(),
             ["next_actions"] = final ? new JsonArray("runtime_smoke_get_result", "runtime_smoke_run_plan") : new JsonArray("runtime_smoke_wait_for_result", "runtime_smoke_get_result", "runtime_smoke_stop")
         };
+        if (payload["diagnostic_launch"] is JsonObject launch)
+        {
+            bundle["diagnostic_launch"] = launch.DeepClone();
+            if (bundle["result"] is JsonObject summary) summary["diagnostic_launch"] = launch.DeepClone();
+        }
         if (payload["cleanup_contract"] is { } contract)
         {
             bundle["contaminated"] = true;
@@ -1091,13 +1185,40 @@ internal sealed class LegacyRuntimeSmokeRuns
         result["cleanup"] = (compact?["cleanup"] ?? payload["cleanup"])?.DeepClone();
         result["evidence_refs"] = (compact?["evidence_refs"] ?? payload["evidence_refs"])?.DeepClone();
         if (compact is not null) result["compact"] = compact.DeepClone();
+        if (BoundedDebugPreflight(payload["baseline"]) is { } preflight) result["debug_preflight"] = preflight;
         return result;
+    }
+
+    private static JsonObject? BoundedDebugPreflight(JsonNode? baseline)
+    {
+        if (baseline?["steps"] is not JsonArray steps) return null;
+        var outcomes = new JsonArray();
+        foreach (var step in steps.OfType<JsonObject>())
+        {
+            if (Text(step["kind"]) != "debug_hygiene_preflight") continue;
+            var observed = step["result"]!;
+            outcomes.Add(new JsonObject
+            {
+                ["id"] = step["id"]?.DeepClone(),
+                ["kind"] = "debug_hygiene_preflight",
+                ["status"] = step["status"]?.DeepClone(),
+                ["cleared"] = LegacyRuntimeSmokeFileRunner.Compact(observed["cleared"]) ?? new JsonObject(),
+                ["tracepoints_removed"] = observed["tracepoints_removed"]?.DeepClone() ?? 0,
+                ["remaining_breakpoints"] = LegacyRuntimeSmokeFileRunner.Compact(observed["remaining_breakpoints"]) ?? new JsonArray(),
+                ["cleanup_errors"] = LegacyRuntimeSmokeFileRunner.Compact(observed["cleanup_errors"]) ?? new JsonArray(),
+            });
+        }
+        return outcomes.Count == 0 ? null : new JsonObject
+        {
+            ["status"] = baseline["status"]?.DeepClone(),
+            ["steps"] = LegacyRuntimeSmokeFileRunner.Compact(outcomes),
+        };
     }
 
     private static JsonObject MissingBundle(string runId, int afterCursor, int eventLimit)
     {
         afterCursor = Math.Max(0, afterCursor);
-        eventLimit = Math.Clamp(eventLimit, 0, 128);
+        eventLimit = Math.Max(0, eventLimit);
         return new JsonObject
         {
             ["status"] = "FAIL",

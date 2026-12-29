@@ -17,8 +17,8 @@ internal static partial class ScopedDiscoveryXPath
     internal static IReadOnlyList<AutomationElement> Select(
         AutomationElement root, int pid, string xpath, Func<AutomationElement, bool>? otherRoot, bool firstOnly = false)
     {
-        if (TryReadExactAttributePredicate(xpath, out var attribute, out var value))
-            return SelectExactAttribute(root, pid, attribute, value, otherRoot, firstOnly);
+        if (ReadExactPredicates(xpath) is { } predicates)
+            return SelectExactAttributes(root, pid, predicates, otherRoot, firstOnly);
 
         bool Owned(XPathNavigator node)
         {
@@ -63,34 +63,50 @@ internal static partial class ScopedDiscoveryXPath
         return false;
     }
 
-    /// <summary>
-    /// Answers one descendant attribute equality over the same control-view subtree the
-    /// released navigator walks, through that navigator's own child step.
-    /// </summary>
-    private static IReadOnlyList<AutomationElement> SelectExactAttribute(
-        AutomationElement root, int pid, string attribute, string expected,
+    private static IReadOnlyList<AutomationElement> SelectExactAttributes(
+        AutomationElement root, int pid, List<(string Attribute, string Value)> predicates,
         Func<AutomationElement, bool>? otherRoot, bool firstOnly)
     {
         var walker = root.Automation.TreeWalkerFactory.GetControlViewWalker();
-        return ScopedExactAttributeTraversal.Select(
-            root,
-            (element, first) => first ? walker.GetFirstChild(element) : walker.GetNextSibling(element),
-            element => element.Properties.ProcessId.TryGetValue(out var elementPid) && elementPid == pid,
-            element => otherRoot is not null && otherRoot(element),
-            element => attribute switch
-            {
-                // The navigator reports an unset automation property as the empty
-                // string, so a predicate on it compares against the same value here.
-                "AutomationId" => element.Properties.AutomationId.ValueOrDefault ?? string.Empty,
-                "Name" => element.Properties.Name.ValueOrDefault ?? string.Empty,
-                "ClassName" => element.Properties.ClassName.ValueOrDefault ?? string.Empty,
-                _ => string.Empty,
-            },
-            expected,
-            firstOnly,
-            element => WithinRoot(element, root, pid, otherRoot));
-    }
+        var cache = NativeUiLegacyDiscoveryCommand.SelectorCache(root);
+        var properties = root.Automation.PropertyLibrary.Element;
+        if (predicates.Exists(p => p.Attribute == "Name")) cache.Add(properties.Name);
+        if (predicates.Exists(p => p.Attribute == "ClassName")) cache.Add(properties.ClassName);
 
+        AutomationElement? Step(AutomationElement element, bool first)
+        {
+            using var activation = cache.Activate();
+            return first ? walker.GetFirstChild(element) : walker.GetNextSibling(element);
+        }
+
+        bool Owned(AutomationElement element)
+        {
+            // The supplied root predates this request. Only walker results carry its cache.
+            using var activation = ReferenceEquals(element, root) ? null : cache.Activate();
+            return element.Properties.ProcessId.TryGetValue(out var actual) && actual == pid;
+        }
+
+        bool Separated(AutomationElement element)
+        {
+            using var activation = cache.Activate();
+            return otherRoot is not null && otherRoot(element);
+        }
+
+        string? Read(AutomationElement element, string attribute)
+        {
+            using var activation = cache.Activate();
+            return attribute switch
+            {
+                "AutomationId" => element.Properties.AutomationId.ValueOrDefault,
+                "Name" => element.Properties.Name.ValueOrDefault,
+                "ClassName" => element.Properties.ClassName.ValueOrDefault,
+                _ => throw new InvalidOperationException("Unsupported exact XPath attribute."),
+            };
+        }
+
+        return ScopedExactAttributeTraversal.SelectPredicates(root, Step, Owned, Separated, Read, predicates,
+            firstOnly, element => WithinRoot(element, root, pid, otherRoot));
+    }
 }
 
 internal sealed class ScopedDiscoveryNavigator : XPathNavigator

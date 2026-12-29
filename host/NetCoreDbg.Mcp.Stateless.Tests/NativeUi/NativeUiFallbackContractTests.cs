@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json.Nodes;
@@ -505,6 +506,84 @@ public sealed class NativeUiFallbackSelectionTests
         Assert.Equal("Rejected", Judge("Other", null, null, Facts(visible: false), visibleOnly: false));
         Assert.Equal("Unconfirmed", Judge("ScopedMarker", null, null, FactsUnread("automationId", visible: false), visibleOnly: false));
         Assert.Equal("Rejected", Judge("ScopedMarker", null, null, Facts(visible: false)));
+    }
+
+    [Theory]
+    [InlineData("unique", "editor")]
+    [InlineData("different selectors same editor", "editor")]
+    [InlineData("different selectors different editors", null)]
+    [InlineData("duplicate XPath", null)]
+    [InlineData("missing XPath", null)]
+    [InlineData("stale target", null)]
+    [InlineData("duplicate scope", null)]
+    [InlineData("unreadable scope", null)]
+    [InlineData("moving scope", null)]
+    [InlineData("duplicate target", null)]
+    [InlineData("unreadable target", null)]
+    [InlineData("foreign target only", null)]
+    public void KeyboardRecipientBelongsToTheOnlyMatchingScope(string scenario, string? expected)
+    {
+        bool moved = false;
+        string[] Children(string parent)
+        {
+            if (parent == "trigger") moved = true;
+            return parent switch
+            {
+                "window" => ["pane", "outside"],
+                "pane" when scenario == "foreign target only" => [],
+                "pane" when scenario == "moving scope" && !moved => ["editor", "other pane"],
+                "pane" => ["editor", "other control"],
+                "outside" => ["trigger", "foreign editor"],
+                _ => [],
+            };
+        }
+        string Scope(string node) => node switch
+        {
+            "pane" or "other pane" => "Confirmed",
+            "other control" when scenario == "duplicate scope" => "Confirmed",
+            "other control" when scenario == "unreadable scope" => "Unconfirmed",
+            _ => "Rejected",
+        };
+        var editorSeen = false;
+        string Target(string node)
+        {
+            if (node == "editor" && scenario == "stale target")
+            {
+                if (editorSeen) return "Rejected";
+                editorSeen = true;
+            }
+            return node switch
+            {
+                "editor" or "foreign editor" => "Confirmed",
+                "other control" when scenario == "duplicate target" => "Confirmed",
+                "other control" when scenario == "unreadable target" => "Unconfirmed",
+                _ => "Rejected",
+            };
+        }
+        var method = SelectionType.GetMethod("FindScoped", BindingFlags.NonPublic | BindingFlags.Static)!
+            .MakeGenericMethod(typeof(string), typeof(string[]));
+        var match = method.GetParameters()[3].ParameterType;
+        var outcome = match.GetGenericArguments()[1];
+        Delegate Bind(Func<string, string> decide)
+        {
+            var node = Expression.Parameter(typeof(string));
+            Func<string, object> read = value => Enum.Parse(outcome, decide(value));
+            var decision = Expression.Convert(Expression.Invoke(Expression.Constant(read), node), outcome);
+            return Expression.Lambda(match, decision, node).Compile();
+        }
+        IReadOnlyList<string> XPath(string scope) => scenario switch
+        {
+            "different selectors different editors" => ["other control"],
+            "duplicate XPath" => ["editor", "control view only"],
+            "missing XPath" => [],
+            _ => scope == "pane" ? ["editor"] : [],
+        };
+        Func<string, IReadOnlyList<string>>? project = scenario == "unique" ? null : XPath;
+        var result = (ValueTuple<string, string>?)method.Invoke(null,
+            ["window", (Func<string, string[]>)Children, (Func<string[], IEnumerable<string>>)(rows => rows), Bind(Scope), Bind(Target),
+                project, (Func<string, string, bool>)string.Equals, (Func<string, bool>)(node => node == "editor")]);
+        Assert.Equal(expected, result?.Item2);
+        if (expected is not null) Assert.Equal("pane", result?.Item1);
     }
 
     [Fact]

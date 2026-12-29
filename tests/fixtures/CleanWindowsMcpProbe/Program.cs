@@ -9,12 +9,12 @@ internal static class Probe
     {
         if (args is ["--self-test"]) return await ProbeChecks.RunAsync();
         if (args is ["--self-test-child", var role]) return await ProbeChecks.ChildAsync(role);
-        if (args is not ([_, _, _] or [_, _, _, "--stock-first" or "--guest-stock-control" or "--guest-ordinary"] or
+        if (args is not ([_, _, _] or [_, _, _, "--stock-first" or "--guest-stock-control" or "--guest-ordinary" or "--guest-product"] or
             [_, _, _, "--digest-control", _]) ||
             !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[2]) ||
             (args.Length == 5 && !Path.IsPathFullyQualified(args[4])))
         {
-            Console.Error.WriteLine("Usage: CleanWindowsMcpProbe.exe <payload-root> <local-owned-workspace> <evidence-dir> [--stock-first | --guest-stock-control | --guest-ordinary | --digest-control <alternate-sidecar>]");
+            Console.Error.WriteLine("Usage: CleanWindowsMcpProbe.exe <payload-root> <local-owned-workspace> <evidence-dir> [--stock-first | --guest-stock-control | --guest-ordinary | --guest-product | --digest-control <alternate-sidecar>]");
             return 2;
         }
 
@@ -35,7 +35,8 @@ internal static class Probe
             evidence = new Evidence(Directory.CreateDirectory(output).FullName);
             Directory.CreateDirectory(workspace);
             var stockFirst = args is [_, _, _, "--stock-first" or "--guest-stock-control"];
-            var guestReceiver = args is [_, _, _, "--guest-stock-control" or "--guest-ordinary"];
+            var guestReceiver = args is [_, _, _, "--guest-stock-control" or "--guest-ordinary" or "--guest-product"];
+            var productJourney = args is [_, _, _, "--guest-product"];
             var staged = Payload.Stage(media, workspace, evidence, digestControlSidecar, stockFirst, guestReceiver);
 
             using var current = Process.GetCurrentProcess();
@@ -47,7 +48,7 @@ internal static class Probe
                 return await DirectStock.ObserveAsync(staged, workspace, evidence, client, requireReceiver: guestReceiver) ? 0 : 1;
 
             var settings = await InstalledSession.SetupAsync(staged, workspace, evidence);
-            try { await new InstalledSession(settings, staged, workspace, evidence, client).RunAsync(); }
+            try { await new InstalledSession(settings, staged, workspace, evidence, client).RunAsync(productJourney); }
             catch (LegacyRefusal refusal) when (!guestReceiver && refusal.Tool == "start_debug")
             {
                 try { await DirectStock.CompareAsync(staged, workspace, evidence, client); }

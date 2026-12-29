@@ -20,16 +20,17 @@
     <None Include="$(PkgSkiaSharp_NativeAssets_Win32)/THIRD-PARTY-NOTICES.txt" Link="notices/SkiaSharp-THIRD-PARTY-NOTICES.txt" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="ModelContextProtocol" Version="2.1.0" />
+    <PackageReference Include="ModelContextProtocol" Version="2.4.1" />
     <PackageReference Include="System.Drawing.Common" Version="8.0.10" Condition="'$(NativeBundleRuntime)' != 'true'" />
     <PackageReference Include="System.Drawing.Common" Version="10.0.14" Condition="'$(NativeBundleRuntime)' == 'true'" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.10" />
     <PackageReference Include="Interop.UIAutomationClient" Version="10.19041.0" />
-    <PackageReference Include="YamlDotNet" Version="[18.1.1]" />
+    <PackageReference Include="YamlDotNet" Version="[18.1.2]" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../bridge/Commands/OwnedClipboardWire.cs" Link="NativeUi/OwnedClipboardWire.cs" />
     <Compile Include="../../bridge/Commands/ProviderTextWire.cs" Link="NativeUi/ProviderTextWire.cs" />
+    <Compile Include="../../bridge/Commands/NativeApplicationWindow.cs" Link="NativeUi/NativeApplicationWindow.cs" />
     <Compile Include="../../bridge/Commands/NativeWindowReadDiagnostic.cs" Link="NativeUi/NativeWindowReadDiagnostic.cs" />
     <Compile Include="../../bridge/Commands/DiscoveryResponseJson.cs" Link="NativeUi/DiscoveryResponseJson.cs" />
     <Compile Include="../../bridge/Commands/NativeGestureObservation.cs" Link="NativeUi/NativeGestureObservation.cs" />
@@ -50,6 +51,7 @@
     <Compile Include="../../bridge/Commands/ScopedKeyGrammar.cs" Link="NativeUi/ScopedKeyGrammar.cs" />
     <Compile Include="../../bridge/Commands/ScopedKeyDispatch.cs" Link="NativeUi/ScopedKeyDispatch.cs" />
     <Compile Include="../../bridge/Commands/ScopedExactAttributeTraversal.cs" Link="NativeUi/ScopedExactAttributeTraversal.cs" />
+    <Compile Include="../../bridge/Commands/OwnedChildBatch.cs" Link="NativeUi/OwnedChildBatch.cs" />
     <Compile Include="../../bridge/Commands/NativeUiFocusObservation.cs" Link="NativeUi/NativeUiFocusObservation.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/ProjectRootResolver.cs" Link="ProjectRootResolver.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/NativeCodeSearch.cs" Link="NativeCodeSearch.cs" />

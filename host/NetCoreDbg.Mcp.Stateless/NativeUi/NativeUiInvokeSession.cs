@@ -276,6 +276,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             operation.Token.ThrowIfCancellationRequested();
             if (!authorizeDispatch())
             {
+                if (action) operation.Token.ThrowIfCancellationRequested();
                 result = Refused("TARGET_CHANGED");
             }
             else
@@ -316,7 +317,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                         if (!CurrentGridWindow()) return null;
                         var read = await gridReader.ObserveReadOnlyAsync(heldGridBridge!, target, hwnd, NativeUiReadContract.SmokeDrag,
                             gridQuery, gridWindow, CurrentGridWindow, readToken, fallback: null).ConfigureAwait(false);
-                        return CurrentGridWindow() && JsonNode.DeepEquals(gridWindow, read["window"]) ? TakeData(read) : null;
+                        return CurrentGridWindow() && JsonNode.DeepEquals(gridWindow, read["window"]) ? TakeData(read) : null;
                     };
                 await using var client = new NativeUiInvokeBridgeClient(pipeName, operationTimeout);
                 result = action && NativeUiActionContract.IsGridGestureRequest(request)
@@ -355,11 +356,9 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
-            result = observation
+            result = observation || action
                 ? Refused(cancellationToken.IsCancellationRequested || IsRetired() ? "CANCELLED" : "TIMEOUT")
-                : action
-                    ? SlotRefused("UNAVAILABLE")
-                    : NativeUiInvokeResult.Refused("UI_INVOKE_UNAVAILABLE", observedInvoke);
+                : NativeUiInvokeResult.Refused("UI_INVOKE_UNAVAILABLE", observedInvoke);
         }
         catch (Exception)
         {
@@ -580,6 +579,8 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         {
             "DEBUG_SESSION_NOT_FOUND" => "DEBUG_SESSION_NOT_FOUND",
             "BUSY" => NativeUiActionContract.RefusedBusy,
+            "TIMEOUT" => "UI_ACTION_TIMEOUT",
+            "CANCELLED" => "UI_ACTION_CANCELLED",
             "CLEANUP_UNCONFIRMED" => NativeUiActionContract.RefusedCleanupUnconfirmed,
             "TARGET_CHANGED" => NativeUiActionContract.RefusedTargetChanged,
             _ => NativeUiActionContract.RefusedUnavailable,

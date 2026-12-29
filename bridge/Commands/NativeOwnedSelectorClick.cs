@@ -39,15 +39,37 @@ internal static class NativeOwnedSelectorClick
             _ = retained.SafeHandle;
             nint anchor = new(launch), hwnd = new(handle);
             bool IsOwned(nint candidate) => NativeOwnedPointer.IsOwnedRoot(candidate, pid);
-            bool Holds() => IsOwned(anchor) && IsOwned(hwnd) &&
-                NativeUiInvokeCommand.IsProcessWindowCurrent(retained, identity, anchor) &&
-                (retained.MainWindowHandle == anchor || retained.MainWindowHandle == hwnd);
+            bool Holds()
+            {
+                if (!IsOwned(anchor) || !IsOwned(hwnd) || !NativeUiInvokeCommand.IsProcessWindowCurrent(retained, identity, anchor))
+                    return false;
+                var current = NativeApplicationWindow.Resolve(retained);
+                return current == anchor || current == hwnd;
+            }
             var exact = NativeSelectorClickWire.ExactId(selector);
-            (AutomationElement Root, AutomationElement Scope, AutomationElement Target)? Resolve()
+            (AutomationElement Root, AutomationElement Scope, AutomationElement Target)? Resolve(AutomationElement? pinnedScope = null)
             {
                 if (!connected() || !Holds()) return null;
                 var root = automation.FromHandle(hwnd);
                 if (!NativeUiInvokeCommand.IsRootBound(root, pid, hwnd) || !SameId(root, window["runtimeId"])) return null;
+                if (pinnedScope is not null && selector.Count == 2 && (string?)selector["root_id"] is { } scopeKey &&
+                    (string?)selector["xpath"] is { } xpath && !pinnedScope.Equals(root))
+                {
+                    if (root.Properties.AutomationId.ValueOrDefault == scopeKey || root.Name == scopeKey || !InRoot(pinnedScope, root)) return null;
+                    var windows = ElementCommands.GetProcessTopLevelWindows(automation, pid);
+                    var boundary = new NativeRootBoundary(windows, root);
+                    if (!boundary.IsContentOfRoot(pinnedScope)) return null;
+                    // The committed scope lets the XPath walk run alongside the fresh window-wide uniqueness check.
+                    var lookup = Task.Run(() => NativeUiLegacyDiscoveryCommand.UniqueActionIdDescendant(root, scopeKey, pid, boundary, windows.Count));
+                    IReadOnlyList<AutomationElement> matches;
+                    AutomationElement? scope;
+                    try { matches = ScopedDiscoveryXPath.Select(pinnedScope, pid, xpath, node => !boundary.IsContentOfRoot(node)); }
+                    finally { scope = lookup.GetAwaiter().GetResult(); }
+                    if (matches.Count > 1) throw new System.Reflection.AmbiguousMatchException("The click selector is ambiguous.");
+                    if (scope is null || !scope.Equals(pinnedScope) || matches.Count != 1 ||
+                        !InRoot(matches[0], scope) || !InRoot(matches[0], root)) return null;
+                    return (root, scope, matches[0]);
+                }
                 var selected = NativeUiLegacyDiscoveryCommand.ResolveClick(automation, root, pid, selector, exact is not null);
                 return selected is { } match && InRoot(match.Target, root) ? (root, match.Scope, match.Target) : null;
             }
@@ -61,7 +83,11 @@ internal static class NativeOwnedSelectorClick
             if (capability == Disallowed) return Failed("The InvokePattern capability could not be verified.");
             var invoke = capability == Present;
             SelectorPoint? physical = null;
-            if (!invoke)
+            if (invoke)
+            {
+                NativeProviderAutomation.DisableAutomaticFocus(automation);
+            }
+            else
             {
                 if (!dpi.Established) return Failed("The physical click could not establish a per-monitor DPI context.");
                 var admission = PinPhysical(prepared.Target, prepared.Root);
@@ -82,9 +108,10 @@ internal static class NativeOwnedSelectorClick
                 return Failed("The click was not authorized.");
 
             using var commitDpi = NativeOwnedPointer.PhysicalDpi.Enter();
-            if ((!invoke && !commitDpi.Established) || Recheck() is not { } current) return Failed("The click target changed before dispatch.");
+            if (!invoke && !commitDpi.Established) return Failed("The click target changed before dispatch.");
             if (invoke)
             {
+                if (Recheck() is not { } current) return Failed("The click target changed before dispatch.");
                 using var prior = stealth ? NativeOwnedPointer.ForegroundPin.TryCapture() : null;
                 if (stealth && prior is null) return Failed("The previous foreground window could not be pinned; no click was dispatched.");
                 if (ReadInvoke(current.Target, out var pattern) != Present || pattern is null)
@@ -135,7 +162,7 @@ internal static class NativeOwnedSelectorClick
             if ((string?)dispatched["status"] != "complete") return dispatched;
             return Complete(NativeSelectorClickWire.PhysicalResult(exact, stealth, native.Point.X, native.Point.Y, (int)clock.ElapsedMilliseconds));
 
-            (AutomationElement Root, AutomationElement Scope, AutomationElement Target)? Recheck() => Resolve() is { } live &&
+            (AutomationElement Root, AutomationElement Scope, AutomationElement Target)? Recheck() => Resolve(prepared.Scope) is { } live &&
                 prepared.Target.Equals(live.Target) && prepared.Scope.Equals(live.Scope) &&
                 targetId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(live.Target)) &&
                 scopeId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(live.Scope)) ? live : null;

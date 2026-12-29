@@ -53,7 +53,8 @@ SNAPSHOT_SELECTORS = (
 
 
 class SnapshotOracle(Oracle):
-    commands = ("snapshot-sample", "snapshot-change", "snapshot-restore")
+    commands = ("snapshot-sample", "snapshot-change", "snapshot-restore",
+                "snapshot-focus-changed", "snapshot-focus-kept")
 
     def send(self, action: str) -> int:
         """Continue the published sequence, so a prior observer cannot make this one stale."""
@@ -81,6 +82,9 @@ class SnapshotOracle(Oracle):
                                 "the owned UI field does not contain the expected text")
                         witness_log(self.directory, action, raw, next_request=next_request)
                         return fixture, {"length": observed["length"], "sha256": observed["sha256"]}
+                    if action in ("snapshot-focus-changed", "snapshot-focus-kept"):
+                        target = MUTABLE if action == "snapshot-focus-changed" else KEPT
+                        require(raw.get("snapshotFocusedId") == target, "fixture did not transfer focus")
                     values = raw.get("snapshotControls")
                     if (
                         not isinstance(values, dict)
@@ -132,6 +136,30 @@ def capture_rows(result: Call, name: str, expected: dict, arguments: dict | None
         )
         observed[row["element_id"]] = row["enabled"]
     require(observed == expected, f"capture disagrees with effective WPF values: {observed}")
+
+
+def check_duplicate(duplicate: Call, prior: list[Call]) -> None:
+    refusal = checked(duplicate, "FAIL")
+    names = sorted(item.arguments["snapshot"] for item in prior if item.name == "ui_snapshot")
+    require(refusal.get("reason") == "snapshot name already exists"
+            and refusal.get("available_snapshots") == names,
+            "duplicate capture did not preserve the names")
+
+
+def focus_transfer(first: Call, second: Call, diff: Call) -> None:
+    for capture, name, target in ((first, "focus-a", MUTABLE), (second, "focus-b", KEPT)):
+        data = checked(capture, "PASS")
+        rows = data.get("elements", [])
+        require(data.get("snapshot") == name and data.get("fields") == ["enabled", "focus"]
+                and len(rows) == 3 and {row["element_id"] for row in rows} == {ROOT, MUTABLE, KEPT}
+                and all(row.get("focus") is (row["element_id"] == target) and row.get("enabled") is True
+                        for row in rows), "snapshot did not reflect the fixture's keyboard focus")
+    data = checked(diff, "PASS")
+    require(data.get("fields") == ["focus"] and data.get("before") == "focus-a" and data.get("after") == "focus-b"
+            and data.get("added") == data.get("removed") == [] and data.get("changed") == [
+                {"element_id": MUTABLE, "changes": {"focus": {"before": True, "after": False}}},
+                {"element_id": KEPT, "changes": {"focus": {"before": False, "after": True}}},
+            ], "diff did not report both ends of the focus transfer")
 
 
 def changes(result: Call, baseline: str, later: str, *, changed: bool) -> None:
@@ -250,6 +278,17 @@ class Session:
         calls.append(unchanged)
         changes(unchanged, "initial", "same", changed=False)
 
+        focus_fields = {"root_id": ROOT, "fields": ["enabled", "focus"]}
+        await self.oracle.observe("snapshot-focus-changed", self.wire.next_id)
+        left = await self.capture("focus-a", focus_fields)
+        await self.oracle.observe("snapshot-focus-kept", self.wire.next_id)
+        right = await self.capture("focus-b", focus_fields)
+        focus_diff = await call(self.wire, "ui_diff", {
+            "before": "focus-a", "after": "focus-b", "fields": ["focus"],
+        })
+        focus_transfer(left, right, focus_diff)
+        calls.extend((left, right, focus_diff))
+
         # The one change this peer performs; both cases and every buffer refer to it.
         changed_fixture, updated = await self.oracle.observe("snapshot-change", self.wire.next_id)
         require(
@@ -289,14 +328,8 @@ class Session:
             f"max_results=1 did not bound the page to the root: {paged_data}",
         )
         duplicate = await self.capture("initial")
+        check_duplicate(duplicate, calls)
         calls.append(duplicate)
-        refusal = checked(duplicate, "FAIL")
-        require(
-            refusal.get("reason") == "snapshot name already exists"
-            and refusal.get("available_snapshots")
-            == sorted(["initial", "later", "same", "paged", *[name for name, _ in SNAPSHOT_SELECTORS]]),
-            "duplicate capture did not preserve the names",
-        )
 
         # The one restore, then the reverse half of every buffer and the retained history.
         restored_fixture, after = await self.oracle.observe("snapshot-restore", self.wire.next_id)

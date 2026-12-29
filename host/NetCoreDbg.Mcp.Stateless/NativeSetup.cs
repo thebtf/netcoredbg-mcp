@@ -6,7 +6,7 @@ namespace NetCoreDbg.Mcp.Stateless;
 
 internal static class NativeSetup
 {
-    internal static async Task<bool> RunAsync()
+    internal static async Task<bool> RunAsync(string? projectPath)
     {
         try
         {
@@ -23,7 +23,17 @@ internal static class NativeSetup
                 args.Add(Path.GetFullPath(assembly));
             }
             args.Add("--legacy-compat");
-            args.Add("--project-from-cwd");
+            if (projectPath is null)
+            {
+                args.Add("--project-from-cwd");
+            }
+            else
+            {
+                if (!Directory.Exists(projectPath))
+                    return await ErrorAsync("--project must name an existing directory.").ConfigureAwait(false);
+                args.Add("--project");
+                args.Add(Path.GetFullPath(projectPath));
+            }
 
             var configuredBridge = Environment.GetEnvironmentVariable("FLAUI_BRIDGE_PATH");
             string? bridge = null;
@@ -35,9 +45,9 @@ internal static class NativeSetup
             }
             else if (OperatingSystem.IsWindows())
             {
-                if (LegacyDebuggerDiscovery.GetHomeDirectory() is { Length: > 0 } home)
+                bridge = ValidBridge(Path.Combine(AppContext.BaseDirectory, "bridge", "FlaUIBridge.exe"));
+                if (bridge is null && LegacyDebuggerDiscovery.GetHomeDirectory() is { Length: > 0 } home)
                     bridge = ValidBridge(Path.Combine(home, ".netcoredbg-mcp", "bridge", "FlaUIBridge.exe"));
-                bridge ??= ValidBridge(Path.Combine(AppContext.BaseDirectory, "bridge", "FlaUIBridge.exe"));
             }
             var configured = Environment.GetEnvironmentVariable("NETCOREDBG_PATH");
             var selected = LegacyDebuggerDiscovery.Resolve(configured);

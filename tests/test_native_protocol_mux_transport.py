@@ -210,6 +210,7 @@ def side_plan(tmp_path: Path, *, platform: str = PLATFORM) -> dict:
             }
         )
     return {
+        "platform": platform,
         "namespace": space,
         "endpoint": mux.endpoint(space),
         "private": str(private),
@@ -288,6 +289,23 @@ def test_a_side_that_is_not_the_disposable_runner_is_refused(tmp_path, overrides
         transport.admission(side_plan(tmp_path), staged(tmp_path), environ=hosted(**overrides))
 
 
+def test_qualified_mux_refuses_a_foreign_matrix_job(tmp_path):
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"inputs": {
+        "card": "NCD-047", "mode": "qualification", "scope": "candidate-assembled",
+        "install_platform": "all", "read_profile": "both", "ui_batch": "all", "candidate_run": "",
+    }}), encoding="utf-8")
+    env = hosted(GITHUB_ACTIONS="true", GITHUB_JOB="candidate-debugger", GITHUB_EVENT_NAME="workflow_dispatch",
+                 GITHUB_REPOSITORY="thebtf/netcoredbg-mcp", GITHUB_REF="refs/heads/task/NCD-047",
+                 GITHUB_SHA="a" * 40, GITHUB_WORKFLOW_SHA="a" * 40, GITHUB_RUN_ID="47", GITHUB_RUN_ATTEMPT="1",
+                 GITHUB_EVENT_PATH=str(event), CANDIDATE_MODE="qualification", CANDIDATE_SCOPE="candidate-assembled",
+                 CANDIDATE_RUN="", RUNNER_ARCH="X64", INSTALL_PLATFORM=PLATFORM)
+    plan, executable = side_plan(tmp_path), staged(tmp_path)
+    assert transport.admission(plan, executable, environ=env)["platform"] == PLATFORM
+    with pytest.raises(ValueError, match="debugger matrix job"):
+        transport.admission(plan, executable, environ={**env, "GITHUB_JOB": "candidate-install"})
+
+
 def test_a_namespace_outside_the_private_root_is_refused(tmp_path):
     plan = side_plan(tmp_path)
     plan["private"] = str(tmp_path / "elsewhere")
@@ -305,6 +323,7 @@ def test_a_plan_for_another_platform_is_refused(tmp_path):
     private = PurePosixPath("/tmp/ncd/r/p")
     space = mux.namespace("linux-x64", private / "t")
     plan = {
+        "platform": other,
         "namespace": space,
         "endpoint": mux.endpoint(space),
         "private": str(private),

@@ -26,15 +26,21 @@ internal static class LegacyRuntimeSmokeV2
         int count = (declared?.Count(item => item is JsonObject) ?? 0) + generated.Count;
         if (errors.Count == 0 && count == 0 && (!plan.ContainsKey("cases") || declared is not null))
             errors.Add("runtime smoke v2 plan has no cases to execute");
-        return new JsonObject
+        var result = new JsonObject
         {
             ["case_count"] = count,
             ["generated_case_count"] = generated.Count,
             ["validation_errors"] = Strings(errors),
-            ["accepted_action_kinds"] = Strings(Actions),
-            ["accepted_probe_kinds"] = Strings(Probes),
-            ["accepted_probe_phases"] = Strings(Phases),
         };
+        AddAcceptedKinds(result);
+        return result;
+    }
+
+    internal static void AddAcceptedKinds(JsonObject result)
+    {
+        result["accepted_action_kinds"] = Strings(Actions);
+        result["accepted_probe_kinds"] = Strings(Probes);
+        result["accepted_probe_phases"] = Strings(Phases);
     }
 
     private static void ValidateCases(List<JsonNode?> cases, List<string> errors)

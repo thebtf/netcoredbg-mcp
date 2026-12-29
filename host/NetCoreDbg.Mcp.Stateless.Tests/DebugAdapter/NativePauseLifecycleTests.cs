@@ -125,11 +125,13 @@ public sealed class NativePauseLifecycleTests
             {
                 await session.WaitForDapHeaderEntryAsync(observation.Token);
             }
+            var interruptedAt = session.DapWriteCalls;
             cancellation.Cancel();
             var probe = await operation.WaitAsync(observation.Token);
 
             Assert.True(probe.CancellationObserved);
             AssertRetired(probe);
+            Assert.Equal(interruptedAt, session.DapWriteCalls);
             if (barrier != "after-header")
             {
                 Assert.Equal(prefixBytes == 0 ? 0 : 1, session.ArmedHeaderUnderlyingWriteCalls);

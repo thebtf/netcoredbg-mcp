@@ -111,13 +111,16 @@ internal static class NativeControlFocus
             _ = retained.SafeHandle;
             var anchor = new IntPtr(launch.RootHwnd);
             FlaUIBridge.Commands.ActivationWindowPair? activation = null;
-            bool SessionHolds()
+            bool TryGetSessionWindow(out IntPtr current)
             {
+                current = IntPtr.Zero;
                 retained.Refresh();
-                return !retained.HasExited && retained.StartTime.ToUniversalTime().Ticks == NativeUiFallbackDiscovery.StartTicks(launch.ProcessIdentity, launch.ProcessId) &&
-                    OwnedHandle(anchor, launch.ProcessId) &&
-                    (activation?.Matches(retained.MainWindowHandle) ?? (retained.MainWindowHandle == anchor));
+                if (retained.HasExited || retained.StartTime.ToUniversalTime().Ticks != NativeUiFallbackDiscovery.StartTicks(launch.ProcessIdentity, launch.ProcessId) ||
+                    !OwnedHandle(anchor, launch.ProcessId)) return false;
+                current = FlaUIBridge.Commands.NativeApplicationWindow.Resolve(retained);
+                return activation?.Matches(current) ?? (current == anchor);
             }
+            bool SessionHolds() => TryGetSessionWindow(out _);
             var handle = launch.RootHwnd;
             int[]? required = null;
             if (req["selectedWindow"] is JsonObject pin)
@@ -129,6 +132,8 @@ internal static class NativeControlFocus
             if (!SessionHolds() || !OwnedHandle(hwnd, launch.ProcessId))
                 return Fail(scroll ? "The owned window changed before the control operation." : "The owned window changed before focus.");
             var automation = new CUIAutomation8Class();
+            var ownership = NativeUiFallbackReader.OwnershipCache(automation);
+            var ancestors = automation.RawViewWalker;
             bool HoldsRoot(IUIAutomationElement e) => e.CurrentProcessId == launch.ProcessId && new IntPtr(e.CurrentNativeWindowHandle) == hwnd && OwnedHandle(hwnd, launch.ProcessId);
             var root = automation.ElementFromHandle(hwnd);
             var rootId = root.GetRuntimeId();
@@ -149,11 +154,11 @@ internal static class NativeControlFocus
             var missing = false;
             Func<IUIAutomationElement, FallbackMatch>? observeRoot = tool == NativeTextKeys.Batch && autoId is not null
                 ? ObserveBatchRoot : null;
+            var searchMode = primary ? NativeUiFallbackReader.SearchMode.RealizedFocus : NativeUiFallbackReader.SearchMode.VisibleRichTitle;
             IUIAutomationElement? Find(IUIAutomationElement scope, string? a, string? n, string? t)
             {
                 var found = NativeUiFallbackReader.Search(automation, scope, a, n, t, launch.ProcessId, hwnd,
-                    mode: primary ? NativeUiFallbackReader.SearchMode.RealizedFocus : NativeUiFallbackReader.SearchMode.VisibleRichTitle,
-                    observeRoot: observeRoot);
+                    mode: searchMode, observeRoot: observeRoot);
                 if (found.Outcome == NativeUiFallbackReader.SearchOutcome.Unique) return found.Element;
                 missing = found.Outcome == NativeUiFallbackReader.SearchOutcome.Missing;
                 refused = found.Outcome switch
@@ -165,18 +170,31 @@ internal static class NativeControlFocus
                 };
                 return null;
             }
-            IUIAutomationElement? Resolve(IUIAutomationElement top)
+            IUIAutomationElement? Resolve(IUIAutomationElement top, out IUIAutomationElement? requiredScope, bool recheckFocus = false)
             {
-                var scope = rootKey is null || string.Equals(top.CurrentAutomationId, rootKey, StringComparison.Ordinal)
-                    ? top : Find(top, rootKey, null, null);
+                requiredScope = null;
+                if (textKeys && (!SessionHolds() || !HoldsRoot(top) || !rootId.AsSpan().SequenceEqual(top.GetRuntimeId()))) return null;
+                var nested = rootKey is not null && top.CurrentAutomationId != rootKey ? rootKey : null;
+                if (tool == NativeTextKeys.Targeted || recheckFocus && (autoId is not null || name is not null || type is not null))
+                {
+                    var selection = NativeUiFallbackReader.FindScopedRecipient(automation, top, nested, autoId, name, type,
+                        launch.ProcessId, hwnd, searchMode, InPinnedRoot, attribute, attributeValue);
+                    if (selection is not { } pair) return null;
+                    if (nested is not null) requiredScope = pair.Scope;
+                    if (textKeys && ObservePinnedRoot(pair.Target, pair.Scope) != FallbackMatch.Confirmed) return null;
+                    return pair.Target;
+                }
+                var scope = nested is null ? top : Find(top, nested, null, null);
                 if (scope is null || autoId is null && name is null && type is null) return scope;
+                if (nested is not null) requiredScope = scope;
                 var ordinary = Find(scope, autoId, name, type);
-                if (ordinary is null || attribute is null) return ordinary;
+                if (ordinary is null) return null;
+                if (attribute is null) return ordinary;
                 var walker = automation.ControlViewWalker;
                 var matches = FlaUIBridge.Commands.ScopedExactAttributeTraversal.Select<IUIAutomationElement>(scope,
-                    (e, child) => child ? walker.GetFirstChildElement(e) : walker.GetNextSiblingElement(e),
-                    e => e.CurrentProcessId == launch.ProcessId,
-                    e => { var local = e.CurrentNativeWindowHandle; return local != 0 && GetAncestor(new IntPtr(local), 2) != hwnd; },
+                    (e, child) => child ? walker.GetFirstChildElementBuildCache(e, ownership) : walker.GetNextSiblingElementBuildCache(e, ownership),
+                    e => (ReferenceEquals(e, scope) ? e.CurrentProcessId : e.CachedProcessId) == launch.ProcessId,
+                    e => { var local = e.CachedNativeWindowHandle; return local != IntPtr.Zero && GetAncestor(local, 2) != hwnd; },
                     e => attribute switch { "AutomationId" => e.CurrentAutomationId, "Name" => e.CurrentName, "ClassName" => e.CurrentClassName, _ => throw new InvalidOperationException() },
                     attributeValue!, false, InPinnedRoot);
                 if (matches.Count == 1 && automation.CompareElements(ordinary, matches[0]) != 0) return ordinary;
@@ -190,20 +208,23 @@ internal static class NativeControlFocus
                 try { return ObservePinnedRoot(element); }
                 catch (COMException) { return FallbackMatch.Unconfirmed; }
             }
-            FallbackMatch ObservePinnedRoot(IUIAutomationElement element)
+            FallbackMatch ObservePinnedRoot(IUIAutomationElement element, IUIAutomationElement? requiredScope = null)
             {
-                for (int depth = 0; depth < 64 && element is not null; depth++, element = automation.RawViewWalker.GetParentElement(element))
+                var scopeSeen = requiredScope is null;
+                var current = element.BuildUpdatedCache(ownership);
+                for (int depth = 0; depth < 64 && current is not null; depth++, current = ancestors.GetParentElementBuildCache(current, ownership))
                 {
-                    var pid = element.CurrentProcessId;
+                    var pid = current.CachedProcessId;
                     if (pid == 0) return FallbackMatch.Unconfirmed;
                     if (pid != launch.ProcessId) return FallbackMatch.Rejected;
-                    var native = new IntPtr(element.CurrentNativeWindowHandle);
+                    if (!scopeSeen && depth > 0 && automation.CompareElements(current, requiredScope!) != 0) scopeSeen = true;
+                    var native = current.CachedNativeWindowHandle;
                     if (native == IntPtr.Zero) continue;
                     var top = GetAncestor(native, 2);
                     if (top == IntPtr.Zero) return FallbackMatch.Unconfirmed;
                     if (top != hwnd) return FallbackMatch.Rejected;
-                    if (native == hwnd && element.GetRuntimeId() is { } found && rootId.AsSpan().SequenceEqual(found))
-                        return FallbackMatch.Confirmed;
+                    if (native == hwnd && current.GetRuntimeId() is { } found && rootId.AsSpan().SequenceEqual(found))
+                        return scopeSeen ? FallbackMatch.Confirmed : FallbackMatch.Rejected;
                 }
                 return FallbackMatch.Unconfirmed;
             }
@@ -233,31 +254,35 @@ internal static class NativeControlFocus
             if (keyPlan is not null)
             {
                 var hasSelector = args.Count != 0;
-                IUIAutomationElement? Choose(IUIAutomationElement top) => hasSelector ? Resolve(top) : automation.GetFocusedElement();
+                IUIAutomationElement? Choose(IUIAutomationElement top) =>
+                    hasSelector ? Resolve(top, out _) : automation.GetFocusedElement();
                 return NativeTextKeys.Exchange(keyPlan, hasSelector, hwnd, launch.ProcessId, window,
                     () => automation.ElementFromHandle(hwnd), HoldsRoot, InPinnedRoot, Choose, automation.GetFocusedElement,
                     SessionHolds, PrepareActivation, Send, () => Read(id, out _));
             }
+            bool SameWindow() => TryGetSessionWindow(out var current) && pair!.Matches(current);
             if (intent is NativePhysicalClick.Hover hover)
             {
                 if (!primary) return Fail("The packaged hover provider is unavailable.");
                 return NativePhysicalClick.ExchangeHover(hover, automation, root, hwnd, launch.ProcessId, window, InPinnedRoot,
-                    () => SessionHolds() && pair!.Matches(retained.MainWindowHandle) && !IsIconic(hwnd), Send,
+                    () => SameWindow() && !IsIconic(hwnd), Send,
                     () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
             }
             if (intent is not null)
             {
                 if (intent is NativePhysicalClick.AnnotatedLeft { Mark: var permitMark } && (permitMark.Hwnd != handle || permitMark.ProcessId != launch.ProcessId))
                     return Fail("The annotation refers to a different process or window.");
-                bool SameWindow() => SessionHolds() && pair!.Matches(retained.MainWindowHandle);
                 bool HoldsClick() => SameWindow() && !IsIconic(hwnd);
                 NativePhysicalClick.PinnedElement? PinElement(string? endpointAutomationId, NativePhysicalClick.CachePin? cache)
                 {
                     NativePhysicalClick.PinnedElement? Deny(string message) { Fail(message); return null; }
                     if (!HoldsClick()) return Deny(NativePhysicalClick.Refused);
                     IUIAutomationElement? ResolveTarget() => endpointAutomationId is null
-                        ? Resolve(root) : Find(root, endpointAutomationId, null, null);
-                    var target = ResolveTarget();
+                        ? Resolve(root, out _) : Find(root, endpointAutomationId, null, null);
+                    var exactId = primary ? endpointAutomationId ?? (criteria is { Name: null, ControlType: null, RootId: null, XPath: null } ? autoId : null) : null;
+                    var target = endpointAutomationId is not null && exactId is not null && cache is not null
+                        ? root.FindFirst(TreeScope.TreeScope_Descendants, automation.CreatePropertyCondition(30011, exactId))
+                        : ResolveTarget();
                     if (target is null) return Deny(refused ?? "No matching control.");
                     var idAtPrepare = target.GetRuntimeId();
                     if (idAtPrepare is not { Length: > 0 and <= 64 } || !InPinnedRoot(target) ||
@@ -287,13 +312,14 @@ internal static class NativeControlFocus
                     var firstHit = HitInTarget();
                     if (firstHit?.GetRuntimeId() is not { Length: > 0 and <= 64 } hitId)
                         return Deny("The physical point does not hit the original control.");
-                    bool StillReceives()
+                    bool Receives(bool resolveSelector)
                     {
                         try
                         {
-                            var fresh = ResolveTarget();
+                            var fresh = resolveSelector ? ResolveTarget() : target;
                             if (fresh is null || !idAtPrepare.AsSpan().SequenceEqual(fresh.GetRuntimeId()) ||
                                 automation.CompareElements(target, fresh) == 0 || !InPinnedRoot(fresh) ||
+                                exactId is not null && fresh.CurrentAutomationId != exactId ||
                                 fresh.CurrentIsOffscreen != 0 || fresh.CurrentIsEnabled == 0) return false;
                             var live = fresh.CurrentBoundingRectangle;
                             return new FlaUIBridge.Commands.NativeGestureObservation.Bounds(live.left, live.top, live.right, live.bottom) == bounds &&
@@ -301,7 +327,9 @@ internal static class NativeControlFocus
                         }
                         catch (COMException) { return false; }
                     }
-                    return new NativePhysicalClick.PinnedElement(point, idAtPrepare, StillReceives);
+                    bool StillReceives() => Receives(resolveSelector: exactId is null);
+                    bool ConfirmSelector() => Receives(resolveSelector: true);
+                    return new NativePhysicalClick.PinnedElement(point, idAtPrepare, StillReceives, exactId is null ? null : ConfirmSelector);
                 }
                 NativePhysicalClick.PinnedElement? PinAt(NativePhysicalClick.PhysicalClick point, NativePhysicalClick.WindowRect bounds,
                     Func<int[], bool> matchesRuntimeId, Func<bool> currentCoordinates, string refusal)
@@ -457,7 +485,8 @@ internal static class NativeControlFocus
                     gridReceives: GridReceives, pinGridRow: PinGridRow, observeGrid: ObserveHeldGrid);
             }
             var minimized = primary && IsIconic(hwnd);
-            var element = minimized ? null : Resolve(root);
+            IUIAutomationElement? preparedScope = null;
+            var element = minimized ? null : Resolve(root, out preparedScope);
             var preparedWindow = primary && (minimized || element is null && missing && GetForegroundWindow() != hwnd);
             if (preparedWindow)
             {
@@ -479,7 +508,7 @@ internal static class NativeControlFocus
                     while (GetForegroundWindow() != hwnd && SameRoot() && settle.ElapsedMilliseconds < 750) Thread.Sleep(15);
                     if (!SameRoot() || GetForegroundWindow() != hwnd) return Fail("The original window did not confirm activation.");
                 }
-                element = Resolve(root);
+                element = Resolve(root, out preparedScope);
             }
             var start = Stopwatch.StartNew();
             var lookupDeadline = TimeSpan.FromSeconds(primary ? 2.65 : 5);
@@ -488,11 +517,14 @@ internal static class NativeControlFocus
                 var remaining = lookupDeadline - start.Elapsed;
                 if (remaining > TimeSpan.Zero) Thread.Sleep(remaining > TimeSpan.FromMilliseconds(100) ? TimeSpan.FromMilliseconds(100) : remaining);
                 if (!SessionHolds() || !HoldsRoot(root) || !rootId.AsSpan().SequenceEqual(root.GetRuntimeId())) return Fail("The original window changed during lookup.");
-                element = Resolve(root);
+                element = Resolve(root, out preparedScope);
             }
             if (element is null) return Fail(refused ?? "No matching control.");
             var eid = element.GetRuntimeId();
-            if (eid is not { Length: > 0 and <= 64 } || !InPinnedRoot(element) || !SessionHolds()) return Fail("The requested control is not in the original window.");
+            var scopeId = preparedScope?.GetRuntimeId();
+            if (eid is not { Length: > 0 and <= 64 } || preparedScope is not null && scopeId is not { Length: > 0 and <= 64 } ||
+                ObservePinnedRoot(element, preparedScope) != FallbackMatch.Confirmed || !SessionHolds())
+                return Fail("The requested control is not in the original window.");
             var elementId = JsonSerializer.SerializeToNode(eid);
             Send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["elementRuntimeId"] = elementId });
             if (Read(id, out _) is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
@@ -500,39 +532,46 @@ internal static class NativeControlFocus
             if (!SessionHolds()) return Fail("The owned window changed before dispatch.");
             var liveRoot = automation.ElementFromHandle(hwnd);
             if (!HoldsRoot(liveRoot) || !rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId())) return Fail("The original window changed before dispatch.");
-            var live = Resolve(liveRoot);
-            if (live is null || !eid.AsSpan().SequenceEqual(live.GetRuntimeId()) || !InPinnedRoot(live) || !SessionHolds()) return Fail("The requested control changed before dispatch.");
+            var live = Resolve(liveRoot, out var liveScope, recheckFocus: true);
+            if (live is null || automation.CompareElements(element, live) == 0 ||
+                (preparedScope is null) != (liveScope is null) ||
+                liveScope is not null && automation.CompareElements(preparedScope!, liveScope) == 0 ||
+                !LiveTargetHolds() || !SessionHolds()) return Fail("The requested control changed before dispatch.");
+            bool LiveTargetHolds() => eid.AsSpan().SequenceEqual(live.GetRuntimeId()) &&
+                (liveScope is null || scopeId.AsSpan().SequenceEqual(liveScope.GetRuntimeId())) &&
+                ObservePinnedRoot(live, liveScope) == FallbackMatch.Confirmed;
             if (primary && GetForegroundWindow() != hwnd)
             {
                 if (preparedWindow) return Fail("The prepared window lost foreground before focus dispatch.");
                 if (!PrepareActivation()) return Fail("The original window anchor changed before activation.");
-                // The FlaUI route requests ordinary activation once. Across input queues its visible effect may be asynchronous.
-                _ = SetForegroundWindow(hwnd);
-                var wait = Stopwatch.StartNew();
-                while (GetForegroundWindow() != hwnd && wait.ElapsedMilliseconds < 750)
-                {
-                    if (!SessionHolds()) return Fail("The original windows changed during foreground activation.");
-                    Thread.Sleep(15);
-                }
-                if (GetForegroundWindow() != hwnd) return Fail("Foreground was requested, but the selected window was not confirmed in front; control focus was not dispatched.");
-                live = Resolve(liveRoot);
             }
-            if (live is null || !SessionHolds() || !HoldsRoot(liveRoot) || !rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId()) ||
-                !InPinnedRoot(live) || !eid.AsSpan().SequenceEqual(live.GetRuntimeId())) return Fail("The control changed before focus dispatch.");
+            if (!SessionHolds() || !HoldsRoot(liveRoot) || !rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId()) ||
+                !LiveTargetHolds()) return Fail("The control changed before focus dispatch.");
             live.SetFocus();
+            bool FocusHolds()
+            {
+                var focused = automation.GetFocusedElement();
+                return focused is not null && GetForegroundWindow() == hwnd &&
+                    (scopeIsWindow || eid.AsSpan().SequenceEqual(focused.GetRuntimeId()) && automation.CompareElements(live, focused) != 0) &&
+                    ObservePinnedRoot(focused, liveScope) == FallbackMatch.Confirmed && SessionHolds() && GetForegroundWindow() == hwnd;
+            }
+            bool PinsHold() => SessionHolds() && HoldsRoot(liveRoot) && rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId()) && LiveTargetHolds();
             var settled = Stopwatch.StartNew();
             while (true)
             {
-                if (!SessionHolds() || !HoldsRoot(liveRoot) || !rootId.AsSpan().SequenceEqual(liveRoot.GetRuntimeId()))
-                { Send(new JsonObject { ["status"] = "unknown" }); return 0; }
-                var focused = automation.GetFocusedElement();
-                if (GetForegroundWindow() == hwnd && focused is not null && InPinnedRoot(focused) && (scopeIsWindow || eid.AsSpan().SequenceEqual(focused.GetRuntimeId())))
-                {
-                    var confirmed = Resolve(liveRoot);
-                    if (confirmed is not null && eid.AsSpan().SequenceEqual(confirmed.GetRuntimeId()) && SessionHolds()) break;
-                }
+                if (!PinsHold()) { Send(new JsonObject { ["status"] = "unknown" }); return 0; }
+                if (FocusHolds()) break;
                 if (settled.ElapsedMilliseconds >= 750) { Send(new JsonObject { ["status"] = "unknown" }); return 0; }
                 Thread.Sleep(15); // Observe only: never repeat SetFocus or request foreground again.
+            }
+            if (!scopeIsWindow)
+            {
+                var confirmed = Resolve(liveRoot, out var confirmedScope, recheckFocus: true);
+                if (confirmed is null || automation.CompareElements(live, confirmed) == 0 ||
+                    (liveScope is null) != (confirmedScope is null) ||
+                    confirmedScope is not null && automation.CompareElements(liveScope!, confirmedScope) == 0 ||
+                    !PinsHold() || !FocusHolds())
+                { Send(new JsonObject { ["status"] = "unknown" }); return 0; }
             }
             var data = new JsonObject { ["focused"] = true, ["method"] = scopeIsWindow ? "Window.Focus" : "UIA.Focus" };
             if (primary && !scopeIsWindow) { data["automationId"] = autoId; data["name"] = name; }

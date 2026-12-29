@@ -10,7 +10,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from pathlib import Path
 
 import psutil
@@ -138,18 +138,65 @@ def private_environment(workspace, host, debugger, bridge, dotnet):
     return env
 
 
+_WAIT_ACCESS = 0x00100000 | 0x1000  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+
+
+class _ProcessInventory(dict):
+    def __init__(self):
+        super().__init__()
+        self.handles = {}
+        self.cleanup = ExitStack()
+
+    def retain(self, process):
+        import _winapi
+
+        handle = None
+        try:
+            handle = _winapi.OpenProcess(_WAIT_ACCESS, False, process.pid)
+            if psutil.Process(process.pid).create_time() == self[process]["birth"]:
+                self.handles[process] = handle
+                self.cleanup.callback(_winapi.CloseHandle, handle)
+        except (OSError, psutil.NoSuchProcess, psutil.AccessDenied):
+            # Without a verified handle the final PID check must still establish retirement.
+            return
+        finally:
+            if handle is not None and process not in self.handles:
+                _winapi.CloseHandle(handle)
+
+
+def _terminate_child(process, birth):
+    import _winapi
+
+    try:
+        handle = _winapi.OpenProcess(_WAIT_ACCESS | 0x0001, False, process.pid)  # PROCESS_TERMINATE
+        try:
+            if (psutil.Process(process.pid).create_time() != birth
+                    or _winapi.WaitForSingleObject(handle, 0) != _winapi.WAIT_TIMEOUT):
+                return False
+            _winapi.TerminateProcess(handle, 1)
+            return True
+        finally:
+            _winapi.CloseHandle(handle)
+    except (OSError, psutil.NoSuchProcess, psutil.AccessDenied):
+        return False
+
+
 def _confirm_windows_wait(processes, inventory):
     """Classify each observed incarnation independently; inaccessible is not gone."""
     import _winapi
 
     remaining, evidence = [], []
+    retained = inventory.handles if isinstance(inventory, _ProcessInventory) else {}
     for process in processes:
         record = dict(inventory.get(process, {"pid": process.pid}))
-        handle = None
+        handle = retained.get(process)
         try:
-            handle = _winapi.OpenProcess(0x00100000 | 0x1000, False, process.pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+            if handle is None:
+                handle = _winapi.OpenProcess(_WAIT_ACCESS, False, process.pid)
+                birth = psutil.Process(process.pid).create_time()
+            else:
+                birth = record["birth"]
             status = _winapi.WaitForSingleObject(handle, 0)
-            birth = psutil.Process(process.pid).create_time()
             record["current_birth"] = birth
             if record.get("birth") not in (None, birth):
                 record["state"] = "pid_reused"
@@ -163,10 +210,10 @@ def _confirm_windows_wait(processes, inventory):
             record["state"] = "gone"
         except (OSError, psutil.AccessDenied) as error:
             # No such PID (ERROR_INVALID_PARAMETER) is distinct from missing rights.
-            record.update(state="gone" if getattr(error, "winerror", None) == 87 else "unknown",
+            record.update(state="gone" if handle is None and getattr(error, "winerror", None) == 87 else "unknown",
                           error=getattr(error, "winerror", None) or type(error).__name__)
         finally:
-            if handle is not None:
+            if handle is not None and process not in retained:
                 _winapi.CloseHandle(handle)
         if record["state"] not in ("exited", "gone", "pid_reused"):
             remaining.append(process)
@@ -212,7 +259,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
     owner = psutil.Process(proc.pid)
     seen = {owner}
     images = set()
-    inventory = {}
+    inventory = _ProcessInventory()
     waits = {}
 
     def observe():
@@ -229,6 +276,8 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
                     if process not in inventory:
                         inventory[process] = {"pid": process.pid, "birth": process.create_time(),
                                               "parent": process.ppid(), "image": Path(image).name, "imagePath": image}
+                        if process != owner:
+                            inventory.retain(process)
                 except psutil.NoSuchProcess:
                     pass
 
@@ -273,16 +322,14 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
                 try:
                     if remaining is None:
                         remaining, waits["beforeForcedCleanup"] = _confirm_windows_wait(seen, inventory)
-                    running = {row["pid"] for row in waits["beforeForcedCleanup"] if row["state"] == "running"}
+                    running = {(row["pid"], row.get("birth")) for row in waits["beforeForcedCleanup"]
+                               if row["state"] == "running"}
                     for process in remaining:
-                        if process.pid != owner.pid and process.pid in running and process in inventory:
-                            try:
-                                process.kill()
-                                forced = True
-                            except psutil.NoSuchProcess:
-                                pass
-                            except psutil.AccessDenied:
-                                continue
+                        if process.pid == owner.pid or process not in inventory:
+                            continue
+                        birth = inventory[process]["birth"]
+                        if (process.pid, birth) in running and _terminate_child(process, birth):
+                            forced = True
                     if proc.returncode is None:
                         try:
                             proc.kill()
@@ -314,6 +361,8 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
             proof["retirementFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
             if not failed:
                 raise
+        finally:
+            inventory.cleanup.close()
 
 
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,

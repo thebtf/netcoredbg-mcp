@@ -24,6 +24,7 @@ $hosted = [ordered]@{
     RUNNER_ARCH = 'X64'; ImageOS = 'win25'; ImageVersion = ''; RUNNER_TEMP = 'C:\NoStageInThisCheck'
     RASTER_JOB_ID = ''; RASTER_ROOT = ''; RUNNER_ENVIRONMENT = ''; GITHUB_RUN_ID = ''; GITHUB_SHA = ''
     PARITY_DISPATCH_MODE = ''; PARITY_INSTALL_PLATFORM = ''; PARITY_SCRATCH = ''; PARITY_RUN_TITLE = ''
+    CANDIDATE_SCOPE = ''; CANDIDATE_MODE = ''; CANDIDATE_RUN = ''
 }
 $prior = @{}
 $Mode = 'guest-publisher'
@@ -151,6 +152,24 @@ try
         $original = if ($integrated.ContainsKey($name)) { $integrated[$name] } else { $hosted[$name] }
         [Environment]::SetEnvironmentVariable($name, $original)
     }
+    $observer = @{
+        PARITY_DISPATCH_MODE = 'diagnostic'; PARITY_RUN_TITLE = 'Candidate diagnostic / candidate-ui / windows-x64'
+        CANDIDATE_SCOPE = 'candidate-ui'; CANDIDATE_MODE = 'diagnostic'; CANDIDATE_RUN = '123/1'
+    }
+    foreach ($name in $observer.Keys)
+    { [Environment]::SetEnvironmentVariable($name, $observer[$name]) }
+    foreach ($boundary in $boundaries)
+    {
+        if (& $boundary) { throw 'The registered candidate UI job was rejected.' }
+        foreach ($name in $observer.Keys)
+        {
+            [Environment]::SetEnvironmentVariable($name, '')
+            if (!(& $boundary)) { throw "The candidate UI job was admitted without $name." }
+            [Environment]::SetEnvironmentVariable($name, $observer[$name])
+        }
+    }
+    foreach ($name in $observer.Keys)
+    { [Environment]::SetEnvironmentVariable($name, $integrated[$name]) }
     $downstream = @{
         PARITY_MODE = 'ui-downstream'; PARITY_DISPATCH_MODE = 'diagnostic'
         PARITY_RUN_TITLE = 'Native diagnostic / NCD-006 / ui-downstream'

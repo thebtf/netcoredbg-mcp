@@ -11,6 +11,8 @@ import secrets
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .native_debugger_platforms import ASSEMBLED
+
 if TYPE_CHECKING:
     from tests.native_lifecycle_launch import Inputs, Owned, Peer
 
@@ -63,7 +65,7 @@ def require_refused_wire(
 ) -> int:
     from tests.native_lifecycle_launch import only_entry, require
 
-    require(platform in {"windows-x64", "linux-x64"}, f"Unknown startup capture platform: {platform}")
+    require(platform in ASSEMBLED, f"Unknown startup capture platform: {platform}")
     windows = platform == "windows-x64"
     path = ntpath if windows else posixpath
     dotnet_names = {"dotnet", "dotnet.exe"} if windows else {"dotnet"}

@@ -228,6 +228,22 @@ def harness(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Harness:
 
 
 @pytest.mark.asyncio
+async def test_debugger_child_exec_is_the_same_owned_lifetime(harness: _Harness) -> None:
+    await harness.bind()
+    harness.add_debugger()
+    harness.table.add(DEBUGGEE_PID, 1002.0, DEBUGGER_PID, harness.paths["debugger"])
+    harness.owner.capture()
+    with pytest.raises(AssertionError, match="identities are not all observed"):
+        harness.owner.require_fixture_tree()
+
+    harness.add_debuggee()
+    harness.owner.require_fixture_tree()
+    observed = harness.owner.processes[(DEBUGGEE_PID, 1002.0)]
+    assert observed["executable"] == str(harness.paths["dotnet"])
+    assert observed["observed_parent"] == (DEBUGGER_PID, 1001.0)
+
+
+@pytest.mark.asyncio
 async def test_capture_rejects_child_pid_reused_between_snapshot_and_adoption(
     harness: _Harness,
 ) -> None:

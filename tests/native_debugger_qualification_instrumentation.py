@@ -8,7 +8,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import native_installed_pair as pair
 from . import native_instrumentation_runner as runner
-from .native_debugger_qualification_pair import CARD, PLATFORMS, PreparedDebuggerPair
+from .native_debugger_platforms import replay_platform
+from .native_debugger_qualification_pair import CARD, PreparedDebuggerPair
 from .native_inspection_wire_replay import bind_calls
 from .native_instrumentation_oracle import check_entries, trace_values
 from .native_instrumentation_qualification import (
@@ -26,14 +27,9 @@ SOURCES = ("Program.cs", "ControlSites.cs")
 
 
 def _platform(origin):
-    platform = origin.get("platform")
-    require(
-        origin.get("card") == CARD
-        and origin.get("scope") == "qualification"
-        and platform in PLATFORMS,
-        "Expected the NCD-007 instrumentation origin",
-    )
-    return platform
+    require(origin.get("card") == CARD and origin.get("scope") == "qualification",
+            "Expected the NCD-007 instrumentation origin")
+    return replay_platform(origin)
 
 
 def _named(calls, label):

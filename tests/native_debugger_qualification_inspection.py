@@ -5,7 +5,8 @@ import shutil
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import native_installed_pair as pair
-from .native_debugger_qualification_pair import CARD, PLATFORMS, PreparedDebuggerPair
+from .native_debugger_platforms import replay_platform
+from .native_debugger_qualification_pair import CARD, PreparedDebuggerPair
 from .native_inspection_adapter import ControlledInspection
 from .native_inspection_oracle import marker_lines
 from .native_inspection_qualification import ANCHORS, Trial, args
@@ -18,11 +19,9 @@ TRIALS = ("stock", "controlled")
 
 
 def _platform(origin: dict) -> str:
-    platform = origin.get("platform")
-    if (platform not in PLATFORMS or origin.get("card") != CARD
-            or origin.get("scope") != "qualification"):
-        raise ValueError("Expected the NCD-007 inspection origin")
-    return platform
+    require(origin.get("card") == CARD and origin.get("scope") == "qualification",
+            "Expected the NCD-007 inspection origin")
+    return replay_platform(origin)
 
 
 def _build_fixture(checkout: Path, work: Path, sdk: Path) -> tuple[Path, Path]:

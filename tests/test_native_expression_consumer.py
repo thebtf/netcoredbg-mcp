@@ -14,8 +14,12 @@ import copy
 import json
 import os
 import platform
+import select
+import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -904,6 +908,93 @@ def test_missing_cleanup_or_process_evidence_cannot_pass(fault):
     if fault == "no_pre_exit_capture": del reports["candidate/output"]["captured_before_exit"]
     if fault == "no_lookalike_scan": reports["candidate/output"]["lookalike_scan"] = {"performed": False, "error": "denied", "suspects": []}
     assert not consumer.complete_cleanup(["candidate"], reports)
+
+
+@pytest.mark.parametrize("platform_name", ["posix", "nt"])
+def test_only_the_original_debugger_child_can_refresh_after_exec(monkeypatch, tmp_path, platform_name):
+    debugger = tmp_path / "netcoredbg"
+    fixture = tmp_path / "app.dll"
+    owned = consumer.Owned(tmp_path / "entry", debugger, fixture)
+    owned.client = (1, 1.0)
+    monkeypatch.setattr(consumer, "os", SimpleNamespace(name=platform_name, path=os.path))
+
+    def process(pid, parent, image, *arguments):
+        child = Mock(pid=pid)
+        child.create_time.return_value = float(pid)
+        child.ppid.return_value = parent
+        child.exe.return_value = str(image)
+        child.cmdline.return_value = list(arguments)
+        return child
+
+    server = process(2, 1, tmp_path / "python")
+    adapter = process(3, 2, debugger)
+    fork = process(4, 3, debugger)
+    helper = process(5, 3, tmp_path / "python3")
+    live = {owned.client: object(), (2, 2.0): server, (3, 3.0): adapter, (4, 4.0): fork, (5, 5.0): helper}
+    monkeypatch.setattr(owned, "live", live.get)
+    monkeypatch.setattr(consumer.psutil, "Process", lambda pid: live[(pid, float(pid))])
+    owned.bind(2)
+    owned.admit((2, 2.0), adapter)
+    owned.admit((3, 3.0), fork)
+    owned.admit((3, 3.0), helper)
+    monkeypatch.setattr(owned, "MAX", 4)
+
+    target = process(4, 3, tmp_path / "dotnet", "exec", str(fixture))
+    live[(4, 4.0)] = target
+    owned.admit((3, 3.5), target)
+    assert owned.rows[(4, 4.0)]["role"] == "debugger"
+    owned.admit((3, 3.0), fork)
+    expected = ("debuggee", target.exe()) if platform_name == "posix" else ("debugger", fork.exe())
+    child = owned.rows[(4, 4.0)]
+    assert (child["role"], child["executable"]) == expected
+    assert child["parent"] == (3, 3.0)
+    with pytest.raises(ValueError, match="bound"):
+        owned.admit((3, 3.0), process(6, 3, debugger))
+
+    live[(5, 5.0)] = process(5, 3, tmp_path / "dotnet", "exec", str(fixture))
+    owned.admit((3, 3.0), live[(5, 5.0)])
+    assert owned.rows[(5, 5.0)]["executable"] == helper.exe()
+    assert owned.rows[(5, 5.0)]["role"] == "descendant"
+    live[(2, 2.0)] = process(2, 1, tmp_path / "other")
+    owned.admit(owned.client, live[(2, 2.0)])
+    assert owned.rows[(2, 2.0)]["role"] == "server"
+    assert owned.rows[(2, 2.0)]["executable"] == server.exe()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX fork and exec")
+def test_forked_debugger_exec_is_observed_and_retires_as_one_target(tmp_path):
+    fixture = tmp_path / "app.dll"
+    # Hold the subshell on each side of exec until the observer has taken its snapshot.
+    script = """
+        (
+            echo forked
+            read -r go || exit 1
+            exec "$1" -c 'import sys; print("started", flush=True); sys.stdin.readline()' "$2"
+        )
+        exit $?
+    """
+    with subprocess.Popen(["/bin/sh", "-c", script, "debugger", sys.executable, str(fixture)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as shell:
+        assert shell.stdout is not None and shell.stdin is not None
+        assert select.select([shell.stdout], [], [], 5)[0] and shell.stdout.readline() == "forked\n"
+        adapter = consumer.psutil.Process(shell.pid)
+        owned = consumer.Owned(tmp_path / "entry", Path(adapter.exe()), fixture)
+        owned.admit(owned.client, adapter)
+        parent, fork = owned.observe()
+        assert parent["role"] == fork["role"] == "debugger"
+
+        shell.stdin.write("go\n")
+        shell.stdin.flush()
+        assert select.select([shell.stdout], [], [], 5)[0] and shell.stdout.readline() == "started\n"
+        debugger, target = owned.observe()
+        assert debugger == parent
+        assert target == {**fork, "role": "debuggee", "executable": str(Path(sys.executable).resolve())}
+        shell.stdin.close()
+        assert shell.wait(timeout=5) == 0
+
+    cleanup = owned.cleanup()
+    assert cleanup["observed"][1] == {**target, "parent": (shell.pid, parent["create_time"])}
+    assert cleanup["remaining"] == cleanup["forced_terminations"] == 0
 
 
 def test_a_lookalike_is_refused_but_never_signalled(monkeypatch) -> None:

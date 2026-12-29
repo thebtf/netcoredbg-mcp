@@ -142,7 +142,8 @@ try
     $arguments = "-NoProfile -NonInteractive -File `"$PSScriptRoot\Invoke-GuestProbe.ps1`" $Account"
     $stockFirst = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'stock-first') -PathType Leaf
     $guestPaired = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'guest-paired') -PathType Leaf
-    if ($guestPaired -and $stockFirst)
+    $guestProduct = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'guest-product') -PathType Leaf
+    if (($guestPaired -and $stockFirst) -or ($guestProduct -and -not $guestPaired))
     {
         throw 'Conflicting Windows guest scope markers'
     }
@@ -151,6 +152,7 @@ try
     {
         $completed = 'guest-pair-observed'
         $arguments += ' -GuestPaired'
+        if ($guestProduct) { $arguments += ' -GuestProduct' }
     }
     if ($stockFirst)
     {
@@ -215,6 +217,12 @@ try
         $lastRecord = (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
         $starts = @(Get-ProcessAudit $firstRecord $lastRecord)
         Write-Evidence (Join-Path $evidence 'process-starts.json') $starts
+        if ($guestProduct)
+        {
+            if (-not $exitAuditAvailable) { throw 'The product journey requires Windows process exit auditing' }
+            $exits = @(Get-ProcessAudit $firstRecord $lastRecord 4689)
+            Write-Evidence (Join-Path $evidence 'process-exits.json') $exits
+        }
         $endDevice = Get-InputDeviceBinding
         if ($endDevice.device -ne $inputDevice.device)
         {
@@ -233,7 +241,11 @@ try
             })
         if ($stockFirst -or $guestPaired)
         {
-            $directEvidence = if ($guestPaired) { Join-Path $evidence 'direct-control' } else { $clientEvidence }
+            $directEvidence = if ($guestPaired)
+            { Join-Path $evidence 'direct-control' 
+            } else
+            { $clientEvidence 
+            }
             $direct = Read-LaunchReceipt (Join-Path $directEvidence 'direct-comparison.json')
             if ($direct.adapter)
             {

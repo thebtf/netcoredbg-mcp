@@ -101,6 +101,13 @@ public sealed class DebuggerLaunchContractTests
         var content = Assert.IsType<JsonObject>(result["structuredContent"]);
         Assert.Equal("START_DEBUG_BUILD_PROJECT_REQUIRED", content["error"]?.GetValue<string>());
         StructuredContentSchemaParityTests.AssertMatchesSchema(content);
+        var customConfiguration = ModernMcpProcessDriver.RequireResult(await driver.CallToolRawAsync("start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath,
+            ["preBuild"] = true,
+            ["buildConfiguration"] = "Staging",
+        }, ModernMcpProcessDriver.CurrentMeta(), new RequestId("prebuild-explicit-configuration")));
+        Assert.Equal("INVALID_TOOL_ARGUMENTS", customConfiguration["structuredContent"]?["error"]?.GetValue<string>());
         var invalidProgram = ModernMcpProcessDriver.RequireResult(await driver.CallToolRawAsync("start_debug", new JsonObject
         {
             ["program"] = "invalid\0target.dll",

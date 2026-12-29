@@ -1,3 +1,4 @@
+using System.Text.Json;
 using ModelContextProtocol.Protocol;
 using Xunit;
 
@@ -15,6 +16,22 @@ public sealed class PromptRenderingTests
 
     public PromptRenderingTests(PythonBaselineFixture python) => _python = python;
 
+    private static IEnumerable<(string Before, string After)> PromptCorrections(string name, string text)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "native_gui_prompt_corrections.json");
+        using var changes = JsonDocument.Parse(File.ReadAllBytes(path));
+        foreach (var item in changes.RootElement.GetProperty(name).EnumerateArray())
+        {
+            var before = item.GetProperty("before").GetString()!;
+            var start = text.IndexOf(before, StringComparison.Ordinal);
+            Assert.True(start >= 0 && (start == 0 || text[start - 1] == '\n'), before);
+            Assert.Equal(start, text.LastIndexOf(before, StringComparison.Ordinal));
+            var end = start + before.Length;
+            Assert.True(end == text.Length || text[end] == '\n', before);
+            yield return (before, item.GetProperty("after").GetString()!);
+        }
+    }
+
     [Theory]
     [InlineData("debug")]
     [InlineData("debug-gui")]
@@ -29,12 +46,14 @@ public sealed class PromptRenderingTests
         var nativeResult = await native.Client.GetPromptAsync(name);
         var pythonResult = await _python.Server.Client.GetPromptAsync(name);
 
-        AssertResultsEqual(pythonResult, nativeResult, name switch
-        {
-            "debug-exception" => 2,
-            "debug-gui" or "debug-visual" or "debug-mistakes" => 0,
-            _ => -1,
-        }, name switch
+        AssertStaticPromptEqual(name, pythonResult, nativeResult);
+    }
+
+    internal static void AssertStaticPromptEqual(string name, GetPromptResult pythonResult, GetPromptResult nativeResult)
+    {
+        var message = name == "debug-exception" ? 2 : 0;
+        var text = Assert.IsType<TextContentBlock>(pythonResult.Messages[message].Content).Text;
+        (string Before, string After)[] examples = name switch
         {
             "debug-exception" => [ExceptionOutput],
             "debug-gui" => [VariableArgument,
@@ -44,7 +63,8 @@ public sealed class PromptRenderingTests
             "debug-mistakes" => [VariableArgument,
                 ("new_scopes[0].ref", "new_scopes[\"data\"][0][\"variablesReference\"]")],
             _ => [],
-        });
+        };
+        AssertResultsEqual(pythonResult, nativeResult, message, [.. PromptCorrections(name, text), .. examples]);
     }
 
     [Theory]
@@ -110,7 +130,10 @@ public sealed class PromptRenderingTests
         var nativeResult = await native.Client.GetPromptAsync("debug-scenario", arguments);
         var pythonResult = await _python.Server.Client.GetPromptAsync("debug-scenario", arguments);
 
-        AssertResultsEqual(pythonResult, nativeResult, 0, [VariableArgument]);
+        var text = Assert.IsType<TextContentBlock>(pythonResult.Messages[0].Content).Text;
+        AssertResultsEqual(pythonResult, nativeResult, 0, appType == "gui"
+            ? [VariableArgument]
+            : [.. PromptCorrections("debug-scenario", text), VariableArgument]);
     }
 
     [Fact]

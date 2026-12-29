@@ -11,7 +11,11 @@ internal static class LegacyDebugFreshness
     private static readonly IComparer<string> ModuleNameComparer = Comparer<string>.Create(Unicode15CaseFold.CompareCodePoints);
 
     internal sealed record Arguments(int? ProcessId, string? ProcessName, string? Workspace,
-        string[] Sources, string[] Modules, string[] Artifacts, bool RequireActive);
+        string[] Sources, string[] Modules, string[] Artifacts, bool RequireActive)
+    {
+        internal bool HasSessionExpectations => ProcessId is not null || ProcessName is not null || Workspace is not null ||
+            Sources.Length != 0 || Modules.Length != 0 || RequireActive;
+    }
 
     internal static bool TryParse(Dictionary<string, JsonElement> values, out Arguments arguments)
     {
@@ -90,7 +94,7 @@ internal static class LegacyDebugFreshness
     }
 
     internal static object Verify(Arguments args, string? projectPath, int? processId, string? processName,
-        IReadOnlyDictionary<string, DapLoadedSource>? sources, JsonElement modules)
+        IReadOnlyDictionary<string, DapLoadedSource>? sources, JsonElement modules, (string Name, string? Path)[]? omittedModules)
     {
         var expectedWorkspace = string.IsNullOrEmpty(args.Workspace) ? null : DisplayPath(args.Workspace);
         var expectedSources = args.Sources.Select(DisplayPath).ToArray();
@@ -128,23 +132,47 @@ internal static class LegacyDebugFreshness
         var records = new List<Dictionary<string, object?>>();
         var modulePaths = new List<string>();
         var moduleNames = new SortedSet<string>(ModuleNameComparer);
-        foreach (var module in modules.EnumerateArray())
+        var inventoryAvailable = modules.ValueKind == JsonValueKind.Array;
+        if (inventoryAvailable)
         {
-            var rawPath = module.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
-            var path = string.IsNullOrEmpty(rawPath) ? null : DisplayPath(rawPath);
-            var name = module.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
-            if (string.IsNullOrEmpty(name)) name = path is null ? null : Path.GetFileName(path);
-            var record = new Dictionary<string, object?> { ["name"] = name, ["path"] = path };
-            foreach (var key in new[] { "id", "version", "isOptimized", "symbolStatus" })
-                if (module.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null) record[key] = value.Clone();
-            records.Add(record);
-            if (path is not null) modulePaths.Add(path);
-            moduleNames.Add(Unicode15CaseFold.Fold(name ?? string.Empty));
+            foreach (var module in modules.EnumerateArray())
+            {
+                var rawPath = module.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+                var path = string.IsNullOrEmpty(rawPath) ? null : DisplayPath(rawPath);
+                var name = module.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
+                if (string.IsNullOrEmpty(name)) name = path is null ? null : Path.GetFileName(path);
+                var record = new Dictionary<string, object?> { ["name"] = name, ["path"] = path };
+                foreach (var key in new[] { "id", "version", "isOptimized", "symbolStatus" })
+                    if (module.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null) record[key] = value.Clone();
+                records.Add(record);
+                if (path is not null) modulePaths.Add(path);
+                moduleNames.Add(Unicode15CaseFold.Fold(name ?? string.Empty));
+            }
         }
-        if (expectedModules.Length > 0 && records.Count == 0) warnings.Add(new { kind = "modules_unavailable", expected = expectedModules });
-        foreach (var path in expectedModules)
-            if (records.Count > 0 && !modulePaths.Any(actual => SamePath(actual, path)) && !moduleNames.Contains(Unicode15CaseFold.Fold(Path.GetFileName(path))))
-                mismatches.Add(new { kind = "expected_module_missing", expected = path });
+        if (!inventoryAvailable || expectedModules.Length > 0 && records.Count == 0)
+            warnings.Add(new { kind = "modules_unavailable", expected = expectedModules });
+        if (omittedModules is not null)
+        {
+            var pathsToFind = expectedModules.Select(Path.GetFullPath).ToHashSet(PathComparer);
+            var namesToFind = expectedModules.Select(path => Unicode15CaseFold.Fold(Path.GetFileName(path))).ToHashSet(StringComparer.Ordinal);
+            foreach (var (name, path) in omittedModules)
+            {
+                var actualPath = string.IsNullOrEmpty(path) ? null : DisplayPath(path);
+                if (actualPath is not null) pathsToFind.Remove(Path.GetFullPath(actualPath));
+                var actualName = name.Length != 0 ? name : Path.GetFileName(actualPath) ?? "";
+                namesToFind.Remove(Unicode15CaseFold.Fold(actualName));
+                if (pathsToFind.Count == 0 || namesToFind.Count == 0) break;
+            }
+            foreach (var path in expectedModules)
+                if (pathsToFind.Contains(Path.GetFullPath(path)) && namesToFind.Contains(Unicode15CaseFold.Fold(Path.GetFileName(path))))
+                    mismatches.Add(new { kind = "expected_module_missing", expected = path });
+        }
+        else if (records.Count != 0)
+        {
+            foreach (var path in expectedModules)
+                if (!modulePaths.Any(actual => SamePath(actual, path)) && !moduleNames.Contains(Unicode15CaseFold.Fold(Path.GetFileName(path))))
+                    mismatches.Add(new { kind = "expected_module_missing", expected = path });
+        }
         var existing = new List<string>();
         var missing = new List<string>();
         foreach (var path in expectedArtifacts)
@@ -160,7 +188,7 @@ internal static class LegacyDebugFreshness
             process = new { process_id = processId, process_name = processName, expected_process_id = args.ProcessId, expected_process_name = args.ProcessName },
             workspace = new { expected = expectedWorkspace, session_project_path = string.IsNullOrEmpty(projectPath) ? null : DisplayPath(projectPath), matched },
             loaded_sources = new { count = sourcePaths.Length, paths = sourcePaths, expected = expectedSources },
-            modules = new { count = records.Count, paths = modulePaths, names = moduleNames, expected = expectedModules, records },
+            modules = new { count = inventoryAvailable ? (int?)records.Count : null, paths = modulePaths, names = moduleNames, expected = expectedModules, records },
             artifacts = new { existing, missing },
             warnings,
             mismatches

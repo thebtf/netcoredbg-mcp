@@ -39,10 +39,10 @@ internal static class LinuxRegularJsonFile
         return OpenReader(descriptor, null, maximumBytes);
     }
 
-    internal static SafeFileHandle OpenScopedDirectory(string path)
+    internal static SafeFileHandle OpenScopedDirectory(string path, bool allowOverlay = false)
     {
         var directory = OpenScopedDescriptor(-100, path, PathOnly | DirectoryFlag, NoSymlinks);
-        try { RequireLocalVolume(directory, path); return directory; }
+        try { RequireLocalVolume(directory, path, allowOverlay); return directory; }
         catch { directory.Dispose(); throw; }
     }
 
@@ -105,17 +105,22 @@ internal static class LinuxRegularJsonFile
 
     internal static decimal DiagnosticWriteNanoseconds(SafeFileHandle file)
     {
+        var (seconds, nanos) = ReadModificationTime(file);
+        return (decimal)seconds * 1_000_000_000 + nanos;
+    }
+
+    internal static (long Seconds, uint Nanoseconds) ReadModificationTime(SafeFileHandle file)
+    {
         const uint statMtime = 0x40;
         if (Stat(file, "", 0x1000, statMtime, out var info) != 0) throw Error("diagnostic artifact");
         if ((info.Mask & statMtime) == 0) throw new IOException("Diagnostic modification time is unavailable.");
-        return (decimal)info.MtimeSeconds * 1_000_000_000 + info.MtimeNanoseconds;
+        return (info.MtimeSeconds, info.MtimeNanoseconds);
     }
 
     internal static FileStream CreateFixtureSpool()
     {
         const string scratch = "/tmp";
-        using var directory = OpenScopedDescriptor(-100, scratch, PathOnly | DirectoryFlag, NoSymlinks);
-        RequireLocalVolume(directory, scratch, allowOverlay: true);
+        using var directory = OpenScopedDirectory(scratch, allowOverlay: true);
         const ulong anonymousFile = 0x400000;
         const ulong readWrite = 2;
         var handle = OpenDestinationDescriptor(directory, ".", anonymousFile | DirectoryFlag | Exclusive | readWrite, mode: 384);
@@ -224,7 +229,7 @@ internal static class LinuxRegularJsonFile
     {
         if (FileSystem(identity, out var fs) != 0) throw Error(path);
         if (LocalVolume(fs.Type) || (allowOverlay && fs.Type == 0x794c7630)) return;
-        throw new IOException(allowOverlay ? "The fixture spool is not on a supported local file system."
+        throw new IOException(allowOverlay ? "The directory is not on a supported local file system."
             : "The JSON input file is not on a supported local file system.");
     }
 

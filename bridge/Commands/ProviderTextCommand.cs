@@ -367,8 +367,7 @@ internal sealed class NativeProviderTextSession : IProviderTextSession
         UIA3Automation? automation = null;
         try
         {
-            automation = new UIA3Automation();
-            ConfigureAutomation(automation);
+            automation = NativeProviderAutomation.Create();
             return new NativeProviderTextSession(handle, pid, creationTime, automation);
         }
         catch
@@ -377,14 +376,6 @@ internal sealed class NativeProviderTextSession : IProviderTextSession
             finally { handle.Dispose(); }
             throw;
         }
-    }
-
-    internal static void ConfigureAutomation(UIA3Automation automation)
-    {
-        // Disable built-in focusing on this instance, not a promise about UIA/provider focus changes.
-        automation.NativeAutomation2.AutoSetFocus = 0;
-        if (automation.NativeAutomation2.AutoSetFocus != 0)
-            throw new ProviderTextRefusal("target_unreadable");
     }
 
     public bool IsCurrent() => IsProcessCurrent(_process, _pid, _creationTime);

@@ -141,21 +141,63 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
 
     internal sealed record InitialStateRoot(NativeSceneTargetIdentity Target, JsonObject Window, bool Packaged);
 
+    private static void TraceWindowFailure(string stage, Exception? error = null)
+    {
+        if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") != "1") return;
+        try
+        {
+            Console.Error.WriteLine(error is null ? $"NATIVE_WINDOW stage={stage}" :
+                $"NATIVE_WINDOW stage={stage} exception={error.GetType().Name}");
+        }
+        catch (IOException) { }
+    }
+
     internal async Task<InitialStateRoot?> BindInitialStateRootAsync(Func<bool> current, CancellationToken token)
     {
-        if (!OperatingSystem.IsWindows() || _session is not { } session || !current() || !session.TryGetNativeUiInvokeTargetIdentity(out var target)) return null;
+        if (!OperatingSystem.IsWindows() || _session is not { } session || !current() || !session.TryGetNativeUiInvokeTargetIdentity(out var target))
+        {
+            TraceWindowFailure("bind-target-unavailable");
+            return null;
+        }
         var fallback = _bridgePath is null ? NativeUiFallbackHelper.ResolveLaunch() : null;
-        if (!TryGetBridgePath(out var configured) && fallback is null) return null;
+        if (!TryGetBridgePath(out var configured) && fallback is null)
+        {
+            TraceWindowFailure("bind-bridge-unavailable");
+            return null;
+        }
         // Installer-owned path, never a path in the request, home directory or PATH. A custom provider can
         // corroborate only the original OS main HWND; it cannot grant an implicit alternate root.
         var bundled = Path.Combine(AppContext.BaseDirectory, "bridge", "FlaUIBridge.exe");
         var packaged = fallback is null && File.Exists(bundled) && (File.GetAttributes(bundled) & FileAttributes.ReparsePoint) == 0 &&
             (File.GetAttributes(Path.GetDirectoryName(bundled)!) & FileAttributes.ReparsePoint) == 0;
-        var result = await ObserveBoundAsync(current, token, (_, live, anchor, authorized) =>
-            target.Equals(live) ? _uiInvoke.ReadInitialStateWindowAsync(packaged ? bundled : configured, live, anchor,
-                packaged, authorized, token, fallback) : Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED")), allowUnconfiguredBridge: fallback.HasValue).ConfigureAwait(false);
-        return (string?)result["kind"] == "window_state_primary" && result["window"] is JsonObject window && current() &&
-            session.TryGetNativeUiInvokeTargetIdentity(out var still) && still.Equals(target) ? new(target, window, packaged) : null;
+        JsonObject result;
+        try
+        {
+            result = await ObserveBoundAsync(current, token, (_, live, anchor, authorized) =>
+                target.Equals(live) ? _uiInvoke.ReadInitialStateWindowAsync(packaged ? bundled : configured, live, anchor,
+                    packaged, authorized, token, fallback) : Task.FromResult(NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED")), allowUnconfiguredBridge: fallback.HasValue).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            TraceWindowFailure("bind-observation-failed", error);
+            throw;
+        }
+        if ((string?)result["kind"] != "window_state_primary" || result["window"] is not JsonObject window)
+        {
+            TraceWindowFailure(NativeUiDiscoveryContract.Text(result, "code") switch
+            {
+                "UI_DISCOVERY_TARGET_CHANGED" => "bind-target-changed",
+                "UI_DISCOVERY_TARGET_UNAVAILABLE" => "bind-window-unavailable",
+                _ => "bind-observation-failed",
+            });
+            return null;
+        }
+        if (!current() || !session.TryGetNativeUiInvokeTargetIdentity(out var still) || !still.Equals(target))
+        {
+            TraceWindowFailure("bind-target-changed");
+            return null;
+        }
+        return new(target, window, packaged);
     }
 
     internal async Task<JsonObject> RequestForegroundAsync(Func<bool> current, StealthRestoreHandoff handoff,
@@ -470,26 +512,31 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         CancellationToken cancellationToken,
         JsonObject? previouslyObservedWindow = null)
     {
-        if (initial is null || !TryValidateObservedWindowRequest(selected ?? initial.Window, options.MaxWidth, out var pinnedHwnd, out var runtimeId) ||
-            options.Target is { } assertion && assertion.Hwnd != pinnedHwnd)
+        static RetainedWindowScreenshot? Unavailable(string stage)
+        {
+            TraceWindowFailure(stage);
             return null;
+        }
+
+        if (initial is null) return Unavailable("capture-missing-root");
+        if (!TryValidateObservedWindowRequest(selected ?? initial.Window, options.MaxWidth, out var pinnedHwnd, out var runtimeId))
+            return Unavailable("capture-invalid-request");
+        if (options.Target is { } assertion && assertion.Hwnd != pinnedHwnd)
+            return Unavailable("capture-assertion-mismatch");
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (Volatile.Read(ref _disposed) != 0 || !isSessionCurrent())
-                return null;
+                return Unavailable("capture-session-stale");
             if (!OperatingSystem.IsWindows() || !TryGetBridgePath(out _))
-                return null;
-            if (_session is not { } session ||
-                !session.TryGetNativeUiInvokeTargetIdentity(out var target) ||
-                !TryGetBoundWindowHandle(out var hwnd))
-            {
-                return null;
-            }
-
-            if (!initial.Target.Equals(target) || pinnedHwnd != hwnd)
-                return null;
+                return Unavailable("capture-bridge-unavailable");
+            if (_session is not { } session || !session.TryGetNativeUiInvokeTargetIdentity(out var target))
+                return Unavailable("capture-target-unavailable");
+            if (!TryGetBoundWindowHandle(out var hwnd))
+                return Unavailable("capture-window-unavailable");
+            if (!initial.Target.Equals(target)) return Unavailable("capture-target-mismatch");
+            if (pinnedHwnd != hwnd) return Unavailable("capture-window-mismatch");
 
             bool Current() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
                 session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
@@ -515,12 +562,17 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 {
                     token.ThrowIfCancellationRequested();
                     StartBridge(target.ProcessId);
-                    if (!Current()) return null;
+                    if (!Current())
+                    {
+                        TraceWindowFailure("exchange-target-changed");
+                        return null;
+                    }
                     mutatingCaptureDispatched = typedBitBlt &&
                         NativeUiDiscoveryContract.Text(frame, "operation") == "capture_observed_bitblt_png";
                     // The observer must finish its foreground restoration even if the caller cancels.
                     var result = await _bridgeClient.SendAsync(AuthorizationNonce, frame,
                         mutatingCaptureDispatched ? CancellationToken.None : token).ConfigureAwait(false);
+                    if (!result.IsAvailable) TraceWindowFailure("exchange-unavailable");
                     if (mutatingCaptureDispatched && !result.IsAvailable)
                         throw new ObservedBitBltOutcomeUnknownException();
                     token.ThrowIfCancellationRequested();
@@ -532,6 +584,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 }
                 catch (Exception error) when (error is not ObservedBitBltOutcomeUnknownException)
                 {
+                    TraceWindowFailure("exchange-failed", error);
                     if (mutatingCaptureDispatched) throw new ObservedBitBltOutcomeUnknownException();
                     return null;
                 }
@@ -582,13 +635,15 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 marks = payload["marks"];
                 payload.Remove("marks");
             }
-            if (payload is null ||
-                !IsWithinObservedWindowBounds(payload, hwnd, MaximumObservedWindowWidth) ||
-                !TryReadPng(payload, target, out var png, observedWindow: true, guardedReceipt: guardedReceipt) ||
-                !IsValidObservedWindowPng(png, payload, MaximumObservedWindowWidth))
-            {
-                return null;
-            }
+            if (payload is null)
+                return Unavailable(NativeUiDiscoveryContract.Text(request, "operation") == preparationOperation
+                    ? "preparation-failed" : "capture-no-valid-receipt");
+            if (!IsWithinObservedWindowBounds(payload, hwnd, MaximumObservedWindowWidth))
+                return Unavailable("capture-invalid-bounds");
+            if (!TryReadPng(payload, target, out var png, observedWindow: true, guardedReceipt: guardedReceipt))
+                return Unavailable("capture-png-unreadable");
+            if (!IsValidObservedWindowPng(png, payload, MaximumObservedWindowWidth))
+                return Unavailable("capture-invalid-png");
 
             if (cancellationToken.IsCancellationRequested || !Current())
                 return null;
@@ -683,8 +738,9 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         {
             throw;
         }
-        catch (NativeSceneObserverCleanupException)
+        catch (NativeSceneObserverCleanupException error)
         {
+            TraceWindowFailure("capture-cleanup", error);
             return null;
         }
         finally
@@ -1373,7 +1429,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 return false;
             }
 
-            var window = process.MainWindowHandle;
+            var window = FlaUIBridge.Commands.NativeApplicationWindow.Resolve(process);
             if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out var owner) == 0 || owner != (uint)target.ProcessId)
                 return false;
             hwnd = window.ToInt64();

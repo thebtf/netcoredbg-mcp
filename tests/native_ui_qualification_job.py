@@ -12,8 +12,16 @@ from . import native_installed_pair as pair
 from . import native_ui_qualification_receipt as evidence
 from .installed_python_reference import WHEEL, fetch_wheel, install_reference, run
 from .native_replacement_verify import frozen, load, require, save, sha256
+from .native_ui_assembly_admission import SCOPE
 from .native_ui_qualification_pair import (
-    COMPOSED, CONTRACT_GAPS, DOWNSTREAM, KEYBOARD_SELECTORS, admitted_run, attachment_identity, prepared_pair, staged_file,
+    COMPOSED,
+    CONTRACT_GAPS,
+    DOWNSTREAM,
+    KEYBOARD_SELECTORS,
+    admitted_run,
+    attachment_identity,
+    prepared_pair,
+    staged_file,
 )
 from .native_window_discovery_runner import fixture_runtime
 
@@ -95,6 +103,9 @@ def stage(checkout: Path, boundary: dict) -> None:
     if formal:
         catalog_owners()
     scratch = boundary["scratch"]
+    if os.environ.get("CANDIDATE_SCOPE") == SCOPE:
+        package = staged_file(Path(os.environ["PARITY_PACKAGE"]), scratch, "candidate package")
+        registered_package(boundary, package)
     fetch_wheel(scratch)
     if not formal:
         return
@@ -120,7 +131,22 @@ def add_family(groups: dict, root: Path, output: Path, rows: dict) -> None:
         groups[tool] = [{**row, "evidenceRoot": locator} for row in records]
 
 
-def capture_families(prepared, debugger: Path, output: Path) -> dict:
+def selected_families(boundary: dict, selection: str) -> frozenset[str] | None:
+    if not selection or selection == "all":
+        return None
+    require(boundary.get("registered") and boundary["purpose"] == "qualification"
+            and os.environ.get("CANDIDATE_MODE") == "diagnostic", "partial UI must be a registered diagnostic")
+    batches = {
+        "controls": ("clipboard", "grid-dialog", "monitor"),
+        "display": ("pointer", "raster", "composed"),
+        "keyboard": ("keyboard",), "grid-dialog": ("grid-dialog",), "monitor": ("monitor",), "composed": ("composed",),
+        "click-reference": ("click-reference",), "click-candidate": ("click-candidate",),
+    }
+    require(selection in batches, "unknown UI batch")
+    return frozenset(batches[selection])
+
+
+def capture_families(prepared, debugger: Path, output: Path, *, selected=None) -> dict:
     from . import native_grid_qualification as grid
     from . import native_provider_qualification_matrix as provider
     from . import native_keyboard_qualification as keyboard
@@ -152,17 +178,26 @@ def capture_families(prepared, debugger: Path, output: Path) -> dict:
         ("grid-dialog", grid.capture_prepared_grid_dialog, {}),
         ("monitor", monitor.capture_prepared_monitor, {}),
     ):
-        root = output / name
-        keep(root, capture(prepared, debugger, root, **extra))
+        if selected is None or name in selected:
+            root = output / name
+            keep(root, capture(prepared, debugger, root, **extra))
 
-    pointer_rows, raster_rows = capture_pointer_raster(prepared, debugger, output)
-    keep(output / "pointer", pointer_rows)
-    keep(output / "raster", raster_rows)
+    if selected and selected.intersection(("click-reference", "click-candidate")):
+        from .native_pointer_pair_adapter import capture_missing_restored
 
-    case_root = output / "composed"
-    case = composed.capture_composed(prepared, debugger, case_root)
-    require(case["id"] == evidence.CASES[1] and case_root.is_dir(), "Wrong composed journey origin")
-    groups[evidence.CASES[1]] = [{**case, "evidenceRoot": case_root.relative_to(output).as_posix()}]
+        action, = selected
+        capture_missing_restored(prepared, debugger, output / "pointer", side=action.removeprefix("click-"))
+    if selected is None or "pointer" in selected:
+        pointer_rows, raster_rows = capture_pointer_raster(prepared, debugger, output)
+        keep(output / "pointer", pointer_rows)
+        keep(output / "raster", raster_rows)
+    if selected is None or "composed" in selected:
+        case_root = output / "composed"
+        case = composed.capture_composed(prepared, debugger, case_root)
+        require(case["id"] == evidence.CASES[1] and case_root.is_dir(), "Wrong composed journey origin")
+        groups[evidence.CASES[1]] = [{**case, "evidenceRoot": case_root.relative_to(output).as_posix()}]
+    if selected is not None:
+        return groups
     groups[evidence.CASES[0]] = [{
         "id": evidence.CASES[0],
         "status": "PRODUCT_WORKS",
@@ -256,11 +291,30 @@ def attest(package: Path, prepared) -> None:
     require(sha256(package) == prepared.identity["packageSha256"], "Candidate ZIP changed")
 
 
+def registered_package(boundary: dict, package: Path) -> dict:
+    from .native_assembled_candidate import require_consumer, verify_install
+
+    inputs = load(boundary["scratch"] / "received.json")
+    observation = {
+        **boundary, "card": "NCD-047", "packageSha256": sha256(package),
+        "hostSha256": inputs["hostSha256"],
+    }
+    require_consumer(inputs, observation, os.environ["CANDIDATE_MODE"])
+    require(package == Path(inputs["package"]), "wrong registered UI package path")
+    verify_install(inputs)
+    return inputs
+
+
 def capture(boundary: dict) -> None:
     scratch = boundary["scratch"]
     purpose = boundary["purpose"]
+    selected = selected_families(boundary, os.environ.get("CANDIDATE_UI_BATCH", ""))
     formal = purpose == "qualification"
     package = staged_file(Path(os.environ["PARITY_PACKAGE"]), scratch, "candidate package")
+    if boundary.get("registered"):
+        from .native_assembled_candidate import verify_install
+
+        inputs = registered_package(boundary, package)
     debugger = staged_file(Path(os.environ["PARITY_DEBUGGER"]), scratch, "stock adapter")
     wheel, bridge = scratch / WHEEL, scratch / "reference-bridge/FlaUIBridge.exe"
     names = FIXTURES if formal else ("wpf", "winforms", "avalonia")
@@ -285,10 +339,20 @@ def capture(boundary: dict) -> None:
             capture_downstream(prepared, debugger, output)
         elif purpose in (CONTRACT_GAPS, KEYBOARD_SELECTORS):
             capture_contract_gaps(prepared, debugger, output, keyboard_only=purpose == KEYBOARD_SELECTORS)
+        elif selected is not None:
+            diagnostic_input(output)
+            groups = capture_families(prepared, debugger, output, selected=selected)
         else:
             groups = capture_families(prepared, debugger, output)
     attest(package, prepared)
-    if groups is not None:
+    if boundary.get("registered"):
+        verify_install(inputs)
+        require(prepared.identity["members"]["NetCoreDbg.Mcp.Stateless.exe"] == inputs["hostSha256"],
+                "unregistered UI profile apphost")
+        save(output / "candidate.json", inputs)
+    if selected is not None:
+        save(output / "partial-ui.json", {"families": sorted(selected), "observations": groups})
+    elif groups is not None:
         write_qualification(prepared, output, boundary, groups)
 
 
@@ -302,10 +366,14 @@ def write_qualification(prepared, output: Path, boundary: dict, groups: dict) ->
         "packageMembers": {name: member_hashes[name] for name in evidence.MEMBERS},
     }
     receipt = evidence.write_evidence(output, stamp, groups, owned_cleanup=True)
-    save(scratch / PENDING, {**receipt, "purpose": boundary["purpose"]})
+    if boundary.get("registered"):
+        save(output / "ui-family.json", receipt)
+    else:
+        save(scratch / PENDING, {**receipt, "purpose": boundary["purpose"]})
 
 
 def linked_receipt(boundary: dict, pending: dict, archive: str, package_archive: str) -> dict:
+    require(not boundary.get("registered"), "a candidate cannot publish a standalone UI receipt")
     require(boundary["purpose"] == pending.get("purpose") == "qualification",
             "Only formal qualification can publish an evidence receipt")
     require(all(pending.get(key) == boundary[key] for key in (

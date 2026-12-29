@@ -35,35 +35,28 @@ describe its scope and verification boundaries; this checkout also contains unre
 | Verify a repair | Run a bounded runtime-smoke plan with cleanup, output checkpoints, freshness checks, and recorded evidence. |
 | Search a project | Find C# symbols and references, read source context, or run a bounded `search_source` query. |
 
-The Python package remains the default consumer entry point. Its wheel does not
-bundle the opt-in .NET preview executable. Corrected preview delivery is separate;
-B3 native `step_over`, the native step pair and Native Scene Probe work remain
-modern-host source-only and add no tools to the Python catalog.
+## Try .NET without changing your current client
 
-The source-built stateful host also accepts initialize-era MCP clients through
-the SDK's version negotiation. Its catalog and explicit `debugSessionId` inputs
-remain native, not the Python tool contract; legacy-client cutover, resources,
-and full catalog parity are still open (Engram #552). The separate published
-read-only preview retains its modern-only protocol boundary.
+Python 0.23.17 remains the stable release. The .NET server runs without Python.
+Choose the [Windows x64 preview](https://github.com/thebtf/netcoredbg-mcp/releases/tag/native-preview-fc5bc1a3)
+or the [Linux x64 opt-in](https://github.com/thebtf/netcoredbg-mcp/releases/tag/native-opt-in-linux-x64-93bb5f38).
+Follow that release’s verification and setup instructions. Keep the full extracted
+directory. The debugger may need a download, and the application you debug may
+need its own runtime or SDK.
 
-The source-built stateful host has an experimental, explicitly selected
-`--legacy-compat` mode for a **single process-local console session**. It exposes
-only `start_debug`, `attach_debug`, `get_debug_state`, `debuggee_activity`, `get_threads`, `get_call_stack`,
-`get_scopes`, `get_variables`, `evaluate_expression`, `quick_evaluate`, `set_variable`,
-`add_breakpoint`, `remove_breakpoint`, `add_function_breakpoint`, `remove_function_breakpoint`, `list_breakpoints`, `clear_breakpoints`, `configure_exceptions`, `get_exception_info`,
-`get_stop_context`, `get_exception_context`, `create_snapshot`, `list_snapshots`,
-`diff_snapshots`, `analyze_collection`, `summarize_object`, `get_modules`, `get_progress`, `get_loaded_sources`, `get_step_in_targets`, `read_memory`, `write_memory`, `disassemble`, `get_locations`,
-`step_over`, `step_into`, `step_out`, `pause_execution`, `continue_execution`,
-`get_output`, `get_output_tail`, `search_output`, `output_checkpoint`, `output_assert_since`, `verify_debug_freshness`,
-`get_build_diagnostics`, `stop_debug`, `cleanup_processes`, `restart_debug`, `terminate_debug`, `find_code_symbol`,
-`find_code_references`, `get_source_context`, `search_source`, `add_tracepoint`,
-`remove_tracepoint`, `get_trace_log`, `clear_trace_log`, `mark_trace_cursor`,
-`get_trace_delta`, `instrumentation_group_create`, `instrumentation_group_inspect`,
-`instrumentation_group_clear`, and `debug_hygiene_preflight`. Debug operations use implicit session binding
-and selected Python-style response envelopes.
-Without the flag the native catalog and explicit session contract are unchanged.
-This mode does not use the Python backend and
-does not change the installed Python default or provide full #552 compatibility.
+Save your MCP settings and put the entry printed by setup in a separate client
+profile. Stop the current session before switching. To switch back, stop the
+.NET session and reopen the saved profile with your original Python installation.
+
+## .NET compatibility mode in this checkout
+
+Use `--legacy-compat` for clients that expect the Python interface. Each server
+process manages one implicit debug session. It advertises 135 tools, 8 prompts
+and 4 resources, including Windows desktop tools and runtime smoke plans.
+The catalog is not a guarantee that every action works on every platform.
+Use an isolated Windows desktop for interactive tests. Published builds can
+predate changes described below. Without the flag, the native API uses explicit
+`debugSessionId` values.
 
 At host startup, the legacy route uses a nonempty `NETCOREDBG_PATH` as given.
 Otherwise it searches `~/.netcoredbg-mcp/netcoredbg/` (including one directory
@@ -96,7 +89,18 @@ excessively nested configuration before replacement; successful configuration
 updates use UTF-8 without BOM. Failures report recovery paths, and replacement
 is not crash-atomic. Without `--enc`, `--legacy-compat setup` (or `--setup`)
 prints a JSON MCP client configuration for this exact source-built apphost or
-`dotnet` and managed host. It reuses an existing debugger or downloads the
+`dotnet` and managed host. If your client uses a fixed project, run setup with
+`--project PATH` from the directory where that path is valid. The generated
+configuration saves the absolute path so the client can restart elsewhere.
+Without a pin, setup emits `--project-from-cwd`. A missing project directory
+produces an error instead of a configuration for a different workspace.
+
+After switching to EnC, check any explicit `NETCOREDBG_PATH` path in your client
+profile. If it points into the previous installation, keep that profile for
+rollback. Run `--legacy-compat setup` without the old path and use the new
+configuration. Setup rejects a missing executable.
+
+Setup reuses an existing debugger or downloads the
 stock Samsung archive pinned for the server architecture into the managed
 directory. Windows x64, Linux x64/arm64 and macOS arm64 use
 [3.2.0-1092](https://github.com/Samsung/netcoredbg/releases/tag/3.2.0-1092).
@@ -112,9 +116,10 @@ operations may take longer. Linux and macOS require an available exclusive
 directory-rename primitive. Interrupted setup can leave a `.netcoredbg-stage-*`
 directory; a cleanup failure reports its path. An invalid
 explicit debugger or `FLAUI_BRIDGE_PATH` fails without falling back. A valid
-explicit bridge takes precedence; on Windows setup then checks the managed
-bridge and finally `bridge/FlaUIBridge.exe` beside the native host. Setup does
-not build or start the bridge. Diagnostics go to stderr. Setup caches discovered
+explicit bridge takes precedence. Without an explicit path, Windows setup uses
+`bridge/FlaUIBridge.exe` beside the native host. Only if that file is absent
+does it use `~/.netcoredbg-mcp/bridge/FlaUIBridge.exe`. Setup does not build,
+start or overwrite the bridge. Diagnostics go to stderr. Setup caches discovered
 runtime `dbgshim.dll` files on Windows and `libdbgshim.so` files on Linux and
 macOS (the filename used by the released CLI). A different cached file is never overwritten;
 conflicts and partial failures are reported. Each file is limited to 32 MiB,
@@ -257,6 +262,11 @@ saved `pre_build` setting. `terminate_debug` sends DAP terminate only when the
 adapter advertises support and waits for a terminal event; otherwise it uses
 disconnect. An uncertain termination is not retried automatically.
 
+After a step or continue, `get_debug_state` reports the observed top frame when
+available. Select a fresh stack before using frame or variable references. A stop
+reports its own `description` and `text`. An exception cached at an earlier stop
+remains visible in `get_debug_state.exceptionInfo`, not as a new exception.
+
 Function breakpoint requests persist in the host process across stop/start.
 Global `list_breakpoints` includes `__function_breakpoints__`; file-filtered
 listing and `debug://breakpoints` contain source breakpoints only. Global clear
@@ -267,8 +277,8 @@ support is absent, and active adds are rejected. `verified` reflects the last
 acknowledged DAP response, not a hit or later breakpoint event. Conditions and
 hit conditions are passed to the adapter; it may ignore them without the
 corresponding DAP capabilities. An uncertain write is not retried automatically.
-When function and source breakpoints are both active, a generic breakpoint stop
-can make source hit counts unavailable rather than attributing it incorrectly.
+With function breakpoints active, a source hit counts a visit to a unique
+effective line. It does not identify which breakpoint caused the stop.
 If the adapter refuses an update to an existing function breakpoint, the native
 route retains its previous entry; the Python route currently removes it. Each
 debug session retains up to 4,096 distinct observed function-breakpoint IDs to
@@ -311,7 +321,9 @@ and evict oldest first. `NETCOREDBG_MAX_SNAPSHOTS` defaults to 20 (supported
 range 1–1024), and `NETCOREDBG_MAX_VARS_PER_SNAPSHOT` defaults to 200 (1–256).
 Instead of Python's partial capture at the variable limit, the native route
 returns an error. Collection and object tools require a current `get_call_stack`
-selection by the same mux caller. They inspect at most 256 variables per DAP
+selection by the same mux caller. A requested sample or property limit larger
+than the collection is allowed. The limits apply to the data inspected, not
+the requested slice. The tools inspect at most 256 variables per DAP
 response, at most 256 object properties and 256 traversal requests; depth is
 clamped to 1–5. A 256 KiB work budget includes per-variable overhead, and the
 serialized response has a separate 256 KiB bound. Limit violations fail rather
@@ -399,10 +411,12 @@ an explicit start can resend the desired set after the prior session is cleaned 
 Sources for adds must exist. Paths are relative to the host's startup working
 directory and existing links are resolved, but lexical `..` is collapsed before
 link resolution and dangling links are not resolved, unlike Python `realpath`.
-`list_breakpoints`, `clear_breakpoints` and the subscribable
-`debug://breakpoints` resource cover these source locations only.
+Both `list_breakpoints` and `debug://breakpoints` show armed tracepoints.
+A line shared by a breakpoint and one or more traces appears once. Only the tool
+returns hit counts. Reading a trace location does not make it a stopping breakpoint.
 Verification and adjusted lines come from DAP acknowledgements and matching
-breakpoint events; a matched removal event removes the requested entry. If IDs
+breakpoint events. When the adapter removes a binding, a trace or group retains
+its requested line without the old adapter ID or adjusted line. If IDs
 are missing, reused or exceed the observation limit, listing and resource reads
 return an error instead of stale observations, including after stop. Clearing all
 requested entries or a later start with complete observations restores reads.
@@ -417,19 +431,23 @@ does not retry automatically.
 
 Instrumentation groups own their breakpoints and tracepoints separately from
 directly added points. Clearing a group leaves independent owners in place;
-confirmed stop or restart clears groups but retains independent requests. Shared
-stopping points with identical conditions retain those conditions. If an
-unconditional stopping point shares the line, the physical breakpoint is
-unconditional. The native route rejects differing non-empty predicates, even when
-an unconditional owner also exists, and rejects a conditional group breakpoint
-sharing a line with a tracepoint. This is not full Python parity. If a group file
+confirmed stop or restart clears groups but retains independent requests.
+The debugger receives one breakpoint per line. It uses a condition and hit
+count only when all stopping owners agree and there is no tracepoint. Otherwise
+the breakpoint is unconditional, so execution can stop earlier than any one
+owner requested. Removing an owner restores the remaining owners' conditions
+when they agree. `list_breakpoints` shows the user's condition first. With only
+group owners, it shows their common condition or, if they disagree, `null`
+with `condition_ambiguous: true`. If a group file
 replacement is refused or unconfirmed, the group is retained and source
 mutations for that normalized file are refused until confirmed stop. Trace
 observation remains conservative when filenames are ambiguous. Inspection
 reports failure when application or required hit counts are unconfirmed.
 
 By default, `debug_hygiene_preflight` clears direct breakpoint and tracepoint
-requests and the trace log. It can target one project file; exception filters
+requests and the trace log. `cleared.breakpoints` counts distinct locations
+that lost their last owner. `tracepoints_removed` counts individual traces.
+The tool can target one project file. Exception filters
 are cleared only when requested. Group-owned points are retained and cause
 `FAIL` while in scope. Global results include remaining function breakpoints.
 An unconfirmed update reports `FAIL` and is not retried automatically.
@@ -480,12 +498,34 @@ Unicode code points per event and 10,000,000 in total, truncating oversized
 entries and evicting oldest entries. Tail line counts are limited to signed
 64-bit integers. These limits and native event delivery can differ from Python.
 
-Stack pages are limited to
-256 frames. `stealth_mode=true` and unrecognized arguments are rejected. Python's
-`pre_build=true` default is retained, but native pre-build requires an explicit
-`build_project`; use `pre_build=false` for an existing binary. Native launch
-profile, environment and process cleanup limitations still apply. This source
-mode requires separate consumer verification before any cutover.
+In `--legacy-compat`, `get_call_stack` returns up to 20 frames by default.
+Use `levels: 0` for all frames or a positive depth for a prefix. The normalized
+result must fit 256 KiB. The explicit `debugSessionId` interface still accepts
+pages of 1–256 frames. `runtime_smoke_wait_for_result` accepts waits longer than
+30 seconds. Event reads accept limits above 128 without changing retention.
+
+For paged reads, keep the last event’s `cursor`. The `next_cursor` in the event
+window marks the end of the log, which may be beyond the page you received.
+With `agent_mode=true`, follow `agent_mode.next_request` to read the next page.
+For a plain `runtime_smoke_get_event_delta` request with `event_limit=0`, keep
+your original cursor to resume reading. The empty reply reports the end of the log.
+Before a debugger starts, output and trace cursors return empty pages. A cursor
+can follow the plan’s own first launch, but never a replacement session.
+
+For a named `app_diagnostics` probe, `runtime_smoke_run_plan` returns a
+`pack_manifest` descriptor. Once the run finishes, use `runtime_smoke_wait_for_result`,
+`runtime_smoke_evidence_bundle`, or `runtime_smoke_get_event_delta` from the
+same client. Check `pack_manifest.materialized` before opening `pack-manifest.json`
+beside the matched report. A value of `false` means this read did not confirm
+that the file contains the manifest for your run.
+
+On Windows, `start_debug(stealth_mode=true)` asks the server to restore the
+previous foreground window after launch. This does not create an isolated desktop
+or a second mouse pointer. Use `ui_invoke` for a button that supports InvokePattern.
+If delivery is unknown, check the application before deciding whether to try again.
+
+`start_debug` rejects unknown arguments. The default `pre_build=true` requires
+an explicit `build_project`. Set `pre_build=false` to use an existing binary.
 
 
 The source-built stateful host accepts `args`, `cwd`, and `stopAtEntry` in
@@ -537,7 +577,8 @@ is used. Required inherited variables are applied first, then profile values,
 then direct `env` overrides. A missing requested profile or invalid file returns
 `START_DEBUG_LAUNCH_PROFILE_INVALID`; an unavailable root returns
 `START_DEBUG_PROJECT_UNAVAILABLE`. The optional `launchEnvironment` result
-contains names and counts, never values.
+contains names and counts, never values. In legacy mode, the error message
+distinguishes a missing profile from invalid JSON without echoing file contents.
 
 Set `preBuild: true` and `buildProject` to restore and build before launching;
 `buildConfiguration` is `Debug` or `Release` (default `Debug`). The equivalent
@@ -1243,6 +1284,13 @@ subsequent `ui_find_element` and `ui_query` calls to the same live window. The
 provider-only `ui_text` replacement described below uses a separate helper and
 does not inherit that selected-window state.
 
+The .NET server keeps the main window even if it has no title. If a
+non-activating window without `WS_EX_APPWINDOW` comes first, the server
+looks for a visible, unowned application window in the same process. It
+switches only when exactly one window has `WS_EX_APPWINDOW` and neither
+`WS_EX_NOACTIVATE` nor `WS_EX_TOOLWINDOW`. A tool palette alone cannot
+redirect actions.
+
 On the Windows FlaUI backend, unrooted element searches stay inside the selected
 window while it remains live. If that window closes, searches can use the sole
 remaining live top-level window of the connected process without reconnecting or
@@ -1523,7 +1571,10 @@ The source-built opt-in `--legacy-compat` host runs declared and generated v2
 cases in order. Each case supports multiple transitions and up to 16 probe
 entries in total. Omit the action or use `noop`, `ui.noop`, or `wait`. Submit an
 inline plan or use `plan_path` with `runtime_smoke_run_plan` for an in-project
-JSON or YAML file.
+JSON or YAML file. In Linux containers the plan and an explicit
+`app_diagnostics.wait_json` file may live on OverlayFS. The diagnostic and
+its declared artifacts are checked in the same project directory, even if it is renamed.
+This does not extend the filesystems allowed for `file.json` probes.
 
 Supported probes are `file.json`, `output.since`, `output.field`,
 `debug.evaluate`, `debug.tracepoint`, `process.metric`, and `oracle_pack` with
@@ -1589,14 +1640,18 @@ run. `runtime_smoke_start`, `runtime_smoke_run_probe` and `runtime_smoke_run_pla
 start durable runs. Use `runtime_smoke_wait_for_result`, `runtime_smoke_get_result`,
 `runtime_smoke_evidence_bundle`, `runtime_smoke_tail_events`,
 `runtime_smoke_mark_event_cursor`, `runtime_smoke_get_event_delta`, and
-`runtime_smoke_stop` to observe or stop them. Cursors cover lifecycle events only;
-additional sources and `agent_mode` are blocked. `runtime_smoke_cleanup_contract`
+`runtime_smoke_stop` to observe or stop them. A terminal event carries the
+compact result, including cleanup. During a v2 run, `runtime_smoke_get_result`
+returns the buffered application diagnostics. The wait cursor lets you read
+those entries. An explicit mark starts after them. `runtime_smoke_cleanup_contract`
 reports the current host process only and cannot clear unconfirmed cleanup. A new
 host does not prove cleanup in a previous host. Only the default probe budgets
 are supported. The native `file.json` probe reads regular local files on Windows
 and Linux. On Linux, use a recognized disk filesystem such as ext4 or XFS, or a tmpfs.
 Network, FUSE, overlay, and other unrecognized mounts are refused before reading file contents.
-If complete file observations and their projections exceed the 255 KiB evidence budget,
+Near the limit, the result omits the duplicate `native_execution_subset` help.
+`runtime_smoke_validate_plan` still returns it. If complete file observations
+and their projections exceed the 255 KiB evidence budget,
 the largest selections are marked `BLOCKED` without returning partial values; the remaining
 1 KiB is reserved for the public response metadata.
 Use the default Python release for UI smoke scenarios or other

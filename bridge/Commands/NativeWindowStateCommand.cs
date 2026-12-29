@@ -229,7 +229,7 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
             bool StillOwned()
             {
                 process.Refresh();
-                return !process.HasExited && pair.Matches(process.MainWindowHandle);
+                return !process.HasExited && pair.Matches(NativeApplicationWindow.Resolve(process));
             }
             WindowCommands.EnsureForeground(root);
             if (!StillOwned()) return Failure("Window ownership changed after the foreground request; the transform was not dispatched.");

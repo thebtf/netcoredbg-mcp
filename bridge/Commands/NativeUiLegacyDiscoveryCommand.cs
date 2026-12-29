@@ -590,9 +590,24 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         AutomationElement? element;
         int? matchCount = null;
         string? warning = null;
+        (string Id, int[] RuntimeId)? exact = null;
+        var exactId = uniqueForInvoke && rootId is null && selector.Count == 1 ? AutomationIdOf(selector) : null;
         try
         {
-            if (selector.Count != 0)
+            if (exactId is not null)
+            {
+                var resolution = ResolveOwnedInvokeId(scope.Root, pid, windows, exactId);
+                if (resolution.Outcome == GuardedSelectorOutcome.Unobservable) return ToolOutcome.Refused(RefusedUnreadable);
+                if (resolution.Outcome == GuardedSelectorOutcome.Ambiguous) return ToolOutcome.Failed("The invocation selector is ambiguous.");
+                element = resolution.Element;
+                if (element is not null)
+                {
+                    var runtimeId = NativeUiInvokeCommand.ReadRuntimeId(element);
+                    if (runtimeId.AsSpan().SequenceEqual(scope.RuntimeId)) element = null;
+                    else exact = (exactId, runtimeId);
+                }
+            }
+            else if (selector.Count != 0)
             {
                 element = FirstBoundMatch(searchRoot, AutomationIdOf(selector), NameOf(selector),
                     ControlTypeOf(selector), pid, boundary, walk, requireUnique: uniqueForInvoke);
@@ -665,7 +680,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
         // Authority for an action is admitted only by an exact AutomationId-only
         // resolution that is unique across the entire selected root.
-        var target = originalWindow && TryBuildTarget(pid, identity, scope, windows, element, out var proven) ? proven : null;
+        var target = originalWindow && TryBuildTarget(pid, identity, scope, windows, element, exact, out var proven) ? proven : null;
         var comparison = originalWindow && target is null && !string.IsNullOrWhiteSpace(Text(info, "name")) && Text(info, "automationId") == ""
             ? ObserveEmptyId(identity, scope, element) : null;
         return ToolOutcome.Success(info, target, null) with { Window = scope, NamedObservation = comparison };
@@ -687,46 +702,88 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         catch (Exception) { return null; } // The read still succeeds without an identity for later comparison.
     }
 
+    internal static FlaUI.Core.CacheRequest SelectorCache(AutomationElement root)
+    {
+        var properties = root.Automation.PropertyLibrary.Element;
+        return new FlaUI.Core.CacheRequest
+        {
+            TreeScope = TreeScope.Element,
+            AutomationElementMode = AutomationElementMode.Full,
+            Properties = { properties.ProcessId, properties.AutomationId, properties.NativeWindowHandle, properties.RuntimeId },
+        };
+    }
+
     /// <summary>
     /// First descendant of the selected root that satisfies every supplied ordinary
-    /// criterion. The walk is preorder over verified bound-process nodes, so a
+    /// criterion. First-match reads keep preorder. All walks verify process ownership, so a
     /// foreign or unreadable descendant refuses the observation instead of being
     /// skipped or read. Another enumerated top-level window of the bound process is
     /// not a descendant to search: its controls belong to its own root.
     /// </summary>
     private static AutomationElement? FirstBoundMatch(
         AutomationElement root, string? automationId, string? name, ControlType? controlType, int pid,
-        NativeRootBoundary boundary, DiscoveryWalk walk, Action<AutomationElement>? onMiss = null, bool requireUnique = false, bool requireReadable = false)
+        NativeRootBoundary boundary, DiscoveryWalk walk, Action<AutomationElement>? onMiss = null, bool requireUnique = false,
+        bool requireReadable = false, bool includeRoot = false)
     {
-        // Released search is FindFirstDescendant, so the root itself is traversed
-        // but never returned as its own match.
         if (!root.Properties.ProcessId.TryGetValue(out var rootPid) || rootPid != pid)
             throw new InvalidOperationException("An element outside the bound process was observed.");
 
-        var pending = new Stack<AutomationElement>();
         if (!walk.TryAdmit())
             throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
-        PushBoundChildren(root, pending, pid, boundary, walk);
-        AutomationElement? found = null;
-        while (pending.Count != 0)
-        {
-            var current = pending.Pop();
-            if (requireReadable ? MatchesActionSelector(current, automationId, name, controlType) : MatchesBoundSelector(current, automationId, name, controlType))
-            {
-                if (!requireUnique) return current;
-                if (found is not null)
-                {
-                    if (requireReadable) throw new System.Reflection.AmbiguousMatchException("The invocation selector is ambiguous.");
-                    throw new InvalidOperationException("The invocation selector is ambiguous.");
-                }
-                found = current;
-            }
-            else onMiss?.Invoke(current);
+        var cache = onMiss is null ? SelectorCache(root) : null;
+        if (name is not null) cache?.Add(root.Automation.PropertyLibrary.Element.Name);
+        if (controlType.HasValue) cache?.Add(root.Automation.PropertyLibrary.Element.ControlType);
+        bool Matches(AutomationElement element) => requireReadable
+            ? MatchesActionSelector(element, automationId, name, controlType)
+            : MatchesBoundSelector(element, automationId, name, controlType);
 
-            PushBoundChildren(current, pending, pid, boundary, walk);
+        var rootMatch = includeRoot && Matches(root) ? root : null;
+        using var activation = cache?.Activate();
+        if (requireUnique)
+        {
+            AutomationElement[] Children(AutomationElement parent)
+            {
+                // FlaUI keeps the active request on the calling thread.
+                using var worker = cache?.Activate();
+                return parent.FindAllChildren();
+            }
+
+            var admitted = new Queue<AutomationElement>();
+            admitted.Enqueue(root);
+            var found = rootMatch;
+            foreach (var children in OwnedChildBatch.Read(admitted, Children))
+            {
+                if (!walk.CanInspect(children.Length))
+                    throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
+                foreach (var child in children)
+                {
+                    if (!AdmitChild(child, pid, boundary, walk)) continue;
+                    if (Matches(child))
+                    {
+                        if (found is not null)
+                        {
+                            if (requireReadable) throw new System.Reflection.AmbiguousMatchException("The invocation selector is ambiguous.");
+                            throw new InvalidOperationException("The invocation selector is ambiguous.");
+                        }
+                        found = child;
+                    }
+                    else onMiss?.Invoke(child);
+                    admitted.Enqueue(child);
+                }
+            }
+            return found;
         }
 
-        return found;
+        if (rootMatch is not null) return rootMatch;
+        var pending = new Stack<AutomationElement>();
+        PushBoundChildren(root, pending, pid, boundary, walk);
+        while (pending.TryPop(out var current))
+        {
+            if (Matches(current)) return current;
+            onMiss?.Invoke(current);
+            PushBoundChildren(current, pending, pid, boundary, walk);
+        }
+        return null;
     }
 
     /// <summary>
@@ -745,19 +802,18 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
         for (var index = children.Length - 1; index >= 0; index--)
         {
-            if (!children[index].Properties.ProcessId.TryGetValue(out var childPid) || childPid != pid)
-                throw new InvalidOperationException("An element outside the bound process was observed.");
-            if (!boundary.IsContentOfRoot(children[index]))
-            {
-                if (!walk.TryExclude())
-                    throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
-                continue;
-            }
-
-            if (!walk.TryAdmit())
-                throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
-            pending.Push(children[index]);
+            if (AdmitChild(children[index], pid, boundary, walk)) pending.Push(children[index]);
         }
+    }
+
+    private static bool AdmitChild(AutomationElement child, int pid, NativeRootBoundary boundary, DiscoveryWalk walk)
+    {
+        if (!child.Properties.ProcessId.TryGetValue(out var childPid) || childPid != pid)
+            throw new InvalidOperationException("An element outside the bound process was observed.");
+        var content = boundary.IsContentOfRoot(child);
+        if (!(content ? walk.TryAdmit() : walk.TryExclude()))
+            throw new InvalidOperationException("The bounded search did not cover the complete selected window.");
+        return content;
     }
 
     private static bool MatchesBoundSelector(
@@ -1458,17 +1514,29 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     internal static GuardedSelectorResolution ResolveOwnedInvokeId(
         AutomationElement root, int pid, List<AutomationElement> windows, string automationId)
     {
-        var boundary = new NativeRootBoundary(windows, root);
-        return ElementCommands.ResolveUniqueBoundElement(root,
-            new JsonObject { ["automationId"] = automationId }, pid, MaximumNodes,
-            requireReadableAutomationId: true,
-            excluded: node => !boundary.IsContentOfRoot(node),
-            maximumExcludedRoots: windows.Count);
+        if (!ElementCommands.IsValidGuardedSelectorText(automationId))
+            return new GuardedSelectorResolution(GuardedSelectorOutcome.Unobservable, null, 0, "Invalid action selector.");
+        try
+        {
+            var boundary = new NativeRootBoundary(windows, root);
+            var match = FirstBoundMatch(root, automationId, null, null, pid, boundary, DiscoveryWalk.For(windows.Count),
+                requireUnique: true, requireReadable: true, includeRoot: true);
+            return match is null
+                ? new GuardedSelectorResolution(GuardedSelectorOutcome.Missing, null, 0, null)
+                : new GuardedSelectorResolution(GuardedSelectorOutcome.Unique, match, 1, null);
+        }
+        catch (System.Reflection.AmbiguousMatchException) { return Ambiguous(); }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return new GuardedSelectorResolution(GuardedSelectorOutcome.Unobservable, null, 0, "The complete selector could not be read.");
+        }
+
+        static GuardedSelectorResolution Ambiguous() => new(GuardedSelectorOutcome.Ambiguous, null, 2, null);
     }
 
     private static bool TryBuildTarget(
         int pid, string identity, WindowScope scope, List<AutomationElement> windows, AutomationElement element,
-        out JsonObject target)
+        (string Id, int[] RuntimeId)? exact, out JsonObject target)
     {
         target = new JsonObject();
         try
@@ -1486,17 +1554,18 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 return false;
             }
 
-            // Action authority under #501: one exact readable AutomationId, unique
-            // across the whole selected root, and the same element observed now.
-            var proof = ResolveOwnedInvokeId(scope.Root, pid, windows, automationId);
-            if (proof.Outcome != GuardedSelectorOutcome.Unique ||
-                !NativeUiInvokeCommand.ReadRuntimeId(proof.Element!).AsSpan()
-                    .SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(element)))
-            {
-                return false;
-            }
-
             var elementRuntimeId = NativeUiInvokeCommand.ReadRuntimeId(element);
+            if (exact is { } resolved)
+            {
+                if (resolved.Id != automationId || !resolved.RuntimeId.AsSpan().SequenceEqual(elementRuntimeId)) return false;
+            }
+            else
+            {
+                var proof = ResolveOwnedInvokeId(scope.Root, pid, windows, automationId);
+                if (proof.Outcome != GuardedSelectorOutcome.Unique ||
+                    !NativeUiInvokeCommand.ReadRuntimeId(proof.Element!).AsSpan().SequenceEqual(elementRuntimeId))
+                    return false;
+            }
             if (!NativeUiInvokeCommand.IsRootBound(scope.Root, pid, handle) ||
                 !NativeUiInvokeCommand.ReadRuntimeId(scope.Root).AsSpan().SequenceEqual(scope.RuntimeId))
             {

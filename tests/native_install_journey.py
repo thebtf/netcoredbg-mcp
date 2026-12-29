@@ -752,57 +752,71 @@ async def _paired_sides(observe, host, reference):
     return {'candidate': candidate, 'reference': wheel}
 
 
+async def install_client(root, output, platform, host, sdk, side, entry, stock):
+    """Run the published setup commands, verify reuse and import the real client entry."""
+    native = side == 'candidate'
+    work = root / side
+    work.mkdir()
+    env = private_env(work, platform, sdk, entry, native)
+    prefix = ['--legacy-compat'] if native else []
+    shim_name = 'dbgshim.dll' if os.name == 'nt' else 'libdbgshim.so'
+    sdk_marker = work / 'shim-scan'
+    shim = sdk_marker / 'shared/Microsoft.NETCore.App' / VERSION / shim_name
+    shim.parent.mkdir(parents=True)
+    shim.write_bytes(b'owned cache observation, not a loadable library')
+    setup_env = {**env, 'DOTNET_ROOT': str(sdk_marker)}
+    if native:
+        setup_env['PATH'] = str(entry.parent)
+        setup_env.pop('DOTNET_HOST_PATH', None)
+    else:
+        # Use the stock adapter just installed by the candidate as an explicit manual
+        # input to the reference; this is not evidence of Python auto-provisioning.
+        reference_stock = work / 'stock'
+        shutil.copytree(stock.parent, reference_stock)
+        stock = reference_stock / stock.name
+        setup_env['NETCOREDBG_PATH'] = str(stock)
+    first = await run(entry, [*prefix, '--setup'], cwd=work, env=setup_env)
+    save(output / f'{side}-setup.json', first)
+    require(first['code'] == 0, f'{side} setup failed: {first["stderr"][-1200:]}')
+    config = register(work / 'client.json', json.loads(first['stdout']), entry, env)
+    if native:
+        require('Downloaded a verified managed debugger.' in first['stderr'], 'cold setup did not provision the debugger')
+        stock = Path(config['env']['NETCOREDBG_PATH']).resolve(strict=True)
+        require(stock.is_relative_to(work / 'home') and os.access(stock, os.X_OK), 'debugger not in private native home')
+        if os.name == 'nt':
+            require(same_file(config['env']['FLAUI_BRIDGE_PATH'], host.parent / 'bridge/FlaUIBridge.exe'), 'bundled bridge not selected')
+    adapter_hash = sha256(stock)
+    if platform == 'macos-x64':
+        adjacent = stock.with_name('libdbgshim.dylib')
+        save(output / f'{side}-stock-layout.json', {
+            'adapterSha256': adapter_hash, 'adjacentName': adjacent.name,
+            'adjacentSha256': sha256(adjacent) if adjacent.is_file() else None,
+        })
+    cached = work / 'home/.netcoredbg-mcp/dbgshim' / VERSION / shim_name
+    require(cached.read_bytes() == shim.read_bytes(), f'{side} did not cache the controlled runtime shim')
+    cached_write = cached.stat().st_mtime_ns
+    again = await run(entry, [*prefix, 'setup'], cwd=work, env=setup_env)
+    save(output / f'{side}-reuse.json', again)
+    require(again['code'] == 0 and json.loads(again['stdout']) == json.loads(first['stdout']) and
+            cached.read_bytes() == shim.read_bytes() and cached.stat().st_mtime_ns == cached_write and sha256(stock) == adapter_hash,
+            f'{side} did not preserve the installed debugger, cached shim and emitted config on reuse')
+    return {'setup': first['argv'], 'emitted': config, 'reusedConfig': json.loads(again['stdout']),
+            'adapter': str(stock), 'adapterSha256': adapter_hash, 'cachedShimSha256': sha256(cached),
+            'clientStore': str(work / 'client.json'),
+            'provisioning': 'clean pinned download' if native else 'explicit existing stock adapter'}
+
+
 async def capture(root: Path, output: Path, platform: str, host: Path, reference: Path, wheel: Path, project: Path, sdk: Path) -> dict:
     admit(platform)
     require(not any(root.iterdir()) and not any(output.iterdir()), 'fresh positive workspace required')
     async def observe(side, entry, stock):
         native = side == 'candidate'
         candidate_launch_failure = None
+        installation = await install_client(root, output, platform, host, sdk, side, entry, stock)
+        stock = Path(installation['adapter'])
         work = root / side
-        work.mkdir()
         env = private_env(work, platform, sdk, entry, native)
         prefix = ['--legacy-compat'] if native else []
-        shim_name = 'dbgshim.dll' if os.name == 'nt' else 'libdbgshim.so'
-        sdk_marker = work / 'shim-scan'
-        shim = sdk_marker / 'shared/Microsoft.NETCore.App' / VERSION / shim_name
-        shim.parent.mkdir(parents=True)
-        shim.write_bytes(b'owned cache observation, not a loadable library')
-        setup_env = {**env, 'DOTNET_ROOT': str(sdk_marker)}
-        if native:
-            setup_env['PATH'] = str(entry.parent)
-            setup_env.pop('DOTNET_HOST_PATH', None)
-        else:
-            # Use the stock adapter just installed by the candidate as an explicit manual
-            # input to the reference; this is not evidence of Python auto-provisioning.
-            reference_stock = work / 'stock'
-            shutil.copytree(stock.parent, reference_stock)
-            stock = reference_stock / stock.name
-            setup_env['NETCOREDBG_PATH'] = str(stock)
-        first = await run(entry, [*prefix, '--setup'], cwd=work, env=setup_env)
-        save(output / f'{side}-setup.json', first)
-        require(first['code'] == 0, f'{side} setup failed: {first["stderr"][-1200:]}')
-        config = register(work / 'client.json', json.loads(first['stdout']), entry, env)
-        if native:
-            require('Downloaded a verified managed debugger.' in first['stderr'], 'cold setup did not provision the debugger')
-            stock = Path(config['env']['NETCOREDBG_PATH']).resolve(strict=True)
-            require(stock.is_relative_to(work / 'home') and os.access(stock, os.X_OK), 'debugger not in private native home')
-            if os.name == 'nt':
-                require(same_file(config['env']['FLAUI_BRIDGE_PATH'], host.parent / 'bridge/FlaUIBridge.exe'), 'bundled bridge not selected')
-        adapter_hash = sha256(stock)
-        if platform == 'macos-x64':
-            adjacent = stock.with_name('libdbgshim.dylib')
-            save(output / f'{side}-stock-layout.json', {
-                'adapterSha256': adapter_hash, 'adjacentName': adjacent.name,
-                'adjacentSha256': sha256(adjacent) if adjacent.is_file() else None,
-            })
-        cached = work / 'home/.netcoredbg-mcp/dbgshim' / VERSION / shim_name
-        require(cached.read_bytes() == shim.read_bytes(), f'{side} did not cache the controlled runtime shim')
-        cached_write = cached.stat().st_mtime_ns
-        again = await run(entry, [*prefix, 'setup'], cwd=work, env=setup_env)
-        save(output / f'{side}-reuse.json', again)
-        require(again['code'] == 0 and json.loads(again['stdout']) == json.loads(first['stdout']) and
-                cached.read_bytes() == shim.read_bytes() and cached.stat().st_mtime_ns == cached_write and sha256(stock) == adapter_hash,
-                f'{side} did not preserve the installed debugger, cached shim and emitted config on reuse')
         app = work / 'client-project'
         shutil.copytree(project.parent, app, ignore=shutil.ignore_patterns('obj'))
         local_project = app / project.name
@@ -865,11 +879,7 @@ async def capture(root: Path, output: Path, platform: str, host: Path, reference
             appended = content[len(prefix_bytes):].decode('utf-8')
             require((' - INFO - ' in appended) == (level == 'INFO'), f'{side}-{name}: log level or destination mismatch')
             route_rows[name]['diagnostics'] = {'file': log.name, 'level': level, 'appendedBytes': len(content) - len(prefix_bytes)}
-        return ({'setup': first['argv'], 'emitted': config, 'reusedConfig': json.loads(again['stdout']),
-                 'adapter': str(stock), 'adapterSha256': adapter_hash, 'cachedShimSha256': sha256(cached),
-                 'routes': route_rows, 'clientStore': str(work / 'client.json'), 'clientCwd': str(cwd),
-                 'provisioning': 'clean pinned download' if native else 'explicit existing stock adapter'},
-                stock, candidate_launch_failure)
+        return {**installation, 'routes': route_rows, 'clientCwd': str(cwd)}, stock, candidate_launch_failure
 
     facts = await _paired_sides(observe, host, reference)
     return {'ownedCleanup': True, 'observed': f'{platform}: both installed entries produced usable SDK configurations, '

@@ -33,7 +33,7 @@ public static partial class GridCommands
     internal static JsonObject? ReadOwnedAttachedGrid(AutomationElement grid, GridReadScope scope,
         string action, JsonObject request, Func<bool> current)
     {
-        JsonObject Sample() => ReadOwnedGrid(grid, scope.Fresh(), action, request);
+        JsonObject Sample() => ReadOwnedGrid(grid, scope, action, request);
         var columns = ReadColumns(action == "visible_rows" ? null : request);
         return columns.Count == 0 ? ReadAttachedSnapshot(Sample, current) : ReadCoveredSnapshot(Sample, current, columns);
     }
@@ -44,6 +44,7 @@ public static partial class GridCommands
         string canonicalAction,
         JsonObject request)
     {
+        scope = scope.Fresh(projectReleasedCellNames: true);
         switch (canonicalAction)
         {
             case "visible_rows":

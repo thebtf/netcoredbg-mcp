@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
@@ -34,8 +35,8 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
 
     internal static LegacyFixtureWriteScope Open(string canonicalProjectRoot)
     {
-        if (!OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported)
-            throw new PlatformNotSupportedException("Fixture restore requires Windows or Linux x64/arm64.");
+        if (!OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported && !DarwinRegularJsonFile.Supported)
+            throw new PlatformNotSupportedException("Fixture restore requires Windows, Linux or macOS 15.5+ on a supported architecture.");
 
         var root = FullOrdinaryPath(Path.TrimEndingDirectorySeparator(canonicalProjectRoot));
         if (OperatingSystem.IsWindows())
@@ -43,15 +44,48 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
             var pins = NativeShimStage.PinFixtureAncestors(root);
             return new LegacyFixtureWriteScope(root, pins[^1], pins);
         }
-        return new LegacyFixtureWriteScope(root, LinuxRegularJsonFile.OpenScopedDirectory(root));
+        return new LegacyFixtureWriteScope(root, DarwinRegularJsonFile.Supported
+            ? DarwinRegularJsonFile.OpenFixtureDirectory(null, root)
+            : LinuxRegularJsonFile.OpenScopedDirectory(root));
     }
 
-    internal void ValidateDestination(string absolutePath) => BindDestination(GetRelativeDestination(absolutePath));
+    internal bool ValidateDestination(string absolutePath) => BindDestination(GetRelativeDestination(absolutePath))?.Identity is not null;
+
+    internal void EnsureParentDirectory(string absolutePath)
+    {
+        string relative = GetRelativeDestination(absolutePath);
+        if (_windowsPins is not null)
+        {
+            PinWindowsDestinationParent(relative, create: true);
+            return;
+        }
+
+        var parent = _root;
+        try
+        {
+            foreach (var component in relative.Split('/')[..^1])
+            {
+                if (MakeDirectory(parent, component, 448) != 0 && Marshal.GetLastPInvokeError() != 17) // 0700, EEXIST
+                    throw new IOException("Could not create the evidence directory.", new Win32Exception(Marshal.GetLastPInvokeError()));
+                var child = DarwinRegularJsonFile.Supported
+                    ? DarwinRegularJsonFile.OpenFixtureDirectory(parent, component)
+                    : LinuxRegularJsonFile.OpenScopedDestinationParent(parent, component);
+                if (parent != _root) parent.Dispose();
+                parent = child;
+            }
+        }
+        finally { if (parent != _root) parent.Dispose(); }
+    }
+
+    [DllImport("libc", EntryPoint = "mkdirat", SetLastError = true)]
+    private static extern int MakeDirectory(SafeFileHandle parent, [MarshalAs(UnmanagedType.LPUTF8Str)] string name, uint mode);
 
     internal FileStream OpenDestination(string absolutePath)
     {
         var destination = BindDestination(GetRelativeDestination(absolutePath))
             ?? throw new LegacyFixtureParentMissingException(Path.GetDirectoryName(absolutePath)!);
+        if (DarwinRegularJsonFile.Supported)
+            return DarwinRegularJsonFile.OpenFixtureDestination(destination.Parent, destination.Name, ref destination.Identity);
         return _windowsPins is null
             ? LinuxRegularJsonFile.OpenScopedDestination(destination.Parent, destination.Name, ref destination.Identity)
             : NativeShimStage.OpenScopedDestinationFile(destination.Parent, destination.Name, ref destination.Identity);
@@ -60,7 +94,7 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
     private Destination? BindDestination(string relative)
     {
         if (_destinations.TryGetValue(relative, out var destination)) return destination;
-        destination = _windowsPins is null ? BindLinuxDestination(relative) :
+        destination = _windowsPins is null ? BindUnixDestination(relative) :
             PinWindowsDestinationParent(relative) is { } bound
                 ? new(bound.Parent, bound.Name, NativeShimStage.PinScopedDestinationFile(bound.Parent, bound.Name))
                 : null;
@@ -68,14 +102,24 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
         return destination;
     }
 
-    private Destination? BindLinuxDestination(string relative)
+    private Destination? BindUnixDestination(string relative)
     {
         var separator = relative.LastIndexOf('/');
         SafeFileHandle parent;
-        try { parent = separator < 0 ? _root : LinuxRegularJsonFile.OpenScopedDestinationParent(_root, relative[..separator]); }
+        try
+        {
+            parent = separator < 0 ? _root : DarwinRegularJsonFile.Supported
+                ? DarwinRegularJsonFile.OpenFixtureDirectory(_root, relative[..separator])
+                : LinuxRegularJsonFile.OpenScopedDestinationParent(_root, relative[..separator]);
+        }
         catch (FileNotFoundException) { return null; }
         var name = relative[(separator + 1)..];
-        try { return new(parent, name, LinuxRegularJsonFile.PinScopedDestinationFile(parent, name)); }
+        try
+        {
+            return new(parent, name, DarwinRegularJsonFile.Supported
+                ? DarwinRegularJsonFile.PinFixture(parent, name)
+                : LinuxRegularJsonFile.PinScopedDestinationFile(parent, name));
+        }
         catch
         {
             if (parent != _root) parent.Dispose();
@@ -110,7 +154,7 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
         else for (var index = _windowsPins.Count - 1; index >= 0; index--) _windowsPins[index].Dispose();
     }
 
-    private (SafeFileHandle Parent, string Name)? PinWindowsDestinationParent(string relative)
+    private (SafeFileHandle Parent, string Name)? PinWindowsDestinationParent(string relative, bool create = false)
     {
         var pins = _windowsPins!;
         var parents = _windowsParents!;
@@ -123,8 +167,12 @@ internal sealed class LegacyFixtureWriteScope : IDisposable
             path = Path.Combine(path, component);
             if (!parents.TryGetValue(path, out var child))
             {
-                try { child = NativeShimStage.OpenExistingDirectory(parent, component); }
-                catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 2 or 3 }) { return null; }
+                try
+                {
+                    child = create ? NativeShimStage.OpenOrCreateDirectory(parent, component)
+                        : NativeShimStage.OpenExistingDirectory(parent, component);
+                }
+                catch (IOException exception) when (!create && exception.InnerException is Win32Exception { NativeErrorCode: 2 or 3 }) { return null; }
                 try { NativeShimStage.RequireDirectoryHandle(child); }
                 catch { child.Dispose(); throw; }
                 pins.Add(child);

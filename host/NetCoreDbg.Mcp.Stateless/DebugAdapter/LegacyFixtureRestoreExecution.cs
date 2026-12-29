@@ -179,8 +179,9 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
         }
     }
 
-    private static FileStream OpenBaseline(string path, out string resolved)
+    internal static FileStream OpenBaseline(string path, out string resolved)
     {
+        if (DarwinRegularJsonFile.Supported) return DarwinRegularJsonFile.Open(path, out resolved);
         if (LinuxRegularJsonFile.Supported) return LinuxRegularJsonFile.OpenFixtureBaseline(path, out resolved);
         resolved = path;
         return NativeDbgshimCache.OpenRegularFile(path);

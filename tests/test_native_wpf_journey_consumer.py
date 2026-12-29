@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,7 +11,7 @@ from PIL import Image, ImageDraw
 
 from tests.native_wpf_journey_consumer import (
     COVER, FRAME, INITIAL, INVOKED, compositor_response, envelope, verify_lossless_evidence, verify_screenshot,
-    verify_annotation_pixels, verify_target_comparison,
+    retained_raster, verify_annotation_pixels, verify_target_comparison,
 )
 
 
@@ -21,6 +22,38 @@ class WindowPixelOracleTests(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended paths")
+    def test_long_retained_file_preserves_inventory_path_and_reports_missing_file(self):
+        directory = self.root / ("session-" + "s" * 90)
+        directory.mkdir()
+        path = directory / ("r" * 200 + ".png")
+        extended = Path("\\\\?\\" + str(path))
+        extended.write_bytes(b"retained")
+        try:
+            from tests.native_raster_qualification import inventory
+            from tests.native_wpf_journey_consumer import retained_files
+            self.assertEqual(retained_files(self.root), {path})
+            self.assertEqual(retained_raster(str(path), self.root, "PNG"), (path, b"retained"))
+            self.assertEqual(inventory(self.root), {path.relative_to(self.root).as_posix(): hashlib.sha256(b"retained").hexdigest()})
+        finally:
+            extended.unlink()
+        with self.assertRaises(FileNotFoundError):
+            retained_raster(str(path), self.root, "PNG")
+
+    def test_retained_file_cannot_escape_through_linked_directory(self):
+        session = self.root / "session"
+        session.mkdir()
+        (self.root / "outside.png").write_bytes(b"outside")
+        link = session / "redirect"
+        try:
+            link.symlink_to(self.root, target_is_directory=True)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("Windows symlink privilege unavailable")
+            raise
+        with self.assertRaises(ValueError):
+            retained_raster(link / "outside.png", session, "PNG")
 
     def reply(self, color=INVOKED, *, solid=False, preview_color=INVOKED, encoding="PNG", **extra) -> dict:
         def raster(marker, codec):

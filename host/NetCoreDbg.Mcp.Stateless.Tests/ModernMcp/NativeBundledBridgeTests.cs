@@ -12,6 +12,7 @@ public sealed class NativeBundledBridgeTests
     [WindowsBundledBridgeTheory]
     [InlineData("bundled")]
     [InlineData("explicit")]
+    [InlineData("both")]
     [InlineData("managed")]
     [InlineData("invalid")]
     [InlineData("absent")]
@@ -120,8 +121,9 @@ public sealed class NativeBundledBridgeTests
                 Directory.CreateDirectory(sandbox.Home);
                 Directory.CreateDirectory(sandbox.Fixtures);
                 await File.WriteAllBytesAsync(sandbox.Debugger, [1, 2, 3]);
-                if (scenario != "absent") await WriteFixtureAsync(sandbox.BundledBridge, [4, 5, 6]);
-                if (scenario is "explicit" or "managed") await WriteFixtureAsync(sandbox.ManagedBridge, [7, 8, 9]);
+                if (scenario is not ("absent" or "managed")) await WriteFixtureAsync(sandbox.BundledBridge, [4, 5, 6]);
+                if (scenario is "both" or "managed" or "explicit" or "invalid")
+                    await WriteFixtureAsync(sandbox.ManagedBridge, [7, 8, 9]);
                 if (scenario == "explicit") await WriteFixtureAsync(sandbox.ExplicitBridge, [10, 11, 12]);
                 await WriteFixtureAsync(Path.Combine(sandbox.Home, ".netcoredbg-mcp", "dbgshim", "12345.71.31", "dbgshim.dll"), [13, 14, 15]);
                 await WriteFixtureAsync(Path.Combine(sandbox.Root, "runtime", "shared", "Microsoft.NETCore.App", "12345.71.31", "dbgshim.dll"), [16, 17, 18]);

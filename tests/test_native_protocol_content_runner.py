@@ -21,6 +21,13 @@ LIST_RESULT = {"jsonrpc": "2.0", "id": 2, "result": {"prompts": []}}
 READY = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
 
 
+def test_build_profile_keeps_tools_off_the_user_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "1")
+    env = runner.owned_build_environment(tmp_path)
+    assert env["DOTNET_CLI_HOME"] == str(tmp_path)
+    assert env["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] == "false"
+
+
 def frame(direction, message):
     return {"direction": direction, "text": json.dumps(message) + "\n"}
 

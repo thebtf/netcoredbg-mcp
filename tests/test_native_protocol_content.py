@@ -667,6 +667,27 @@ def test_corrected_examples_do_not_excuse_an_unrelated_text_change():
     assert explained_body_changes(original, "Read after the stop.") is None
 
 
+@pytest.mark.parametrize("correction", ["native-enc-setup", "gui-input-state", "thread-context", "continue-all-threads"])
+def test_native_guide_corrections_are_unique_whole_lines_in_debug_only(correction):
+    from .native_protocol_content import CONTINUE_NEW, CONTINUE_OLD, PROMPT_CORRECTIONS
+
+    if correction == "continue-all-threads":
+        before, after = CONTINUE_OLD.strip(), CONTINUE_NEW.strip()
+    else:
+        change, = [row for row in PROMPT_CORRECTIONS["debug"] if row["id"] == correction]
+        before, after = change["before"], change["after"]
+    original = f"Guide\n{before}\nFollowing instruction."
+    fixed = f"Guide\n{after}\nFollowing instruction."
+    args = {"prompt_name": "debug", "message_index": 0}
+    assert explained_body_changes(original, fixed, **args) == [correction]
+    assert explained_body_changes(original, fixed + " Changed.", **args) is None
+    assert explained_body_changes(original, fixed, prompt_name="debug-gui", message_index=0) is None
+    assert explained_body_changes(original, fixed, prompt_name="debug", message_index=1) is None
+    assert explained_body_changes(original + "\n" + original, fixed + "\n" + fixed, **args) is None
+    assert explained_body_changes(f"Guide\nprefix {before}\n", f"Guide\nprefix {after}\n", **args) is None
+    assert explained_body_changes(f"Guide\n{before} extra\n", f"Guide\n{after} extra\n", **args) is None
+
+
 def test_gui_virtualization_corrections_do_not_excuse_a_nearby_change():
     original = (
         'ui_realize_virtualized_item(container_automation_id="VirtList", property="AutomationId", value="row")\n'
@@ -677,6 +698,15 @@ def test_gui_virtualization_corrections_do_not_excuse_a_nearby_change():
     args = {"prompt_name": "debug-gui", "message_index": 0}
     assert explained_body_changes(original, fixed, **args) == ["realize-item-argument", "realize-item-example"]
     assert explained_body_changes(original, fixed.replace('value="row"', 'value="other"'), **args) is None
+
+
+def test_screenshot_correction_cannot_mask_another_edit_or_move_to_a_different_prompt():
+    old = "Returns base64 PNG of the app window. You see what the user sees.\nUse when:"
+    new = ("The first content block contains an inline WebP preview (`image/webp`) of the window.\n"
+           "The second is a text block with JSON metadata, including `width` and `height`.\nUse when:")
+    assert explained_body_changes(old, new, prompt_name="debug-visual", message_index=0) == ["preview-format"]
+    assert explained_body_changes(old, new + " always", prompt_name="debug-visual", message_index=0) is None
+    assert explained_body_changes(old, new, prompt_name="debug-gui", message_index=0) is None
 
 
 def test_exception_output_correction_does_not_excuse_a_nearby_change():

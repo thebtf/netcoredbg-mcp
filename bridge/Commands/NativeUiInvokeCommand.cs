@@ -89,6 +89,15 @@ internal sealed class NativeUiInvokeCommand : IDisposable
             var expectedElementId = observed
                 ? ((JsonArray)expected!["elementRuntimeId"]!).Select(value => value!.GetValue<int>()).ToArray()
                 : null;
+            if (legacyExact)
+            {
+                // Discovery already proved this ID unique in the owned root. Invoke must prove it again
+                // after authorization, including any duplicate added since discovery.
+                command = new NativeUiInvokeCommand(process, identity, handle, automationId, automation,
+                    rootId!, expectedElementId!, SelectionMode.LegacyExact, null);
+                process = null;
+                return new JsonObject { ["status"] = "ready" };
+            }
             var resolution = Resolve(automation, root, automationId, pid, selectionMode, expectedElementId, handle, namedSelector);
             if (resolution.Outcome != GuardedSelectorOutcome.Unique)
                 return SelectorRefusal(resolution.Outcome, selectionMode);
@@ -106,11 +115,8 @@ internal sealed class NativeUiInvokeCommand : IDisposable
                 return Refused("UI_INVOKE_PATTERN_UNSUPPORTED");
             rootId ??= ReadActionRuntimeId(root, selectionMode);
             elementId ??= ReadActionRuntimeId(element, selectionMode);
-            if ((selectionMode != SelectionMode.Legacy &&
-                    (!HasExpectedAutomationId(element, automationId) || !IsRootBound(root, pid, handle) ||
-                     !ReadActionRuntimeId(root, selectionMode).SequenceEqual(rootId) ||
-                     !ReadActionRuntimeId(element, selectionMode).SequenceEqual(elementId))) ||
-                !IsElementBound(element, pid, handle, automationId) || !IsTargetCurrent(process, identity, handle))
+            if (!TargetHoldsAfterProbe(root, element, pid, handle, automationId, rootId, elementId, selectionMode) ||
+                !IsTargetCurrent(process, identity, handle))
                 return Refused("UI_INVOKE_TARGET_CHANGED");
             command = new NativeUiInvokeCommand(process, identity, handle, automationId, automation, rootId, elementId, selectionMode, namedSelector);
             process = null;
@@ -150,15 +156,9 @@ internal sealed class NativeUiInvokeCommand : IDisposable
                 return Refused("UI_INVOKE_TARGET_CHANGED");
             if (!element.Patterns.Invoke.TryGetPattern(out var pattern))
                 return Refused("UI_INVOKE_PATTERN_UNSUPPORTED");
-            if ((_selectionMode != SelectionMode.Legacy &&
-                    (!HasExpectedAutomationId(element, _automationId) ||
-                     !ReadActionRuntimeId(root, _selectionMode).SequenceEqual(_rootRuntimeId) ||
-                     !ReadActionRuntimeId(element, _selectionMode).SequenceEqual(_elementRuntimeId))) ||
-                !IsElementBound(element, _process.Id, _hwnd, _automationId) ||
-                !IsRootBound(root, _process.Id, _hwnd) || !IsTargetCurrent(_process, _processIdentity, _hwnd))
-            {
+            if (!TargetHoldsAfterProbe(root, element, _process.Id, _hwnd, _automationId, _rootRuntimeId, _elementRuntimeId, _selectionMode) ||
+                !IsTargetCurrent(_process, _processIdentity, _hwnd))
                 return Refused("UI_INVOKE_TARGET_CHANGED");
-            }
 
             // No physical input, input-idle wait, property reads, or retries after this call.
             try
@@ -355,6 +355,22 @@ internal sealed class NativeUiInvokeCommand : IDisposable
         root.Properties.ProcessId.IsSupported && root.Properties.ProcessId.Value == pid &&
         root.Properties.NativeWindowHandle.IsSupported && root.Properties.NativeWindowHandle.Value == hwnd;
 
+    private static bool TargetHoldsAfterProbe(AutomationElement root, AutomationElement element, int pid, IntPtr hwnd,
+        string automationId, int[] rootId, int[] elementId, SelectionMode mode)
+    {
+        if (mode == SelectionMode.Legacy)
+            return IsElementBound(element, pid, hwnd, automationId) && IsRootBound(root, pid, hwnd);
+
+        // Fetch the identity fields together after the pattern probe, never from the discovery snapshot.
+        using var activation = NativeUiLegacyDiscoveryCommand.SelectorCache(root).Activate();
+        var window = root.FrameworkAutomationElement.GetUpdatedCache();
+        if (window is null || !IsRootBound(window, pid, hwnd) || !ReadRuntimeId(window).AsSpan().SequenceEqual(rootId))
+            return false;
+        var current = element.FrameworkAutomationElement.GetUpdatedCache();
+        return current is not null && ReadRuntimeId(current).AsSpan().SequenceEqual(elementId) &&
+            IsElementBound(current, pid, hwnd, automationId);
+    }
+
     private static bool IsElementBound(AutomationElement element, int pid, IntPtr hwnd, string automationId) =>
         element.Properties.ProcessId.IsSupported && element.Properties.ProcessId.Value == pid &&
         element.Properties.AutomationId.IsSupported &&
@@ -378,7 +394,7 @@ internal sealed class NativeUiInvokeCommand : IDisposable
     }
 
     internal static bool IsTargetCurrent(Process process, string identity, IntPtr hwnd) =>
-        IsProcessWindowCurrent(process, identity, hwnd) && process.MainWindowHandle == hwnd;
+        IsProcessWindowCurrent(process, identity, hwnd) && NativeApplicationWindow.Resolve(process) == hwnd;
 
     internal static bool IsProcessWindowCurrent(Process process, string identity, IntPtr hwnd)
     {

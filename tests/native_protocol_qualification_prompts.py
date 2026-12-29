@@ -39,8 +39,10 @@ def capture(checkout, work, output, candidate, reference, adapter, diagnostics):
     desktop.capture(checkout, work, diagnostics, candidate, reference, adapter, record)
 
 
-def capture_console_prompts(checkout, work, candidate, reference, adapter, diagnostics, record):
-    for journey, prepare in ((DEBUG, runner.active_stage.prepare), (EXCEPTION, exception.prepare)):
+def capture_console_prompts(checkout, work, candidate, reference, adapter, diagnostics, record, *,
+                            journeys=(DEBUG, EXCEPTION)):
+    for journey in journeys:
+        prepare = {DEBUG: runner.active_stage.prepare, EXCEPTION: exception.prepare}[journey]
         stage = work / journey
         stage.mkdir()
         for side, entry in (("reference", reference), ("candidate", candidate)):

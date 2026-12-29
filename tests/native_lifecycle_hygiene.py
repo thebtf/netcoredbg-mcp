@@ -235,8 +235,8 @@ async def observe_explicit_hygiene(
     report["firstCompletion"] = _completion(completions[0], 1, generation)
     before_points = await read("beforeBreakpoints", "list_breakpoints", scope)
     require(
-        barrier_line in _breakpoint_lines(before_points, source),
-        "The ordinary breakpoint was not listed before hygiene",
+        sorted(_breakpoint_lines(before_points, source)) == sorted((barrier_line, trace_line)),
+        "Expected the breakpoint and tracepoint before hygiene",
     )
     before_log = report["beforeTraceLog"] = await read("beforeTrace", "get_trace_log", {})
     iterations = _trace_values(before_log, source, trace_line, trace_id)
@@ -258,6 +258,8 @@ async def observe_explicit_hygiene(
         cleaned.get("status") == "PASS"
         and cleaned.get("remaining_breakpoints") == []
         and cleaned.get("cleanup_errors") == []
+        and counts.get("breakpoints") == 2
+        and type(cleaned.get("tracepoints_removed")) is int and cleaned["tracepoints_removed"] == 1
         and counts.get("exception_filters") == 1
         and counts.get("trace_log_entries") == len(iterations),
         f"Explicit hygiene did not acknowledge all selected clears: {cleaned}",

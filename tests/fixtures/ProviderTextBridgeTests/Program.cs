@@ -181,11 +181,19 @@ Check("selector name remains case sensitive", () =>
 });
 Check("automatic focus disabled only on isolated UIA instance", () =>
 {
-    using var isolated = new FlaUI.UIA3.UIA3Automation();
     using var other = new FlaUI.UIA3.UIA3Automation();
-    var otherBefore = other.NativeAutomation2.AutoSetFocus;
-    NativeProviderTextSession.ConfigureAutomation(isolated);
-    Require(isolated.NativeAutomation2.AutoSetFocus == 0 && other.NativeAutomation2.AutoSetFocus == otherBefore);
+    other.NativeAutomation2.AutoSetFocus = 1;
+    using var isolated = NativeProviderAutomation.Create();
+    Require(isolated.NativeAutomation2.AutoSetFocus == 0 && other.NativeAutomation2.AutoSetFocus != 0);
+});
+Check("provider setup failure blocks text before dispatch", () =>
+{
+    var output = new StringWriter();
+    ProviderTextCommand.RunStdio(new StringReader(Request().ToJsonString() + "\n"), output,
+        (_, _) => throw new InvalidOperationException());
+    var result = Envelope(output.ToString())["result"]!.AsObject();
+    Outcome(result, "BLOCKED", "not_started", false);
+    Require((string?)result["reason"] == "target_unreadable");
 });
 Check("wrong native process creation time", () =>
 {

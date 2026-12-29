@@ -29,6 +29,33 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
 
     internal string InertProgramPath { get; }
 
+    private void EnterRequest()
+    {
+        if (Interlocked.CompareExchange(ref _requestInFlight, 1, 0) != 0)
+        {
+            throw new InvalidOperationException("The first-wire driver accepts one request at a time.");
+        }
+    }
+
+    internal async Task<JsonRpcMessage> ExchangeUntilNextIdAsync(JsonRpcMessage outgoing, CancellationToken token)
+    {
+        EnterRequest();
+        try
+        {
+            await _transport.SendMessageAsync(outgoing, token).ConfigureAwait(false);
+            JsonRpcMessage incoming;
+            do
+            {
+                incoming = await _transport.MessageReader.ReadAsync(token).ConfigureAwait(false);
+            } while (incoming is JsonRpcNotification);
+            return incoming;
+        }
+        finally
+        {
+            Volatile.Write(ref _requestInFlight, 0);
+        }
+    }
+
     internal async Task<JsonRpcMessage> SendFirstRequestAsync(
         string method,
         JsonNode? parameters,
@@ -37,10 +64,7 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         Func<JsonRpcRequest, JsonRpcMessage>? answerServerRequest = null,
         Action<JsonRpcNotification>? observeNotification = null)
     {
-        if (Interlocked.CompareExchange(ref _requestInFlight, 1, 0) != 0)
-        {
-            throw new InvalidOperationException("The first-wire driver accepts one request at a time.");
-        }
+        EnterRequest();
         try
         {
             return await SendFirstRequestCoreAsync(method, parameters, id, cancellationToken, timeout, answerServerRequest,

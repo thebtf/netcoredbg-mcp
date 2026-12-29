@@ -1,17 +1,8 @@
 namespace NetCoreDbg.Mcp.Host;
 
 /// <summary>
-/// Verbatim text content for the native prompt catalog, ported byte-for-byte from
-/// <c>src/netcoredbg_mcp/prompts.py</c>. Kept in its own file, separate from
-/// <c>NativePrompts.cs</c>, to mirror that file's own "content separated from
-/// registration logic" structure.
-///
-/// The content blocks below are intentionally flush-left (no per-line indentation)
-/// inside their raw string literals: C# raw string literals strip a common leading
-/// -whitespace prefix from every line based on the closing delimiter's column, and
-/// flush-left content with a flush-left closing delimiter guarantees zero stripping,
-/// so every line here reproduces the Python source exactly, including its own
-/// intentional interior indentation (e.g. nested list continuations).
+/// Native guide text follows the Python prompts, with corrections for the shipped tools.
+/// Keep raw strings flush left so their closing delimiters preserve the source indentation.
 /// </summary>
 internal static partial class NativePrompts
 {
@@ -37,9 +28,9 @@ IDLE ──start_debug──> RUNNING ──breakpoint──> STOPPED ──cont
 
 If you call start_debug while already debugging, it will return an error. Call stop_debug first.
 
-**IDLE** — No session. Only `start_debug` or `attach_debug`.
+**IDLE** — Start a session with `start_debug` or attach where supported with `attach_debug`.
 **RUNNING** — App executing. Old variable refs are INVALID. Do NOT call get_variables.
-**STOPPED** — App FROZEN. UI won't paint. User cannot interact. Inspect then RESUME.
+**STOPPED** — A thread stopped. The UI may be frozen. Inspect the stop before resuming.
 **TERMINATED** — App exited. Read output. Call stop_debug.
 
 ## Find Code Before Debugging
@@ -56,9 +47,9 @@ BEFORE setting breakpoints, locate the right code:
 
 BEFORE asking the user to interact with the app (click a button, enter data, use the UI),
 ALWAYS call `get_debug_state()` first. If state is STOPPED:
-1. The app is FROZEN — the user CANNOT interact with it
+1. Inspect the stop. Do not send GUI input or ask the user to interact.
 2. Call `continue_execution()` to resume the app FIRST
-3. THEN ask the user to interact
+3. Check `get_debug_state()` again. Only ask for input if the state is RUNNING.
 
 WRONG: "Please click the Save button" (while app is paused at breakpoint — user sees frozen window)
 CORRECT: get_debug_state() → state=STOPPED → continue_execution() → state=RUNNING → "Please click Save"
@@ -69,12 +60,12 @@ The cost of NOT checking is a confused user staring at a frozen app.
 
 ## Execution Tools Block Automatically
 
-continue_execution, step_over, step_into, step_out all BLOCK until the program
-stops again. You get the result (state, location, source context) in ONE call.
-No polling needed. No loops. One call = one answer.
+`continue_execution` and the step tools wait for a result. The app may stop
+again, exit or time out. Inspect frames only after a confirmed stop.
+Location and source context may be unavailable.
 
 If execution times out (timed_out=True in response):
-- The breakpoint was NOT hit — the code path may not have been reached
+- Check `get_debug_state()` before acting. A timeout does not rule out a breakpoint hit.
 - Check: get_output_tail() — did the app crash or exit before the breakpoint?
 - Check: list_breakpoints() — is the breakpoint verified (confirmed by debugger)?
 - Try: add_function_breakpoint(function_name="MethodName") — catches all entry paths
@@ -84,10 +75,11 @@ If execution times out (timed_out=True in response):
 
 **Quick path: use `get_stop_context()` — one call replaces steps 1-3.**
 Returns call stack + variables + recent output in a single response.
-Use the manual steps below only when you need to inspect specific scopes or set variables.
+For a specific scope, evaluation, variable edit or step target, select a fresh
+frame with `get_call_stack()` at the current stop. Repeat after execution.
 
 When stopped at a breakpoint:
-1. get_call_stack() — where are you? Response includes surrounding source lines.
+1. get_call_stack() — inspect the frames and any available source context.
 2. get_scopes(frame_id) — get variable scope references
 3. get_variables(reference) — read actual values
 3b. (Optional) Deep inspection:
@@ -99,11 +91,12 @@ When stopped at a breakpoint:
 
 ## Evaluating While Running
 
-If the app is RUNNING and you need a quick value check WITHOUT stopping:
+If you own the RUNNING session and a brief pause is acceptable:
 ```
 quick_evaluate(expression="myVariable.Count")
 ```
-This atomically pauses, evaluates, resumes — the user sees no pause.
+This requests a pause and evaluates once. It resumes only its own pause.
+Check the resulting state before sending input. Do not retry an uncertain evaluation.
 Use for: checking counters, verifying state, monitoring values during execution.
 
 ## Output Is Your Responsibility
@@ -123,7 +116,8 @@ Hidden by default. If debugging leads nowhere:
 
 ## Clean Slate: Always Clear Before Starting Fresh
 
-BEFORE starting a new debug scenario or investigation:
+Before a new investigation, clear old breakpoints and traces. Run step 2 only
+in a live session. If idle, configure filters after launch.
 1. clear_breakpoints() for ALL files that had breakpoints in previous runs
 2. configure_exceptions(filters=[]) — remove exception filters
 3. clear_trace_log() — remove old tracepoint data
@@ -174,8 +168,8 @@ If you need a clean slate:
 
 ## Apply Code Changes at Runtime
 
-When the session is STOPPED and the target uses an EnC-capable netcoredbg build,
-prefer `apply_code_change` for supported method-body fixes:
+On Windows, use `apply_code_change` for supported method-body fixes that preserve
+the line count. The session must be STOPPED and the debugger must support EnC.
 
 1. Find the source with `find_code_symbol`, `find_code_references`,
    `get_source_context`, or `search_source`.
@@ -187,11 +181,12 @@ prefer `apply_code_change` for supported method-body fixes:
 5. Call `continue_execution()` or step through the changed path to verify the
    runtime behavior.
 
-`apply_code_change` requires `ncdbhook.dll` next to `netcoredbg.exe`; if the
-tool reports missing EnC support, run `netcoredbg-mcp setup --enc` or restart
-with a manually built ncdbhook-enabled debugger. Rude edits such as adding
-fields, changing method signatures, or changing generics cannot be applied at
-runtime. When you get a rude edit, use `restart_debug(rebuild=True)` instead.
+`apply_code_change` requires `ncdbhook.dll` next to `netcoredbg.exe`.
+If EnC support is missing on Windows x64, stop debugging and run
+`.\NetCoreDbg.Mcp.Stateless.exe --legacy-compat setup --enc` in PowerShell
+from the installed host directory. Restart the host and launch with the EnC debugger.
+On other platforms or for unsupported edits, save the source and use
+`restart_debug(rebuild=True)` for a launch with `build_project` set.
 
 ## Multi-Threaded Debugging
 
@@ -199,11 +194,11 @@ When the app has multiple threads (WPF UI + background workers, ASP.NET request 
 
 1. get_threads() — see all threads with names
 2. get_call_stack(thread_id=N) — inspect a specific thread's stack
-3. Most tools default to `current_thread_id` — the thread that triggered the stop
-4. To switch threads: pass explicit `thread_id` to get_call_stack, step_*, continue_*
+3. Use the numeric `data.currentThreadId` from `get_debug_state()` for `current` below.
+4. Pass `thread_id` to select a stopped thread for a stack or step. It does not limit which threads continue.
 
 Common patterns:
-- UI thread frozen → check if background thread holds a lock (pause → get_threads → inspect all stacks)
+- UI unresponsive while RUNNING: request `pause_execution()`. Confirm STOPPED with `get_debug_state()` before inspecting thread stacks. A pause acknowledgement alone is not a stop.
 - Wrong thread stopped → continue_execution(thread_id=current) requests that the adapter resumes all threads; thread_id selects the active thread.
 - Background crash → get_exception_context shows which thread threw
 
@@ -222,8 +217,11 @@ Common: CS1002 (missing semicolon), CS0103 (undefined name), CS0246 (missing usi
 |-------|-----------|
 | IDLE | start_debug, attach_debug |
 | RUNNING | pause_execution, get_output*, get_debug_state, debuggee_activity, add_breakpoint, stop_debug, quick_evaluate |
-| STOPPED | get_call_stack, get_variables, get_scopes, evaluate_expression, step_*, continue_execution, set_variable, ui_*, apply_code_change, stop_debug, add_tracepoint, create_snapshot, analyze_collection, summarize_object, get_step_in_targets |
-| TERMINATED | get_output*, stop_debug, start_debug |
+| STOPPED | get_call_stack, get_variables, get_scopes, evaluate_expression, step_*, continue_execution, set_variable, apply_code_change (Windows with EnC), stop_debug, add_tracepoint, create_snapshot, analyze_collection, summarize_object, get_step_in_targets |
+| TERMINATED | get_output*, stop_debug before starting a new session |
+
+For Windows GUI input, confirm RUNNING before clicks, keyboard input, dragging or scrolling.
+If STOPPED, inspect and resume first. A continue request can end at another stop.
 
 *get_output, get_output_tail, search_output work in all non-IDLE states.
 
@@ -254,10 +252,9 @@ Subscribe to these for real-time updates (no polling needed):
     internal static readonly string DapEscapeHatchText = NormalizeSourceOwnedText("""
 # DAP Escape Hatch
 
-Most debugger workflows should use the typed MCP tools first. When DAP exposes
-a command that netcoredbg-mcp has not wrapped yet, use the lower-level DAP
-client path and call `send_request(command, args)` with the command name and
-arguments from the DAP spec.
+Use the typed MCP tools for the native session. `send_request(command, args)`
+is pseudocode for a separate DAP client, not an MCP tool. The examples below
+require that client's own adapter connection and support for the command.
 
 ## Unwrapped Commands
 
@@ -296,17 +293,16 @@ workflows. The escape hatch is for rare or adapter-version-specific operations.
     internal static readonly string DebugGuiText = NormalizeSourceOwnedText("""
 # Debugging WPF / Avalonia / WinForms Apps
 
-GUI apps have a critical difference from console apps: the UI thread.
-When the debugger pauses, the ENTIRE UI thread freezes. The window stops
-painting, buttons stop responding, animations freeze mid-frame.
+The UI automation examples require a Windows desktop. A debugger stop may
+freeze the UI thread. Send input only while the app is RUNNING.
 
 ## The Golden Rules
 
 **1. NEVER set breakpoints before the window is visible.**
 
 **2. ALWAYS check debug state before asking user to interact with the app.**
-Call `get_debug_state()`. If STOPPED → `continue_execution()` first. A paused
-GUI app has a frozen, unresponsive window — the user cannot click or type anything.
+Call `get_debug_state()`. If STOPPED, inspect and call `continue_execution()`.
+Check `get_debug_state()` again. Wait for RUNNING before clicking, typing or scrolling.
 
 Setting breakpoints in initialization code (constructors, OnLoaded, App.xaml.cs)
 before starting the app will freeze the app DURING initialization. The window
@@ -331,12 +327,13 @@ add_breakpoint(file="MainViewModel.cs", line=42)
 # 5. Trigger the code path via UI interaction
 ui_click(automation_id="btnSave")
 
-# 6. Execution blocks until breakpoint hit — inspect
+# 6. A click does not confirm a breakpoint hit. Inspect only if STOPPED.
+get_debug_state()
 get_call_stack()
 get_scopes(frame_id=...)
 get_variables(variables_reference=...)
 
-# 7. RESUME — the app is frozen while you inspect
+# 7. Resume from this stop. Check the result before further input.
 continue_execution()
 
 # 8. Done
@@ -355,11 +352,12 @@ start_debug(
     stealth_mode=True,
 )
 ui_get_window_tree()
-ui_click(automation_id="btnSave")
+ui_invoke(automation_id="btnSave")
 ```
 
-In stealth mode, UI tree reads and automation-id clicks avoid foreground
-activation. `ui_send_keys` and `ui_send_keys_batch` use flash-focus: the bridge
+In stealth mode, use `ui_invoke` for buttons that support InvokePattern.
+A provider can still change focus. Use an isolated desktop if the user needs uninterrupted input.
+`ui_send_keys` and `ui_send_keys_batch` use flash-focus: the bridge
 briefly activates the debuggee, sends input, then restores the previous
 foreground window. Screenshots use `PrintWindow`; if WPF renders a blank frame,
 the bridge may fall back to flash-focus capture and report that fallback.
@@ -380,15 +378,15 @@ step_over()  # step through init one line at a time
 ## UI Interaction While Debugging
 
 When the app is RUNNING (not stopped at breakpoint), you can interact with it.
-If FlaUIBridge.exe is available, interactions use FlaUI (UIA3) for reliable
-access to WPF patterns (SelectionItem, ExpandCollapse, Value). Without it,
-pywinauto is used as fallback — works for most controls.
+Windows controls use FlaUI (UIA3) through the packaged bridge. If the bridge
+is unavailable, check the installation. There is no Python fallback.
 
 | Action | Tool |
 |--------|------|
-| Activate button (preferred) | ui_invoke(automation_id="btnSave") — uses InvokePattern, no mouse |
+| Activate button (preferred) | ui_invoke(automation_id="btnSave") uses the provider's InvokePattern only. It never clicks the mouse. |
 | Bring debuggee to foreground | ui_bring_to_front() — exits stealth by explicitly activating the window |
-| Click button (coordinate) | ui_click(automation_id="btnSave") — mouse click, needs visible element |
+| Click by exact AutomationId | ui_click(automation_id="btnSave") uses InvokePattern when available and may fall back to a guarded physical click. |
+| Click a screen point | ui_click_at(x, y) sends a physical click at absolute screen coordinates. The point must be uncovered in the owned window, which must be in the foreground at dispatch. |
 | Toggle checkbox | ui_toggle(automation_id="chkEnabled") — returns new state On/Off |
 | Complete file dialog | ui_file_dialog(path="C:/data/test.txt") — enters path and clicks Open |
 | Type text | ui_send_keys(keys="hello", automation_id="txtInput") |
@@ -404,9 +402,9 @@ pywinauto is used as fallback — works for most controls.
 | OS theme toggle | ui_send_system_event(event="theme_change", mode="toggle") — fires SystemEvents.UserPreferenceChanged in debuggee |
 | Hold Ctrl across clicks | ui_hold_modifiers(modifiers=["ctrl"]) → multiple ui_click → ui_release_modifiers(modifiers="all") |
 | Inspect held modifiers | ui_get_held_modifiers() — returns the list of currently-held modifier names |
-| Close window | ui_close_window(window_title="Dialog") — close modal by title; omit for main window |
-| Maximize window | ui_maximize_window() — maximize main window via WindowPattern |
-| Minimize window | ui_minimize_window() — minimize main window via WindowPattern |
+| Close window | ui_close_window(window_title="Dialog") — match a unique partial title. Without a title, window actions target the selected window or the initial window if none was selected. |
+| Maximize window | ui_maximize_window() — maximize the target via WindowPattern |
+| Minimize window | ui_minimize_window() — minimize the target via WindowPattern |
 | Restore window | ui_restore_window() — restore from maximized/minimized to normal |
 | Move window | ui_move_window(x=100, y=100) — move window; returns {moved: false} if CanMove=false |
 | Resize window | ui_resize_window(width=800, height=600) — resize; returns {resized: false} if CanResize=false |
@@ -417,7 +415,7 @@ pywinauto is used as fallback — works for most controls.
 | Write clipboard | ui_clipboard_write(text="hello") — writes Unicode text; use before Ctrl+V |
 | Realize virtualized item | ui_realize_virtualized_item(container_automation_id="VirtList", prop_name="AutomationId", value="VirtList_Row_150") — idempotent; safe to re-realize |
 
-PREFER ui_invoke over ui_click for buttons — it works even when the element is off-screen or obscured.
+Use `ui_click_at` outside stealth mode when you need mouse events.
 PREFER ui_toggle over ui_click for checkboxes — it returns the actual state after toggling.
 
 ### Worked example A: Realize a virtualized row and click it
@@ -507,10 +505,10 @@ RIGHT: `"%z"`
 
 ## "App Doesn't Respond" Checklist
 
-1. get_debug_state() — is it STOPPED? If yes, you hit a breakpoint. Resume.
-2. Is it RUNNING but UI frozen? Possible deadlock.
-   pause_execution() → get_call_stack() for all threads → look for async deadlock.
-3. Still unclear? ui_take_screenshot() — see what the user sees.
+1. get_debug_state() — if STOPPED, inspect the stop reason before resuming.
+2. If RUNNING but unresponsive, request pause_execution(). Confirm STOPPED with get_debug_state().
+   Use get_threads(), then get_call_stack(thread_id=N) for each stopped thread to check for deadlock.
+3. After continue_execution(), confirm RUNNING before using ui_take_screenshot() to check the window.
 
 """);
 
@@ -539,7 +537,7 @@ Read: exception type, message, inner exception if any.
 get_call_stack()
 ```
 Find: which method threw, which file/line, the call chain.
-Response includes 5 lines of source around the crash point.
+Check the source context if available. A frame may lack source information.
 
 ### Step 3: Inspect Local State
 ```
@@ -563,17 +561,20 @@ Summarize clearly:
 - **Fix (suggested):** Concrete code change
 
 ### Step 6: Decision
-- continue_execution() — skip this exception, see if there are more
+- continue_execution() — resume exception handling. The app may stop again or exit.
 - stop_debug() — end session, go fix the code
 - set_variable(...) — modify a value and continue (test hypothesis)
 
 ### If No Exception Was Caught
-If the app crashes without the debugger stopping:
+Choose the call for your session. Configure filters on a live session. To relaunch
+a terminated app, use the second call with a saved launch that has `build_project`.
 ```
 configure_exceptions(filters=["all"])
 restart_debug()
 ```
-This enables breaking on ALL exceptions, including caught ones. Reproduce the crash — the debugger will now stop at the throw site.
+After a restart, configure the filters again in the new session. To catch startup
+exceptions, launch with `stop_at_entry=True`, confirm STOPPED, configure filters
+and resume. Check the stop reason when reproducing the crash.
 
 ### Common .NET Exceptions
 
@@ -592,14 +593,16 @@ This enables breaking on ALL exceptions, including caught ones. Reproduce the cr
     internal static readonly string DebugVisualText = NormalizeSourceOwnedText("""
 # Visual UI Inspection
 
-Sometimes the automation tree isn't enough. You need to SEE the UI.
+These examples require a Windows desktop. Confirm RUNNING with `get_debug_state()`
+before GUI input. If STOPPED, inspect, resume and confirm RUNNING before acting.
 
 ## Basic Screenshot
 
 ```
 ui_take_screenshot()
 ```
-Returns base64 PNG of the app window. You see what the user sees.
+The first content block contains an inline WebP preview (`image/webp`) of the window.
+The second is a text block with JSON metadata, including `width` and `height`.
 
 Use when:
 - Verifying layout after a debug step
@@ -611,23 +614,13 @@ Use when:
 ```
 ui_take_annotated_screenshot(max_depth=3, interactive_only=True)
 ```
-Returns screenshot with numbered red boxes around interactive elements,
-PLUS a JSON element index.
+The inline WebP preview shows numbered boxes. The separate JSON metadata
+contains an `elements` index. By default, each entry is a string such as
+`"1: Save"`. Pass `compact=False` for objects with `id`, `name`, `type` and `automationId`.
 
-Response:
-```json
-{
-  "image": "base64_png...",
-  "elements": [
-    {"id": 1, "name": "Save", "type": "Button", "automationId": "btnSave"},
-    {"id": 2, "name": "", "type": "TextBox", "automationId": "txtName"}
-  ]
-}
+Check the latest index before clicking. If mark 1 is Save, use:
 ```
-
-Then click by number:
-```
-ui_click_annotated(element_id=1)  # clicks "Save" button
+ui_click_annotated(element_id=1)
 ```
 
 Use when:
@@ -647,16 +640,19 @@ add_breakpoint(file="ItemTemplate.xaml.cs", line=30)
 # 3. Trigger re-render
 ui_click(automation_id="btnRefresh")
 
-# 4. Inspect at breakpoint
+# 4. Confirm STOPPED at the breakpoint before inspecting or stepping
+get_debug_state()
 get_call_stack()
+get_scopes(frame_id=...)
 get_variables(variables_reference=...)
 
-# 5. Step through rendering logic
+# 5. Step through rendering logic only while STOPPED
 step_over()
 step_over()
 
-# 6. Resume and screenshot again
+# 6. Resume. Check for another stop before taking the next screenshot.
 continue_execution()
+get_debug_state()  # proceed only if RUNNING
 ui_take_screenshot()
 
 # 7. Compare before/after visually
@@ -695,6 +691,9 @@ add_breakpoint(file="MainWindow.xaml.cs", line=10)
 
 ## 2. Polling for state
 
+The example assumes the next breakpoint is hit before timeout. A continue can also
+return on exit or timeout. Confirm STOPPED before inspecting a fresh stack.
+
 WRONG:
 ```
 continue_execution()   # before v0.2: returned immediately, needed polling
@@ -709,6 +708,9 @@ continue_execution()   # BLOCKS until stopped. One call. Done.
 ```
 
 ## 3. Using stale variable references
+
+After continuing, wait for a new stop. Get a fresh frame ID from `get_call_stack()`
+before requesting `new_scopes` in the example below.
 
 WRONG:
 ```
@@ -825,7 +827,8 @@ WRONG:
 CORRECT:
 ```
 get_debug_state()        # state=STOPPED
-continue_execution()     # resume app
+continue_execution()     # request resume
+get_debug_state()        # ask only if RUNNING
 "Please click the Save button"
 ```
 

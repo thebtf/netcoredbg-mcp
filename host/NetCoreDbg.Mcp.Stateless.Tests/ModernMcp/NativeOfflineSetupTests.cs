@@ -16,7 +16,11 @@ public sealed class NativeOfflineSetupTests
     [InlineData("--setup", "path-name")]
     [InlineData("setup", "invalid-bridge")]
     [InlineData("--setup", "invalid-bridge")]
-    public async Task ExistingDebuggerProducesNativeClientConfiguration(string command, string selection)
+    [InlineData("setup", "managed", "--project", "workspace with spaces")]
+    [InlineData("--setup", "managed", "--project=workspace with spaces")]
+    [InlineData("--setup", "invalid-project", "--project=missing")]
+    [InlineData("setup", "invalid-project", "--project=")]
+    public async Task ExistingDebuggerProducesNativeClientConfiguration(string command, string selection, params string[] projectArgs)
     {
         var candidate = TestOutputPathResolver.ResolveProcess(
             Path.Combine(RepositoryLayout.Root, "host", "NetCoreDbg.Mcp.Stateless"),
@@ -51,7 +55,9 @@ public sealed class NativeOfflineSetupTests
                 CreateNoWindow = true,
             },
         };
-        foreach (var argument in candidate.Arguments.Concat(new[] { "--legacy-compat", command }))
+        var pinned = Path.Combine(scratch, "workspace with spaces");
+        if (projectArgs.Length != 0) Directory.CreateDirectory(pinned);
+        foreach (var argument in candidate.Arguments.Concat(new[] { "--legacy-compat", command }).Concat(projectArgs))
             process.StartInfo.ArgumentList.Add(argument);
         process.StartInfo.Environment["USERPROFILE"] = scratch;
         process.StartInfo.Environment["HOME"] = scratch;
@@ -77,11 +83,16 @@ public sealed class NativeOfflineSetupTests
             await process.WaitForExitAsync(timeout.Token);
             var output = await stdout;
             var error = await stderr;
-            if (selection is "invalid" or "invalid-bridge")
+            if (selection is "invalid" or "invalid-bridge" or "invalid-project")
             {
                 Assert.NotEqual(0, process.ExitCode);
                 Assert.Empty(output);
-                Assert.Contains(selection == "invalid" ? "NETCOREDBG_PATH" : "FLAUI_BRIDGE_PATH", error, StringComparison.Ordinal);
+                Assert.Contains(selection switch
+                {
+                    "invalid-project" => "--project",
+                    "invalid-bridge" => "FLAUI_BRIDGE_PATH",
+                    _ => "NETCOREDBG_PATH",
+                }, error, StringComparison.Ordinal);
                 return;
             }
             Assert.True(process.ExitCode == 0, error);
@@ -97,8 +108,10 @@ public sealed class NativeOfflineSetupTests
                 Assert.Equal("dotnet", Path.GetFileNameWithoutExtension(actualCommand), ignoreCase: true);
                 Assert.Equal(candidate.TargetPath, args[0]);
             }
-            Assert.Contains("--legacy-compat", args);
-            Assert.Contains("--project-from-cwd", args);
+            var expected = projectArgs.Length == 0
+                ? new[] { "--legacy-compat", "--project-from-cwd" }
+                : new[] { "--legacy-compat", "--project", pinned };
+            Assert.Equal(expected, args[candidate.Arguments.Count..]);
             var env = config.GetProperty("env");
             Assert.Equal(debugger, env.GetProperty("NETCOREDBG_PATH").GetString());
             Assert.Equal(bridge, env.GetProperty("FLAUI_BRIDGE_PATH").GetString());

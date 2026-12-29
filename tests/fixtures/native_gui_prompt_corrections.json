@@ -1,0 +1,191 @@
+{
+  "debug-scenario": [
+    {
+      "id": "console-entry-stop",
+      "before": "**App type: Console** — breakpoints before or after launch.\n\n## Step 1: Start debug session\n```\nstart_debug(program=\"bin/Debug/<framework>/App.dll\", build_project=\"App.csproj\", pre_build=True)\n```",
+      "after": "**App type: Console** — breakpoints before or after launch.\n\n## Step 1: Start debug session\n```\nstart_debug(program=\"bin/Debug/<framework>/App.dll\", build_project=\"App.csproj\", pre_build=True, stop_at_entry=True)\n```\n\nConfirm STOPPED with `get_debug_state()` before continuing. Inspect only at a confirmed stop."
+    }
+  ],
+  "debug": [
+    {
+      "id": "select-fresh-frame",
+      "before": "Use the manual steps below only when you need to inspect specific scopes or set variables.\n\nWhen stopped at a breakpoint:\n1. get_call_stack() — where are you? Response includes surrounding source lines.",
+      "after": "For a specific scope, evaluation, variable edit or step target, select a fresh\nframe with `get_call_stack()` at the current stop. Repeat after execution.\n\nWhen stopped at a breakpoint:\n1. get_call_stack() — inspect the frames and any available source context."
+    },
+    {
+      "id": "observed-stop",
+      "before": "**IDLE** — No session. Only `start_debug` or `attach_debug`.\n**RUNNING** — App executing. Old variable refs are INVALID. Do NOT call get_variables.\n**STOPPED** — App FROZEN. UI won't paint. User cannot interact. Inspect then RESUME.",
+      "after": "**IDLE** — Start a session with `start_debug` or attach where supported with `attach_debug`.\n**RUNNING** — App executing. Old variable refs are INVALID. Do NOT call get_variables.\n**STOPPED** — A thread stopped. The UI may be frozen. Inspect the stop before resuming."
+    },
+    {
+      "id": "confirm-running",
+      "before": "1. The app is FROZEN — the user CANNOT interact with it\n2. Call `continue_execution()` to resume the app FIRST\n3. THEN ask the user to interact",
+      "after": "1. Inspect the stop. Do not send GUI input or ask the user to interact.\n2. Call `continue_execution()` to resume the app FIRST\n3. Check `get_debug_state()` again. Only ask for input if the state is RUNNING."
+    },
+    {
+      "id": "execution-outcomes",
+      "before": "continue_execution, step_over, step_into, step_out all BLOCK until the program\nstops again. You get the result (state, location, source context) in ONE call.\nNo polling needed. No loops. One call = one answer.\n\nIf execution times out (timed_out=True in response):\n- The breakpoint was NOT hit — the code path may not have been reached",
+      "after": "`continue_execution` and the step tools wait for a result. The app may stop\nagain, exit or time out. Inspect frames only after a confirmed stop.\nLocation and source context may be unavailable.\n\nIf execution times out (timed_out=True in response):\n- Check `get_debug_state()` before acting. A timeout does not rule out a breakpoint hit."
+    },
+    {
+      "id": "quick-evaluate-pause",
+      "before": "If the app is RUNNING and you need a quick value check WITHOUT stopping:\n```\nquick_evaluate(expression=\"myVariable.Count\")\n```\nThis atomically pauses, evaluates, resumes — the user sees no pause.",
+      "after": "If you own the RUNNING session and a brief pause is acceptable:\n```\nquick_evaluate(expression=\"myVariable.Count\")\n```\nThis requests a pause and evaluates once. It resumes only its own pause.\nCheck the resulting state before sending input. Do not retry an uncertain evaluation."
+    },
+    {
+      "id": "live-filter-reset",
+      "before": "BEFORE starting a new debug scenario or investigation:",
+      "after": "Before a new investigation, clear old breakpoints and traces. Run step 2 only\nin a live session. If idle, configure filters after launch."
+    },
+    {
+      "id": "windows-enc",
+      "before": "When the session is STOPPED and the target uses an EnC-capable netcoredbg build,\nprefer `apply_code_change` for supported method-body fixes:",
+      "after": "On Windows, use `apply_code_change` for supported method-body fixes that preserve\nthe line count. The session must be STOPPED and the debugger must support EnC."
+    },
+    {
+      "id": "native-enc-setup",
+      "before": "`apply_code_change` requires `ncdbhook.dll` next to `netcoredbg.exe`; if the\ntool reports missing EnC support, run `netcoredbg-mcp setup --enc` or restart\nwith a manually built ncdbhook-enabled debugger. Rude edits such as adding\nfields, changing method signatures, or changing generics cannot be applied at\nruntime. When you get a rude edit, use `restart_debug(rebuild=True)` instead.",
+      "after": "`apply_code_change` requires `ncdbhook.dll` next to `netcoredbg.exe`.\nIf EnC support is missing on Windows x64, stop debugging and run\n`.\\NetCoreDbg.Mcp.Stateless.exe --legacy-compat setup --enc` in PowerShell\nfrom the installed host directory. Restart the host and launch with the EnC debugger.\nOn other platforms or for unsupported edits, save the source and use\n`restart_debug(rebuild=True)` for a launch with `build_project` set."
+    },
+    {
+      "id": "thread-context",
+      "before": "3. Most tools default to `current_thread_id` — the thread that triggered the stop\n4. To switch threads: pass explicit `thread_id` to get_call_stack, step_*, continue_*",
+      "after": "3. Use the numeric `data.currentThreadId` from `get_debug_state()` for `current` below.\n4. Pass `thread_id` to select a stopped thread for a stack or step. It does not limit which threads continue."
+    },
+    {
+      "id": "pause-acknowledgement",
+      "before": "- UI thread frozen → check if background thread holds a lock (pause → get_threads → inspect all stacks)",
+      "after": "- UI unresponsive while RUNNING: request `pause_execution()`. Confirm STOPPED with `get_debug_state()` before inspecting thread stacks. A pause acknowledgement alone is not a stop."
+    },
+    {
+      "id": "gui-input-state",
+      "before": "| STOPPED | get_call_stack, get_variables, get_scopes, evaluate_expression, step_*, continue_execution, set_variable, ui_*, apply_code_change, stop_debug, add_tracepoint, create_snapshot, analyze_collection, summarize_object, get_step_in_targets |\n| TERMINATED | get_output*, stop_debug, start_debug |",
+      "after": "| STOPPED | get_call_stack, get_variables, get_scopes, evaluate_expression, step_*, continue_execution, set_variable, apply_code_change (Windows with EnC), stop_debug, add_tracepoint, create_snapshot, analyze_collection, summarize_object, get_step_in_targets |\n| TERMINATED | get_output*, stop_debug before starting a new session |\n\nFor Windows GUI input, confirm RUNNING before clicks, keyboard input, dragging or scrolling.\nIf STOPPED, inspect and resume first. A continue request can end at another stop."
+    }
+  ],
+  "debug-mistakes": [
+    {
+      "id": "renew-stack-before-scopes",
+      "before": "## 3. Using stale variable references\n\nWRONG:",
+      "after": "## 3. Using stale variable references\n\nAfter continuing, wait for a new stop. Get a fresh frame ID from `get_call_stack()`\nbefore requesting `new_scopes` in the example below.\n\nWRONG:"
+    },
+    {
+      "id": "bounded-continue",
+      "before": "## 2. Polling for state\n\nWRONG:",
+      "after": "## 2. Polling for state\n\nThe example assumes the next breakpoint is hit before timeout. A continue can also\nreturn on exit or timeout. Confirm STOPPED before inspecting a fresh stack.\n\nWRONG:"
+    },
+    {
+      "id": "ask-after-running",
+      "before": "continue_execution()     # resume app\n\"Please click the Save button\"",
+      "after": "continue_execution()     # request resume\nget_debug_state()        # ask only if RUNNING\n\"Please click the Save button\""
+    }
+  ],
+  "dap-escape-hatch": [
+    {
+      "id": "separate-dap-client",
+      "before": "Most debugger workflows should use the typed MCP tools first. When DAP exposes\na command that netcoredbg-mcp has not wrapped yet, use the lower-level DAP\nclient path and call `send_request(command, args)` with the command name and\narguments from the DAP spec.",
+      "after": "Use the typed MCP tools for the native session. `send_request(command, args)`\nis pseudocode for a separate DAP client, not an MCP tool. The examples below\nrequire that client's own adapter connection and support for the command."
+    }
+  ],
+  "debug-exception": [
+    {
+      "id": "optional-stack-source",
+      "before": "Response includes 5 lines of source around the crash point.",
+      "after": "Check the source context if available. A frame may lack source information."
+    },
+    {
+      "id": "exception-continue",
+      "before": "- continue_execution() — skip this exception, see if there are more",
+      "after": "- continue_execution() — resume exception handling. The app may stop again or exit."
+    },
+    {
+      "id": "exception-recovery",
+      "before": "If the app crashes without the debugger stopping:\n```\nconfigure_exceptions(filters=[\"all\"])\nrestart_debug()\n```\nThis enables breaking on ALL exceptions, including caught ones. Reproduce the crash — the debugger will now stop at the throw site.",
+      "after": "Choose the call for your session. Configure filters on a live session. To relaunch\na terminated app, use the second call with a saved launch that has `build_project`.\n```\nconfigure_exceptions(filters=[\"all\"])\nrestart_debug()\n```\nAfter a restart, configure the filters again in the new session. To catch startup\nexceptions, launch with `stop_at_entry=True`, confirm STOPPED, configure filters\nand resume. Check the stop reason when reproducing the crash."
+    }
+  ],
+  "debug-gui": [
+    {
+      "id": "window-target",
+      "before": "| Close window | ui_close_window(window_title=\"Dialog\") — close modal by title; omit for main window |\n| Maximize window | ui_maximize_window() — maximize main window via WindowPattern |\n| Minimize window | ui_minimize_window() — minimize main window via WindowPattern |",
+      "after": "| Close window | ui_close_window(window_title=\"Dialog\") — match a unique partial title. Without a title, window actions target the selected window or the initial window if none was selected. |\n| Maximize window | ui_maximize_window() — maximize the target via WindowPattern |\n| Minimize window | ui_minimize_window() — minimize the target via WindowPattern |"
+    },
+    {
+      "id": "gui-stop-check",
+      "before": "GUI apps have a critical difference from console apps: the UI thread.\nWhen the debugger pauses, the ENTIRE UI thread freezes. The window stops\npainting, buttons stop responding, animations freeze mid-frame.",
+      "after": "The UI automation examples require a Windows desktop. A debugger stop may\nfreeze the UI thread. Send input only while the app is RUNNING."
+    },
+    {
+      "id": "gui-resume-check",
+      "before": "Call `get_debug_state()`. If STOPPED → `continue_execution()` first. A paused\nGUI app has a frozen, unresponsive window — the user cannot click or type anything.",
+      "after": "Call `get_debug_state()`. If STOPPED, inspect and call `continue_execution()`.\nCheck `get_debug_state()` again. Wait for RUNNING before clicking, typing or scrolling."
+    },
+    {
+      "id": "click-not-a-stop",
+      "before": "# 6. Execution blocks until breakpoint hit — inspect",
+      "after": "# 6. A click does not confirm a breakpoint hit. Inspect only if STOPPED.\nget_debug_state()"
+    },
+    {
+      "id": "gui-thread-stacks",
+      "before": "1. get_debug_state() — is it STOPPED? If yes, you hit a breakpoint. Resume.\n2. Is it RUNNING but UI frozen? Possible deadlock.\n   pause_execution() → get_call_stack() for all threads → look for async deadlock.\n3. Still unclear? ui_take_screenshot() — see what the user sees.",
+      "after": "1. get_debug_state() — if STOPPED, inspect the stop reason before resuming.\n2. If RUNNING but unresponsive, request pause_execution(). Confirm STOPPED with get_debug_state().\n   Use get_threads(), then get_call_stack(thread_id=N) for each stopped thread to check for deadlock.\n3. After continue_execution(), confirm RUNNING before using ui_take_screenshot() to check the window."
+    },
+    {
+      "id": "gui-resume-result",
+      "before": "# 7. RESUME — the app is frozen while you inspect\ncontinue_execution()",
+      "after": "# 7. Resume from this stop. Check the result before further input.\ncontinue_execution()"
+    },
+    {
+      "id": "stealth-input",
+      "before": "ui_get_window_tree()\nui_click(automation_id=\"btnSave\")\n```\n\nIn stealth mode, UI tree reads and automation-id clicks avoid foreground\nactivation. `ui_send_keys` and `ui_send_keys_batch` use flash-focus: the bridge",
+      "after": "ui_get_window_tree()\nui_invoke(automation_id=\"btnSave\")\n```\n\nIn stealth mode, use `ui_invoke` for buttons that support InvokePattern.\nA provider can still change focus. Use an isolated desktop if the user needs uninterrupted input.\n`ui_send_keys` and `ui_send_keys_batch` use flash-focus: the bridge"
+    },
+    {
+      "id": "native-provider",
+      "before": "If FlaUIBridge.exe is available, interactions use FlaUI (UIA3) for reliable\naccess to WPF patterns (SelectionItem, ExpandCollapse, Value). Without it,\npywinauto is used as fallback — works for most controls.",
+      "after": "Windows controls use FlaUI (UIA3) through the packaged bridge. If the bridge\nis unavailable, check the installation. There is no Python fallback."
+    },
+    {
+      "id": "click-delivery",
+      "before": "| Activate button (preferred) | ui_invoke(automation_id=\"btnSave\") — uses InvokePattern, no mouse |\n| Bring debuggee to foreground | ui_bring_to_front() — exits stealth by explicitly activating the window |\n| Click button (coordinate) | ui_click(automation_id=\"btnSave\") — mouse click, needs visible element |",
+      "after": "| Activate button (preferred) | ui_invoke(automation_id=\"btnSave\") uses the provider's InvokePattern only. It never clicks the mouse. |\n| Bring debuggee to foreground | ui_bring_to_front() — exits stealth by explicitly activating the window |\n| Click by exact AutomationId | ui_click(automation_id=\"btnSave\") uses InvokePattern when available and may fall back to a guarded physical click. |\n| Click a screen point | ui_click_at(x, y) sends a physical click at absolute screen coordinates. The point must be uncovered in the owned window, which must be in the foreground at dispatch. |"
+    },
+    {
+      "id": "physical-click",
+      "before": "PREFER ui_invoke over ui_click for buttons — it works even when the element is off-screen or obscured.",
+      "after": "Use `ui_click_at` outside stealth mode when you need mouse events."
+    }
+  ],
+  "debug-visual": [
+    {
+      "id": "visual-scopes",
+      "before": "get_call_stack()\nget_variables(ref=...)\n\n# 5. Step through rendering logic",
+      "after": "get_call_stack()\nget_scopes(frame_id=...)\nget_variables(ref=...)\n\n# 5. Step through rendering logic only while STOPPED"
+    },
+    {
+      "id": "visual-input-state",
+      "before": "Sometimes the automation tree isn't enough. You need to SEE the UI.",
+      "after": "These examples require a Windows desktop. Confirm RUNNING with `get_debug_state()`\nbefore GUI input. If STOPPED, inspect, resume and confirm RUNNING before acting."
+    },
+    {
+      "id": "visual-stop-check",
+      "before": "# 4. Inspect at breakpoint",
+      "after": "# 4. Confirm STOPPED at the breakpoint before inspecting or stepping\nget_debug_state()"
+    },
+    {
+      "id": "visual-resume-check",
+      "before": "# 6. Resume and screenshot again\ncontinue_execution()\nui_take_screenshot()",
+      "after": "# 6. Resume. Check for another stop before taking the next screenshot.\ncontinue_execution()\nget_debug_state()  # proceed only if RUNNING\nui_take_screenshot()"
+    },
+    {
+      "id": "preview-format",
+      "before": "Returns base64 PNG of the app window. You see what the user sees.",
+      "after": "The first content block contains an inline WebP preview (`image/webp`) of the window.\nThe second is a text block with JSON metadata, including `width` and `height`."
+    },
+    {
+      "id": "annotation-index",
+      "before": "Returns screenshot with numbered red boxes around interactive elements,\nPLUS a JSON element index.\n\nResponse:\n```json\n{\n  \"image\": \"base64_png...\",\n  \"elements\": [\n    {\"id\": 1, \"name\": \"Save\", \"type\": \"Button\", \"automationId\": \"btnSave\"},\n    {\"id\": 2, \"name\": \"\", \"type\": \"TextBox\", \"automationId\": \"txtName\"}\n  ]\n}\n```\n\nThen click by number:\n```\nui_click_annotated(element_id=1)  # clicks \"Save\" button",
+      "after": "The inline WebP preview shows numbered boxes. The separate JSON metadata\ncontains an `elements` index. By default, each entry is a string such as\n`\"1: Save\"`. Pass `compact=False` for objects with `id`, `name`, `type` and `automationId`.\n\nCheck the latest index before clicking. If mark 1 is Save, use:\n```\nui_click_annotated(element_id=1)"
+    }
+  ]
+}

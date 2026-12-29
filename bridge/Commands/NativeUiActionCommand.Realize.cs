@@ -40,12 +40,17 @@ internal sealed partial class NativeUiActionCommand
         try
         {
             if (needsRealization) placeholder!.Realize();
+            var identity = NativeUiInvokeCommand.ReadRuntimeId(item);
+            if (needsRealization)
+            {
+                if (!ContainerHolds()) return Unconfirmed();
 
-            // A WPF item peer can report the grid as its logical parent and synthesize
-            // its name and ID from a detached wrapper. The same runtime identity must
-            // be reachable by walking down from the prepared container.
-            var realized = ReachableItem(container, pid, NativeUiInvokeCommand.ReadRuntimeId(item),
-                new NativeRootBoundary(windows, root));
+                // Refresh WPF's child view after it swaps a detached wrapper for a visual row.
+                // A same-name row may now sort first. Only the original runtime ID can pass below.
+                if (items.FindItemByProperty(null, property, _request.ItemValue!) is null) return Unconfirmed();
+            }
+
+            var realized = ReachableItem(container, pid, identity, new NativeRootBoundary(windows, root));
             if (realized is null || !realized.Properties.AutomationId.TryGetValue(out var elementId) || elementId is null)
                 return Unconfirmed();
             var matched = _request.ItemProperty switch
@@ -92,22 +97,24 @@ internal sealed partial class NativeUiActionCommand
     private static AutomationElement? ReachableItem(AutomationElement container, int pid, int[] identity,
         NativeRootBoundary boundary)
     {
-        var walker = container.Automation.TreeWalkerFactory.GetRawViewWalker();
+        using var activation = NativeUiLegacyDiscoveryCommand.SelectorCache(container).Activate();
+        var pending = new Queue<(AutomationElement Parent, int Depth)>();
+        pending.Enqueue((container, 0));
         var remaining = MaximumNodes;
-        return Visit(container, 0);
-
-        AutomationElement? Visit(AutomationElement parent, int depth)
+        while (pending.TryDequeue(out var level))
         {
-            for (var child = walker.GetFirstChild(parent); child is not null; child = walker.GetNextSibling(child))
+            foreach (var child in level.Parent.FindAllChildren())
             {
-                if (depth >= 128 || --remaining < 0 || !child.Properties.ProcessId.TryGetValue(out var owner) || owner != pid)
+                if (level.Depth >= 128 || --remaining < 0)
                     throw new InvalidOperationException("The realized item's container membership could not be established.");
+                if (!child.Properties.ProcessId.TryGetValue(out var owner) || owner != pid)
+                    throw new InvalidOperationException("The realized item is outside the bound process.");
                 if (!boundary.IsContentOfRoot(child)) continue;
                 if (NativeUiInvokeCommand.ReadRuntimeId(child).AsSpan().SequenceEqual(identity)) return child;
-                if (Visit(child, depth + 1) is { } match) return match;
+                pending.Enqueue((child, level.Depth + 1));
             }
-            return null;
         }
+        return null;
     }
 
     private static JsonObject NotRealized(string reason) => Succeeded(new JsonObject

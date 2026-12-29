@@ -137,6 +137,67 @@ internal static class NativeUiFallbackSelection
         return unconfirmed ? FallbackMatch.Unconfirmed : FallbackMatch.Confirmed;
     }
 
+    internal static (T Scope, T Target)? FindScoped<T, TChildren>(T window, Func<T, TChildren> children,
+        Func<TChildren, IEnumerable<T>> admitted, Func<T, FallbackMatch>? matchScope,
+        Func<T, FallbackMatch> matchTarget, Func<T, IReadOnlyList<T>>? projectXPath,
+        Func<T, T, bool> sameElement, Func<T, bool> stillMatchesXPath) where T : class
+    {
+        var frontier = new Queue<(T Parent, bool Inside)>();
+        var next = new Queue<(T Parent, bool Inside)>();
+        frontier.Enqueue((window, matchScope is null));
+        T? scope = matchScope is null ? window : null;
+        T? target = null;
+        Task<IReadOnlyList<T>>? projection = null;
+        void StartProjection(T root)
+        {
+            if (projectXPath is not null) projection = Task.Run(() => projectXPath(root));
+        }
+
+        // The control view can expose different descendants. Start it only on an admitted
+        // scope and join even when the ordinary search refuses or the provider fails.
+        IReadOnlyList<T>? exact = null;
+        try
+        {
+            if (scope is not null) StartProjection(scope);
+            while (frontier.Count != 0)
+            {
+                // A competing scope can be nested in the first scope. Inspect the whole level
+                // before asking any node for children, including those outside the scope.
+                foreach (var (group, inside) in FlaUIBridge.Commands.OwnedChildBatch.Read(frontier,
+                    branch => (children(branch.Parent), branch.Inside)))
+                {
+                    foreach (var child in admitted(group))
+                    {
+                        var root = matchScope?.Invoke(child) ?? FallbackMatch.Rejected;
+                        if (root == FallbackMatch.Unconfirmed || root == FallbackMatch.Confirmed && scope is not null) return null;
+                        if (root == FallbackMatch.Confirmed)
+                        {
+                            scope = child;
+                            StartProjection(child);
+                        }
+                        if (inside)
+                        {
+                            var match = matchTarget(child);
+                            if (match == FallbackMatch.Unconfirmed || match == FallbackMatch.Confirmed && target is not null) return null;
+                            if (match == FallbackMatch.Confirmed) target = child;
+                        }
+                        next.Enqueue((child, inside || root == FallbackMatch.Confirmed));
+                    }
+                }
+                (frontier, next) = (next, frontier);
+            }
+        }
+        finally
+        {
+            if (projection is not null) exact = projection.GetAwaiter().GetResult();
+        }
+        if (scope is null || target is null || projectXPath is not null &&
+            (exact is not { Count: 1 } || !sameElement(target, exact[0]))) return null;
+        if (matchScope is not null && matchScope(scope) != FallbackMatch.Confirmed) return null;
+        if (matchTarget(target) != FallbackMatch.Confirmed || projectXPath is not null && !stillMatchesXPath(target)) return null;
+        return (scope, target);
+    }
+
     private enum BatchTraversal
     {
         Foreign,

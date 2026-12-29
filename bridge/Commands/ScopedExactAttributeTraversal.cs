@@ -6,55 +6,52 @@ internal static partial class ScopedDiscoveryXPath
     internal const int MaximumResults = 4_096;
     internal const int MaximumAncestorSteps = 256;
 
-    /// <summary>
-    /// Accepts exactly one descendant step carrying one attribute equality —
-    /// <c>//*[@Attribute='value']</c>, either quote. Another step, a second predicate,
-    /// a positional index, a non-equality operator, an attribute the released navigator
-    /// does not expose, or a value this parser cannot delimit keeps the general
-    /// navigator, so no released expression changes meaning by taking this path.
-    /// </summary>
     internal static bool TryReadExactAttributePredicate(string xpath, out string attribute, out string expected)
     {
-        attribute = string.Empty;
-        expected = string.Empty;
-        const string prefix = "//*[@";
-        var expression = xpath.AsSpan().Trim(" \t\r\n");
-        if (!expression.StartsWith(prefix, StringComparison.Ordinal) || expression[^1] != ']')
-            return false;
-
-        var inner = expression[prefix.Length..^1];
-        var equals = inner.IndexOf('=');
-        if (equals <= 0)
-            return false;
-
-        var name = inner[..equals] switch
-        {
-            "AutomationId" => "AutomationId",
-            "Name" => "Name",
-            "ClassName" => "ClassName",
-            _ => null,
-        };
-        if (name is null) return false;
-
-        var quoted = inner[(equals + 1)..];
-        if (quoted.Length <= 2)
-            return false;
-        var quote = quoted[0];
-        if (quote is not ('\'' or '"') || quoted[^1] != quote)
-            return false;
-
-        var value = quoted[1..^1];
-        if (value.Length > 1_024 || value.Contains('[') || value.Contains(']') || value.Contains(quote))
-            return false;
-
-        attribute = name;
-        expected = value.ToString();
+        attribute = expected = string.Empty;
+        var predicates = ReadExactPredicates(xpath);
+        if (predicates is not { Count: 1 }) return false;
+        (attribute, expected) = predicates[0];
         return true;
+    }
+
+    internal static List<(string Attribute, string Value)>? ReadExactPredicates(string xpath)
+    {
+        const string prefix = "//*[";
+        var expression = xpath.AsSpan().Trim(" \t\r\n");
+        if (!expression.StartsWith(prefix, StringComparison.Ordinal) || expression[^1] != ']') return null;
+
+        var remaining = expression[prefix.Length..^1];
+        var predicates = new List<(string, string)>();
+        while (true)
+        {
+            var equals = remaining.IndexOf('=');
+            if (equals <= 0) return null;
+            var name = remaining[..equals] switch
+            {
+                "@AutomationId" => "AutomationId",
+                "@Name" => "Name",
+                "@ClassName" => "ClassName",
+                _ => null,
+            };
+            remaining = remaining[(equals + 1)..];
+            if (name is null || remaining.IsEmpty || remaining[0] is not ('\'' or '"')) return null;
+            var quote = remaining[0];
+            remaining = remaining[1..];
+            var end = remaining.IndexOf(quote);
+            if (end is <= 0 or > 1_024 || remaining[..end].IndexOfAny('[', ']') >= 0) return null;
+            predicates.Add((name, remaining[..end].ToString()));
+            remaining = remaining[(end + 1)..];
+            if (remaining.IsEmpty) return predicates;
+            const string conjunction = " and ";
+            if (!remaining.StartsWith(conjunction, StringComparison.Ordinal)) return null;
+            remaining = remaining[conjunction.Length..];
+        }
     }
 }
 
 /// <summary>
-/// One lazy preorder walk over a scoped subtree answering a single attribute equality, in
+/// One lazy preorder walk over a scoped subtree answering exact attribute equalities, in
 /// document order. Each provider step is charged before it is asked for, and a cursor is
 /// retained only while a deeper level is unfinished, so a wide level costs one sibling
 /// step at a time rather than a materialized child list.
@@ -76,7 +73,28 @@ internal static class ScopedExactAttributeTraversal
         Func<T, bool> separated,
         Func<T, string?> readAttribute,
         string expected,
+        bool firstOnly, Func<T, bool> stillRooted) where T : class =>
+        SelectWhere(root, step, owned, separated, node => string.Equals(readAttribute(node), expected, StringComparison.Ordinal),
+            firstOnly, stillRooted);
+
+    internal static IReadOnlyList<T> SelectPredicates<T>(
+        T root, Func<T, bool, T?> step, Func<T, bool> owned, Func<T, bool> separated,
+        Func<T, string, string?> read, List<(string Attribute, string Value)> predicates,
         bool firstOnly, Func<T, bool> stillRooted) where T : class
+    {
+        bool Matches(T node)
+        {
+            foreach (var (attribute, value) in predicates)
+                if (!string.Equals(read(node, attribute), value, StringComparison.Ordinal)) return false;
+            return true;
+        }
+
+        return SelectWhere(root, step, owned, separated, Matches, firstOnly, stillRooted);
+    }
+
+    private static IReadOnlyList<T> SelectWhere<T>(
+        T root, Func<T, bool, T?> step, Func<T, bool> owned, Func<T, bool> separated,
+        Func<T, bool> matches, bool firstOnly, Func<T, bool> stillRooted) where T : class
     {
         var result = new List<T>();
         var moves = 0;
@@ -101,7 +119,7 @@ internal static class ScopedExactAttributeTraversal
         var node = Move(root, true, 1); // The navigator's root is not an XPath element.
         while (node is not null)
         {
-            if (string.Equals(readAttribute(node), expected, StringComparison.Ordinal))
+            if (matches(node))
             {
                 if (result.Count >= ScopedDiscoveryXPath.MaximumResults)
                     throw new InvalidOperationException("XPath result exceeds the observation limit.");

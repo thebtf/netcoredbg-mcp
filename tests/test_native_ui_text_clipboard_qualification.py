@@ -186,19 +186,43 @@ def test_native_attach_uses_the_verified_staged_image_and_its_own_retirement(tmp
             _replay_cleanup(*args)
 
 
-@pytest.mark.skipif(os.name != "nt", reason="the staging lookup is a Windows product path")
-def test_staging_parent_is_measured_in_the_peer_environment(tmp_path, monkeypatch):
+def test_disposable_profile_has_a_local_folder_before_staging_lookup(tmp_path, monkeypatch):
     from . import native_provider_fields as fields
 
-    shell = tmp_path / "pwsh.exe"
-    shell.write_bytes(b"")
+    profile = tmp_path / "isolated"
+    profile.mkdir()
+    env = dict.fromkeys(("USERPROFILE", "LOCALAPPDATA", "TEMP"), str(profile))
+    monkeypatch.setattr(fields.shutil, "which", lambda _: "pwsh")
+    monkeypatch.setattr(fields.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+
+    def lookup(command, **options):
+        local = Path(options["env"]["USERPROFILE"]) / "AppData" / "Local"
+        output = rb"C:\isolated\AppData\Local" if local.is_dir() else b""
+        return subprocess.CompletedProcess(command, 0, output, b"")
+
+    monkeypatch.setattr(fields.subprocess, "run", lookup)
+    assert fields.staging_parent(env, tmp_path) == PureWindowsPath(r"C:\isolated\AppData\Local")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the staging lookup is a Windows product path")
+@pytest.mark.parametrize("has_pwsh", [True, False])
+def test_staging_parent_is_measured_in_the_peer_environment(tmp_path, monkeypatch, has_pwsh):
+    from . import native_provider_fields as fields
+
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    inbox = tmp_path / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    inbox.parent.mkdir(parents=True)
+    inbox.touch()
+    shell = tmp_path / "pwsh.exe" if has_pwsh else inbox
+    if has_pwsh:
+        shell.touch()
     seen = {}
 
     def run(command, **options):
         seen.update(command=command, **options)
         return subprocess.CompletedProcess(command, 0, r"C:\Users\Élodie\AppData\Local".encode("utf-8"), b"")
 
-    monkeypatch.setattr(fields.shutil, "which", lambda name: str(shell) if name == "pwsh" else None)
+    monkeypatch.setattr(fields.shutil, "which", lambda name: str(shell) if has_pwsh and name == "pwsh" else None)
     monkeypatch.setattr(fields.subprocess, "run", run)
     env = {"SystemRoot": r"C:\Windows", "WINDIR": r"C:\Windows", "PATH": rf"{tmp_path};C:\Windows\System32",
            "LOCALAPPDATA": rf"{tmp_path}\peer-home"}
@@ -220,7 +244,13 @@ def test_staging_parent_refuses_an_untrusted_lookup(tmp_path, monkeypatch, defec
 
     shell = tmp_path / "pwsh.exe"
     shell.write_bytes(b"")
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
     monkeypatch.setattr(fields.shutil, "which", lambda name: None if defect == "missing" else str(shell))
+    if defect == "missing":
+        monkeypatch.setattr(fields.subprocess, "run", lambda *args, **kwargs: pytest.fail("no shell available"))
+        with pytest.raises(ValueError, match="staging lookup shell is unavailable"):
+            fields.staging_parent({"SystemRoot": str(tmp_path)}, tmp_path)
+        return
     reply = {"failed": (1, b"", b"boom"), "stderr": (0, b"C:\\Users\\runneradmin\\AppData\\Local\r\n", b"warning"),
              "empty": (0, b"\r\n", b""), "relative": (0, b"AppData\\Local\r\n", b""),
              "multiline": (0, b"C:\\Users\\a\r\nC:\\Users\\b\r\n", b""),

@@ -218,6 +218,49 @@ public sealed class NativeSceneBridgeLifecycleTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task ActionPipe_CancellationPreservesTheCommitBoundary(bool gesture, bool afterCommit)
+    {
+        if (gesture && !OperatingSystem.IsWindows()) return;
+        using var deadline = new CancellationTokenSource(TestTimeout);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        await using var observer = new LocalNamedPipeObserver();
+        await using var client = NativeUiInvokeBridgeClientDriver.Create(observer.PipeName);
+        using var helper = System.Diagnostics.Process.GetCurrentProcess();
+        var request = new JsonObject { ["operation"] = "prepare_action", ["action"] = "toggle", ["selector"] = new JsonObject { ["automation_id"] = "Check" } };
+        var pending = gesture
+            ? client.SendGridGestureAsync(AuthorizationNonce, request, helper, cancellation.Token)
+            : client.SendActionAsync(AuthorizationNonce, request, cancellation.Token);
+        var prepare = await observer.ReadRequestAsync(deadline.Token);
+        if (afterCommit)
+        {
+            await observer.WriteResponseAsync(ResponseFor(prepare, new JsonObject
+            {
+                ["status"] = "ready", ["elementRuntimeId"] = new JsonArray(3, 17),
+            }), deadline.Token);
+            Assert.Equal("action", Text((await observer.ReadRequestAsync(deadline.Token)).Request["operation"]));
+        }
+        cancellation.Cancel();
+        if (afterCommit) Assert.Equal("unknown", Text((await pending)["status"]));
+        else await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        await observer.AssertClientDisconnectedAsync(deadline.Token);
+    }
+
+    [Theory]
+    [InlineData("UI_ACTION_TIMEOUT", true, false, "timed out")]
+    [InlineData("UI_ACTION_CANCELLED", false, true, "timed out")]
+    [InlineData("UI_ACTION_CANCELLED", false, false, "was cancelled")]
+    public void ActionCompletion_ReportsInterruptionBeforeDispatch(string code, bool current, bool deadlineExpired, string reason)
+    {
+        var refusal = new JsonObject { ["status"] = "refused", ["code"] = code };
+        var completion = PublicActionCompletion(refusal, current, deadlineExpired: deadlineExpired);
+        var error = completion.StructuredContent!.Value.GetProperty("error").GetString();
+        Assert.Equal($"The UI action {reason} before dispatch.", error);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ActionPipe_PreservesAnExplicitProviderFailure(bool afterCommit)
@@ -249,7 +292,7 @@ public sealed class NativeSceneBridgeLifecycleTests
         await observer.AssertClientDisconnectedAsync(deadline.Token);
     }
 
-    private static ModelContextProtocol.Protocol.CallToolResult PublicActionCompletion(JsonObject transport, bool current, string action = "Toggle")
+    private static ModelContextProtocol.Protocol.CallToolResult PublicActionCompletion(JsonObject transport, bool current, string action = "Toggle", bool deadlineExpired = false)
     {
         const string assemblyName = "NetCoreDbg.Mcp.Stateless";
         var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(
@@ -257,7 +300,7 @@ public sealed class NativeSceneBridgeLifecycleTests
         var type = assembly.GetType(assemblyName + ".Program+DebugSessionRegistry", throwOnError: true)!;
         var method = type.GetMethod("LegacyActionCompletionIssue", BindingFlags.Static | BindingFlags.NonPublic)!;
         var kind = Enum.Parse(method.GetParameters()[0].ParameterType, action);
-        return (ModelContextProtocol.Protocol.CallToolResult)method.Invoke(null, [kind, transport, current, "running"])!;
+        return (ModelContextProtocol.Protocol.CallToolResult)method.Invoke(null, [kind, transport, current, "running", deadlineExpired])!;
     }
 
     [Fact]
@@ -922,6 +965,10 @@ public sealed class NativeSceneBridgeLifecycleTests
             string nonce, JsonObject request, CancellationToken cancellationToken, Func<bool>? authorizeDispatch = null) =>
             Assert.IsAssignableFrom<Task<JsonObject>>(
                 _sendAsync.Invoke(_client, [nonce, request, authorizeDispatch ?? (Func<bool>)(() => true), cancellationToken]));
+
+        internal Task<JsonObject> SendGridGestureAsync(string nonce, JsonObject request, System.Diagnostics.Process helper, CancellationToken token) =>
+            Assert.IsAssignableFrom<Task<JsonObject>>(_client.GetType().GetMethod("SendGridGestureAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(_client, [nonce, request, (Func<bool>)(() => true), helper, token]));
 
         internal Task<JsonObject> SendActionAsync(string nonce, JsonObject request, CancellationToken token) =>
             Assert.IsAssignableFrom<Task<JsonObject>>(_client.GetType().GetMethod("SendActionAsync",

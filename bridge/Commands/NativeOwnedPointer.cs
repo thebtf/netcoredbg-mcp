@@ -158,9 +158,10 @@ internal static class NativeOwnedPointer
                 GetWindowRect(Window, out var bounds) && bounds == WindowBounds && Uncovered(Window, Point) &&
                 OwnedHit(Window, Pid, Point) == Receiver && GetAsyncKeyState(1) >= 0;
             bool InFront() => GetForegroundWindow() == Window && IsOwnedRoot(Window, Pid);
-            if (!stillResolves()) return Failed("The click selector or point changed before foreground preparation.");
-            if (!NativeReceiverCurrent()) return Failed("The original physical receiver could not be verified before foreground preparation.");
             var foreground = GetForegroundWindow();
+            if (foreground != Window && !stillResolves()) return Failed("The click selector or point changed before foreground preparation.");
+            if (!NativeReceiverCurrent() || GetForegroundWindow() != foreground)
+                return Failed("The original physical receiver could not be verified before foreground preparation.");
             using var prior = stealth ? ForegroundPin.TryCapture(foreground) : null;
             if (stealth && prior is null) return Failed("The previous foreground window could not be pinned; no click was dispatched.");
             var restoreNeeded = false;

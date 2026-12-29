@@ -91,11 +91,50 @@ public sealed class ScopedDiscoveryXPathTests
     [InlineData("//*[contains(@Name,'X')]")]
     [InlineData("//*[@AutomationId='X]]")]
     [InlineData("//*[@AutomationId='X' or @Name='Y']")]
-    public void EveryExpressionOutsideOneAttributeEqualityKeepsTheGeneralNavigator(string xpath)
+    [InlineData("//*[@AutomationId='X' and @Name!='Y']")]
+    [InlineData("//*[@AutomationId='X' and @Name='Y' or @Name='Z']")]
+    [InlineData("//*[@AutomationId='X' and @ControlType='Button']")]
+    [InlineData("//*[@AutomationId='X' and @Name='Y'][1]")]
+    [InlineData("//*[@AutomationId='X' and @Name='Y\"]")]
+    [InlineData("//*[@AutomationId='X' and ]")]
+    public void ExpressionsOutsideExactConjunctionsKeepTheGeneralNavigator(string xpath) =>
+        Assert.Null(ParsePredicates(xpath));
+
+    private static List<(string Attribute, string Value)>? ParsePredicates(string xpath) =>
+        (List<(string, string)>?)BridgeType("FlaUIBridge.Commands.ScopedDiscoveryXPath")
+            .GetMethod("ReadExactPredicates", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [xpath]);
+
+    [Fact]
+    public void QuotesAndConjunctionTextInsideLiteralsArePreserved()
     {
-        var parse = BridgeType("FlaUIBridge.Commands.ScopedDiscoveryXPath")
-            .GetMethod("TryReadExactAttributePredicate", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
-        Assert.False((bool)parse.Invoke(null, [xpath, null, null])!);
+        var predicates = ParsePredicates("//*[@Name=\"A's and B\" and @ClassName='a\"b' and @AutomationId='x=y']");
+        Assert.Equal([("Name", "A's and B"), ("ClassName", "a\"b"), ("AutomationId", "x=y")], predicates);
+    }
+
+    [Fact]
+    public void PointerConjunctionRequiresBothAttributesOnEachOwnedMatch()
+    {
+        const string xpath = "//*[@AutomationId='PointerTarget' and @Name='Pointer target']";
+        var predicates = ParsePredicates(xpath);
+        Assert.NotNull(predicates);
+        var (children, siblings) = Relations(Scene());
+        var asked = new List<string>();
+        string Read(string node, string attribute) => attribute switch
+        {
+            "AutomationId" when node != "Row1" => "PointerTarget",
+            "Name" when node is "Row1" or "MarkerTop" or "MarkerNested" or "MarkerForeign" => "Pointer target",
+            _ => "other",
+        };
+        var select = BridgeType("FlaUIBridge.Commands.ScopedExactAttributeTraversal")
+            .GetMethod("SelectPredicates", BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(typeof(string));
+        var matches = (IReadOnlyList<string>)select.Invoke(null,
+        [
+            "ScopedRoot", Traversal(children, siblings, asked), (Func<string, bool>)(_ => true),
+            (Func<string, bool>)(node => node == "ForeignKey"), (Func<string, string, string>)Read,
+            predicates, false, (Func<string, bool>)(_ => true),
+        ])!;
+        Assert.Equal(["MarkerTop", "MarkerNested"], matches);
+        Assert.DoesNotContain("first:ForeignKey", asked);
     }
 
     /// <summary>

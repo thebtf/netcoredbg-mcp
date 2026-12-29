@@ -626,6 +626,11 @@ internal sealed class DiscoveryScene
                     ComposedCapture.ProtectWindow(new WindowInteropHelper(captureWindow).Handle) || Refuse("capture protection failed");
             case DiscoveryContract.SnapshotSample:
                 return _snapshotScene is not null || _keyboard is not null || _theme is not null || Refuse("snapshot scene not enabled");
+            case DiscoveryContract.SnapshotFocusChanged:
+            case DiscoveryContract.SnapshotFocusKept:
+                return _snapshotScene is not null && _main?.Activate() == true &&
+                    _snapshotScene.FocusButton(command.Action == DiscoveryContract.SnapshotFocusKept)
+                    || Refuse("snapshot control could not receive keyboard focus");
             case DiscoveryContract.SnapshotChange:
                 return _snapshotScene?.Change() == true || Refuse("no unchanged snapshot scene");
             case DiscoveryContract.SnapshotRestore:
@@ -958,7 +963,11 @@ internal sealed class DiscoveryScene
             if (_virtualGrid.ScopeReplacement is { } scope)
                 observation["virtualGridScopeReplacement"] = scope.DeepClone();
         }
-        if (_snapshotScene is not null) observation["snapshotControls"] = _snapshotScene.Observe();
+        if (_snapshotScene is not null)
+        {
+            observation["snapshotControls"] = _snapshotScene.Observe();
+            observation["snapshotFocusedId"] = _snapshotScene.FocusedId;
+        }
         if (_snapshotScene?.ObserveLarge() is { } large) observation["snapshotLargeText"] = large;
         if (_namedButton is { IsLoaded: true } button && System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(button) is { } peer)
             observation["namedButton"] = new System.Text.Json.Nodes.JsonObject

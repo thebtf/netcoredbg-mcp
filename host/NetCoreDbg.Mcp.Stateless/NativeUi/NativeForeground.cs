@@ -369,7 +369,7 @@ internal static class NativeForeground
             process.Refresh();
             if (process.HasExited || NativeUiFallbackDiscovery.ProcessIdentity(process.Id, process.StartTime.ToUniversalTime().Ticks) != launch.ProcessIdentity ||
                 Owner(hwnd) != launch.ProcessId || GetAncestor(hwnd, 2) != hwnd || !IsWindowVisible(hwnd)) return false;
-            if (automation is null) return process.MainWindowHandle == hwnd;
+            if (automation is null) return FlaUIBridge.Commands.NativeApplicationWindow.Resolve(process) == hwnd;
             if (GetWindowThreadProcessId(hwnd, out var beforePid) != thread || beforePid != launch.ProcessId) return false;
             var root = automation.ElementFromHandle(hwnd);
             return root.CurrentProcessId == launch.ProcessId && new IntPtr(root.CurrentNativeWindowHandle) == hwnd &&

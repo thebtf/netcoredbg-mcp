@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import cast
 
@@ -57,14 +58,27 @@ def test_windows_archive_binds_dotnet_exe_and_normalized_windows_paths():
     assert observer.require_refused_wire(held, final, program, cwd, "witness", platform="windows-x64") == 5
 
 
-def test_linux_archive_does_not_fold_case_when_replayed_on_windows():
-    program, cwd = "/srv/Stage/Fixture.dll", "/srv/Stage"
-    held, final = transcript(program, cwd)
-    held[4] = final[4] = wire("request", "launch", 4, arguments={
-        "program": "/srv/stage/Fixture.dll", "args": ["witness"], "cwd": cwd,
-    })
+@pytest.mark.parametrize("platform", ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64"])
+@pytest.mark.parametrize("hosted", [False, True])
+def test_posix_archive_requires_the_original_program_case_and_refusal(platform, hosted):
+    cwd = PurePosixPath("/srv/Stage")
+    program = cwd / "Fixture.dll"
+    held, final = transcript(program, cwd, hosted=hosted)
+    assert observer.require_refused_wire(
+        held, final, program, cwd, "witness", platform=platform,
+    ) == 5
     with pytest.raises(ValueError, match="did not acknowledge the staged console"):
-        observer.require_refused_wire(held, final, program, cwd, "witness", platform="linux-x64")
+        observer.require_refused_wire(
+            held, final, cwd / "fixture.dll", cwd, "witness", platform=platform,
+        )
+
+
+def test_startup_rejects_an_unregistered_platform():
+    cwd = PurePosixPath("/srv/Stage")
+    program = cwd / "Fixture.dll"
+    held, final = transcript(program, cwd)
+    with pytest.raises(ValueError, match="Unknown startup capture platform"):
+        observer.require_refused_wire(held, final, program, cwd, "witness", platform="macos-other")
 
 
 @pytest.mark.parametrize("case", ["duplicate", "success", "wrong-request", "before-release", "different-target", "ran"])

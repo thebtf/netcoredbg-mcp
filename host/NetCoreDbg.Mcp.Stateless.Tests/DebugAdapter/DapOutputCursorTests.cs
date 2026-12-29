@@ -50,6 +50,105 @@ public sealed class DapOutputCursorTests
     }
 
     [Fact]
+    public async Task IdleDurableCursorFollowsOnlyTheFirstLaunchOwnedByItsRun()
+    {
+        const string prefix = "NetCoreDbg.Mcp.Stateless.DebugAdapter.";
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        Type ProductType(string name) => Output.ProductAssembly.GetType(prefix + name, throwOnError: true)!;
+        var facade = Activator.CreateInstance(ProductType("LegacyRuntimeSmokeFacade"), nonPublic: true)!;
+        var effect = Activator.CreateInstance(ProductType("LegacyRuntimeSmokeEffect"), nonPublic: true)!;
+        var runs = facade.GetType().GetField("_runs", instance)!.GetValue(facade)!;
+        var finish = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Func<JsonObject, CancellationToken, Task<JsonObject>> runner = (_, token) => finish.Task.WaitAsync(token);
+        var plan = new JsonObject { ["schema"] = "netcoredbg.runtime_smoke.v2" };
+        var started = (JsonObject)runs.GetType().GetMethod("StartWithRunner", instance)!.Invoke(runs, [plan, "owner", runner, effect])!;
+        string runId = started["run_id"]!.GetValue<string>();
+        var observe = facade.GetType().GetMethod("Observe", instance)!;
+        JsonObject Request(string tool, object arguments, object? output = null, string owner = "owner") =>
+            (JsonObject)observe.Invoke(facade, [tool,
+                JsonSerializer.SerializeToElement(arguments).EnumerateObject().ToDictionary(p => p.Name, p => p.Value), owner, output, null])!;
+        const string mark = "runtime_smoke_mark_event_cursor";
+        const string read = "runtime_smoke_get_event_delta";
+        try
+        {
+            var cursor = Request(mark, new { run_id = runId, agent_mode = true })["cursor"];
+            var sources = cursor?["sources"];
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""
+                {
+                    "debug_output": {"after_sequence":0,"trimmed_before":0},
+                    "trace_source": {"after_timestamp":null,"after_ordinal":0,"global_after_timestamp":null,
+                        "global_after_ordinal":0,"tracepoint_id":null,"buffer_start_timestamp":null,
+                        "buffer_size":0,"append_generation":0,"drop_generation":0},
+                    "app_diagnostics": {"after_index":0,"entry_count":0}
+                }
+                """), sources));
+            var inherited = Request(mark, new { run_id = runId, agent_mode = true, include_debug_output = (bool?)null,
+                include_trace_source = (bool?)null, include_app_diagnostics = (bool?)null });
+            Assert.True(JsonNode.DeepEquals(sources, inherited["cursor"]?["sources"]));
+            Assert.Null(Request(mark, new { run_id = runId, agent_mode = false, include_debug_output = (bool?)null })["cursor"]?["sources"]);
+            var outputOnly = Request(mark, new { run_id = runId, agent_mode = true, include_trace_source = false, include_app_diagnostics = false });
+            Assert.Equal("debug_output", Assert.Single(outputOnly["cursor"]!["sources"]!.AsObject()).Key);
+            var traceOnly = Request(mark, new { run_id = runId, include_trace_source = true })["cursor"]!;
+            Assert.Equal("trace_source", Assert.Single(traceOnly["sources"]!.AsObject()).Key);
+            var withoutOutput = Request(mark, new { run_id = runId, agent_mode = true, include_debug_output = false });
+            Assert.Null(withoutOutput["cursor"]!["sources"]!["debug_output"]);
+            traceOnly["sources"]!["trace_source"]!.AsObject().Remove("after_timestamp");
+            Assert.Equal("INVALID_SETUP", (string?)Request(read, new { cursor = traceOnly })["status"]);
+
+            var delta = Request(read, new { cursor, event_limit = 7 });
+            Assert.True(JsonNode.DeepEquals(sources, delta["cursor"]?["sources"]));
+            var emptyPage = JsonNode.Parse("""
+                {"entries":[],"available":0,"limit":7,"limited":false,"stale_cursor":false,"dropped_count":0}
+                """)!.AsObject();
+            Assert.True(JsonNode.DeepEquals(emptyPage, delta["source_deltas"]?["debug_output"]));
+            Assert.True(JsonNode.DeepEquals(emptyPage, delta["source_deltas"]?["app_diagnostics"]));
+            emptyPage["truncated"] = false;
+            Assert.True(JsonNode.DeepEquals(emptyPage, delta["source_deltas"]?["trace_source"]));
+            Assert.Null(Request(read, new { cursor }, owner: "foreign")["source_deltas"]);
+
+            var replacement = new Output();
+            replacement.Append("must not leak", "stdout", 27);
+            var origin = Activator.CreateInstance(ProductType("LegacySmokeDebuggerOrigin"), [7L, "replacement"])!;
+            var source = Activator.CreateInstance(ProductType("LegacySmokeOutputSource"), [origin, replacement.Buffer])!;
+            Assert.True(JsonNode.DeepEquals(sources, Request(mark, new { run_id = runId, agent_mode = true }, source)["cursor"]?["sources"]));
+            effect.GetType().GetProperty("CursorOrigin", instance)!.SetValue(effect, origin);
+            var later = Request(read, new { cursor = delta["cursor"] }, source);
+            Assert.True(JsonNode.DeepEquals(sources, later["cursor"]?["sources"]));
+            Assert.Empty(later["source_deltas"]!["debug_output"]!["entries"]!.AsArray());
+            Assert.Empty(later["source_deltas"]!["trace_source"]!["entries"]!.AsArray());
+
+            var launched = new Output();
+            launched.Append("first line from this run", "stdout", 0);
+            launched.Append("second line", "stdout", 0);
+            var owned = Activator.CreateInstance(ProductType("LegacySmokeDebuggerOrigin"), [8L, "own-launch"])!;
+            var ownSource = Activator.CreateInstance(ProductType("LegacySmokeOutputSource"), [owned, launched.Buffer])!;
+            var publish = effect.GetType().GetMethod("PublishLaunch", instance)!;
+            publish.Invoke(effect, [owned, 17L]);
+            var first = Request(read, new { cursor, event_limit = 1 }, ownSource);
+            var page = first["source_deltas"]!["debug_output"]!;
+            Assert.Equal("first line from this run", (string?)page["entries"]![0]!["text"]);
+            Assert.True((bool?)page["limited"]);
+            Assert.Equal("own-launch", (string?)first["cursor"]!["sources"]!["debug_output"]!["session"]!["session_id"]);
+            var next = Request(read, new { cursor = first["cursor"] }, ownSource);
+            Assert.Equal("second line", (string?)next["source_deltas"]!["debug_output"]!["entries"]![0]!["text"]);
+            publish.Invoke(effect, [origin, 23L]);
+            foreach (var markToRead in new[] { cursor, first["cursor"] })
+            {
+                var stale = Request(read, new { cursor = markToRead }, source);
+                Assert.Empty(stale["source_deltas"]!["debug_output"]!["entries"]!.AsArray());
+                Assert.True((bool?)stale["source_deltas"]!["debug_output"]!["stale_cursor"]);
+            }
+        }
+        finally
+        {
+            finish.SetResult(new JsonObject { ["status"] = "PASS", ["cleanup"] = new JsonObject { ["status"] = "PASS" } });
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            _ = await (Task<JsonObject>)runs.GetType().GetMethod("WaitForResultAsync", instance)!
+                .Invoke(runs, [runId, "owner", 5000, 100, 0, 1, deadline.Token])!;
+        }
+    }
+
+    [Fact]
     public async Task DurableCursorReturnsOriginalEntriesButNeverReadsAReplacementOrForeignRun()
     {
         const string prefix = "NetCoreDbg.Mcp.Stateless.DebugAdapter.";
@@ -97,6 +196,18 @@ public sealed class DapOutputCursorTests
         var stale = Request("runtime_smoke_get_event_delta", read, newSource)["source_deltas"]?["debug_output"];
         Assert.True((bool?)stale?["stale_cursor"]);
         Assert.Empty(Assert.IsType<JsonArray>(stale?["entries"]));
+        var next = Request("runtime_smoke_mark_event_cursor", new { run_id = runId, include_debug_output = true }, firstSource)["cursor"];
+        for (int i = 0; i < 430; i++) original.Append("message", "stdout", i);
+        var first = Request("runtime_smoke_get_event_delta", new { cursor = next, event_limit = 129 }, firstSource);
+        var page = first["source_deltas"]!["debug_output"]!;
+        Assert.True((bool?)page["limited"]);
+        Assert.Equal(129, page["entries"]!.AsArray().Count);
+        var more = Request("runtime_smoke_get_event_delta", new { cursor = first["cursor"], event_limit = int.MaxValue }, firstSource);
+        var rest = more["source_deltas"]!["debug_output"]!;
+        Assert.False((bool?)rest["limited"]);
+        Assert.Equal(int.MaxValue, (int?)rest["limit"]);
+        Assert.Equal(Enumerable.Range(0, 430), page["entries"]!.AsArray().Concat(rest["entries"]!.AsArray())
+            .Select(e => e!["variables_reference"]!.GetValue<int>()));
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         _ = await (Task<JsonObject>)runs.GetType().GetMethod("WaitForResultAsync", instance)!
             .Invoke(runs, [runId, "owner", 5000, 100, 0, 1, deadline.Token])!;

@@ -8,6 +8,7 @@ import ntpath
 import os
 import subprocess
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import psutil
@@ -15,6 +16,7 @@ import psutil
 from . import native_installed_pair as pair
 from .installed_python_reference import REFERENCE, TESTS
 from .installed_reference_consumer import PROTOCOL, require
+from .native_debugger_platforms import ADDITIONAL, admit_assembled, assembled_label, replay_platform
 from .native_expression_family import consumer_family, family_empty, wait_for_family
 from .native_replacement_verify import digest, encoded
 from .native_protocol_subscriptions import NotificationWire
@@ -333,12 +335,29 @@ def require_owned_lifetime(record, label, platform, *, profile=None, dialect=Non
     require_terminal_family(record, label, platform, profile=profile, dialect=dialect)
 
 
+def darwin_family_empty(record):
+    family = record.get("processFamily")
+    if not isinstance(family, dict) or family.get("kind") != "darwin-session-and-lineage":
+        return False
+    peer = record.get("peerPid")
+    observed = family.get("lineage", {})
+    return (type(family.get("observerPid")) is int and family["observerPid"] > 0
+            and family.get("group") == peer == record.get("sessionAtBirth") == record.get("groupAtBirth")
+            and family.get("birth") == record.get("peerBirth")
+            and family.get("groupGone") is True and observed.get("complete") is True
+            and observed.get("windowComplete") is True and observed.get("remaining") == []
+            and observed.get("unidentifiedPids") == []
+            and any(row["pid"] == peer and row["birth"] == family["birth"]
+                    for row in observed.get("observed", ())))
+
+
 def require_terminal_family(record, label, platform, *, profile, dialect):
     require(not record.get("closeTimedOut"), f"{label} timed out closing its original stdio")
     family = record.get("processFamily")
     require(type(record.get("peerPid")) is int and record["peerPid"] > 0
             and type(record.get("peerBirth")) in (int, float) and record["peerBirth"] > 0
-            and "ownershipError" not in record and family_empty(platform, family)
+            and "ownershipError" not in record
+            and (darwin_family_empty(record) if platform.startswith("macos-") else family_empty(platform, family))
             and family["observerPid"] != record["peerPid"],
             f"{label} did not prove its original owned lifetime drained: {record.get('ownershipError', family)}")
     if profile is not None:
@@ -531,6 +550,13 @@ def hosted_work():
         and env.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp",
         "hosted project runner required",
     )
+    if env.get("GITHUB_JOB") == "candidate-debugger":
+        require(not any(key in env for key in (*NCD007_IDENTITY, *NCD043_IDENTITY)),
+                "conflicting assembly debugger identity")
+        platform = assembled_label(env.get("RUNNER_OS"), env.get("RUNNER_ARCH"))
+        work = admit_assembled(platform)
+        require(work.is_dir() and work.resolve(strict=True) == work, "invalid registered debugger root")
+        return platform, work
     platform = {"Windows": "windows-x64", "Linux": "linux-x64"}.get(env.get("RUNNER_OS"))
     require(platform is not None, "invalid hosted platform")
     debugger_job = env.get("GITHUB_JOB") == "debugger-qualification"
@@ -550,7 +576,8 @@ def hosted_work():
 
 def installed_side(platform, work, peer, arguments):
     windows = platform == "windows-x64"
-    native = work / "install" / ("NetCoreDbg.Mcp.Stateless.exe" if windows else "NetCoreDbg.Mcp.Stateless")
+    directory = "installed" if os.environ.get("GITHUB_JOB") == "candidate-debugger" else "install"
+    native = work / directory / ("NetCoreDbg.Mcp.Stateless.exe" if windows else "NetCoreDbg.Mcp.Stateless")
     reference = work / "reference/env" / ("Scripts/netcoredbg-mcp.exe" if windows else "bin/netcoredbg-mcp")
     require(peer.resolve(strict=True) == peer and peer.is_file() and (
         (peer == native and list(arguments) == ["--legacy-compat"]) or (peer == reference and not arguments)),
@@ -595,10 +622,20 @@ async def capture(peer, arguments, workspace, env, *, observe_family, profile=NE
     outcomes = {}
     for dialect, observe in dialects:
         stderr = workspace / (dialect + ".stderr")
-        with stderr.open("xb") as log:
+        async with AsyncExitStack() as stack:
+            log = stack.enter_context(stderr.open("xb"))
+            family = None
+            process_options = {}
+            if platform.startswith("macos-"):
+                from .native_install_journey import Family
+
+                family = Family()
+                await stack.enter_async_context(family.monitor_shutdown())
+                process_options["start_new_session"] = True
             proc = await asyncio.create_subprocess_exec(str(peer), *arguments, cwd=workspace, env=env,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
-                limit=4 * 1024 * 1024, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                limit=4 * 1024 * 1024, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                **process_options)
             wire = NotificationWire(proc)
             result: dict = {
                 "frames": wire.frames, "exchanges": wire.exchanges,
@@ -607,6 +644,11 @@ async def capture(peer, arguments, workspace, env, *, observe_family, profile=NE
             }
             try:
                 result["peerBirth"] = psutil.Process(proc.pid).create_time()
+                if family is not None:
+                    result.update(groupAtBirth=os.getpgid(proc.pid), sessionAtBirth=os.getsid(proc.pid))
+                    require(result["groupAtBirth"] == result["sessionAtBirth"] == proc.pid and family.sample()
+                            and family.identities().get(proc.pid) == result["peerBirth"],
+                            "Cannot attest the original private Darwin session")
                 async with asyncio.timeout(60):
                     result["observation"] = await observe(wire, markers)
             except (ValueError, KeyError, OSError, TimeoutError, psutil.Error) as exc:
@@ -642,18 +684,30 @@ async def capture(peer, arguments, workspace, env, *, observe_family, profile=NE
                 else:
                     # The peer was reaped. A separate kernel witness can still find an EOF-time orphan.
                     try:
-                        initial = observe_family()
-                        if not family_empty(platform, initial):
-                            result["processFamilyBeforeDrain"] = initial
-                        result["processFamily"] = await wait_for_family(platform, observe_family, initial)
+                        if family is not None:
+                            lineage = await family.closed()
+                            group_gone = False
+                            if result.get("groupAtBirth") == result.get("sessionAtBirth") == proc.pid:
+                                try:
+                                    os.killpg(proc.pid, 0)  # Existence only. Do not send a signal to the group.
+                                except ProcessLookupError:
+                                    group_gone = True
+                            result["processFamily"] = {"kind": "darwin-session-and-lineage", "observerPid": os.getpid(),
+                                                       "group": proc.pid, "birth": result.get("peerBirth"),
+                                                       "groupGone": group_gone, "lineage": lineage}
+                        else:
+                            initial = observe_family()
+                            if not family_empty(platform, initial):
+                                result["processFamilyBeforeDrain"] = initial
+                            result["processFamily"] = await wait_for_family(platform, observe_family, initial)
                     except OSError as exc:
                         result["ownershipError"] = f"{type(exc).__name__}: {exc}"
                 result["forced"] = forced
             outcomes[dialect] = result
-            family = result.get("processFamily")
-            if family is not None:
-                family.update(profile=profile, dialect=dialect, connectionSha256=connection_digest(result))
-            if not family_empty(platform, family):
+            witness = result.get("processFamily")
+            if witness is not None:
+                witness.update(profile=profile, dialect=dialect, connectionSha256=connection_digest(result))
+            if not (darwin_family_empty(result) if family is not None else family_empty(platform, witness)):
                 break
     if profile == ROOTS_FALLBACK:
         require(all((workspace / file).read_bytes() == (marker + "\n").encode("utf-8")
@@ -671,7 +725,9 @@ def capture_installed(profile, peer, arguments, workspace, adapter, retain, *, e
     command.extend(("--", *arguments))
     keys = ("GITHUB_ACTIONS", "GITHUB_REPOSITORY", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_TEMP",
             "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_EVENT_NAME", "GITHUB_JOB", "GITHUB_SHA",
-            "RUNNER_ARCH", "ImageOS", "ImageVersion", *NCD043_IDENTITY, *NCD007_IDENTITY,
+            "GITHUB_EVENT_PATH", "GITHUB_REF", "GITHUB_WORKFLOW_SHA", "RUNNER_ARCH", "ImageOS", "ImageVersion",
+            "CANDIDATE_SCOPE", "CANDIDATE_MODE", "CANDIDATE_RUN", "INSTALL_PLATFORM", *NCD043_IDENTITY, *NCD007_IDENTITY,
+            "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432",
             "SystemRoot", "WINDIR", "PATH", "DOTNET_ROOT", "DOTNET_ROOT_X64", "LD_LIBRARY_PATH")
     env = {key: os.environ[key] for key in keys if key in os.environ}
     try:
@@ -700,7 +756,8 @@ def capture_installed(profile, peer, arguments, workspace, adapter, retain, *, e
 
 def observe_worker(profile, workspace, peer, adapter, arguments, encoding_fixture):
     platform, work = hosted_work()
-    require(sys.platform == pair.RUNNERS[platform][1] and workspace.resolve() == workspace,
+    require(workspace.resolve() == workspace and
+            (platform in ADDITIONAL or sys.platform == pair.RUNNERS[platform][1]),
             "Expected the hosted worker platform and an unlinked workspace")
     side = installed_side(platform, work, peer, arguments)
     if profile == PLATFORM_REFUSAL:
@@ -717,9 +774,17 @@ def observe_worker(profile, workspace, peer, adapter, arguments, encoding_fixtur
             allowed.add(work / "run" / side)
     require(workspace in allowed and not workspace.exists(), "Expected a fresh workspace for this attempt and profile")
     unprovisioned = profile in TARGET_FREE and adapter == work / "not-provisioned-debugger" and not adapter.exists()
-    require(unprovisioned or (adapter.is_file() and adapter.name == pair.STOCK[platform][2]
-                              and adapter.resolve(strict=True).is_relative_to(work / "stock")),
-            "Expected the attempt's pinned stock debugger or the target-free placeholder")
+    if platform in ADDITIONAL:
+        origin = json.loads((work / "evidence/origin.json").read_bytes())
+        require(replay_platform(origin) == platform and origin["sourceSha"] == os.environ["GITHUB_SHA"]
+                and adapter.is_file() and adapter.resolve(strict=True) == adapter
+                and adapter.is_relative_to(work / "stock")
+                and origin["stockAdapter"] == {"path": str(adapter), "sha256": pair.sha256(adapter)},
+                "Expected the assembled attempt's pinned stock debugger")
+    else:
+        require(unprovisioned or (adapter.is_file() and adapter.name == pair.STOCK[platform][2]
+                                  and adapter.resolve(strict=True).is_relative_to(work / "stock")),
+                "Expected the attempt's pinned stock debugger or the target-free placeholder")
     expected_fixture = work / "fixture" if profile == ENCODING else None
     require(encoding_fixture == expected_fixture and (encoding_fixture is None or (
         encoding_fixture.is_dir() and encoding_fixture.resolve(strict=True) == encoding_fixture)),
@@ -727,6 +792,9 @@ def observe_worker(profile, workspace, peer, adapter, arguments, encoding_fixtur
     env = pair.environment(workspace, peer, adapter)
     if side == "candidate":
         pair.require_no_python(env)
+    if platform.startswith("macos-"):
+        return asyncio.run(capture(peer, arguments, workspace, env, observe_family=None,
+                                   profile=profile, encoding_fixture=encoding_fixture))
     with consumer_family(windows_liveness=True) as observe:
         return asyncio.run(capture(peer, arguments, workspace, env, observe_family=observe,
                                    profile=profile, encoding_fixture=encoding_fixture))

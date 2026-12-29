@@ -24,6 +24,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private const int MaximumHeaderBytes = 16 * 1024;
     private const int MaximumPayloadBytes = 16 * 1024 * 1024;
     private const int MaximumLegacyProcessObservations = 256;
+    private const int MaximumLegacyExceptionInfoBytes = 64 * 1024;
     private const int MaximumThreadCount = 256;
     private const int MaximumThreadNameBytes = 1024;
     private const int MaximumStackFrameCount = 256;
@@ -157,6 +158,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private JsonElement? _legacyMemoryEvent;
     private bool _legacyEventDetailsIncomplete;
     private JsonElement? _legacyExceptionInfo;
+    private JsonElement? _legacyStopExceptionInfo;
+    // Observing a location does not select a frame for the caller's next inspection or mutation.
+    private (string Context, int Id)? _legacyExecutionFrame;
     private Task? _cleanupTask;
     private Task? _cleanupRootTask;
     private Task? _cleanupPreparationTask;
@@ -194,7 +198,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private string? _inspectionContextId;
     private bool _inspectionClosed;
     private int _inspectionWriteDrainRequired;
-    private int _loadedSourcesWriteDrainRequired;
+    private volatile bool _writeInterrupted;
     private StepOverRecord? _activeStepOver;
     private int _stepOverDrainRequired;
     private ContinueRecord? _activeContinue;
@@ -289,14 +293,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     internal (DapSessionState State, IReadOnlyDictionary<string, DapLoadedSource>? Sources, bool Complete,
         DapThread[]? Threads, int? ProcessId, string? ProcessName, string? Description, string? Text,
-        double? LastStopAt, double? LastResumeAt, JsonElement? Invalidation, JsonElement? MemoryEvent, JsonElement? ExceptionInfo, bool DetailsComplete) GetLegacyResourceState()
+        double? LastStopAt, double? LastResumeAt, JsonElement? Invalidation, JsonElement? MemoryEvent, JsonElement? ExceptionInfo, bool DetailsComplete,
+        int? ExecutionFrameId) GetLegacyResourceState()
     {
         lock (_stateGate)
         {
             return (LegacyStateUnderLock(), _loadedSourcesIncomplete ? null : _loadedSources.ToDictionary(
                 static item => item.Key, static item => item.Value.Source, StringComparer.Ordinal), !_loadedSourcesIncomplete,
                 _legacyThreads, _legacyProcessId, _legacyProcessName, _stopDescription, _stopText,
-                _legacyLastStopAt, _legacyLastResumeAt, _legacyInvalidation, _legacyMemoryEvent, _legacyExceptionInfo, !_legacyEventDetailsIncomplete);
+                _legacyLastStopAt, _legacyLastResumeAt, _legacyInvalidation, _legacyMemoryEvent, _legacyExceptionInfo, !_legacyEventDetailsIncomplete,
+                _legacyExecutionFrame is { } frame && frame.Context == _inspectionContextId ? frame.Id : null);
         }
     }
 
@@ -428,7 +434,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
         }
     }
-    internal bool IsUsable => !IsRetirementRequested && Volatile.Read(ref _loadedSourcesWriteDrainRequired) == 0 && !_readerTask.IsCompleted && !HasExited();
+    internal bool IsUsable => !IsRetirementRequested && !HasIncompleteWrite && !_readerTask.IsCompleted && !HasExited();
     internal IReadOnlyList<DapInitialBreakpoint> InitialBreakpoints { get; private set; } = Array.Empty<DapInitialBreakpoint>();
 
     internal string GetOutput(bool clear, string? category) => _outputBuffer.Snapshot(clear, category);
@@ -475,14 +481,37 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             return !_inspectionClosed && _executionAdmission != ExecutionAdmission.Closing
                 && _activityStopped == stop.Revision && _state.Event == "stopped"
-                && _state.CurrentThreadId == stop.ThreadId && HasStepOverAuthority(stop.ThreadId);
+                && _state.CurrentThreadId == stop.ThreadId && (stop.ThreadId is not { } thread || HasStepOverAuthority(thread));
         }
     }
 
     internal async Task<DapStackFrame?> GetExecutionFrameAsync(DapExecutionStop stop, CancellationToken cancellationToken)
     {
-        var stack = await GetCallStackForOptionalThreadAsync(stop.ThreadId, 0, 1, false, cancellationToken, stop).ConfigureAwait(false);
-        return !stack.IsRefused && stack.Frames.Count != 0 && IsExecutionStopCurrent(stop) ? stack.Frames[0] : null;
+        if (stop.ThreadId is null) return null;
+        var stack = await GetLegacyCallStackAsync(stop.ThreadId, 1, cancellationToken, executionStop: stop).ConfigureAwait(false);
+        if (stack.IsRefused || stack.Frames.Count == 0 || stack.InspectionContextId is not { } context) return null;
+        lock (_stateGate)
+        {
+            if (!IsExecutionStopCurrent(stop) || context != _inspectionContextId) return null;
+            ObserveLegacyExecutionFrame(context, stack.Frames[0].Id);
+            return stack.Frames[0];
+        }
+    }
+
+    private void ObserveLegacyExecutionFrame(string context, int id)
+    {
+        if (_legacyExecutionFrame == (context, id)) return;
+        _legacyExecutionFrame = (context, id);
+        try { _resourceEventObserver?.Invoke("state"); } catch (Exception) { }
+    }
+
+    internal (string? Description, string? Text, JsonElement? ExceptionInfo)? GetLegacyStopDetails(DapExecutionStop stop)
+    {
+        lock (_stateGate)
+        {
+            if (!IsExecutionStopCurrent(stop)) return null;
+            return (_stopDescription, _stopText, _legacyEventDetailsIncomplete ? null : _legacyStopExceptionInfo);
+        }
     }
 
     internal DapSessionState? CaptureInspectionState(string context)
@@ -494,7 +523,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
     }
 
-    internal DapRuntimeInventorySnapshot GetRuntimeInventory(bool modules, int maximumSerializedBytes)
+    internal DapRuntimeInventorySnapshot GetRuntimeInventory(bool modules, int maximumSerializedBytes, bool retainModuleKeys = false)
     {
         lock (_runtimeInventoryGate)
         {
@@ -508,7 +537,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 + Math.Max(0, count - 1) + RuntimeIntegerBytes(count);
             if (bytes > maximumSerializedBytes)
             {
-                return new(DapRuntimeInventoryStatus.TooLarge);
+                return new(DapRuntimeInventoryStatus.TooLarge, ModuleKeys: modules && retainModuleKeys
+                    ? _moduleOrder.Select(static entry => (entry.RawName, entry.RawPath)).ToArray() : null);
             }
 
             // Encoded fields and incremental sizes are retained at ingestion. Only an
@@ -586,9 +616,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private readonly record struct RuntimeModuleId(long Number, string? Text);
 
-    private sealed record RuntimeModuleEntry(RuntimeModuleId Id, JsonEncodedText? EncodedId, JsonEncodedText Name,
-        JsonEncodedText? Path, JsonEncodedText? Version, bool IsOptimized, JsonEncodedText? SymbolStatus)
+    private sealed record RuntimeModuleEntry(RuntimeModuleId Id, JsonEncodedText? EncodedId, string RawName,
+        string? RawPath, JsonEncodedText? Version, bool IsOptimized, JsonEncodedText? SymbolStatus)
     {
+        internal JsonEncodedText Name { get; } = JsonEncodedText.Encode(RawName);
+        internal JsonEncodedText? Path { get; } = EncodeRuntimeOptionalText(RawPath);
+
         internal long Bytes => ModuleEntrySyntaxBytes
             + (Id.Text is null ? RuntimeIntegerBytes(Id.Number) : RuntimeTextBytes(EncodedId))
             + RuntimeTextBytes(Name) + RuntimeTextBytes(Path) + RuntimeTextBytes(Version)
@@ -1087,7 +1120,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 _legacyTermination = terminal;
             }
             await BeginRequestAsync("terminate", new { restart = false }, _requestTimeout,
-                cancellationToken, trackLoadedSourcesWrite: true, requestCreated: created => request = created).ConfigureAwait(false);
+                cancellationToken, requestCreated: created => request = created).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is IOException or InvalidDataException or OperationCanceledException or TimeoutException)
         {
@@ -1220,14 +1253,22 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         CancellationToken cancellationToken) =>
         GetCallStackForOptionalThreadAsync(threadId, startFrame, levels, includeInspectionContext, cancellationToken);
 
-    internal async Task<DapCallStackResult> GetCallStackForOptionalThreadAsync(
-        int? threadId,
-        uint startFrame,
-        uint levels,
-        bool includeInspectionContext,
-        CancellationToken cancellationToken,
-        DapExecutionStop? executionStop = null)
+    internal Task<DapCallStackResult> GetCallStackForOptionalThreadAsync(
+        int? threadId, uint startFrame, uint levels, bool includeInspectionContext, CancellationToken cancellationToken) =>
+        ReadCallStackAsync(threadId, startFrame, levels, includeInspectionContext, cancellationToken, null, legacyStack: false);
+
+    internal Task<DapCallStackResult> GetLegacyCallStackAsync(
+        int? threadId, uint levels, CancellationToken cancellationToken, uint startFrame = 0, DapExecutionStop? executionStop = null) =>
+        ReadCallStackAsync(threadId, startFrame, levels, true, cancellationToken, executionStop, legacyStack: true);
+
+    private async Task<DapCallStackResult> ReadCallStackAsync(
+        int? threadId, uint startFrame, uint levels, bool includeInspectionContext, CancellationToken cancellationToken,
+        DapExecutionStop? executionStop, bool legacyStack)
     {
+        // A legacy depth is a client request, not a response allocation. Ask for one
+        // extra frame beyond what could fit so an oversized stack cannot look complete.
+        var maximumFrames = legacyStack ? DapCallStackResult.MaximumLegacyFrames : MaximumStackFrameCount;
+        if (legacyStack && (levels == 0 || levels > maximumFrames)) levels = (uint)maximumFrames + 1;
         var (response, isPaged) = await SendStackTraceRequestAsync(
             threadId,
             startFrame,
@@ -1243,7 +1284,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         if (response.Body.ValueKind != JsonValueKind.Object
             || !response.Body.TryGetProperty("stackFrames", out var stackFrames)
             || stackFrames.ValueKind != JsonValueKind.Array
-            || stackFrames.GetArrayLength() > MaximumStackFrameCount)
+            || stackFrames.GetArrayLength() > maximumFrames)
         {
             throw new InvalidDataException("DAP stackTrace response body is invalid.");
         }
@@ -1262,8 +1303,10 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
         var frameCount = stackFrames.GetArrayLength();
         var pageStart = isPaged ? 0 : (int)Math.Min(startFrame, (uint)frameCount);
-        var pageLength = isPaged ? frameCount : (int)Math.Min(levels, (uint)(frameCount - pageStart));
+        var pageLength = isPaged && !legacyStack ? frameCount : (int)Math.Min(levels, (uint)(frameCount - pageStart));
         var normalized = pageLength == 0 ? Array.Empty<DapStackFrame>() : new DapStackFrame[pageLength];
+        // Bound retained strings before serialization. The host checks the exact UTF-8 envelope.
+        var remainingTextUnits = DapCallStackResult.MaximumSerializedBytes;
         var index = 0;
         foreach (var stackFrame in stackFrames.EnumerateArray())
         {
@@ -1271,6 +1314,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             var frame = NormalizeStackFrame(stackFrame, pageIndex >= 0 && pageIndex < pageLength);
             if (frame is not null)
             {
+                remainingTextUnits -= frame.Name.Length + (frame.Source?.Length ?? 0);
+                if (remainingTextUnits < 0) throw new InvalidDataException("DAP stack frame text exceeds the response budget.");
                 normalized[pageIndex] = frame;
             }
 
@@ -1283,7 +1328,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     internal Task<DapExceptionInfoResult> GetExceptionInfoAsync(int threadId, CancellationToken cancellationToken) =>
         GetExceptionInfoForOptionalThreadAsync(threadId, cancellationToken);
 
-    internal async Task<DapExceptionInfoResult> GetExceptionInfoForOptionalThreadAsync(int? threadId, CancellationToken cancellationToken)
+    internal async Task<DapExceptionInfoResult> GetExceptionInfoForOptionalThreadAsync(
+        int? threadId, CancellationToken cancellationToken, DapExecutionStop? executionStop = null)
     {
         PendingRequest request;
         await _callStackAdmissionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1295,6 +1341,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 {
                     return DapExceptionInfoResult.Unsupported;
                 }
+                if (executionStop is { } stop && (threadId != stop.ThreadId || !IsExecutionStopCurrent(stop)
+                    || _legacyStopExceptionInfo is not null || _legacyEventDetailsIncomplete))
+                {
+                    return DapExceptionInfoResult.Refused;
+                }
             }
 
             var target = CaptureOptionalCallStackTarget(threadId, includeInspectionContext: true);
@@ -1304,7 +1355,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
 
             request = await BeginRequestAsync("exceptionInfo", new { threadId = target.Value.ThreadId }, _requestTimeout,
-                cancellationToken, stackTraceTarget: target).ConfigureAwait(false);
+                cancellationToken, stackTraceTarget: target,
+                requestCreated: executionStop is null ? null : static pending => pending.IsStopExceptionObservation = true).ConfigureAwait(false);
         }
         finally
         {
@@ -1334,6 +1386,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 throw new InvalidDataException("DAP exceptionInfo details must be an object.");
             }
 
+            if (executionStop is { } observed && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumLegacyExceptionInfoBytes)
+            {
+                lock (_stateGate)
+                {
+                    if (IsExecutionStopCurrent(observed) && request.InspectionContextId == _inspectionContextId)
+                        _legacyStopExceptionInfo ??= body;
+                }
+            }
             return new DapExceptionInfoResult(DapExceptionInfoOutcome.Success, body);
         }
         finally
@@ -1353,7 +1413,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 if (!_supportsLoadedSourcesRequest) return DapLoadedSourcesResult.Unsupported;
             }
 
-            request = await BeginRequestAsync("loadedSources", new { }, _requestTimeout, cancellationToken, trackLoadedSourcesWrite: true).ConfigureAwait(false);
+            request = await BeginRequestAsync("loadedSources", new { }, _requestTimeout, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -1373,7 +1433,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
     }
 
-    internal bool RequiresLoadedSourcesDrain() => Volatile.Read(ref _loadedSourcesWriteDrainRequired) != 0;
+    internal bool HasIncompleteWrite => _writeInterrupted;
 
     internal async Task<(string Status, JsonElement Body, string? Context)> ReadMemoryInspectionAsync(
         MemoryInspectionCommand operation, object arguments, bool emptyRead, CancellationToken cancellationToken)
@@ -1752,8 +1812,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             string? selectionError = null;
             if (selectedFrame is null)
             {
-                var stack = await GetCallStackAsync(target.ThreadId, 0, frameName is null ? 1 : DapCallStackResult.NamedEvaluationFrameLimit,
-                    true, cancellationToken).ConfigureAwait(false);
+                var stack = await GetLegacyCallStackAsync(target.ThreadId, frameName is null ? 1 : DapCallStackResult.NamedEvaluationFrameLimit,
+                    cancellationToken).ConfigureAwait(false);
                 if (stack.IsRefused || stack.InspectionContextId != target.Context)
                     return new(null, "Stopped context changed or no frame is available.", RequiresInspectionDrain());
                 if (frameName is not null)
@@ -2630,8 +2690,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 {
                     lock (_stateGate)
                     {
-                        if (requested.Any(bp => (!string.IsNullOrEmpty(bp.Condition) && !_supportsConditionalBreakpoints)
-                            || (!string.IsNullOrEmpty(bp.HitCondition) && !_supportsHitConditionalBreakpoints)))
+                        if (requested.Any(bp => !SupportsBreakpointOptions(bp.Condition, bp.HitCondition)))
                             throw new DapBreakpointOptionsUnsupportedException();
                     }
                     request = await BeginRequestAsync("setBreakpoints", new DapSetBreakpointsArguments(new DapBreakpointSource(file), requested),
@@ -2746,6 +2805,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
             else if (_legacyBreakpointIds.Count >= 4096) MarkLegacyBreakpointEventsIncomplete();
             else _legacyBreakpointIds[observedId] = requested[index - 1].Identity;
+            _legacyRemovedBreakpoints.Remove(incarnation);
             next.Add(new LegacyBreakpointObservation(file, line, incarnation, observation.Verified,
                 observation.ActualLine == line ? null : observation.ActualLine, id, count, false));
         }
@@ -2802,7 +2862,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 var previous = observations[index];
                 if (previous.Id != id || previous.Removed) continue;
-                var updated = removed ? previous with { Removed = true }
+                var updated = removed ? previous with { Removed = true, Verified = false, DapLine = null, Id = null }
                     : previous with { Verified = verified, DapLine = line is null ? previous.DapLine : line == previous.Line ? null : line };
                 if (updated != previous)
                 {
@@ -2923,7 +2983,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             try
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                var stack = await GetCallStackAsync(threadId, 0, 1, true, timeout.Token).ConfigureAwait(false);
+                var stack = await GetLegacyCallStackAsync(threadId, 1, timeout.Token).ConfigureAwait(false);
                 if (stack.IsRefused || stack.Frames.Count == 0 || stack.Frames[0].Source is not { } frameSource
                     || stack.Frames[0].Line <= 0 || !TryNormalizeLegacyBreakpointSource(frameSource, out var source, requireExistingFile: false))
                 {
@@ -2939,6 +2999,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                         _legacyHitCountsIncomplete = true;
                         return;
                     }
+                    ObserveLegacyExecutionFrame(context, frame.Id);
                     LegacyBreakpointObservation? matching = null;
                     foreach (var item in captured)
                     {
@@ -2987,6 +3048,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     internal Task<DapBreakpointUpdateResult> ReplaceBreakpointsAsync(string file, int line, bool remove, LegacyRequestedLine[] requestedLines, CancellationToken cancellationToken) =>
         UpdateBreakpointAsync(file, line, remove, cancellationToken, requestedLines);
+
+    private bool SupportsBreakpointOptions(string? condition, string? hitCondition) =>
+        (string.IsNullOrEmpty(condition) || _supportsConditionalBreakpoints)
+        && (string.IsNullOrEmpty(hitCondition) || _supportsHitConditionalBreakpoints);
+
+    internal bool SupportsLegacyBreakpointOptions(IEnumerable<LegacyRequestedLine> lines)
+    {
+        lock (_stateGate) return lines.All(line => SupportsBreakpointOptions(line.Condition, line.HitCondition));
+    }
 
     internal bool SupportsFunctionBreakpoints { get { lock (_stateGate) return _supportsFunctionBreakpoints; } }
 
@@ -3203,8 +3273,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                                 string.IsNullOrEmpty(entry.HitCondition) ? null : entry.HitCondition, entry.Identity);
                             if (!remove && requestedLines[index].Line == line) targetIndex = index;
                         }
-                        if (requested.Any(bp => (!string.IsNullOrEmpty(bp.Condition) && !_supportsConditionalBreakpoints)
-                            || (!string.IsNullOrEmpty(bp.HitCondition) && !_supportsHitConditionalBreakpoints)))
+                        if (requested.Any(bp => !SupportsBreakpointOptions(bp.Condition, bp.HitCondition)))
                             return new DapBreakpointUpdateResult(DapBreakpointUpdateOutcome.Unsupported);
                     }
                     else if (remove)
@@ -3515,7 +3584,6 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         ContinueRecord? continueExecution = null,
         BreakpointUpdate? breakpointUpdate = null,
         PauseRecord? pause = null,
-        bool trackLoadedSourcesWrite = false,
         InitialBreakpointRequest? initialBreakpoints = null,
         Action<PendingRequest>? requestCreated = null,
         Action? onWriteStarted = null)
@@ -3557,9 +3625,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 type = "request",
                 command,
                 arguments,
-            }, deadline?.Token ?? cancellationToken, stepOver,
-                request.InspectionContextId is null && pause is null && !trackLoadedSourcesWrite && onWriteStarted is null ? null : request,
-                continueExecution, breakpointUpdate).ConfigureAwait(false);
+            }, request, deadline?.Token ?? cancellationToken).ConfigureAwait(false);
             return request;
         }
         catch (Exception exception)
@@ -3635,26 +3701,23 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     }
 
 
-    private async Task WriteMessageAsync(
-        object message,
-        CancellationToken cancellationToken,
-        StepOverRecord? stepOver = null,
-        PendingRequest? inspectionRequest = null,
-        ContinueRecord? continueExecution = null,
-        BreakpointUpdate? breakpointUpdate = null)
+    private async Task WriteMessageAsync(object message, PendingRequest request, CancellationToken cancellationToken)
     {
+        var stepOver = request.StepOver;
+        var continueExecution = request.ContinueExecution;
+        var breakpointUpdate = request.BreakpointUpdate;
         var payload = JsonSerializer.SerializeToUtf8Bytes(message, JsonOptions);
         var header = HeaderEncoding.GetBytes($"Content-Length: {payload.Length}\r\n\r\n");
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (Volatile.Read(ref _loadedSourcesWriteDrainRequired) != 0)
+            if (HasIncompleteWrite)
             {
-                throw new IOException("The DAP stream has an incomplete loadedSources request.");
+                throw new IOException("The DAP stream has an incomplete frame.");
             }
             await (_preHeaderWriteGate?.Invoke(cancellationToken) ?? Task.CompletedTask).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            if (inspectionRequest?.Pause is { } pause)
+            if (request.Pause is { } pause)
             {
                 lock (_stateGate)
                 {
@@ -3685,7 +3748,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     continueExecution?.MarkWriteStarted();
                 }
             }
-            if (inspectionRequest is { Command: "setVariable" or "writeMemory" or "applyDeltas" } mutation)
+            if (request is { Command: "setVariable" or "writeMemory" or "applyDeltas" } mutation)
             {
                 lock (_stateGate)
                 {
@@ -3700,7 +3763,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
             else
             {
-                inspectionRequest?.MarkWriteStarted();
+                request.MarkWriteStarted();
             }
             if (breakpointUpdate?.ExceptionFilters is not null)
             {
@@ -3717,19 +3780,22 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 breakpointUpdate?.MarkWriteStarted();
             }
-            await _input.WriteAsync(header, cancellationToken).ConfigureAwait(false);
-            await _input.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
-            await _input.FlushAsync(cancellationToken).ConfigureAwait(false);
-            inspectionRequest?.CommitWrite();
+            try
+            {
+                await _input.WriteAsync(header, cancellationToken).ConfigureAwait(false);
+                await _input.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                await _input.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // A queued command or even disconnect could finish the previous frame as its payload.
+                _writeInterrupted = true;
+                throw;
+            }
+            request.CommitWrite();
             breakpointUpdate?.CommitWrite();
             stepOver?.Commit(_requestTimeout, _stepOverTimeProvider);
             continueExecution?.Commit(_stepOverTimeProvider);
-        }
-        catch when (inspectionRequest is { Command: "loadedSources" or "terminate", WriteStarted: true, CommittedWrite: false })
-        {
-            // Fence queued writers before releasing the gate after an incomplete frame.
-            Interlocked.Exchange(ref _loadedSourcesWriteDrainRequired, 1);
-            throw;
         }
         finally
         {
@@ -4097,10 +4163,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (request.Command == "applyDeltas"
                 && _legacyEncModuleRevision != (_activityModuleNew, _activityModuleChanged, _activityModuleRemoved))
                 targetCurrent = false;
-            if (_resourceEventObserver is not null && request.Command == "exceptionInfo" && targetCurrent && success.ValueKind == JsonValueKind.True)
+            // Optional stop enrichment must not replace an explicit resource read or invalidate it on overflow.
+            if (_resourceEventObserver is not null && request.Command == "exceptionInfo" && !request.IsStopExceptionObservation
+                && targetCurrent && success.ValueKind == JsonValueKind.True)
             {
-                if (body.ValueKind == JsonValueKind.Object && Encoding.UTF8.GetByteCount(body.GetRawText()) <= 64 * 1024)
+                if (body.ValueKind == JsonValueKind.Object && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumLegacyExceptionInfoBytes)
+                {
                     _legacyExceptionInfo = body.Clone();
+                    if (request.StackTraceTarget is { } queried && queried.ThreadId == _state.CurrentThreadId)
+                        _legacyStopExceptionInfo = _legacyExceptionInfo;
+                }
                 else _legacyEventDetailsIncomplete = true;
                 try { _resourceEventObserver("state"); } catch (Exception) { }
             }
@@ -4558,8 +4630,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         var symbols = ReadRuntimeOptionalString(module, "symbolStatus");
         if (reason == "new" ? previous is not null : previous is null) return;
 
-        var entry = new RuntimeModuleEntry(id, EncodeRuntimeOptionalText(id.Text), JsonEncodedText.Encode(name),
-            EncodeRuntimeOptionalText(path), EncodeRuntimeOptionalText(version), optimized, EncodeRuntimeOptionalText(symbols));
+        var entry = new RuntimeModuleEntry(id, EncodeRuntimeOptionalText(id.Text), name, path,
+            EncodeRuntimeOptionalText(version), optimized, EncodeRuntimeOptionalText(symbols));
         var nextBytes = _moduleBytes - (previous?.Value.Bytes ?? 0) + entry.Bytes;
         var nextCount = _modules.Count + (previous is null ? 1 : 0);
         if (RuntimeArrayBytes(nextBytes, nextCount) > MaximumPayloadBytes)
@@ -5056,6 +5128,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     StopReason = reason,
                     CurrentThreadId = threadId,
                 };
+                _legacyStopExceptionInfo = null;
                 _stopDescription = TryGetString(body, "description");
                 _stopText = TryGetString(body, "text");
                 _legacyLastStopAt = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
@@ -5071,14 +5144,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 }
                 if (_resourceEventObserver is not null && _legacyBreakpointObservations.Count != 0 && reason == "breakpoint")
                 {
-                    if (_legacyFunctionObservations.Length != 0 || _activeBreakpointUpdate?.FunctionBreakpoints is { Length: > 0 }) _legacyHitCountsIncomplete = true;
-                    else if (threadId is { } hitThread && HasStepOverAuthority(hitThread))
+                    if (threadId is { } hitThread && HasStepOverAuthority(hitThread))
                     {
                         var context = GetOrCreateInspectionContext();
                         var observed = _legacyBreakpointObservations.Values.SelectMany(static value => value).ToArray();
-                        if (traceExecution is { } execution && LegacyBreakpointEventsComplete
+                        // A matching frame counts a source visit. Resuming automatically also requires exclusive trace ownership.
+                        if (LegacyBreakpointEventsComplete && _legacyFunctionObservations.Length == 0
                             && _activeBreakpointUpdate is not { WriteStarted: true, Result: null })
-                            _legacyTraceStopEvidence = new(context, execution, observed);
+                            _legacyTraceStopEvidence = new(context, _legacyBreakpointRevision, traceExecution, observed);
                         ScheduleLegacyBreakpointHit(hitThread, context, observed);
                     }
                     else _legacyHitCountsIncomplete = true;
@@ -5601,6 +5674,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private async Task TrySendCleanupRequestAsync(string command, object arguments)
     {
+        if (HasIncompleteWrite) return;
         try
         {
             using var requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(_forceCleanup.Token);
@@ -7109,6 +7183,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         public int Sequence { get; } = sequence;
         public string Command { get; } = command;
         public CapturedCallStackTarget? StackTraceTarget { get; } = stackTraceTarget;
+        public bool IsStopExceptionObservation { get; set; }
         public StepOverRecord? StepOver { get; } = stepOver;
         public ContinueRecord? ContinueExecution { get; } = continueExecution;
         public BreakpointUpdate? BreakpointUpdate { get; } = breakpointUpdate;
@@ -7259,7 +7334,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     throw new InvalidDataException("DAP step stop event sequence must be positive.");
                 }
 
-                Completion.TrySetResult(DapStepOverResult.Succeeded(new DapExecutionStop(ThreadId, revision)));
+                Completion.TrySetResult(DapStepOverResult.Succeeded(ThreadId, revision));
             }
         }
 
@@ -7371,7 +7446,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             }
 
             _stoppedCandidate = new DapContinueResult(DapContinueOutcome.Stopped, stoppedThreadId, reason, allThreadsStopped,
-                Stop: stoppedThreadId is { } thread ? new DapExecutionStop(thread, revision) : null);
+                Stop: new DapExecutionStop(stoppedThreadId, revision));
             if (Acknowledged)
             {
                 Outcome = _stoppedCandidate;
@@ -7585,10 +7660,11 @@ internal enum DapStepOverOutcome
     TimedOut,
 }
 
-internal readonly record struct DapExecutionStop(int ThreadId, long Revision);
+internal readonly record struct DapExecutionStop(int? ThreadId, long Revision);
 
 internal readonly record struct LegacyTraceExecution(long Generation, string? Owner);
-internal sealed record LegacyTraceStopEvidence(string Context, LegacyTraceExecution Execution, LegacyBreakpointObservation[] Breakpoints);
+internal sealed record LegacyTraceStopEvidence(string Context, long BreakpointRevision, LegacyTraceExecution? Execution,
+    LegacyBreakpointObservation[] Breakpoints);
 
 internal sealed record DapStepOverResult(
     DapStepOverOutcome Outcome,
@@ -7599,7 +7675,7 @@ internal sealed record DapStepOverResult(
 {
     internal static DapStepOverResult Refused { get; } = new(DapStepOverOutcome.Refused, 0);
     internal static DapStepOverResult Unsupported { get; } = new(DapStepOverOutcome.Unsupported, 0);
-    internal static DapStepOverResult Succeeded(DapExecutionStop stop) => new(DapStepOverOutcome.Succeeded, stop.ThreadId, Stop: stop);
+    internal static DapStepOverResult Succeeded(int threadId, long revision) => new(DapStepOverOutcome.Succeeded, threadId, Stop: new DapExecutionStop(threadId, revision));
     internal static DapStepOverResult ForTerminal(string terminal, int? exitCode) => new(DapStepOverOutcome.Terminal, 0, terminal, exitCode);
     internal static DapStepOverResult TimedOut(int threadId) => new(DapStepOverOutcome.TimedOut, threadId);
 }
@@ -7696,6 +7772,9 @@ internal sealed record DapCallStackResult(
     bool IsRefused, IReadOnlyList<DapStackFrame> Frames, uint? TotalFrames, string? InspectionContextId = null)
 {
     internal const uint NamedEvaluationFrameLimit = 32;
+    internal const int MaximumSerializedBytes = 256 * 1024;
+    internal static int MaximumLegacyFrames => MaximumSerializedBytes /
+        """{"id":0,"name":"","source":"","line":0,"column":0}"""u8.Length;
 
     internal (int? FrameId, string? Error) ResolveNamedEvaluationFrame(string frameName, int threadId)
     {
@@ -7806,4 +7885,5 @@ internal sealed record DapSetVariableResult(DapSetVariableOutcome Outcome, strin
 
 internal enum DapRuntimeInventoryStatus { Success, Incomplete, TooLarge }
 
-internal readonly record struct DapRuntimeInventorySnapshot(DapRuntimeInventoryStatus Status, string? SerializedContent = null);
+internal readonly record struct DapRuntimeInventorySnapshot(DapRuntimeInventoryStatus Status, string? SerializedContent = null,
+    (string Name, string? Path)[]? ModuleKeys = null);

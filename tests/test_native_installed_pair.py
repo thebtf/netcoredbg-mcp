@@ -419,6 +419,7 @@ def test_the_peer_environment_carries_no_shared_home(monkeypatch, tmp_path):
         assert env[name] == str(tmp_path / "workspace"), f"{name} leaked a shared location"
     assert env["PATH"].split(pair.os.pathsep)[0] == str(executable.parent)
     assert env["NETCOREDBG_PATH"] == str(tmp_path / "debugger")
+    assert env["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] == "false"
 
 
 def test_python_on_the_candidate_path_is_refused(monkeypatch, tmp_path):

@@ -157,8 +157,17 @@ def check_selector_effect(case, side, reply, before, after):
         edges = (text.unicode_pairs(effect.appended_text) if effect.appended_text else
                  scoped.pair(0x23, 0x4F, True) if case.keystroke == '{END}' else scoped.pair(0x76, 0x41))
         packets = text.received(before, after, effect.recipient, edges)
-    require(all(packet['foreground'] == before['hwnd'] for packet in packets) and
-            after == {**before, 'focus': effect.recipient, 'packets': after['packets'], 'text': before['text'] + effect.appended_text},
+    expected = dict(before, focus=effect.recipient, packets=after['packets'], text=before['text'] + effect.appended_text)
+    if effect.appended_text:
+        before_end = len(before['text'].encode('utf-16-le')) // 2
+        after_end = len(expected['text'].encode('utf-16-le')) // 2
+        for field, initial, final in (
+            ('caretIndex', before_end, after_end), ('selectionStart', before_end, after_end), ('selectionLength', 0, 0)
+        ):
+            require(type(before.get(field)) is int and before[field] == initial and type(after.get(field)) is int,
+                    f'{case.label}: missing or invalid append {field} witness')
+            expected[field] = final
+    require(all(packet['foreground'] == before['hwnd'] for packet in packets) and after == expected,
             f'{case.label}: input changed unexpected state or left the original HWND')
 
 

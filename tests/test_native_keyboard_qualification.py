@@ -12,6 +12,35 @@ from . import native_keyboard_qualification_editor as editor
 from .native_scoped_keys_consumer import SIGNATURE
 
 
+@pytest.mark.parametrize('changed', [None, 'exitRequested', 'visible', 'sampledSeq', 'seq', 'pid', 'handle',
+                                     'processStartTicks', 'events', 'childEvents', 'packets',
+                                     'activation', 'focus-loss', 'bad-counter', 'unknown-counter'])
+def test_terminal_decoy_needs_the_original_clean_input_history(changed):
+    last = dict(role='decoy', exitRequested=False, visible=True, sampledSeq=12, seq=12, pid=79,
+                processStartTicks='1234', handle='123', keyboard={'packets': []},
+                events=dict(key=0, mouse=0, invoke=0, activated=1, focus=1), childEvents=dict(mouse=0, focus=1))
+    final = {key: value for key, value in last.items() if key != 'keyboard'}
+    final.update(exitRequested=True, visible=False, seq=2147483648,
+                 events={**last['events'], 'activated': 2, 'focus': 2})
+    if changed in (None, 'activation'):
+        if changed == 'activation':
+            final['childEvents'] = dict(mouse=0, focus=2)
+        qualification.check_decoy_exit(last, final)
+        return
+    if changed in ('focus-loss', 'bad-counter', 'unknown-counter'):
+        final['childEvents'] = dict(mouse=0, focus={'focus-loss': 0, 'bad-counter': True, 'unknown-counter': 2}[changed])
+        if changed == 'unknown-counter':
+            final['childEvents']['other'] = 0
+    elif changed == 'packets':
+        last['keyboard']['packets'].append({'key': 'r'})
+    else:
+        final[changed] = dict(exitRequested=False, visible=True, sampledSeq=11, seq=12, pid=78, handle='456',
+                              processStartTicks='1245', events=dict(key=1, mouse=0, invoke=0),
+                              childEvents=dict(mouse=1, focus=1))[changed]
+    with pytest.raises(ValueError, match='decoy at exit'):
+        qualification.check_decoy_exit(last, final)
+
+
 def test_prepared_keyboard_reaches_package_input_validation_without_digest_in_admission(tmp_path, monkeypatch):
     monkeypatch.setattr(qualification, 'require_runner', lambda _: None)
     admitted = SimpleNamespace(
@@ -161,6 +190,40 @@ def test_scoped_xpath_refusal_requires_typed_zero_delivery_and_brackets(changed)
     else:
         with pytest.raises(ValueError, match='wrong scoped key reply|selector did not refuse before dispatch'):
             editor.check_selector_effect(case, 'candidate', reply, before, after)
+
+
+@pytest.mark.parametrize('side', ['candidate', 'reference'])
+@pytest.mark.parametrize('changed', [None, 'missing-before', 'missing-after', 'stale-caret', 'selection',
+                                     'repeat', 'other-window', 'other-editor'])
+def test_linked_root_requires_one_append_and_collapsed_selection_on_the_original_editor(side, changed):
+    case = next(case for case in editor.SELECTOR_CASES if case.label == 'fallback-linked-root')
+    owned, _ = neutral_receivers()
+    before = owned['keyboard'] | {'foreground': '510', 'focus': 'ScopedKeysNext', 'text': '😀\r\nb',
+                                  'caretIndex': 5, 'selectionStart': 5, 'selectionLength': 0}
+    packets = [dict(hwnd='510', foreground='511' if changed == 'other-window' else '510',
+                    focus='ScopedKeysEditor', vk=0xE7, scan=0, extended=False, down=down,
+                    signature=SIGNATURE if side == 'candidate' else 0) for down in (True, False)]
+    after = before | {'focus': 'ScopedKeysEditor', 'text': before['text'] + 'r', 'caretIndex': 6, 'selectionStart': 6,
+                      'packets': packets * 2 if changed == 'repeat' else packets}
+    if changed == 'missing-before':
+        del before['selectionStart']
+    elif changed == 'missing-after':
+        del after['caretIndex']
+    elif changed == 'stale-caret':
+        after['caretIndex'] = 5
+    elif changed == 'selection':
+        after['selectionLength'] = 1
+    elif changed == 'other-editor':
+        after['nextText'] = 'r'
+    args = {'automation_id': 'ScopedKeysEditor', 'root_id': 'ScopedRoot', 'keys': 'r'}
+    frames = frame_pair(22, 'ui_send_keys', args, {'sent': 'r', 'method': 'element_search'})
+    reply = qualification.Call('ui_send_keys', args, frames['request'], frames['response'])
+
+    if changed is None:
+        editor.check_selector_effect(case, side, reply, before, after)
+    else:
+        with pytest.raises(ValueError):
+            editor.check_selector_effect(case, side, reply, before, after)
 
 
 @pytest.mark.parametrize('changed', [None, 'wrong-title', 'wrong-key', 'wrong-window'])

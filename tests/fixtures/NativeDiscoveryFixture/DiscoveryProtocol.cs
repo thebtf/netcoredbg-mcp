@@ -71,6 +71,8 @@ public static class DiscoveryContract
     public const string ShowPatternSibling = "show-pattern-sibling";
     public const string SnapshotSample = "snapshot-sample";
     public const string KeyboardSiblingForeground = "keyboard-sibling-foreground";
+    public const string SnapshotFocusChanged = "snapshot-focus-changed";
+    public const string SnapshotFocusKept = "snapshot-focus-kept";
     public const string SnapshotChange = "snapshot-change";
     public const string SnapshotRestore = "snapshot-restore";
     public const string VirtualGridVariable = "NATIVE_DISCOVERY_VIRTUAL_GRID";
@@ -617,6 +619,8 @@ public static class DiscoveryCommands
         DiscoveryContract.SnapshotSample,
         ComposedCapture.Protect,
         DiscoveryContract.KeyboardSiblingForeground,
+        DiscoveryContract.SnapshotFocusChanged,
+        DiscoveryContract.SnapshotFocusKept,
         DiscoveryContract.SnapshotChange,
         DiscoveryContract.SnapshotRestore,
         DiscoveryContract.VirtualGridSample,

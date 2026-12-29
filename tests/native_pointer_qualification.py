@@ -264,6 +264,13 @@ async def capture_stage(root, workspace, stamp, stage, paths, journey, pointer_c
                            journey=journey, tools=replay.TOOLS, decoy_environment=decoy_environment)
         require(replay.drained({'peer': proof[side], 'decoy': proof[side + 'Decoy']}),
                 f'{stage}: earlier peer or receiver did not retire naturally')
+    except Exception as error:
+        try:
+            save(output / 'failure.json', {'cell': stage, 'side': side, 'profile': profile,
+                                          'errorType': type(error).__name__, 'error': str(error)})
+        except OSError as retention_error:
+            error.add_note(f'Could not retain pointer failure index: {retention_error}')
+        raise
     finally:
         if previous is None:
             os.environ.pop('PARITY_POINTER_CASE')

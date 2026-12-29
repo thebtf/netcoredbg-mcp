@@ -139,6 +139,26 @@ internal static partial class Program
             }
         }
 
+        private async Task<JsonObject> ReplaceSmokeTextAsync(JsonObject selector, string text, long generation, string? id,
+            SessionSlot? originalSlot, string? owner, RequestId requestId, CancellationToken token)
+        {
+            Task<CallToolResult> pending;
+            await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                if (id is null) return ProviderTextWire.Blocked("no_active_session");
+                if (originalSlot is null || !SmokeUiSessionMatches(generation, id, owner) || Volatile.Read(ref _shutdownRequested))
+                    return ProviderTextWire.Blocked("provider_session_changed");
+                pending = BeginOwnedProvider(selector, text, owner, requestId, token, LegacySnapshot().State, originalSlot);
+            }
+            finally { _legacyGate.Release(); }
+
+            var result = await pending.ConfigureAwait(false);
+            return result.StructuredContent is { } body && body.TryGetProperty("data", out var data)
+                ? JsonSerializer.SerializeToNode(data)!.AsObject()
+                : ProviderTextWire.Blocked("provider_operation_unresolved");
+        }
+
         // Enters with _legacyGate held. Return a task, not an awaited result: the caller releases
         // admission before the receiver starts; only the final one-byte grant needs it again.
         private Task<CallToolResult> BeginProviderWrite(Dictionary<string, JsonElement> args, string? owner, RequestId requestId,
@@ -159,7 +179,7 @@ internal static partial class Program
         }
 
         private Task<CallToolResult> BeginOwnedProvider(JsonObject? selector, string? text, string? owner,
-            RequestId requestId, CancellationToken cancellationToken, string state)
+            RequestId requestId, CancellationToken cancellationToken, string state, SessionSlot? originalSlot = null)
         {
             var clipboard = selector is null;
             Task<CallToolResult> Reply(JsonObject data) => Task.FromResult(clipboard
@@ -170,13 +190,23 @@ internal static partial class Program
             if (clipboard)
             {
                 if (!_nativeSceneBindings.TryGetValue(id, out var binding)) return Reply(ProviderTextWire.Blocked("process_identity_unavailable"));
-                if (!binding.HasClipboardBackend) return Task.FromResult(LegacyError("FlaUI bridge required for Clipboard (STA threading)", state));
-                if (!binding.IsPackagedClipboardBackend) return Task.FromResult(LegacyError("The packaged clipboard provider is unavailable.", state));
+                if (_desktopUiAvailable)
+                {
+                    if (!binding.HasClipboardBackend) return Task.FromResult(LegacyError("FlaUI bridge required for Clipboard (STA threading)", state));
+                    if (!binding.IsPackagedClipboardBackend) return Task.FromResult(LegacyError("The packaged clipboard provider is unavailable.", state));
+                }
             }
             var session = _legacyAttachSession ?? _sessions.GetValueOrDefault(id);
             var slot = _legacyAttachSlot ?? _slots.GetValueOrDefault(id);
+            if (originalSlot is not null && !ReferenceEquals(originalSlot, slot))
+                return Reply(ProviderTextWire.Blocked("provider_session_changed"));
             if (session is null || slot is null || slot.TryAcquire() is not { } lifetime)
                 return Reply(ProviderTextWire.Blocked("no_active_session"));
+            if (!_desktopUiAvailable)
+            {
+                lifetime.Dispose();
+                return Task.FromResult(DesktopUiUnavailable(state, clipboard ? null : ProviderTextWire.Blocked("desktop_ui_backend_unavailable")));
+            }
             var target = clipboard ? session.AcquireProviderTextTarget() : session.AcquireProviderTextWriteTarget();
             if (target is null)
             {
@@ -186,7 +216,8 @@ internal static partial class Program
             if (_legacyWpfScope is not { } scope || scope.SessionId != id || scope.Owner != owner)
                 Interlocked.Exchange(ref _legacyWpfScope, scope = new LegacyWpfScope(id, owner))?.Retire();
             var generation = _legacySessionGeneration;
-            bool Current() => ReferenceEquals(Volatile.Read(ref _legacyWpfScope), scope);
+            bool Current() => ReferenceEquals(Volatile.Read(ref _legacyWpfScope), scope) &&
+                (originalSlot is null || SmokeUiSessionMatches(generation, id, owner) && ReferenceEquals(originalSlot, _slots.GetValueOrDefault(id)));
             async Task<bool> Admit(Func<bool> commit, CancellationToken token)
             {
                 await _legacyGate.WaitAsync(token).ConfigureAwait(false);

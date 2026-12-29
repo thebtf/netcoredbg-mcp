@@ -226,7 +226,7 @@ public sealed class LegacySmokeMediaDiagnosticsTests
             var freshness = Expression.Lambda(signature, Expression.Constant(Task.FromResult(observed)), args).Compile();
             var samples = new List<bool>();
             Action<JsonObject?, bool> sample = (_, admitted) => samples.Add(admitted);
-            var output = await (Task<JsonObject>)observe.Invoke(null, [probe, root, freshness, CancellationToken.None, null, null, boundary, sample])!;
+            var output = await Observe(probe, root, boundary, null, sample, freshness);
             Assert.Equal(expected, Assert.Single(samples));
             Assert.Equal("PASS", (string?)output["status"]);
             AssertPublic(output);
@@ -248,8 +248,8 @@ public sealed class LegacySmokeMediaDiagnosticsTests
         .Invoke(null, [probe, root, null, CancellationToken.None]);
 
     private static Task<JsonObject> Observe(JsonObject probe, string? root, object? boundary, Action<string, JsonObject>? progress,
-        Action<JsonObject?, bool> observe) => (Task<JsonObject>)Diagnostics.GetMethod("ObserveAsync", Methods)!
-        .Invoke(null, [probe, root, null, CancellationToken.None, null, progress, boundary, observe])!;
+        Action<JsonObject?, bool> observe, Delegate? freshness = null) => (Task<JsonObject>)Diagnostics.GetMethod("ObserveAsync", Methods)!
+        .Invoke(null, [probe, root, freshness, CancellationToken.None, null, progress, boundary, observe, null])!;
 
     private static JsonObject Probe(string? path, string field, int timeout = 0)
     {

@@ -324,6 +324,39 @@ public sealed class NativeUiGridContractTests
         Assert.Equal("BLOCKED", (string?)mixed!["status"]);
     }
 
+    [Theory]
+    [InlineData("select_set", false, "refused", "Refused")]
+    [InlineData("select_range", false, "unknown", "Unknown")]
+    [InlineData("select_row", false, "refused", "Refused")]
+    [InlineData("select_set", true, "unknown", "Unknown")]
+    [InlineData("select_range", true, "refused", "Refused")]
+    public async Task SmokeSelectionHonorsTheEarlierDeadline(string action, bool cancelPlan, string status, string delivery)
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        using var plan = new CancellationTokenSource();
+        var response = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken dispatched = default;
+        Task<JsonObject> Dispatch(CancellationToken token)
+        {
+            dispatched = token;
+            return response.Task;
+        }
+        var pending = (Task)Registry.GetMethod("SmokeGridActionAsync", Static)!.Invoke(null,
+            [new JsonObject { ["action"] = action }, clock, plan.Token, (Func<bool>)(() => true),
+                (Func<CancellationToken, Task<JsonObject>>)Dispatch, (Func<JsonObject, bool>)(_ => true)])!;
+        clock.Advance(TimeSpan.FromSeconds(cancelPlan ? 1 : 14));
+        Assert.False(dispatched.IsCancellationRequested);
+        if (cancelPlan) plan.Cancel();
+        else clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(dispatched.IsCancellationRequested);
+        response.SetResult(new JsonObject { ["status"] = status, ["code"] = "UI_ACTION_CANCELLED" });
+        await pending;
+        var reply = pending.GetType().GetProperty("Result")!.GetValue(pending)!;
+        Assert.Equal(delivery, reply.GetType().GetProperty("Delivery")!.GetValue(reply)!.ToString());
+        if (status == "refused")
+            Assert.Contains(cancelPlan ? "cancelled" : "timed out", (string)reply.GetType().GetProperty("Reason")!.GetValue(reply)!);
+    }
+
     [Fact]
     public void SelectionRangeCannotCrossTheObservationPipe()
     {
@@ -506,6 +539,7 @@ public sealed class NativeUiGridContractTests
     [InlineData("stable")]
     [InlineData("other-active-selection")]
     [InlineData("wrong-before-write")]
+    [InlineData("target-recycled-during-sibling-read")]
     [InlineData("first-recycled")]
     [InlineData("last-recycled")]
     [InlineData("ambiguous-write")]
@@ -523,6 +557,8 @@ public sealed class NativeUiGridContractTests
         if (control == "wrong-before-write") current[0] = "wrong peer";
         string? BoundMember(int position)
         {
+            if (control == "target-recycled-during-sibling-read" && writes.Count == 1 && position == 0)
+                current[requested[1]] = "recycled A";
             var ordinal = requested[position];
             return current[ordinal] == prepared[ordinal] ? current[ordinal] : null;
         }
@@ -632,6 +668,31 @@ public sealed class NativeUiGridContractTests
         Assert.Equal("FAIL", (string?)result["status"]);
         Assert.False((bool?)result["confirmed_selection"]);
         Assert.True(JsonNode.DeepEquals(new JsonArray(0, 1), result["observed_selected_indices"]));
+    }
+
+    [Theory]
+    [InlineData("B", "D", true)]
+    [InlineData("D", "B", false)]
+    [InlineData("B", null, false)]
+    public void SelectedIdentitiesMustStayAtTheirBoundOrdinals(string first, string? last, bool confirmed)
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var resolved = JsonNode.Parse("""[{"index":3,"identity":"D"},{"index":1,"identity":"B"}]""")!.AsArray();
+        var columns = new List<string> { "Order" };
+        var set = Activator.CreateInstance(grid.GetNestedType("OwnedSet", BindingFlags.NonPublic)!,
+            [new[] { 3, 1 }, true, columns, columns, resolved])!;
+        var indices = new JsonArray(1);
+        var rows = new JsonArray(new JsonObject { ["index"] = 1, ["cells"] = new JsonObject { ["Order"] = first } });
+        if (last is not null)
+        {
+            indices.Add(3);
+            rows.Add(new JsonObject { ["index"] = 3, ["cells"] = new JsonObject { ["Order"] = last } });
+        }
+
+        var result = (JsonObject)grid.GetMethod("OwnedSetResult", Static)!.Invoke(null, [set, indices, rows])!;
+
+        Assert.Equal(confirmed, (bool?)result["confirmed_selection"]);
+        Assert.Equal(confirmed ? "PASS" : "FAIL", (string?)result["status"]);
     }
 
     private static JsonObject SetResult(Type grid, int[] requested, IEnumerable<int> selected)

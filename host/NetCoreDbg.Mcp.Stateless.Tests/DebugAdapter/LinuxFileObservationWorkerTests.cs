@@ -114,8 +114,10 @@ public sealed class LinuxFileObservationWorkerTests
         await DisposeAsync(session);
     }
 
-    [Fact]
-    public async Task ADeadlineOverAnInertWaitReturnsNoValueAndKeepsTheOwnershipUntilExitSettles()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ADeadlineOverAnInertWaitReturnsNoValueAndKeepsTheOwnershipUntilExitSettles(bool plan)
     {
         var requests = new CaptureStream();
         var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -136,8 +138,14 @@ public sealed class LinuxFileObservationWorkerTests
             TimeSpan.FromMilliseconds(50),
             ownership);
 
+        var segment = new string('a', 99);
+        var project = Path.Combine(Path.GetTempPath(), string.Join(Path.DirectorySeparatorChar.ToString(), Enumerable.Repeat(segment, 35)));
+        var nested = Path.Combine(project, string.Join(Path.DirectorySeparatorChar.ToString(), Enumerable.Repeat(segment, 15)), "blocked.json");
         var clock = Stopwatch.StartNew();
-        var failure = await Assert.ThrowsAnyAsync<Exception>(() => Observe(session, "/dev/shm/blocked.json", 4096, CancellationToken.None));
+        var failure = await Assert.ThrowsAnyAsync<Exception>(() => plan
+            ? (Task)Session.GetMethod("ObservePlanAsync", Instance)!
+                .Invoke(session, [nested, 4096, project, CancellationToken.None])!
+            : Observe(session, "/dev/shm/blocked.json", 4096, CancellationToken.None));
         clock.Stop();
 
         Assert.Equal("NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxFileObservationTimeoutException", failure.GetType().FullName);

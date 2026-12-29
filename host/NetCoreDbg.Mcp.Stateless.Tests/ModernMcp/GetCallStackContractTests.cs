@@ -37,6 +37,27 @@ public sealed class GetCallStackContractTests
     }
 
     [Fact]
+    public async Task CompositeContexts_ExplicitSessionRetainsCountLimits()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(CallStack());
+        var session = await StartStoppedSessionAsync(driver, "context-limits");
+        foreach (var (tool, field, value) in new[]
+        {
+            ("get_stop_context", "include_output_tail", 101),
+            ("get_exception_context", "max_frames", 0),
+            ("get_exception_context", "maxFrames", 21),
+            ("get_exception_context", "include_variables_for_frames", 6),
+            ("get_exception_context", "max_inner_exceptions", 6)
+        })
+        {
+            var result = AssertApplicationEnvelope(await driver.CallToolRawAsync(tool,
+                new JsonObject { ["debugSessionId"] = session, [field] = value },
+                ModernMcpProcessDriver.CurrentMeta(), new RequestId(field)), isError: true);
+            Assert.Equal("invalid_tool_arguments", result["kind"]?.GetValue<string>());
+        }
+    }
+
+    [Fact]
     public async Task CompositeStopContext_InvalidationDuringLocals_RefusesWholeResult()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(InspectionOptions("get_variables", "hold-then-invalidated"));

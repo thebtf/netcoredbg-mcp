@@ -87,7 +87,7 @@ internal static class NativeSceneEvidenceCommands
             throw new InvalidOperationException("Bound process identity is unavailable.");
         }
 
-        var hwnd = process.MainWindowHandle;
+        var hwnd = NativeApplicationWindow.Resolve(process);
         if (hwnd == IntPtr.Zero || GetWindowThreadProcessId(hwnd, out var hwndProcessId) == 0 || hwndProcessId != (uint)processId)
         {
             throw new InvalidOperationException("Bound process does not expose an owned top-level window.");
@@ -183,7 +183,7 @@ internal static class NativeSceneEvidenceCommands
         AutomationElement RequireAuthority()
         {
             if (!OriginalOwnerAlive() ||
-                !IsBoundTargetCurrent(process, target) || process.MainWindowHandle != target.Hwnd ||
+                !IsBoundTargetCurrent(process, target) || NativeApplicationWindow.Resolve(process) != target.Hwnd ||
                 GetAncestor(target.Hwnd, GaRoot) != target.Hwnd)
                 throw new InvalidOperationException("Observed window identity changed.");
             if (!compositor && ScreenshotCommands.ReadCaptureAffinity(target.Hwnd) != 0)

@@ -18,7 +18,7 @@ from .native_install_runner import admit, archive_member, prepare, sha256
 from .native_live_edit_runner import capture as capture_live_edit
 from .native_live_edit_runner import require_progress
 from .native_replacement_verify import frozen, load, require, save
-from .native_source_roots_runner import SYMBOL, expect_rows, locations, observe_project_profile
+from .native_source_roots_runner import SYMBOL, expect_rows, locations, observe_project_profile, verify_build_failure
 
 CARD = "NCD-041"
 SIDES = ("candidate", "reference")
@@ -148,7 +148,7 @@ def verify_symbol_rows(calls, fixtures, platform):
             "Missing symbol lookup results for a granted root or selector")
 
 
-def success_rows(output, inputs, side):
+def success_rows(output, inputs, side, *, posix_stock=False):
     source_path, build_path = (output / kind / side for kind in ("source", "build"))
     expected_entry = inputs["host" if side == "candidate" else "reference"]
     records = {
@@ -197,9 +197,15 @@ def success_rows(output, inputs, side):
         and build["errors-only"].body["data"]["warningCount"] > 0,
         "No real failed build with retained warning count",
     )
+    path_type = PureWindowsPath if inputs["platform"] == "windows-x64" else PurePosixPath
+    project = path_type(build["failed-build"].request["params"]["arguments"]["build_project"])
+    verify_build_failure(
+        build["failed-build"].body, build["all-diagnostics"].body["data"],
+        build["errors-only"].body["data"], project.with_suffix(".cs"),
+    )
     diagnostics = [step(row.request, row.response) for row in build.values()]
     enc = output / "enc"
-    if inputs["platform"] == "linux-x64":
+    if inputs["platform"] == "linux-x64" or posix_stock:
         unsupported = load(enc / "enc-setup.json")
         require(
             unsupported["argv"][0] == inputs["host"]

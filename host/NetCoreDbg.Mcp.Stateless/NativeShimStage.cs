@@ -501,6 +501,9 @@ internal sealed class NativeShimStage
     internal static SafeFileHandle OpenExistingDirectory(SafeFileHandle parent, string name) =>
         OpenRelative(parent, name, directory: true, create: false);
 
+    internal static SafeFileHandle OpenOrCreateDirectory(SafeFileHandle parent, string name) =>
+        OpenRelativeName(parent, name, 0x00100000 | 0x80 | 0x20 | 1, 1 | 2, 3, directory: true);
+
     internal static SafeFileHandle CreateReceiptTemporary(SafeFileHandle parent, string name) =>
         OpenRelative(parent, name, directory: false, create: true, deleteAccess: true);
 

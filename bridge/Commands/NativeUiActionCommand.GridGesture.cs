@@ -73,7 +73,7 @@ internal sealed partial class NativeUiActionCommand
             {
                 if (!connected()) return false;
                 _process.Refresh();
-                return !_process.HasExited && prepared.Windows.Matches(_process.MainWindowHandle) && selected!();
+                return !_process.HasExited && prepared.Windows.Matches(NativeApplicationWindow.Resolve(_process)) && selected!();
             }
             GridCommands.GridReadScope NewRead() => scope!.Fresh();
             var result = GridCommands.RevealGestureRow(grid!, NewRead, Current, connected, _request.GridRequest!,
@@ -142,7 +142,7 @@ internal sealed partial class NativeUiActionCommand
                 // or be replaced while they run. Recheck the original pair, with its sticky
                 // failure, after the last provider read and before the native admission checks.
                 _process.Refresh();
-                return _gridGesture.Windows.Matches(_process.HasExited ? IntPtr.Zero : _process.MainWindowHandle);
+                return _gridGesture.Windows.Matches(_process.HasExited ? IntPtr.Zero : NativeApplicationWindow.Resolve(_process));
             }
         }
         catch (Exception error) when (error is not OutOfMemoryException)
@@ -234,7 +234,7 @@ internal sealed partial class NativeUiActionCommand
         var windows = ElementCommands.GetProcessTopLevelWindows(_automation, pid);
         var root = windows.FirstOrDefault(window => ElementCommands.SafeHandle(window) == _hwnd);
         _process.Refresh();
-        if (_process.HasExited || root is null || !state.Windows.Matches(_process.MainWindowHandle) ||
+        if (_process.HasExited || root is null || !state.Windows.Matches(NativeApplicationWindow.Resolve(_process)) ||
             !NativeUiInvokeCommand.IsRootBound(root, pid, _hwnd) ||
             !_rootRuntimeId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(root))) return false;
         grid = ResolveGridForMutation(root, _hwnd, _rootRuntimeId, pid, windows, _request.GridRequest!,

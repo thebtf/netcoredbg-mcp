@@ -445,16 +445,20 @@ def _hosted_hygiene(platform):
 
 @pytest.mark.parametrize("platform", ["windows", "linux"])
 @pytest.mark.parametrize("side", ["reference", "candidate"])
-def test_hosted_live_hygiene_replays_peer_specific_breakpoint_projection(platform, side):
+def test_hosted_live_hygiene_detects_old_native_trace_omission(platform, side):
     original, identity = _hosted_hygiene(platform)
     capture = ownership._Capture(original, "owner-tools", side, identity)
-    assert ownership._owner_tools(capture)["hygieneExplicit"]["completions"][1]["sequence"] == 2
+    if side == "candidate":
+        with pytest.raises(ValueError, match="breakpoint projection for beforeBreakpoints"):
+            ownership._owner_tools(capture)
+    else:
+        assert ownership._owner_tools(capture)["hygieneExplicit"]["completions"][1]["sequence"] == 2
 
 
-@pytest.mark.parametrize("case", ["trace-omitted", "foreign-line", "foreign-source", "duplicate", "native-extra"])
+@pytest.mark.parametrize("case", ["trace-omitted", "foreign-line", "foreign-source", "duplicate"])
 def test_hosted_live_hygiene_rejects_wrong_breakpoint_projection(monkeypatch, case):
     original, identity = _hosted_hygiene("linux")
-    side = "candidate" if case == "native-extra" else "reference"
+    side = "reference"
     mutation = _Mutation(monkeypatch, original, "owner-tools", side)
     capture = ownership._Capture(original, "owner-tools", side, identity)
     request_id, = capture.stage["hygieneExplicit"]["requestIds"]["beforeBreakpoints"]
@@ -473,8 +477,6 @@ def test_hosted_live_hygiene_rejects_wrong_breakpoint_projection(monkeypatch, ca
             points[source.replace("Program.cs", "Sibling.cs")] = [entries[-1]]
         elif case == "foreign-line":
             entries.append({"line": 1})
-        elif case == "native-extra":
-            entries.append({"line": entries[0]["line"] + 5})
         else:
             entries.append(entries[-1])
         item["text"] = json.dumps(body)
@@ -600,6 +602,28 @@ def test_live_hygiene_replays_scoped_clear_without_losing_owned_termination(hygi
     trace = _replay_hygiene(root, identity)
     assert (trace["hygieneExplicit"]["completions"], trace["hygieneExplicit"]["traceIterations"],
             trace["targetExitedBeforeEof"]) == ([stage["firstCompletion"], stage["secondCompletion"]], [20], True)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_native_live_hygiene_requires_exactly_the_armed_locations(monkeypatch, hygiene_archive, missing):
+    root, identity, stage = hygiene_archive
+    mutation = _Mutation(monkeypatch, root, "owner-tools", "candidate")
+    request_id, = stage["requestIds"]["beforeBreakpoints"]
+
+    def change(frames):
+        reply = next(row["result"] for row in frames if row.get("id") == request_id and row["direction"] == "received")
+        item = reply["content"][0]
+        body = json.loads(item["text"])
+        entries, = body["data"].values()
+        if missing:
+            entries.pop()
+        else:
+            entries.append({"line": 99})
+        item["text"] = json.dumps(body)
+
+    mutation.edit("frames.json", change)
+    with pytest.raises(ValueError, match="breakpoint projection"):
+        _replay_hygiene(root, identity)
 
 
 @pytest.mark.parametrize("spoof", ["arguments", "boolean", "tool", "same-tool-id", "early", "missing-stage"])

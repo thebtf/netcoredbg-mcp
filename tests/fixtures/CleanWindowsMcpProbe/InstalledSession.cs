@@ -68,11 +68,12 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
         return new ClientSettings(command!, args!, env!);
     }
 
-    internal async Task RunAsync()
+    internal async Task RunAsync(bool productJourney)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         var token = deadline.Token;
         var receiver = new Receiver(staged.Oracle, evidence);
+        var journey = productJourney ? new GuestProductJourney(workspace, staged, evidence) : null;
         await using var outbound = evidence.Create("stdio.client-to-server.jsonl");
         await using var inbound = evidence.Create("stdio.server-to-client.jsonl");
         await using var errorLog = evidence.Create("stdio.stderr.log");
@@ -83,6 +84,8 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
         var responses = new RecordedPipe(peerProcess.StandardOutput.BaseStream, inbound);
         McpClient? client = null;
         Process? fixtureProcess = null;
+        GuestModuleObserver? modules = null;
+        GuestAttachJourney? attach = null;
         bool eofSent = false;
         bool invokeAttempted = false;
         bool invokeReplyObserved = false;
@@ -94,15 +97,27 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             evidence.Json("peer-process.json", peer);
             Probe.Require(peer.SessionId == consumer.SessionId && Probe.SamePath(peer.ImagePath, staged.Host),
                 "The SDK pipes did not bind the installed apphost in the client's session.");
-            client = await McpClient.CreateAsync(new StreamClientTransport(requests, responses), new McpClientOptions
+            var clientOptions = new McpClientOptions
             {
                 ProtocolVersion = Protocol,
                 ClientInfo = new Implementation { Name = "CleanWindowsMcpProbe", Version = "1.0.0" },
-            }, cancellationToken: token);
+            };
+            journey?.AdvertiseRoots(clientOptions);
+            client = await McpClient.CreateAsync(new StreamClientTransport(requests, responses), clientOptions, cancellationToken: token);
             Probe.Require(client.NegotiatedProtocolVersion == Protocol, "The peer did not initialize with the requested MCP protocol.");
             var catalog = await client.ListToolsAsync(new ListToolsRequestParams(), token);
-            Probe.Require(catalog.NextCursor is null && new[] { "start_debug", "ui_invoke", "stop_debug" }.All(
+            var requiredTools = journey is null ? ["start_debug", "ui_invoke", "stop_debug"] : GuestProductJourney.Tools;
+            Probe.Require(catalog.NextCursor is null && requiredTools.All(
                 name => catalog.Tools.Count(tool => tool.Name == name) == 1), "The installed MCP catalog lacks the required tools.");
+            if (journey is not null)
+            {
+                await journey.CheckRootsAsync(client, token);
+                modules = new GuestModuleObserver(staged, evidence, consumer.SessionId);
+                await modules.Armed.WaitAsync(token);
+                using var current = Process.GetCurrentProcess();
+                modules.Observe("client", current, consumer);
+                modules.Observe("peer", peerProcess, peer);
+            }
 
             launchStartedUtc = DateTime.UtcNow;
             var start = await client.CallToolAsync("start_debug", new Dictionary<string, object?>
@@ -122,17 +137,15 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             fixtureProcess = ProcessIdentity.OpenObservedReceiver(ready.Pid);
             var fixture = ProcessIdentity.Read(fixtureProcess);
             evidence.Json("fixture-process.json", fixture);
-            ready.RequireIdentity(fixture);
-            var handle = ready.LiveWindow();
             Probe.Require(fixture.SessionId == consumer.SessionId && Probe.SamePath(fixture.ImagePath, staged.Fixture) &&
-                long.Parse(fixture.StartTicks, System.Globalization.CultureInfo.InvariantCulture) >= long.Parse(peer.StartTicks, System.Globalization.CultureInfo.InvariantCulture) &&
-                handle > 0 && fixtureProcess.MainWindowHandle.ToInt64() == handle,
-                "The original receiver HWND and staged fixture process did not bind the client's session.");
+                long.Parse(fixture.StartTicks, System.Globalization.CultureInfo.InvariantCulture) >= long.Parse(peer.StartTicks, System.Globalization.CultureInfo.InvariantCulture),
+                "The staged fixture process did not bind the client's session.");
+            var window = ready.LiveWindow(fixtureProcess, fixture);
+            modules?.Observe("fixture", fixtureProcess, fixture);
 
             receiver.Send("pattern-sample");
             var before = await receiver.WaitAsync("receiver-before.json", token);
-            before.RequireIdentity(fixture);
-            Probe.Require(before.LiveWindow() == handle, "The fixture window changed before Invoke.");
+            Probe.Require(before.LiveWindow(fixtureProcess, fixture) == window, "The fixture window changed before Invoke.");
             before.RequireFresh();
 
             invokeAttempted = true;
@@ -140,8 +153,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             invokeReplyObserved = true;
             receiver.Send("pattern-sample");
             var after = await receiver.WaitAsync("receiver-after.json", token);
-            after.RequireIdentity(fixture);
-            Probe.Require(after.LiveWindow() == handle, "The fixture window changed after Invoke.");
+            Probe.Require(after.LiveWindow(fixtureProcess, fixture) == window, "The fixture window changed after Invoke.");
             after.RequireOneInvoke(before);
             var invokeResult = RequireEnvelope(invoke, "ui_invoke").GetProperty("data");
             Probe.Require(invokeResult.GetProperty("invoked").GetBoolean() &&
@@ -149,6 +161,9 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 invokeResult.GetProperty("automationId").GetString() == Button &&
                 invokeResult.GetProperty("name").GetString() == "Pattern action" &&
                 invokeResult.GetProperty("controlType").GetString() == "Button", "The MCP response did not identify the original PatternInvoke button.");
+
+            if (journey is not null)
+                after = await journey.CheckLiveAsync(client, fixtureProcess, receiver, window, token);
 
             receiver.Send("exit");
             var exited = await receiver.WaitAsync("receiver-exit.json", token);
@@ -160,6 +175,12 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             var stop = RequireEnvelope(await client.CallToolAsync("stop_debug", cancellationToken: token), "stop_debug");
             Probe.Require(stop.GetProperty("state").GetString() == "idle" && stop.GetProperty("data").GetProperty("success").GetBoolean(),
                 "The public debugger did not confirm a clean stop.");
+            if (journey is not null)
+            {
+                await journey.CheckIdleAsync(client, token);
+                attach = new GuestAttachJourney(workspace, staged, evidence);
+                await attach.RunAsync(client, consumer, modules!, token);
+            }
             peerProcess.StandardInput.Close();
             eofSent = true;
             await Task.WhenAll(responses.Eof, peerProcess.WaitForExitAsync(token), stderr).WaitAsync(CleanupLimit, token);
@@ -172,7 +193,7 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             await errorLog.FlushAsync(token);
             evidence.Json("terminal.json", new
             {
-                client = consumer, peer, fixture, receiverHwnd = handle,
+                client = consumer, peer, fixture, receiverHwnd = window.Handle,
                 peerExitCode = peerProcess.ExitCode, fixtureExitCode = fixtureProcess.ExitCode,
                 stdinClosed = eofSent, stdoutEof = responses.Eof.IsCompletedSuccessfully, forcedCleanup = false,
             });
@@ -191,12 +212,18 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
             catch (IOException error) { cleanupErrors.Add(error.ToString()); }
 
             using var cleanup = new CancellationTokenSource(CleanupLimit);
+            var attachRetirement = attach?.RetireAfterFailureAsync(cleanup.Token);
             try { await Task.WhenAll(peerProcess.WaitForExitAsync(cleanup.Token), stderr.WaitAsync(cleanup.Token)); }
             catch (Exception error) { cleanupErrors.Add(error.ToString()); }
             stderrLifetime.Cancel();
             if (client is not null)
             {
                 try { await client.DisposeAsync().AsTask().WaitAsync(cleanup.Token); }
+                catch (Exception error) { cleanupErrors.Add(error.ToString()); }
+            }
+            if (attachRetirement is not null)
+            {
+                try { await attachRetirement; }
                 catch (Exception error) { cleanupErrors.Add(error.ToString()); }
             }
             receiver.RetainLast();
@@ -218,7 +245,12 @@ internal sealed class InstalledSession(ClientSettings settings, StagedPayload st
                 });
             throw;
         }
-        finally { fixtureProcess?.Dispose(); }
+        finally
+        {
+            attach?.Dispose();
+            fixtureProcess?.Dispose();
+            if (modules is not null) await modules.SaveAsync();
+        }
     }
 
     private static Process Launch(ClientSettings config, string workspace) => Process.Start(config.StartInfo(workspace))

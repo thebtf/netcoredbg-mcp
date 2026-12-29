@@ -312,7 +312,8 @@ HOSTED = {
 
 
 def hosted_run(monkeypatch, tmp_path, **overrides):
-    for key in (*HOSTED, "PARITY_SCRATCH", "RUNNER_TEMP"):
+    for key in (*HOSTED, "PARITY_SCRATCH", "RUNNER_TEMP", "CANDIDATE_SCOPE",
+                "CANDIDATE_MODE", "CANDIDATE_RUN", "CANDIDATE_UI_BATCH"):
         monkeypatch.delenv(key, raising=False)
     configured_scratch = overrides.pop("PARITY_SCRATCH", None)
     environment = HOSTED | overrides
@@ -328,6 +329,114 @@ def hosted_run(monkeypatch, tmp_path, **overrides):
     monkeypatch.setattr(hosted.sys, "platform", "win32")
     monkeypatch.setattr(hosted.platform, "machine", lambda: "AMD64")
     return pair.admitted_run("a" * 40)
+
+
+ASSEMBLED = {
+    "CANDIDATE_SCOPE": "candidate-assembled",
+    "CANDIDATE_MODE": "qualification",
+    "CANDIDATE_RUN": "",
+    "CANDIDATE_UI_BATCH": "all",
+    "PARITY_RUN_TITLE": "Native replacement / NCD-047",
+    "GITHUB_REF": "refs/heads/task/NCD-047",
+    "GITHUB_WORKFLOW_REF": (
+        "thebtf/netcoredbg-mcp/.github/workflows/native-replacement.yml@refs/heads/task/NCD-047"
+    ),
+    "GITHUB_WORKFLOW_SHA": HOSTED["GITHUB_SHA"],
+}
+ASSEMBLED_INPUTS = {
+    "card": "NCD-047", "scope": "candidate-assembled", "mode": "qualification", "candidate_run": "",
+    "install_platform": "all", "read_profile": "both", "ui_batch": "all",
+}
+
+
+def assembly_inputs(tmp_path):
+    scratch = tmp_path / "native-replacement-77-1"
+    scratch.mkdir()
+    event = tmp_path / "dispatch.json"
+    event.write_text(json.dumps({"inputs": ASSEMBLED_INPUTS}), encoding="utf-8")
+    package = scratch / "candidate.zip"
+    package.write_bytes(b"registered-package")
+    stamp = dict(
+        card="NCD-047", platform="windows-x64", sourceSha=HOSTED["GITHUB_SHA"], runId=77, attempt=1,
+        packageArtifact="package-NCD-047-windows-x64-77-1", packageFile="candidate.zip",
+    )
+    receipt = {
+        **stamp, "observer": stamp, "jobId": 9123, "producerJobId": 9001, "packageArtifactId": 52,
+        "runnerImage": f'{HOSTED["ImageOS"]}:{HOSTED["ImageVersion"]}',
+        "package": str(package), "packageSha256": sha256(package.read_bytes()),
+    }
+    (scratch / "received.json").write_text(json.dumps(receipt), encoding="utf-8")
+    return {**HOSTED, **ASSEMBLED, "GITHUB_EVENT_PATH": str(event), "RUNNER_TEMP": str(tmp_path),
+            "PARITY_SCRATCH": str(scratch), "PARITY_PACKAGE": str(package)}
+
+
+def test_assembly_admits_only_the_current_full_qualification(monkeypatch, tmp_path):
+    environment = assembly_inputs(tmp_path)
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(hosted.subprocess, "check_output", lambda *a, **k: HOSTED["GITHUB_SHA"])
+    monkeypatch.setattr(hosted.sys, "platform", "win32")
+    monkeypatch.setattr(hosted.platform, "machine", lambda: "AMD64")
+    boundary = pair.admitted_run(HOSTED["GITHUB_SHA"])
+    assert boundary["registered"] is True
+    assert (boundary["purpose"], boundary["runId"], boundary["attempt"], boundary["jobId"]) == (
+        "qualification", 77, 1, 9123,
+    )
+    mutations = {
+        "GITHUB_REF": "refs/heads/main", "GITHUB_WORKFLOW_REF": "another/workflow",
+        "GITHUB_WORKFLOW_SHA": "b" * 40, "GITHUB_RUN_ATTEMPT": "2", "PARITY_JOB_ID": "9124",
+        "PARITY_RUN_TITLE": HOSTED["PARITY_RUN_TITLE"], "CANDIDATE_RUN": "77/1",
+        "CANDIDATE_MODE": "diagnostic", "CANDIDATE_SCOPE": "candidate-ui",
+        "CANDIDATE_UI_BATCH": "clipboard", "PARITY_DISPATCH_MODE": "diagnostic",
+        "PARITY_INSTALL_PLATFORM": "all",
+        "RUNNER_ENVIRONMENT": "self-hosted",
+    }
+    for key, value in mutations.items():
+        with monkeypatch.context() as override:
+            override.setenv(key, value)
+            with pytest.raises(ValueError):
+                pair.admitted_run(HOSTED["GITHUB_SHA"])
+    dispatch = Path(environment["GITHUB_EVENT_PATH"])
+    forged = {"card": "NCD-006", "install_platform": "windows-x64", "ui_batch": "display"}
+    for key, value in forged.items():
+        payload = {"inputs": {**ASSEMBLED_INPUTS, key: value}}
+        dispatch.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError):
+            pair.admitted_run(HOSTED["GITHUB_SHA"])
+    dispatch.write_text(json.dumps({"inputs": ASSEMBLED_INPUTS}), encoding="utf-8")
+    received = Path(environment["PARITY_SCRATCH"]) / "received.json"
+    receipt = json.loads(received.read_bytes())
+    forged = {"runId": 76, "observer": {**receipt["observer"], "attempt": 2}, "sourceSha": "f" * 40,
+              "producerJobId": receipt["jobId"], "runnerImage": "win25:previous"}
+    for key, value in forged.items():
+        received.write_text(json.dumps({**receipt, key: value}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            pair.admitted_run(HOSTED["GITHUB_SHA"])
+
+
+def test_registered_keyboard_pair_cannot_run_other_ui_families(monkeypatch, tmp_path):
+    boundary = hosted_run(monkeypatch, tmp_path, CANDIDATE_SCOPE=pair.KEYBOARD_SELECTORS,
+                          CANDIDATE_MODE="diagnostic", CANDIDATE_RUN="123/1",
+                          PARITY_MODE=pair.KEYBOARD_SELECTORS, PARITY_DISPATCH_MODE="diagnostic",
+                          PARITY_RUN_TITLE="Candidate diagnostic / ui-keyboard-selectors / windows-x64")
+    assert boundary["purpose"] == pair.KEYBOARD_SELECTORS and boundary["registered"]
+    monkeypatch.setenv("PARITY_MODE", "qualification")
+    with pytest.raises(ValueError, match="registered UI consumer"):
+        pair.admitted_run("a" * 40)
+
+
+def test_complete_registered_consumer_requires_the_matching_observer_run(monkeypatch, tmp_path):
+    boundary = hosted_run(monkeypatch, tmp_path, CANDIDATE_SCOPE="candidate-ui", CANDIDATE_MODE="diagnostic",
+                          CANDIDATE_RUN="220/1", PARITY_DISPATCH_MODE="diagnostic",
+                          PARITY_RUN_TITLE="Candidate diagnostic / candidate-ui / windows-x64")
+    assert boundary["registered"] is True
+    assert boundary["runId"] == 77 and boundary["jobId"] == 9123
+    for name, value in (("PARITY_RUN_TITLE", "Native replacement / NCD-006"),
+                        ("CANDIDATE_RUN", ""), ("PARITY_DISPATCH_MODE", "qualification")):
+        with monkeypatch.context() as env:
+            env.setenv(name, value)
+            with pytest.raises(ValueError):
+                pair.admitted_run("a" * 40)
 
 
 def test_admitted_run_accepts_the_legacy_hosted_image(monkeypatch, tmp_path):

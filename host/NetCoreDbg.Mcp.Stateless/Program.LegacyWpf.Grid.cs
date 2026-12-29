@@ -54,7 +54,7 @@ internal static partial class Program
             args.TryGetValue(key, out var input) && JsonIntegerInput.TryRead(input, out var index) ? index : null;
 
         private static async Task<CallToolResult> CallLegacyGridAsync(JsonObject observation, string action, string state,
-            LegacyWpfScope scope, NativeSceneSessionBinding binding, bool stealth, Func<bool> current, CancellationToken token)
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, bool stealth, Func<bool> current, CancellationToken token, CancellationToken deadline)
         {
             var write = NativeUiGridContract.TryGetWriteKind(observation, out var kind);
             if (write && NativeUiActionContract.IsGridGesture(kind) && stealth)
@@ -84,7 +84,7 @@ internal static partial class Program
                 var reply = await binding.ActAsync(kind, command, current, token, selected).ConfigureAwait(false);
                 if (reply["result"] is JsonObject evidence)
                     NativeUiGridContract.Project(evidence, action);
-                if (LegacyActionCompletionIssue(kind, reply, current(), state) is { } issue) return issue;
+                if (LegacyActionCompletionIssue(kind, reply, current(), state, deadline.IsCancellationRequested) is { } issue) return issue;
                 var status = NativeUiActionContract.ReadStatus(reply);
                 if ((status is "succeeded" or "blocked") && reply["result"] is JsonObject selection)
                 {

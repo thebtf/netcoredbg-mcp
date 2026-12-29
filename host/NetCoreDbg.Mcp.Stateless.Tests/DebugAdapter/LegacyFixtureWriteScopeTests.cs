@@ -9,7 +9,8 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 public sealed class LegacyFixtureWriteScopeTests
 {
     private static bool Supported => OperatingSystem.IsWindows() ||
-        (OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64);
+        ((OperatingSystem.IsLinux() || OperatingSystem.IsMacOSVersionAtLeast(15, 5)) &&
+         RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64);
 
     [Theory]
     [InlineData(false)]
@@ -260,6 +261,25 @@ public sealed class LegacyFixtureWriteScopeTests
         Assert.Equal("original", File.ReadAllText(marker));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReplacedLeafDoesNotReceiveTheAdmittedWrite(bool existed)
+    {
+        if (!Supported || OperatingSystem.IsWindows()) return;
+        using var fixture = new Fixture();
+        var target = Path.Combine(fixture.Parent, "fixture.txt");
+        if (existed) File.WriteAllText(target, "original");
+        using var scope = Open(fixture.Root);
+        ValidateDestination(scope, target);
+        if (existed) File.Move(target, target + ".old");
+        File.WriteAllText(target, "replacement");
+
+        Assert.ThrowsAny<IOException>(() => TryRestore(scope, target));
+        Assert.Equal("replacement", File.ReadAllText(target));
+        if (existed) Assert.Equal("original", File.ReadAllText(target + ".old"));
+    }
+
     private static void TryRestore(IDisposable scope, string destination)
     {
         using var file = OpenDestination(scope, destination);
@@ -298,7 +318,8 @@ public sealed class LegacyFixtureWriteScopeTests
 
     private sealed class Fixture : IDisposable
     {
-        private readonly string _scratch = Path.Combine(OperatingSystem.IsLinux() ? "/dev/shm" : RepositoryLayout.ScratchRoot,
+        private readonly string _scratch = Path.Combine(OperatingSystem.IsLinux() ? "/dev/shm" :
+            OperatingSystem.IsMacOS() ? "/private/tmp" : RepositoryLayout.ScratchRoot,
             $"legacy-fixture-write-{Guid.NewGuid():N}");
 
         internal string Root => Path.Combine(_scratch, "project");

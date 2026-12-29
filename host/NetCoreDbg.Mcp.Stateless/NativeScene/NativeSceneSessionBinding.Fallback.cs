@@ -28,12 +28,12 @@ internal sealed partial class NativeSceneSessionBinding
             using var process = System.Diagnostics.Process.GetProcessById(target.ProcessId);
             _ = process.SafeHandle;
             if (process.StartTime.ToFileTimeUtc() != target.CreationFileTime || !Live()) return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
-            var hwnd = process.MainWindowHandle;
+            var hwnd = FlaUIBridge.Commands.NativeApplicationWindow.Resolve(process);
             if (hwnd == IntPtr.Zero || GetWindowThreadProcessId(hwnd, out var owner) == 0 || owner != (uint)target.ProcessId)
                 return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_UNAVAILABLE");
             var original = Interlocked.CompareExchange(ref _attachedTextRoot, hwnd.ToInt64(), 0);
             if (original != 0 && original != hwnd.ToInt64()) return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
-            bool StillBound() { process.Refresh(); return Live() && !process.HasExited && process.MainWindowHandle == hwnd; }
+            bool StillBound() { process.Refresh(); return Live() && !process.HasExited && FlaUIBridge.Commands.NativeApplicationWindow.Resolve(process) == hwnd; }
             var root = Volatile.Read(ref _attachedTextWindow);
             if (root is null)
             {

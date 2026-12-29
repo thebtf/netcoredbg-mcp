@@ -1,7 +1,10 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Win32.SafeHandles;
 
 namespace CleanWindowsMcpProbe;
 
@@ -87,6 +90,42 @@ internal sealed class Receiver(string oracle, Evidence evidence, string prefix =
     }
 }
 
+internal readonly record struct ReceiverWindow(long Handle, uint ThreadId, string ClassName)
+{
+    internal const string Title = "Discovery Main";
+
+    internal static ReceiverWindow Read(Process process, long handle)
+    {
+        const uint GaRoot = 2, GwOwner = 4;
+        var hwnd = checked((nint)handle);
+        var thread = GetWindowThreadProcessId(hwnd, out var pid);
+        Probe.Require(thread != 0 && pid == process.Id && GetProcessId(process.SafeHandle) == pid &&
+            IsWindowVisible(hwnd) && GetAncestor(hwnd, GaRoot) == hwnd && GetWindow(hwnd, GwOwner) == 0,
+            $"Receiver HWND {handle} is not a visible unowned root of PID {process.Id}.");
+
+        var text = new StringBuilder(256);
+        Probe.Require(GetWindowTextW(hwnd, text, text.Capacity) == Title.Length && text.ToString() == Title,
+            $"Receiver HWND {handle} does not have the expected title.");
+        // WPF registers a unique class per window, even if Windows recycles the HWND on the same thread.
+        var length = GetClassNameW(hwnd, text, text.Capacity);
+        var className = text.ToString();
+        Probe.Require(length > 0 && length < text.Capacity - 1 && className.StartsWith("HwndWrapper[", StringComparison.Ordinal) &&
+            GetWindowThreadProcessId(hwnd, out var owner) == thread && owner == pid && !process.HasExited,
+            $"Receiver HWND {handle} did not stay bound to the live WPF process.");
+        return new ReceiverWindow(handle, thread, className);
+    }
+
+    [DllImport("kernel32.dll")] private static extern uint GetProcessId(SafeProcessHandle process);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern nint GetWindow(nint hwnd, uint command);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetWindowTextW(nint hwnd, StringBuilder text, int capacity);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetClassNameW(nint hwnd, StringBuilder text, int capacity);
+}
+
 internal sealed record Observation(JsonElement Raw)
 {
     private JsonElement Controls => Raw.GetProperty("patternControls");
@@ -95,20 +134,22 @@ internal sealed record Observation(JsonElement Raw)
     internal void RequireIdentity(ProcessIdentity fixture) => Probe.Require(Pid == fixture.Pid &&
         Raw.GetProperty("processStartTicks").GetString() == fixture.StartTicks, "Receiver process lifetime changed.");
 
-    internal long LiveWindow()
+    internal ReceiverWindow LiveWindow(Process process, ProcessIdentity fixture)
     {
+        RequireIdentity(fixture);
         var windows = Raw.GetProperty("windows");
         Probe.Require(Raw.GetProperty("phase").GetString() == "main" &&
             Raw.GetProperty("exitRequested").ValueKind == JsonValueKind.False && windows.GetArrayLength() == 1,
             "Receiver did not publish one live main window.");
         var window = windows[0];
         Probe.Require(window.GetProperty("role").GetString() == "main" &&
-            window.GetProperty("title").GetString() == "Discovery Main" &&
+            window.GetProperty("title").GetString() == ReceiverWindow.Title &&
             window.GetProperty("identityKind").GetString() == "hwnd" && window.GetProperty("visible").GetBoolean() &&
-            window.GetProperty("root").GetProperty("automationId").GetString() == "ScopedRoot" &&
-            long.TryParse(window.GetProperty("handle").GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out _),
+            window.GetProperty("root").GetProperty("automationId").GetString() == "ScopedRoot",
             "Receiver did not identify the expected visible WPF window.");
-        return long.Parse(window.GetProperty("handle").GetString()!, CultureInfo.InvariantCulture);
+        Probe.Require(long.TryParse(window.GetProperty("handle").GetString(), NumberStyles.None, CultureInfo.InvariantCulture,
+            out var handle) && handle > 0 && process.Id == fixture.Pid, "Receiver HWND or process identity is invalid.");
+        return ReceiverWindow.Read(process, handle);
     }
 
     internal void RequireFresh() => Probe.Require(Controls.GetProperty("invokeCount").GetInt32() == 0 &&
@@ -127,7 +168,9 @@ internal sealed record Observation(JsonElement Raw)
     {
         Probe.Require(Raw.GetProperty("phase").GetString() == "exited" && Raw.GetProperty("exitRequested").GetBoolean() &&
             Raw.GetProperty("cleanup").GetString() == "closed-all" && Raw.GetProperty("windows").GetArrayLength() == 0 &&
-            JsonNode.DeepEquals(JsonNode.Parse(Controls.GetRawText()), JsonNode.Parse(after.Controls.GetRawText())),
+            JsonNode.DeepEquals(JsonNode.Parse(Controls.GetRawText()), JsonNode.Parse(after.Controls.GetRawText())) &&
+            (!after.Raw.TryGetProperty("smokeControls", out var smoke) ||
+             JsonNode.DeepEquals(JsonNode.Parse(Raw.GetProperty("smokeControls").GetRawText()), JsonNode.Parse(smoke.GetRawText()))),
             "Receiver did not close voluntarily with the same final effect.");
     }
 }

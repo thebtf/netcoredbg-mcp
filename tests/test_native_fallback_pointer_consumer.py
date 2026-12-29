@@ -4,7 +4,7 @@ from copy import deepcopy
 import pytest
 
 from .native_fallback_pointer_consumer import (
-    CASES, COUNTERS, SCOPED_CASES, TOOLS, compare_observations, observe, replay, require_scoped_click,
+    CASES, COUNTERS, SCOPED_CASES, TOOLS, checked_observation, compare_observations, observe, replay, require_scoped_click,
 )
 from .native_physical_click_consumer import SIGNATURE
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Call, Recorder
@@ -91,6 +91,50 @@ def test_false_effects_drift_and_misdelivery_cannot_pass(case, corrupt, reason):
     corrupt(after, decoy)
     with pytest.raises(ValueError, match=reason):
         observe(spec, reply, before, after, decoy)
+
+
+@pytest.mark.parametrize(('history', 'change', 'valid'), [
+    ('origin target down up target', {}, True),
+    ('origin origin down up', {}, True),
+    ('origin target origin down up', {}, False),
+    ('origin down up origin', {}, False),
+    ('origin target down up', {'screenX': 481}, False),
+    ('origin target down up', {'mapped': False}, False),
+    ('origin target down up', {'signature': SIGNATURE}, False),
+    ('origin target down up', {'left': True}, False),
+    ('origin target down up', {'right': True}, False),
+    ('origin target down up', {'kind': 'wheel'}, False),
+])
+def test_physical_click_allows_stationary_moves_only_before_departure(history, change, valid):
+    case, reply, _, _, _ = evidence('scoped-button')
+    _, _, before, after, decoy = evidence('double-button')
+    receiver = after['receiver']
+    down, up = receiver['packets'][:2]
+    target = dict(up, kind='move', signature=0)
+    origin = dict(target, screenY=350, clientY=250)
+    events = {'origin': origin | change, 'target': target, 'down': down, 'up': up}
+    rows = [dict(events[name], seq=i) for i, name in enumerate(history.split(), 1)]
+    receiver.update(packets=rows, lastSequence=len(rows), buttonClicks=1, doubleClicks=0)
+    if valid:
+        result = observe(case, reply, before, after, decoy)
+        assert result['outcome'] == 'physical-delivery'
+        assert result['point'] == before['receiver']['buttonPoint']
+    else:
+        with pytest.raises(ValueError, match='unexpected motion|button packet order'):
+            observe(case, reply, before, after, decoy)
+
+
+@pytest.mark.parametrize('double_clicks', (0, 1))
+def test_signed_selector_click_keeps_unintended_double_click_as_a_failure(double_clicks):
+    case, reply, _, _, _ = evidence('scoped-button')
+    _, _, before, after, decoy = evidence('double-button')
+    observed = after['receiver']
+    observed.update(packets=observed['packets'][:2], lastSequence=2, buttonClicks=1, doubleClicks=double_clicks)
+    if double_clicks:
+        with pytest.raises(ValueError, match='scoped-button request 5: wrong receiver effect: doubleClicks'):
+            checked_observation(case, reply, before, after, decoy)
+    else:
+        assert checked_observation(case, reply, before, after, decoy)['outcome'] == 'physical-delivery'
 
 
 def test_comparison_keeps_raw_refusals_and_labels_a_lost_working_route():

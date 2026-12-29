@@ -112,8 +112,13 @@ internal sealed class LegacyRuntimeSmokeFacade
     internal JsonObject Start(string name, Prepared prepared, string? owner, Func<JsonObject, CancellationToken, Task<JsonObject>>? runner = null, LegacyRuntimeSmokeEffect? effect = null)
     {
         if (prepared.Plan is null) return prepared.Data;
+        var pack = name == "runtime_smoke_start" ? null : LegacySmokeEvidencePack.FromPlan(prepared.Plan);
+        if (pack is not null && effect?.MediaRedactor is not null)
+            pack = pack with { PackId = LegacySmokeMediaRedactor.Replacement };
+        if (effect is not null) effect.DeclaredPack = pack;
         var result = runner is null ? _runs.Start(prepared.Plan, owner) : _runs.StartWithRunner(prepared.Plan, owner, runner, effect);
         if (name != "runtime_smoke_start") result["validation"] = ValidationSummary(prepared.Data);
+        if (pack is not null) result["pack_manifest"] = pack.Descriptor();
         if (name == "runtime_smoke_run_probe")
         {
             result["run_created"] = result["run_id"] is not null;
@@ -130,6 +135,8 @@ internal sealed class LegacyRuntimeSmokeFacade
     internal bool HasOwnedDebuggerCleanup(string? owner) => _runs.HasOwnedDebuggerCleanup(owner);
 
     internal JsonObject GetResult(string runId, string? owner) => _runs.GetResult(runId, owner);
+
+    internal void AttachEvidencePack(JsonObject data, string? owner) => _runs.AttachEvidencePack(data, owner);
 
     internal JsonObject CleanupContract(string? owner, Action? resetEvidence) => _runs.CleanupContract(owner, resetEvidence);
 
@@ -159,11 +166,14 @@ internal sealed class LegacyRuntimeSmokeFacade
                     }
                     else if (property.Name == "trace_source")
                     {
-                        if (!TryReadDebuggerOrigin(property.Value, out var origin) ||
-                            !TryReadSourcePosition(property.Value, "after_sequence", out var sequence) ||
-                            Encoding.UTF8.GetByteCount(property.Value.GetRawText()) > 16 * 1024)
+                        if (Encoding.UTF8.GetByteCount(property.Value.GetRawText()) > 16 * 1024)
                             return Invalid("cursor token trace_source cursor is invalid");
-                        traceCursor = new(origin, sequence, property.Value);
+                        if (TryReadDebuggerOrigin(property.Value, out var origin) &&
+                            TryReadSourcePosition(property.Value, "after_sequence", out var sequence))
+                            traceCursor = new(origin, sequence, property.Value);
+                        else if (MatchesIdleToken(property.Value, LegacySmokeTraceCursor.IdleToken()))
+                            traceCursor = new(null, 0, property.Value);
+                        else return Invalid("cursor token trace_source cursor is invalid");
                     }
                     else if (property.Name == "app_diagnostics")
                     {
@@ -183,7 +193,7 @@ internal sealed class LegacyRuntimeSmokeFacade
             if ((cursor.TryGetProperty("after_cursor", out var position) || cursor.TryGetProperty("next_cursor", out position)) &&
                 (position.ValueKind != JsonValueKind.Number || !position.TryGetInt32(out after) || after < 0))
                 return Invalid("cursor token after_cursor must be a non-negative integer");
-            if (!Number(arguments, "event_limit", 50, 128, out var limit)) return Invalid("event_limit must be between 0 and 128");
+            if (!Number(arguments, "event_limit", 50, out var limit)) return Invalid("event_limit must be a non-negative integer");
             var delta = _runs.GetEventDelta(runIdValue.GetString()!, owner, after, limit, outputCursor, output, diagnosticCursor, traceCursor, trace);
             return agentMode ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(delta) : delta;
         }
@@ -197,7 +207,7 @@ internal sealed class LegacyRuntimeSmokeFacade
             if (!Include("include_debug_output", out bool includeOutput)) return Invalid("include_debug_output must be a boolean or null");
             if (!Include("include_app_diagnostics", out bool includeDiagnostics)) return Invalid("include_app_diagnostics must be a boolean or null");
             if (!Include("include_trace_source", out bool includeTrace)) return Invalid("include_trace_source must be a boolean or null");
-            var mark = _runs.MarkEventCursor(runId, owner, includeOutput ? output : null, includeDiagnostics, includeTrace ? trace : null);
+            var mark = _runs.MarkEventCursor(runId, owner, (includeOutput, includeTrace, includeDiagnostics), output, trace);
             return agentMode ? LegacyRuntimeSmokeAgentGuidance.ApplyCursorMark(mark) : mark;
 
             bool Include(string key, out bool included)
@@ -208,9 +218,9 @@ internal sealed class LegacyRuntimeSmokeFacade
                 return option.ValueKind is JsonValueKind.True or JsonValueKind.False;
             }
         }
-        if (!Number(arguments, "after_cursor", 0, int.MaxValue, out var afterCursor)) return Invalid("after_cursor must be non-negative");
+        if (!Number(arguments, "after_cursor", 0, out var afterCursor)) return Invalid("after_cursor must be non-negative");
         var limitKey = name == "runtime_smoke_tail_events" ? "limit" : "event_limit";
-        if (!Number(arguments, limitKey, 50, 128, out var eventLimit)) return Invalid($"{limitKey} must be between 0 and 128");
+        if (!Number(arguments, limitKey, 50, out var eventLimit)) return Invalid($"{limitKey} must be a non-negative integer");
         if (name == "runtime_smoke_tail_events") return _runs.TailEvents(runId, owner, afterCursor, eventLimit);
         var bundle = _runs.EvidenceBundle(runId, owner, afterCursor, eventLimit);
         return agentMode ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(bundle) : bundle;
@@ -218,10 +228,25 @@ internal sealed class LegacyRuntimeSmokeFacade
 
     private static bool TryReadOutputCursor(JsonElement value, out LegacySmokeOutputCursor cursor)
     {
-        cursor = default;
-        if (!TryReadDebuggerOrigin(value, out var origin) || !TryReadSourcePosition(value, "after_sequence", out var after) ||
+        cursor = LegacySmokeOutputCursor.Idle;
+        if (!TryReadDebuggerOrigin(value, out var origin)) return MatchesIdleToken(value, cursor.Token());
+        if (!TryReadSourcePosition(value, "after_sequence", out var after) ||
             !TryReadSourcePosition(value, "trimmed_before", out var trimmed)) return false;
         cursor = new(origin, new(after, trimmed));
+        return true;
+    }
+
+    private static bool MatchesIdleToken(JsonElement value, JsonObject token)
+    {
+        if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Count() != token.Count) return false;
+        foreach (var (name, expected) in token)
+        {
+            if (expected is null)
+            {
+                if (!value.TryGetProperty(name, out var field) || field.ValueKind != JsonValueKind.Null) return false;
+            }
+            else if (!TryReadSourcePosition(value, name, out var number) || number != 0) return false;
+        }
         return true;
     }
 
@@ -248,10 +273,10 @@ internal sealed class LegacyRuntimeSmokeFacade
     {
         if (arguments.TryGetValue("agent_mode", out var mode) && mode.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return Invalid("agent_mode must be a boolean");
-        if (!Number(arguments, "timeout_ms", 1000, 30000, out var timeout) ||
-            !Number(arguments, "poll_interval_ms", 100, 30000, out var interval) ||
-            !Number(arguments, "after_cursor", 0, int.MaxValue, out var cursor) ||
-            !Number(arguments, "event_limit", 50, 128, out var limit))
+        if (!Number(arguments, "timeout_ms", 1000, out var timeout) ||
+            !Number(arguments, "poll_interval_ms", 100, out var interval) ||
+            !Number(arguments, "after_cursor", 0, out var cursor) ||
+            !Number(arguments, "event_limit", 50, out var limit))
             return Invalid("wait arguments must be non-negative integers within native limits");
         var bundle = await _runs.WaitForResultAsync(runId, owner, timeout, interval, cursor, limit, cancellationToken).ConfigureAwait(false);
         return mode.ValueKind == JsonValueKind.True ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(bundle, wait: true) : bundle;
@@ -262,11 +287,11 @@ internal sealed class LegacyRuntimeSmokeFacade
         _runs.StopActiveAsync(owner, cancellationToken);
     internal Task CloseAsync(CancellationToken cancellationToken) => _runs.CloseAsync(cancellationToken);
 
-    private static bool Number(IReadOnlyDictionary<string, JsonElement> arguments, string name, int fallback, int maximum, out int value)
+    private static bool Number(IReadOnlyDictionary<string, JsonElement> arguments, string name, int fallback, out int value)
     {
         value = fallback;
         return !arguments.TryGetValue(name, out var raw) ||
-            (raw.ValueKind == JsonValueKind.Number && raw.TryGetInt32(out value) && value >= 0 && value <= maximum);
+            (raw.ValueKind == JsonValueKind.Number && raw.TryGetInt32(out value) && value >= 0);
     }
 
     private static bool CanRun(JsonObject data) => data["can_run"] is JsonValue value && value.TryGetValue<bool>(out var canRun) && canRun;
